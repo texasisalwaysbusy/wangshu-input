@@ -73,6 +73,11 @@ static constexpr wchar_t PredictionWindowClass[]=L"WangshuImePredictionDispatch"
 static std::mutex predictionWindowGate;
 static unsigned predictionWindowCount=0;
 template<class T> static void drop(T*& value){if(value){value->Release();value=nullptr;}}
+template<class T> static auto retain(T* value){
+    auto release=[](T* item){if(item)item->Release();};
+    if(value)value->AddRef();
+    return std::unique_ptr<T,decltype(release)>(value,release);
+}
 static std::wstring wide(const std::string& s){auto u=wangshu::utf16(s);return std::wstring(u.begin(),u.end());}
 static std::string narrow(const std::wstring& s){return wangshu::utf8(std::u16string(s.begin(),s.end()));}
 static std::wstring modulePath(){std::vector<wchar_t> p(32768);DWORD n=GetModuleFileNameW(moduleHandle,p.data(),static_cast<DWORD>(p.size()));return n&&n<p.size()?std::wstring(p.data(),n):L"";}
@@ -184,16 +189,17 @@ struct CandidateProof {
 class CandidateElement final:public ITfCandidateListUIElementBehavior {
     friend class TextService;
     LONG refs=1;TextService* owner;ITfContext* target=nullptr;
-    std::vector<std::wstring> values;std::vector<UINT> pages{0};UINT selected=0;DWORD changed=0x3f;BOOL shown=FALSE;CandidateProof proof;
+    std::vector<std::wstring> values;std::vector<UINT> pages{0};UINT selected=0;DWORD changed=0x3f;BOOL shown=FALSE;
+    unsigned long long batch=0;
 public:
     explicit CandidateElement(TextService* service):owner(service){InterlockedIncrement(&objectCount);}
     ~CandidateElement(){drop(target);InterlockedDecrement(&objectCount);}
     void detach(){owner=nullptr;shown=FALSE;drop(target);values.clear();pages={0};selected=0;changed=0x3f;}
-    void snapshot(const std::vector<wangshu::Candidate>& items,ITfContext* context,const CandidateProof& bound){
-        proof=bound;
+    void snapshot(const std::vector<wangshu::Candidate>& items,ITfContext* context,unsigned long long generation){
         std::vector<std::wstring> fresh;for(const auto& item:items)fresh.push_back(wide(item.text));
         if(fresh!=values){values=std::move(fresh);selected=0;pages={0};changed|=0x3e;}
         if(target!=context){drop(target);target=context;if(target)target->AddRef();changed|=1;}
+        batch=generation;
     }
     UINT selection()const{return selected;}
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** out)override{if(!out)return E_POINTER;*out=nullptr;if(id==IID_IUnknown||id==IID_ITfUIElement||id==IID_ITfCandidateListUIElement||id==IID_ITfCandidateListUIElementBehavior)*out=static_cast<ITfCandidateListUIElementBehavior*>(this);else return E_NOINTERFACE;AddRef();return S_OK;}
@@ -383,7 +389,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     ITfUIElementMgr* uiManager=nullptr;CandidateElement* uiCandidates=nullptr;DWORD uiId=TF_INVALID_COOKIE;bool hostShowsOwnUI=true,notifyingUI=false;
     std::unique_ptr<wangshu::WindowsPersonalStore> personalStore;
     std::shared_ptr<wangshu::ConfirmedLearningQueue> learningQueue;unsigned long long seenLearningFailure=0,seenLearningCancelled=0;
-    CandidateProof displayed;ITfContext* candidateContext=nullptr;unsigned long long focusEpoch=0;
+    CandidateProof displayed;ITfContext* candidateContext=nullptr;unsigned long long focusEpoch=0,candidateBatch=0;
     struct SelectedPreedit {
         wangshu::voice_position::Range range;
         std::optional<std::wstring> original;
@@ -487,6 +493,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     }
     unsigned candidateModes()const{return activationFlags^(chinese?0x10000000u:0)^(math?0x20000000u:0)^(noLearn?0x40000000u:0)^(privateInput?0x08000000u:0);}
     void captureCandidates(){
+        ++candidateBatch;
         if(localVoice.active()){
             candidates.clear();
             displayed=CandidateProof{};
@@ -599,13 +606,17 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     }
     bool selectCandidate(ITfContext* context,size_t index,bool async=false,const std::string& suffix=""){
         CandidateProof expected=displayed;
-        std::string selected=expected.builtin&&index<candidates.size()?candidates[index].text:expected.calculation;
-        if(index>=candidates.size()||!validCandidate(context,expected)){status=L"候选或个人词库已变化，请核对刷新后的候选再选择";update();return false;}
+        const auto stamp=revision,batch=candidateBatch;
+        if(index>=candidates.size())return false;
+        const auto candidate=candidates[index];
+        const bool valid=validCandidate(context,expected);
+        if(stamp!=revision||batch!=candidateBatch)return false;
+        if(!valid){status=L"候选或个人词库已变化，请核对刷新后的候选再选择";update();return false;}
         if(expected.clipboardGeneration)return suffix.empty()&&selectClipboard(expected,index);
-        if(!expected.calculation.empty())return selectCalculation(context,expected,std::move(selected),async);
+        if(!expected.calculation.empty())return selectCalculation(context,expected,expected.builtin?candidate.text:expected.calculation,async);
         if(expected.input==wangshu::symbol_panel::Prefix){
             if(!suffix.empty())return false;
-            const auto command=candidates[index].annotation;
+            const auto& command=candidate.annotation;
             const auto commandText=wide(command);
             const auto token=revision;
             HRESULT opened=request(context,commandText,false,false,false,&expected);
@@ -618,9 +629,9 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             update();
             return true;
         }
-        if(expected.autoLearn&&candidates[index].annotation!="常用语")try{wangshu::LearningData::candidateKey(expected.input);wangshu::LearningData::candidateText(candidates[index].text);expected.learningWord=candidates[index].text;}catch(...){expected.autoLearn=false;}
+        if(expected.autoLearn&&candidate.annotation!="常用语")try{wangshu::LearningData::candidateKey(expected.input);wangshu::LearningData::candidateText(candidate.text);expected.learningWord=candidate.text;}catch(...){expected.autoLearn=false;}
         else expected.autoLearn=false;
-        auto value=candidates[index].text+suffix;return commit(context,value,async,&expected);
+        return commit(context,candidate.text+suffix,async,&expected);
     }
     void updateInputPrivacy(bool value){if(value&&!privateInput){cancelLearning();clearClipboard();clearVoiceUndo();clearUppercase();}privateInput=value;}
     bool personalizationAllowed(ITfContext* context,TfEditCookie cookie){
@@ -826,31 +837,92 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     }
     void endCandidateUI(bool invalidateBatch=true){
         if(invalidateBatch){drop(candidateContext);displayed.context=nullptr;}
+        auto registry=retain(uiManager);
         CandidateElement* old=uiCandidates;uiCandidates=nullptr;DWORD id=uiId;uiId=TF_INVALID_COOKIE;hostShowsOwnUI=true;
         if(old)old->detach();
-        if(uiManager&&id!=TF_INVALID_COOKIE)uiManager->EndUIElement(id);
+        if(registry&&id!=TF_INVALID_COOKIE)registry->EndUIElement(id);
         if(old)old->Release();
     }
     void syncCandidateUI(){
         if(notifyingUI)return;
         if(!manager||candidates.empty()||(buffer.empty()&&voiceReview.empty()&&calculation.empty()&&!clipboardPanel)){endCandidateUI();return;}
         if(activationFlags&(TF_TMAE_SECUREMODE|TF_TMAE_CONSOLE)){endCandidateUI(false);return;}
-        if(!uiManager)manager->QueryInterface(IID_ITfUIElementMgr,reinterpret_cast<void**>(&uiManager));
+        struct Notification{
+            bool& active;
+            explicit Notification(bool& value):active(value){active=true;}
+            ~Notification(){active=false;}
+        } notification(notifyingUI);
+        auto thread=retain(manager);
+        const auto stamp=revision,batch=candidateBatch;
+        if(!uiManager){
+            ITfUIElementMgr* registry=nullptr;
+            thread->QueryInterface(IID_ITfUIElementMgr,reinterpret_cast<void**>(&registry));
+            if(manager!=thread.get()||stamp!=revision||batch!=candidateBatch){drop(registry);return;}
+            uiManager=registry;
+        }
         if(!uiManager)return;
-        ITfContext* context=focused();if(!context)return;
-        bool starting=!uiCandidates;if(starting)uiCandidates=new CandidateElement(this);
-        uiCandidates->snapshot(candidates,context,displayed);context->Release();
-        notifyingUI=true;
-        if(starting){BOOL show=(activationFlags&TF_TMAE_UIELEMENTENABLEDONLY)?FALSE:TRUE;DWORD id=TF_INVALID_COOKIE;HRESULT h=uiManager->BeginUIElement(uiCandidates,&show,&id);if(SUCCEEDED(h)){uiId=id;hostShowsOwnUI=show!=FALSE&&!(activationFlags&TF_TMAE_UIELEMENTENABLEDONLY);uiCandidates->Show(hostShowsOwnUI);}else{uiCandidates->detach();drop(uiCandidates);hostShowsOwnUI=true;}}
-        else uiManager->UpdateUIElement(uiId);
-        notifyingUI=false;
+        auto registry=retain(uiManager);
+        ITfContext* raw=focused();
+        auto context=retain(raw);
+        drop(raw);
+        if(!context||context.get()!=displayed.context||stamp!=revision||batch!=candidateBatch)return;
+        const bool starting=!uiCandidates;
+        if(starting)uiCandidates=new CandidateElement(this);
+        auto element=retain(uiCandidates);
+        element->snapshot(candidates,context.get(),batch);
+        if(!starting){
+            registry->UpdateUIElement(uiId);
+            return;
+        }
+        BOOL show=(activationFlags&TF_TMAE_UIELEMENTENABLEDONLY)?FALSE:TRUE;
+        DWORD id=TF_INVALID_COOKIE;
+        HRESULT result=registry->BeginUIElement(element.get(),&show,&id);
+        // Begin can synchronously retire this candidate before it returns its ID.
+        // In that case, finish only the registration that this call created.
+        const bool registered=SUCCEEDED(result)&&id!=TF_INVALID_COOKIE;
+        if(registered&&uiCandidates==element.get()&&uiManager==registry.get()&&
+                stamp==revision&&batch==candidateBatch){
+            uiId=id;
+            element->Show(show);
+            return;
+        }
+        if(uiCandidates==element.get())endCandidateUI(false);
+        if(registered)registry->EndUIElement(id);
     }
     bool showCandidateUI(BOOL show){hostShowsOwnUI=show!=FALSE&&!(activationFlags&(TF_TMAE_SECUREMODE|TF_TMAE_UIELEMENTENABLEDONLY));if(popup)ShowWindow(popup,hostShowsOwnUI?SW_SHOWNOACTIVATE:SW_HIDE);syncClipboardListener();return hostShowsOwnUI;}
-    HRESULT hostCandidateAction(CandidateElement* source,ITfContext* expected,UINT index,bool abort){
-        if(source!=uiCandidates||uiId==TF_INVALID_COOKIE||!manager||!loaded)return E_UNEXPECTED;
-        ITfContext* current=focused();bool valid=current&&current==expected&&!disabled(current);HRESULT result=E_ACCESSDENIED;
-        if(valid){if(abort&&clipboardPanel){clearClipboard();status.clear();update();result=S_OK;}else if(abort&&!calculation.empty()){clearCalculation();status.clear();update();result=S_OK;}else if(abort&&!voiceReview.empty()){stopVoice();voiceRecovery.clear();status.clear();update();result=S_OK;}else if(abort)result=commit(current,"",true)?S_OK:E_FAIL;else if(index<candidates.size()&&index<source->values.size()&&wide(candidates[index].text)==source->values[index]&&validCandidate(current,source->proof))result=selectCandidate(current,index,true)?S_OK:E_FAIL;else{status=L"候选已变化，请重新选择";update();result=E_ABORT;}}
-        drop(current);return result;
+    HRESULT hostCandidateAction(CandidateElement* source,bool abort){
+        const DWORD id=uiId;
+        const UINT index=source->selected;
+        const auto stamp=revision,batch=source->batch;
+        if(source!=uiCandidates||id==TF_INVALID_COOKIE||!manager||!loaded)return E_UNEXPECTED;
+        auto stillCurrent=[&]{
+            return source==uiCandidates&&id==uiId&&stamp==revision&&
+                batch==candidateBatch&&batch==source->batch;
+        };
+        if(!stillCurrent())return E_ABORT;
+        auto expected=retain(source->target);
+        ITfContext* raw=focused();
+        auto current=retain(raw);
+        drop(raw);
+        if(!stillCurrent())return E_ABORT;
+        if(!current||current.get()!=expected.get())return E_ACCESSDENIED;
+        const bool blocked=disabled(current.get());
+        if(!stillCurrent())return E_ABORT;
+        if(blocked)return E_ACCESSDENIED;
+        if(!abort)return selectCandidate(current.get(),index,true)?S_OK:stillCurrent()?E_FAIL:E_ABORT;
+
+        CandidateProof proof=displayed;
+        proof.autoLearn=false;
+        const bool valid=validCandidate(current.get(),proof);
+        if(!stillCurrent())return E_ABORT;
+        if(!valid)return E_ACCESSDENIED;
+        if(clipboardPanel)clearClipboard();
+        else if(!calculation.empty())clearCalculation();
+        else if(!voiceReview.empty()){stopVoice();voiceRecovery.clear();}
+        else return commit(current.get(),"",true,&proof)?S_OK:E_FAIL;
+        status.clear();
+        update();
+        return S_OK;
     }
     void updateImpl(){pollLearningStatus();captureCandidates();syncCandidateUI();makeWindow();if(!popup)return;if(!hostShowsOwnUI){ShowWindow(popup,SW_HIDE);syncClipboardListener();return;}if(buffer.empty()&&!listening&&status.empty()&&!clipboardPanel){ShowWindow(popup,SW_HIDE);syncClipboardListener();return;}RECT work{};POINT point{};GetCursorPos(&point);int height=voiceReview.empty()&&localVoice.preview().empty()?86+static_cast<int>(candidates.size())*30:232;int x=point.x,y=point.y+20;if(caretValid){point={caretBounds.left,caretBounds.bottom};x=point.x;y=point.y+4;}else{GUITHREADINFO gi{};gi.cbSize=sizeof(gi);if(GetGUIThreadInfo(0,&gi)&&gi.hwndCaret){point={gi.rcCaret.left,gi.rcCaret.bottom};ClientToScreen(gi.hwndCaret,&point);x=point.x;y=point.y+4;}}MONITORINFO monitor{};monitor.cbSize=sizeof(monitor);if(GetMonitorInfoW(MonitorFromPoint(point,MONITOR_DEFAULTTONEAREST),&monitor))work=monitor.rcWork;else SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);x=std::max<int>(work.left,std::min<int>(x,work.right-560));y=std::max<int>(work.top,std::min<int>(y,work.bottom-height));SetWindowPos(popup,HWND_TOPMOST,x,y,560,height,SWP_NOACTIVATE|SWP_SHOWWINDOW);syncClipboardListener();InvalidateRect(popup,nullptr,TRUE);}
     void update() noexcept{try{updateImpl();}catch(...){if(popup)ShowWindow(popup,SW_HIDE);}}
@@ -2153,10 +2225,27 @@ public:
 };
 #include "clipboard_panel.inc"
 
-HRESULT CandidateElement::Show(BOOL value){shown=owner&&owner->showCandidateUI(value);return owner?S_OK:E_UNEXPECTED;}
+HRESULT CandidateElement::Show(BOOL value){
+    auto service=retain(owner);
+    if(!service)return E_UNEXPECTED;
+    const BOOL visible=service->showCandidateUI(value);
+    if(!owner)return E_ABORT;
+    shown=visible;
+    return S_OK;
+}
 HRESULT CandidateElement::SetSelection(UINT index){if(!owner)return E_UNEXPECTED;if(index>=values.size())return E_INVALIDARG;selected=index;changed|=0x24;if(owner->popup)InvalidateRect(owner->popup,nullptr,TRUE);return S_OK;}
-HRESULT CandidateElement::Finalize(){if(!owner)return E_UNEXPECTED;AddRef();HRESULT result=owner->hostCandidateAction(this,target,selected,false);Release();return result;}
-HRESULT CandidateElement::Abort(){if(!owner)return E_UNEXPECTED;AddRef();HRESULT result=owner->hostCandidateAction(this,target,selected,true);Release();return result;}
+HRESULT CandidateElement::Finalize(){
+    auto service=retain(owner);
+    auto element=retain(this);
+    if(!service)return E_UNEXPECTED;
+    try{return service->hostCandidateAction(this,false);}catch(const std::bad_alloc&){return E_OUTOFMEMORY;}catch(...){return E_FAIL;}
+}
+HRESULT CandidateElement::Abort(){
+    auto service=retain(owner);
+    auto element=retain(this);
+    if(!service)return E_UNEXPECTED;
+    try{return service->hostCandidateAction(this,true);}catch(const std::bad_alloc&){return E_OUTOFMEMORY;}catch(...){return E_FAIL;}
+}
 
 EditSession::EditSession(TextService* s,ITfContext* c,std::wstring t,bool f,bool n,unsigned long long revision,const CandidateProof* candidate):service(s),context(c),text(std::move(t)),finish(f),notify(n),guarded(candidate!=nullptr),expectedRevision(revision),proof(candidate?*candidate:CandidateProof{}){speech=!s->voiceReview.empty()||(guarded&&!proof.voice.empty());voiceGeneration=s->voiceGeneration;s->AddRef();c->AddRef();}
 EditSession::~EditSession(){context->Release();service->Release();}

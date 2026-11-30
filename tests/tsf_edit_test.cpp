@@ -123,17 +123,29 @@ public:
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE StartComposition(TfEditCookie,ITfRange* range,ITfCompositionSink* sink,ITfComposition** out) override{if(doc.denyComposition)return E_ACCESSDENIED;if(doc.nullComposition){*out=nullptr;return S_OK;}starts++;if(beforeCompositionReturn){auto fn=std::exchange(beforeCompositionReturn,{});fn();}*out=new Composition(range,sink);return S_OK;}
-    HRESULT STDMETHODCALLTYPE GetStatus(TF_STATUS* status) override{*status={};return S_OK;}
+    std::function<void()> onStatus;
+    HRESULT STDMETHODCALLTYPE GetStatus(TF_STATUS* status) override{
+        *status={};
+        if(onStatus){auto callback=std::exchange(onStatus,{});callback();}
+        return S_OK;
+    }
 };
 class Manager final:public ManagerStub,public ITfUIElementMgr {
     IUnknown* events=nullptr;ITfKeyEventSink* keys=nullptr;
 public:
     bool supportsUI=false,allowOwnUI=false,failUIBegin=false;int begins=0,updates=0,ends=0;ITfUIElement* element=nullptr;ITfDocumentMgr* document=nullptr;
+    std::function<void()> onBegin;
     ~Manager(){drop(element);drop(document);}
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** out)override{if(id==IID_ITfUIElementMgr&&supportsUI){if(!out)return E_POINTER;*out=static_cast<ITfUIElementMgr*>(this);AddRef();return S_OK;}return ManagerStub::QueryInterface(id,out);}
     ULONG STDMETHODCALLTYPE AddRef()override{return ManagerStub::AddRef();}ULONG STDMETHODCALLTYPE Release()override{return ManagerStub::Release();}
     HRESULT STDMETHODCALLTYPE GetFocus(ITfDocumentMgr** out)override{if(!out)return E_POINTER;*out=document;if(document)document->AddRef();return document?S_OK:E_FAIL;}
-    HRESULT STDMETHODCALLTYPE BeginUIElement(ITfUIElement* e,BOOL* show,DWORD* id)override{begins++;if(failUIBegin)return E_FAIL;element=e;element->AddRef();*show=allowOwnUI;*id=42;return S_OK;}
+    HRESULT STDMETHODCALLTYPE BeginUIElement(ITfUIElement* e,BOOL* show,DWORD* id)override{
+        begins++;
+        if(failUIBegin)return E_FAIL;
+        element=e;element->AddRef();*show=allowOwnUI;*id=42;
+        if(onBegin){auto callback=std::exchange(onBegin,{});callback();}
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE UpdateUIElement(DWORD id)override{if(id!=42)return E_INVALIDARG;updates++;return S_OK;}
     HRESULT STDMETHODCALLTYPE EndUIElement(DWORD id)override{if(id!=42)return E_INVALIDARG;ends++;drop(element);return S_OK;}
     HRESULT STDMETHODCALLTYPE GetUIElement(DWORD id,ITfUIElement** out)override{if(!out)return E_POINTER;*out=nullptr;if(id!=42||!element)return E_INVALIDARG;*out=element;element->AddRef();return S_OK;}
@@ -204,7 +216,51 @@ static HRESULT scriptedTestKeyDown(TextService* service,ITfContext* context,WPAR
     ScriptedKeyboardState state;
     return service->OnTestKeyDown(context,key,0,eaten);
 }
-int main(){try{
+static void candidateUIReentry(const std::string& operation){
+    auto service=new TextService;
+    auto manager=new Manager;
+    auto context=new Context;
+    manager->supportsUI=true;
+    manager->document=new DocumentManager(context);
+    context->documentManager=manager->document;
+    check(SUCCEEDED(service->ActivateEx(manager,22,TF_TMAE_UIELEMENTENABLEDONLY)),
+          "reentrant UI fixture uses production host-owned candidates");
+    BOOL eaten=FALSE;
+    if(operation=="begin")manager->onBegin=[&]{service->OnSetFocus(FALSE);};
+    scriptedKeyDown(service,context,'N',&eaten);
+    if(operation=="begin"){
+        check(manager->begins==1&&manager->ends==1&&!manager->element,
+              "focus lost in BeginUIElement retires the returned registration exactly once");
+        scriptedKeyDown(service,context,'N',&eaten);
+        check(manager->begins==2&&manager->element,"next input can register a fresh UIElement");
+    }else{
+        ITfCandidateListUIElementBehavior* original=nullptr;
+        check(manager->element&&SUCCEEDED(manager->element->QueryInterface(
+                  IID_ITfCandidateListUIElementBehavior,reinterpret_cast<void**>(&original))),
+              "host retains a candidate action from the original batch");
+        context->onStatus=[&]{scriptedKeyDown(service,context,'I',&eaten);};
+        HRESULT result=operation=="abort"?original->Abort():original->Finalize();
+        check(result==E_ABORT&&context->doc.value==L"beforeniafter"&&
+                  TextServiceTestAccess::pendingText(service)=="ni",
+              "stale host action cannot change newly typed preedit during a TSF callback");
+        check(SUCCEEDED(original->Abort())&&context->doc.value==L"beforeafter",
+              "fresh host cancellation still removes its own composition");
+        original->Release();
+    }
+    service->Deactivate();
+    service->Release();
+    context->Release();
+    manager->Release();
+    check(objectCount==0,"reentrant UI fixture releases all COM objects");
+}
+
+int main(int argc,char** argv){try{
+    if(argc==2){
+        // Keep an isolated diagnostic for failures that crash the old binary.
+        SetErrorMode(SEM_NOGPFAULTERRORBOX);
+        candidateUIReentry(argv[1]);
+        return 0;
+    }
     auto service=new TextService;auto context=new Context;
     check(SUCCEEDED(service->edit(context,7,L"n",false))&&context->doc.value==L"beforenafter","start composition preserves surrounding text");
     check(SUCCEEDED(service->edit(context,7,L"nihao",false))&&context->doc.value==L"beforenihaoafter"&&context->starts==1,"updates replace only the owned composition");
@@ -288,5 +344,6 @@ int main(){try{
     context->doc.denyText=false;scriptedKeyDown(service,context,VK_BACK,&eat);check(TextServiceTestAccess::pendingText(service)=="n"&&context->doc.value==L"beforenafter","retry backspace edits the same original composition exactly once");
     context->deferred=true;TextServiceTestAccess::click(service,context,"你");refusedComposition=context->doc.value;TextServiceTestAccess::terminateComposition(service);deferred=context->flush();check(deferred.size()==1&&deferred[0]==E_ABORT&&context->doc.value==refusedComposition,"external composition termination invalidates a queued candidate before stale insertion");
     service->Deactivate();service->Release();context->Release();manager->Release();check(objectCount==0,"rejected edits and externally terminated composition release all COM state");
+    for(const auto* operation:{"begin","abort","finalize"})candidateUIReentry(operation);
     std::cout<<"TOTAL "<<checks<<" PASS; native Windows TSF editing with mock text store; real OS integration separate"<<std::endl;return 0;
 }catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<std::endl;return 1;}}
