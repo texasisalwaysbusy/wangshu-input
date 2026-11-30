@@ -10,8 +10,9 @@ import java.util.function.BooleanSupplier;
 final class PersonalPhraseAssociation implements AutoCloseable {
     static final class PhraseData {final long revision;final List<String> phrases;PhraseData(long revision,List<String> phrases){this.revision=revision;this.phrases=Collections.unmodifiableList(new ArrayList<>(phrases));}}
     static final class Choice {final String suffix,label;final boolean builtin;Choice(String value,String source,boolean local){suffix=value;label=source;builtin=local;}}
-    static final class Display {final long generation,revision;final int session;final InputConnection owner;final SplitSelection.Snapshot snapshot;final PersonalPhraseSuggestions.Language language;final String suffix;final List<Choice> choices;final boolean numericPanel,fromMovement;
-        Display(long g,long r,int s,InputConnection o,SplitSelection.Snapshot snap,PersonalPhraseSuggestions.Language l,List<Choice> values,boolean numeric,boolean movement){generation=g;revision=r;session=s;owner=o;snapshot=snap;language=l;choices=Collections.unmodifiableList(new ArrayList<>(values));suffix=choices.get(0).suffix;numericPanel=numeric;fromMovement=movement;}}
+    static final class Display {final long generation,revision;final int session;final InputConnection owner;final SplitSelection.Snapshot snapshot;final PersonalPhraseSuggestions.Language language;final String suffix;final List<Choice> choices;final boolean numericPanel,fromMovement,enhanced;
+        Display(long g,long r,int s,InputConnection o,SplitSelection.Snapshot snap,PersonalPhraseSuggestions.Language l,List<Choice> values,boolean numeric,boolean movement){this(g,r,s,o,snap,l,values,numeric,movement,false);}
+        Display(long g,long r,int s,InputConnection o,SplitSelection.Snapshot snap,PersonalPhraseSuggestions.Language l,List<Choice> values,boolean numeric,boolean movement,boolean enhanced){generation=g;revision=r;session=s;owner=o;snapshot=snap;language=l;choices=Collections.unmodifiableList(new ArrayList<>(values));suffix=choices.get(0).suffix;numericPanel=numeric;fromMovement=movement;this.enhanced=enhanced;}}
     interface Host {
         boolean allowed();
         int session();
@@ -30,11 +31,28 @@ final class PersonalPhraseAssociation implements AutoCloseable {
         default boolean cursorEnabled(){return true;}
         default List<Choice> localSuggestions(String before,String after,
                 PersonalPhraseSuggestions.Language language,boolean numericPanel){return Collections.emptyList();}
+        default boolean enhancementEnabled(){return false;}
+        default List<Choice> enhanceLocalSuggestions(String before,String after,List<Choice> choices){
+            return Collections.emptyList();
+        }
         default boolean retract(InputConnection owner,int session,SplitSelection.Snapshot expected,
                                 BooleanSupplier current,int utf16){return false;}
     }
     private final Host host;private final Handler handler=new Handler(Looper.getMainLooper());
     private final ThreadPoolExecutor worker=new ThreadPoolExecutor(1,1,0,TimeUnit.MILLISECONDS,new ArrayBlockingQueue<>(1),r->{Thread t=new Thread(r,"personal-phrase-candidate");t.setDaemon(true);return t;},new ThreadPoolExecutor.DiscardOldestPolicy());
+    private final ThreadPoolExecutor enhancementWorker=new ThreadPoolExecutor(1,1,0,TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<>(1),r->{Thread t=new Thread(r,"local-next-word");t.setDaemon(true);return t;},
+            new ThreadPoolExecutor.DiscardOldestPolicy());
+    private static final long ENHANCEMENT_BUDGET_MS = 350;
+    private static final class Enhancement {
+        final Display base;
+        final boolean savedEnabled;
+        final long deadline=SystemClock.elapsedRealtime()+ENHANCEMENT_BUDGET_MS;
+        Future<?> future;
+        Runnable expire;
+        Enhancement(Display base,boolean savedEnabled){this.base=base;this.savedEnabled=savedEnabled;}
+    }
+    private Enhancement pendingEnhancement;
     private volatile long generation;private volatile boolean closed;private Runnable debounce,timeout;private Future<?> running;private Display visible;private Undo undo;private boolean editing;
     // A single in-memory baseline distinguishes a selection notification from a text edit.
     private String observedText;
@@ -55,7 +73,7 @@ final class PersonalPhraseAssociation implements AutoCloseable {
     // cancellation stops later stages, but cannot interrupt an already-started IPC.
     private boolean workerCancelled(long id){return closed||id!=generation||Thread.currentThread().isInterrupted();}
     void clear(){observedText=null;observedOwner=null;selectionPending=selectionUnsettled=acknowledgedEdit=false;cancel(true);}
-    private void cancel(boolean dropUndo){main();if(dropUndo)undo=null;generation++;if(debounce!=null)handler.removeCallbacks(debounce);if(timeout!=null)handler.removeCallbacks(timeout);if(running!=null)running.cancel(true);debounce=timeout=null;running=null;visible=null;host.show(null);}
+    private void cancel(boolean dropUndo){main();if(dropUndo)undo=null;generation++;if(debounce!=null)handler.removeCallbacks(debounce);if(timeout!=null)handler.removeCallbacks(timeout);if(running!=null)running.cancel(true);cancelEnhancement();debounce=timeout=null;running=null;visible=null;host.show(null);}
     void selectionChanged(int start,int end,boolean composing,boolean moved){
         main();
         boolean unsettled=start<0||start!=end||composing;
@@ -126,8 +144,103 @@ final class PersonalPhraseAssociation implements AutoCloseable {
                     }
                     if(result==null||saved==null||saved.revision!=(savedEnabled?host.revision():0)){if(id==generation){visible=null;host.show(null);}return;}
                     if(!current(id,session,owner,language)||(selectionRequest&&cursorEnabled!=host.cursorEnabled()))return;
-                    visible=new Display(id,saved.revision,session,owner,captured,language,results,numericPanel,selectionRequest&&cursorEnabled);host.show(visible);});
+                    Display base=new Display(id,saved.revision,session,owner,captured,language,results,numericPanel,selectionRequest&&cursorEnabled);
+                    visible=base;
+                    host.show(base);
+                    if(localEnabled)requestEnhancement(base,savedEnabled);
+                });
             });};handler.postDelayed(debounce,120);
+    }
+
+    private void cancelEnhancement() {
+        Enhancement old=pendingEnhancement;
+        pendingEnhancement=null;
+        if(old==null)return;
+        handler.removeCallbacks(old.expire);
+        if(old.future!=null)old.future.cancel(true);
+    }
+
+    private boolean enhancementCurrent(Enhancement job) {
+        Display base=job.base;
+        return visible==base&&current(base.generation,base.session,base.owner,base.language)&&
+                host.localEnabled()&&host.enhancementEnabled()&&host.savedEnabled()==job.savedEnabled&&
+                (!job.savedEnabled||host.revision()==base.revision)&&!host.numericPanel()&&
+                (!base.fromMovement||host.cursorEnabled())&&visible==base&&
+                current(base.generation,base.session,base.owner,base.language);
+    }
+
+    private void requestEnhancement(Display base,boolean savedEnabled) {
+        if(base.numericPanel||base.language!=PersonalPhraseSuggestions.Language.CHINESE||
+                !host.enhancementEnabled()||visible!=base||
+                !current(base.generation,base.session,base.owner,base.language))return;
+        List<Choice> local=new ArrayList<>();
+        for(Choice value:base.choices) {
+            if(!value.builtin)continue;
+            if(!value.label.equals("语料补全")&&!value.label.equals("词典补全")&&
+                    !value.label.equals("语料下一词"))return;
+            local.add(value);
+        }
+        if(local.isEmpty())return;
+        Enhancement job=new Enhancement(base,savedEnabled);
+        if(!enhancementCurrent(job))return;
+        cancelEnhancement();
+        pendingEnhancement=job;
+        job.expire=()->{if(pendingEnhancement==job)cancelEnhancement();};
+        handler.postDelayed(job.expire,ENHANCEMENT_BUDGET_MS);
+        job.future=enhancementWorker.submit(()->{
+            try {
+                if(workerCancelled(base.generation)||SystemClock.elapsedRealtime()>=job.deadline)return;
+                SplitSelection.Snapshot snapshot=base.snapshot;
+                List<Choice> enhanced=host.enhanceLocalSuggestions(
+                        snapshot.text.substring(0,snapshot.start),snapshot.text.substring(snapshot.end),
+                        Collections.unmodifiableList(local));
+                if(enhanced==null||enhanced.isEmpty()||workerCancelled(base.generation)||
+                        SystemClock.elapsedRealtime()>=job.deadline)return;
+                SplitSelection.Snapshot fresh=host.read(base.owner);
+                if(workerCancelled(base.generation)||!WangshuIme.sameVoiceSnapshot(snapshot,fresh))return;
+                List<Choice> values=new ArrayList<>();
+                for(Choice value:base.choices)if(!value.builtin)values.add(value);
+                Set<String> seen=new HashSet<>();
+                Set<String> returnedLocal=new HashSet<>();
+                for(Choice value:values)seen.add(value.suffix);
+                int accepted=0;
+                for(Choice value:enhanced) {
+                    if(accepted>=8)break;
+                    if(value==null||!value.builtin||value.suffix==null||value.suffix.isEmpty()||
+                            value.suffix.length()>128||!seen.add(value.suffix))continue;
+                    values.add(value);
+                    returnedLocal.add(value.suffix);
+                    accepted++;
+                }
+                if(accepted==0||!values.get(0).suffix.equals(base.suffix)||
+                        !returnedLocal.contains(local.get(0).suffix))return;
+                for(Choice value:local){
+                    if(!value.label.equals("语料下一词")&&!returnedLocal.contains(value.suffix))return;
+                }
+                handler.post(()->publishEnhancement(job,values));
+            }catch(RuntimeException unavailable){
+                // The base display stays selectable when inference or readback fails.
+            }
+        });
+    }
+
+    private void publishEnhancement(Enhancement job,List<Choice> values) {
+        if(pendingEnhancement!=job)return;
+        cancelEnhancement();
+        if(SystemClock.elapsedRealtime()>=job.deadline||!enhancementCurrent(job))return;
+        Display base=job.base;
+        if(base.choices.size()==values.size()){
+            boolean same=true;
+            for(int i=0;i<values.size();i++){
+                Choice old=base.choices.get(i),value=values.get(i);
+                if(!old.suffix.equals(value.suffix)||!old.label.equals(value.label)){same=false;break;}
+            }
+            if(same)return;
+        }
+        Display next=new Display(base.generation,base.revision,base.session,base.owner,base.snapshot,
+                base.language,values,base.numericPanel,base.fromMovement,true);
+        visible=next;
+        host.show(next);
     }
     boolean hasUndo(){return undo!=null&&!closed;}
     Runnable undoAction(){
@@ -139,7 +252,8 @@ final class PersonalPhraseAssociation implements AutoCloseable {
     private boolean selectionCurrent(Display selected,Choice choice,long id){
         return current(id,selected.session,selected.owner,selected.language)&&revision(selected,choice)&&
                 current(id,selected.session,selected.owner,selected.language)&&selected.numericPanel==host.numericPanel()&&
-                (!selected.fromMovement||host.cursorEnabled());
+                (!selected.fromMovement||host.cursorEnabled())&&(!selected.enhanced||
+                !"模型下一词".equals(choice.label)||host.enhancementEnabled());
     }
     void accept(Display selected){accept(selected,selected==null?null:selected.choices.get(0));}
     void accept(Display selected,Choice choice){
@@ -192,5 +306,5 @@ final class PersonalPhraseAssociation implements AutoCloseable {
             host.show(null);
         }finally{editing=false;}
     }
-    public void close(){main();clear();closed=true;worker.shutdownNow();}
+    public void close(){main();clear();closed=true;worker.shutdownNow();enhancementWorker.shutdownNow();}
 }

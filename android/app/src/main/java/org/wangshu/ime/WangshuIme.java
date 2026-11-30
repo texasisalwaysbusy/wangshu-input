@@ -181,6 +181,20 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         public PersonalPhraseAssociation.PhraseData phrases()throws Exception{return PersonalStore.get(WangshuIme.this).associationPhrases();}
         public boolean savedEnabled(){return (!numbers||numericPredictionsEnabled())&&phraseAssociationsEnabled();}
         public boolean localEnabled(){return (numbers?numericPredictionsEnabled():builtinPredictionsEnabled())&&DataFiles.ready&&!LearningStore.paused();}
+        public boolean enhancementEnabled(){return BuildConfig.NEXT_WORD_MODEL;}
+        public List<PersonalPhraseAssociation.Choice> enhanceLocalSuggestions(String before,String after,
+                List<PersonalPhraseAssociation.Choice> base) {
+            if(!BuildConfig.NEXT_WORD_MODEL)return Collections.emptyList();
+            String[] input=new String[2*base.size()];
+            for(int i=0;i<base.size();i++){
+                input[2*i]=base.get(i).suffix;
+                input[2*i+1]=base.get(i).label;
+            }
+            String[] rows=NativeBridge.enhanceChineseNextWords(getAssets(),before,after,input);
+            List<PersonalPhraseAssociation.Choice> values=new ArrayList<>();
+            for(int i=0;i+1<rows.length;i+=2)values.add(new PersonalPhraseAssociation.Choice(rows[i],rows[i+1],true));
+            return values;
+        }
         public boolean numericPanel(){return numbers;}
         public boolean cursorEnabled(){
             try{return getSharedPreferences("associations",0).getBoolean("cursorPredictions",true);}

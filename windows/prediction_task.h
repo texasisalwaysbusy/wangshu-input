@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <utility>
 #include "../core/engine.h"
@@ -10,12 +11,15 @@ namespace wangshu {
 // Worker payload contains only the immutable engine and bounded text values.
 // TSF objects and all candidate validation stay on the apartment thread.
 class PredictionTask {
+public:
+    using Enhance = std::function<std::vector<Candidate>(const std::vector<Candidate>&,
+        const std::string&,const std::string&)>;
+
+private:
     struct Payload {
         std::shared_ptr<PredictionTask> task;
-        std::shared_ptr<const Engine> engine;
-        std::string before, after;
-        bool english, numericPanel;
-        HMODULE module;
+        std::function<std::vector<Candidate>()> query;
+        HMODULE module=nullptr;
     };
 
     static VOID CALLBACK calculate(PTP_CALLBACK_INSTANCE instance, PVOID opaque) noexcept {
@@ -23,7 +27,7 @@ class PredictionTask {
         if (input->module) FreeLibraryWhenCallbackReturns(instance, input->module);
         auto result = input->task;
         try {
-            result->candidates_ = input->engine->predictForDisplay(input->before, input->after, input->english, input->numericPanel);
+            result->candidates_ = input->query();
         } catch (...) {
             // A failed optional query leaves ordinary input available.
         }
@@ -34,13 +38,9 @@ class PredictionTask {
     std::atomic<bool> ready_{false};
     std::vector<Candidate> candidates_;
 
-public:
-    static std::shared_ptr<PredictionTask> start(std::shared_ptr<const Engine> engine,
-            std::string before, std::string after, bool english, bool numericPanel = false) {
-        if (!engine || before.empty() || before.size() > 1024 || after.size() > 1024) return {};
+    static std::shared_ptr<PredictionTask> schedule(std::function<std::vector<Candidate>()> query) {
         auto task = std::make_shared<PredictionTask>();
-        auto input = std::make_unique<Payload>(Payload{
-            task, std::move(engine), std::move(before), std::move(after), english, numericPanel, nullptr});
+        auto input = std::make_unique<Payload>(Payload{task,std::move(query),nullptr});
         HMODULE module = nullptr;
         if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                                reinterpret_cast<LPCWSTR>(&calculate), &module)) return {};
@@ -51,6 +51,25 @@ public:
         if (payload->module) FreeLibrary(payload->module);
         delete payload;
         return {};
+    }
+
+public:
+    static std::shared_ptr<PredictionTask> start(std::shared_ptr<const Engine> engine,
+            std::string before, std::string after, bool english, bool numericPanel = false) {
+        if (!engine || before.empty() || before.size() > 1024 || after.size() > 1024) return {};
+        return schedule([engine=std::move(engine),before=std::move(before),after=std::move(after),english,numericPanel] {
+            return engine->predictForDisplay(before,after,english,numericPanel);
+        });
+    }
+
+    static std::shared_ptr<PredictionTask> enhance(Enhance provider,std::vector<Candidate> base,
+            std::string before,std::string after) {
+        if (!provider || base.empty() || base.size()>8 || before.empty() ||
+                before.size()>1024 || after.size()>1024) return {};
+        return schedule([provider=std::move(provider),base=std::move(base),
+                         before=std::move(before),after=std::move(after)] {
+            return provider(base,before,after);
+        });
     }
 
     bool ready() const { return ready_.load(std::memory_order_acquire); }

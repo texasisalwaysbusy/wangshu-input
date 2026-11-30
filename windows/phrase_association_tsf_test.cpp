@@ -19,6 +19,11 @@ struct WindowsPersonalTestAccess {
  static bool calculating(TextService* s){return s->predictionWork!=nullptr;}
  static HWND dispatchWindow(TextService* s){return s->predictionWindow;}
  static const std::vector<wangshu::Candidate>& displayedPredictions(TextService* s){return s->builtinCandidates;}
+ static void enhancer(TextService* s,wangshu::PredictionTask::Enhance provider){s->predictionEnhancer=std::move(provider);}
+ static void simulatePredictionPaint(TextService* s){s->paintedPredictionGeneration=s->calculationGeneration;}
+ static void predictionMouse(HWND window,UINT message){
+     TextService::WindowProc(window,message,0,MAKELPARAM(20,77));
+ }
 };
 static int passed=0,failed=0;
 static void expect(bool ok){if(!ok)throw std::runtime_error("phrase association contract");}
@@ -51,11 +56,126 @@ struct Fixture {
      }
      expect(!WindowsPersonalTestAccess::pending(s));
  }
+ void waitBase(){
+     auto expires=GetTickCount64()+700;
+     while(!m->element&&WindowsPersonalTestAccess::pending(s)&&GetTickCount64()<expires){
+         WindowsPersonalTestAccess::tick(s);
+         if(!m->element)Sleep(2);
+     }
+     expect(m->element&&WindowsPersonalTestAccess::pending(s));
+ }
  ITfCandidateListUIElementBehavior* ui(){ITfCandidateListUIElementBehavior* p=nullptr;expect(m->element&&SUCCEEDED(m->element->QueryInterface(IID_ITfCandidateListUIElementBehavior,reinterpret_cast<void**>(&p))));return p;}
  std::wstring at(UINT index){auto p=ui();BSTR b=nullptr;auto result=p->GetString(index,&b);p->Release();expect(SUCCEEDED(result));std::wstring value(b,SysStringLen(b));SysFreeString(b);return value;}
  std::wstring first(){return at(0);}
  HRESULT choose(){auto p=ui();auto h=p->Finalize();p->Release();return h;}
 };
+
+namespace {
+constexpr wchar_t ModelText[]=L"竞争对手的价格远低于";
+struct DelayedModel {
+    std::atomic<bool> release{false},finished{false};
+    static std::shared_ptr<DelayedModel> start(Fixture& f){
+        auto state=std::make_shared<DelayedModel>();
+        WindowsPersonalTestAccess::enhancer(f.s,[state](const auto& base,const auto&,const auto&){
+            const auto expires=GetTickCount64()+500;
+            while(!state->release.load()&&GetTickCount64()<expires)Sleep(1);
+            auto items=base;
+            items.insert(items.begin()+1,{"市场","模型下一词",0});
+            state->finished=true;
+            return items;
+        });
+        f.builtin();f.text(ModelText);f.release();f.waitBase();
+        expect(f.first()==L"是"&&f.at(1)==L"是乎");
+        return state;
+    }
+    void finish(){
+        release=true;
+        const auto expires=GetTickCount64()+1000;
+        while(!finished.load()&&GetTickCount64()<expires)Sleep(1);
+        expect(finished.load());
+    }
+};
+}
+
+static int enhancementSuite(){
+ test("base precedes slow model; retired TSF UI cannot insert a newly reordered row",[]{
+     Fixture f;auto work=DelayedModel::start(f);
+     auto old=f.ui();expect(SUCCEEDED(old->SetSelection(1)));
+     work->finish();f.waitPrediction();
+     expect(FAILED(old->Finalize()));old->Release();
+     expect(f.c->doc.value==ModelText&&f.first()==L"是"&&f.at(1)==L"市场");
+     auto ui=f.ui();expect(SUCCEEDED(ui->SetSelection(1))&&SUCCEEDED(ui->Finalize()));ui->Release();
+     expect(f.c->doc.value==std::wstring(ModelText)+L"市场");
+ });
+ test("mouse release cannot choose a different word after the model reorders rows",[]{
+     Fixture f;auto work=DelayedModel::start(f);
+     // Use a hidden message target distinct from the timer-only window.
+     auto destroy=[](std::remove_pointer_t<HWND>* w){if(w)DestroyWindow(w);};
+     std::unique_ptr<std::remove_pointer_t<HWND>,decltype(destroy)> window(
+         CreateWindowExW(0,L"STATIC",L"",0,0,0,0,0,HWND_MESSAGE,nullptr,moduleHandle,nullptr),destroy);
+     expect(static_cast<bool>(window));
+     SetWindowLongPtrW(window.get(),GWLP_USERDATA,reinterpret_cast<LONG_PTR>(f.s));
+     WindowsPersonalTestAccess::simulatePredictionPaint(f.s);
+     WindowsPersonalTestAccess::predictionMouse(window.get(),WM_LBUTTONDOWN);
+     work->finish();f.waitPrediction();
+     WindowsPersonalTestAccess::simulatePredictionPaint(f.s);
+     WindowsPersonalTestAccess::predictionMouse(window.get(),WM_LBUTTONUP);
+     expect(f.c->doc.value==ModelText&&f.at(1)==L"市场");
+     WindowsPersonalTestAccess::predictionMouse(window.get(),WM_LBUTTONDOWN);
+     WindowsPersonalTestAccess::predictionMouse(window.get(),WM_LBUTTONUP);
+     expect(f.c->doc.value==std::wstring(ModelText)+L"市场");
+ });
+ test("model deadline keeps the base list and does not block a later base request",[]{
+     Fixture f;auto work=DelayedModel::start(f);
+     WindowsPersonalTestAccess::expire(f.s);
+     expect(f.at(1)==L"是乎"&&!WindowsPersonalTestAccess::pending(f.s));
+     WindowsPersonalTestAccess::english(f.s);
+     f.text(L"THE WEATH");f.release();f.waitPrediction();
+     expect(f.first()==L"ER");
+     work->finish();WindowsPersonalTestAccess::tick(f.s);
+     expect(f.first()==L"ER"&&f.c->doc.value==L"THE WEATH");
+ });
+ test("model result is discarded after a caret change without a notification",[]{
+     Fixture f;auto work=DelayedModel::start(f);
+     f.c->doc.cursor=1;work->finish();f.waitPrediction();
+     expect(f.at(1)==L"是乎"&&FAILED(f.choose())&&f.c->doc.value==ModelText);
+ });
+ test("model result is discarded after focus loss",[]{
+     Fixture f;auto work=DelayedModel::start(f);
+     f.s->OnSetFocus(FALSE);work->finish();f.waitPrediction();
+     expect(!f.m->element&&f.c->doc.value==ModelText);
+ });
+ test("selection cancels a pending model before the deferred edit runs",[]{
+     Fixture f;auto work=DelayedModel::start(f);
+     f.c->deferred=true;expect(SUCCEEDED(f.choose()));
+     work->finish();f.waitPrediction();
+     auto result=f.c->flush();
+     expect(result.size()==1&&SUCCEEDED(result[0])&&f.c->doc.value==std::wstring(ModelText)+L"是");
+ });
+ test("prediction fixtures release COM references and windows",[]{expect(objectCount==0&&predictionWindowCount==0);});
+ std::cout<<"RESULT "<<passed<<" passed, "<<failed<<" failed; two-stage Windows prediction, mock TSF only"<<std::endl;
+ return failed?1:0;
+}
+
+#ifdef WANGSHU_NEXT_WORD_DEV
+static int bundledModelSuite(){
+ test("pinned runtime and model execute through production TSF prediction",[]{
+     Fixture f;f.builtin();f.text(ModelText);f.release();f.waitBase();f.waitPrediction();
+     expect(f.first()==L"是"&&f.at(1)==L"市场"&&f.at(2)==L"是乎");
+     auto ui=f.ui();expect(SUCCEEDED(ui->SetSelection(1))&&SUCCEEDED(ui->Finalize()));ui->Release();
+     expect(f.c->doc.value==std::wstring(ModelText)+L"市场");
+ });
+ test("invalid optional bundle leaves base words selectable",[]{
+     Fixture f;auto absent=std::filesystem::path(modulePath()).parent_path()/L"missing-model-fixture";
+     WindowsPersonalTestAccess::enhancer(f.s,wangshu::makeBundledNextWord(absent));
+     f.builtin();f.text(ModelText);f.release();f.waitBase();f.waitPrediction();
+     expect(f.first()==L"是"&&f.at(1)==L"是乎");
+ });
+ std::cout<<"RESULT "<<passed<<" passed, "<<failed<<" failed; pinned model with production code under mock TSF"<<std::endl;
+ return failed?1:0;
+}
+#endif
+
 static int builtinSuite(){
  test("built-in flag persists independently and can return to legacy format",[]{
      Fixture f;f.enabled();auto old=f.store->readLearningFresh();
@@ -247,6 +367,10 @@ static int builtinSuite(){
 
 int main(int argc,char** argv){
  if(argc==2&&std::string(argv[1])=="--builtin")return builtinSuite();
+ if(argc==2&&std::string(argv[1])=="--enhancement")return enhancementSuite();
+#ifdef WANGSHU_NEXT_WORD_DEV
+ if(argc==2&&std::string(argv[1])=="--bundled-model")return bundledModelSuite();
+#endif
  if(argc!=1)return 2;
  test("default off creates no candidate",[]{Fixture f;f.release();expect(!f.m->element&&f.c->doc.value==L"he");});
  test("explicit setting enables English suffix",[]{Fixture f;f.enabled();f.release();expect(f.first()==L"llo"&&f.c->doc.value==L"he");});

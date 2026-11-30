@@ -11,12 +11,26 @@ public class LocalControllerChecks {
   boolean allowed=true,saved=true,local=true,cursorEnabled=true,refuse,lying,mutationOnRead,swapOnInsert,clearOnRead,disableOnLocal,modeChangedOnLocal;volatile boolean numbers;int session=1,readCalls,inserts,deletes,unavailable,personalReads,providerCalls;long revision=1;String text="Thank you ";int caret=text.length();
   InputConnection owner=new InputConnection(){};PersonalPhraseAssociation.Display visible;PersonalPhraseAssociation controller=new PersonalPhraseAssociation(this);
   List<PersonalPhraseAssociation.Choice> localOverride;
-  public boolean allowed(){return allowed;}public int session(){return session;}public InputConnection connection(){return owner;}public PersonalPhraseSuggestions.Language language(){return PersonalPhraseSuggestions.Language.ENGLISH;}
+  PersonalPhraseSuggestions.Language language=PersonalPhraseSuggestions.Language.ENGLISH;
+  boolean model;
+  CountDownLatch modelStarted, modelRelease, modelReturned;
+  public boolean allowed(){return allowed;}public int session(){return session;}public InputConnection connection(){return owner;}public PersonalPhraseSuggestions.Language language(){return language;}
   public SplitSelection.Snapshot read(InputConnection c){readCalls++;if(clearOnRead){clearOnRead=false;controller.clear();}if(mutationOnRead){mutationOnRead=false;text+="x";caret++;}return new SplitSelection.Snapshot(text,caret,caret);}
   public PersonalPhraseAssociation.PhraseData phrases(){personalReads++;return new PersonalPhraseAssociation.PhraseData(revision,List.of("Thank you for your help"));}
   public long revision(){return revision;}public boolean savedEnabled(){return saved;}public boolean localEnabled(){return local;}
   public boolean numericPanel(){return numbers;}
   public boolean cursorEnabled(){return cursorEnabled;}
+  public boolean enhancementEnabled(){return model;}
+  public List<PersonalPhraseAssociation.Choice> enhanceLocalSuggestions(String before,String after,List<PersonalPhraseAssociation.Choice> choices) {
+   modelStarted.countDown();
+   try{
+    long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(3);
+    while(modelRelease.getCount()>0&&System.nanoTime()<deadline){
+     try{modelRelease.await(10,TimeUnit.MILLISECONDS);}catch(InterruptedException ignored){}
+    }
+    return List.of(choices.get(0),new PersonalPhraseAssociation.Choice("公园","模型下一词",true));
+   }finally{modelReturned.countDown();}
+  }
   public List<PersonalPhraseAssociation.Choice> localSuggestions(String before,String after,PersonalPhraseSuggestions.Language language,boolean numericPanel){providerCalls++;if(disableOnLocal){disableOnLocal=false;local=false;}if(modeChangedOnLocal)numbers=false;if(numericPanel)return List.of(new PersonalPhraseAssociation.Choice("年","数字续写",true));if(localOverride!=null)return localOverride;return List.of(new PersonalPhraseAssociation.Choice("for", "本地例句 #1 · 下一词",true),new PersonalPhraseAssociation.Choice("for the update.","本地例句 #2 · 整句",true));}
   public void show(PersonalPhraseAssociation.Display value){visible=value;}
   public boolean insert(InputConnection expected,int id,SplitSelection.Snapshot snapshot,
@@ -32,6 +46,20 @@ public class LocalControllerChecks {
   public void unavailable(){unavailable++;}public void close(){controller.close();}
   void undo(){Runnable current=controller.undoAction();if(current!=null)current.run();}
   void request()throws Exception{controller.request();Handler.advance(120);await(()->visible!=null);}
+  void startModel()throws Exception {
+   saved=false;
+   model=true;
+   language=PersonalPhraseSuggestions.Language.CHINESE;
+   text="我们一起去";
+   caret=text.length();
+   modelStarted=new CountDownLatch(1);
+   modelRelease=new CountDownLatch(1);
+   modelReturned=new CountDownLatch(1);
+   localOverride=List.of(new PersonalPhraseAssociation.Choice("看看","语料下一词",true));
+   request();
+   check(modelStarted.await(2,TimeUnit.SECONDS)&&!visible.enhanced&&visible.choices.size()==1,
+         "normal choice is displayed while optional model is held");
+  }
  }
  static void settleRequest()throws Exception{
   Handler.advance(120);
@@ -57,6 +85,64 @@ public class LocalControllerChecks {
    check(d.choices.size()==8,"local-only grouped display bounded at eight");
    f.owner=new InputConnection(){};f.session++;
    f.controller.accept(d,d.choices.get(7));check(f.inserts==0,"late alternate lane cannot write a replacement editor");
+  }
+  try(F f=new F()){
+   f.startModel();
+   var base=f.visible;
+   f.modelRelease.countDown();
+   await(()->f.visible!=null&&f.visible.enhanced);
+   var augmented=f.visible;
+   check(augmented.generation==base.generation&&augmented.choices.get(0).suffix.equals(base.suffix)&&
+         augmented.choices.get(1).suffix.equals("公园"),"enhancement retains the base request and initial choice");
+   f.controller.accept(base);
+   check(f.inserts==0,"caption from the removed base display cannot dispatch an edit");
+   f.controller.accept(augmented,augmented.choices.get(1));
+   check(f.inserts==1&&f.text.equals("我们一起去公园")&&f.controller.hasUndo(),
+         "enhanced choice inserts at its captured caret once");
+   f.undo();
+   check(f.text.equals("我们一起去"),"enhanced choice uses guarded undo");
+  }
+  try(F f=new F()){
+   f.startModel();
+   var base=f.visible;
+   Handler.advance(351);
+   check(f.visible==base,"model deadline retains the original choices");
+   f.model=false;
+   f.text="我们一起去吧";f.caret=f.text.length();
+   f.controller.textEdited();
+   Handler.advance(120);
+   await(()->f.visible!=null);
+   var newer=f.visible;
+   check(newer!=base&&newer.snapshot.start==f.caret,
+         "a stalled model cannot hold up the next base request");
+   f.modelRelease.countDown();
+   check(f.modelReturned.await(2,TimeUnit.SECONDS),"uncancellable model test callback returned");
+   Handler.pump();
+   check(f.visible==newer&&f.inserts==0,"expired model cannot replace a newer valid display");
+  }
+  try(F f=new F()){
+   f.startModel();var base=f.visible;
+   f.model=false;
+   f.owner=new InputConnection(){};
+   f.session++;
+   f.caret=1;f.controller.selectionChanged(1,1,false,true);settleRequest();
+   var replacement=f.visible;
+   f.modelRelease.countDown();
+   check(f.modelReturned.await(2,TimeUnit.SECONDS),"old field callback returned");
+   Handler.pump();
+   check(replacement!=null&&f.visible==replacement&&f.visible!=base&&f.visible.snapshot.start==1,
+         "late result cannot replace new field and caret choices");
+  }
+  try(F f=new F()){
+   f.startModel();var base=f.visible;
+   f.caret--;
+   f.modelRelease.countDown();
+   check(f.modelReturned.await(2,TimeUnit.SECONDS),"model callback after unnotified edit returned");
+   // A subsequent notified selection makes any previously queued UI result inert.
+   f.controller.selectionChanged(0,1,false,true);
+   Handler.pump();
+   f.controller.accept(base);
+   check(f.visible==null&&f.inserts==0,"selection change refuses an old base or model result");
   }
   try(F f=new F()){f.request();check(f.visible.choices.size()==2,"saved candidate priority and duplicate local suffix removed");check(!f.visible.choices.get(0).builtin&&f.visible.choices.get(1).builtin,"provenance retained per choice");String original=f.text;var d=f.visible;f.controller.accept(d,d.choices.get(1));check(f.text.equals(original+"for the update.")&&f.controller.hasUndo(),"full sentence inserted once with exact undo token");f.controller.accept(d);check(f.inserts==1,"old choice cannot insert twice");f.undo();check(f.text.equals(original)&&f.deletes==1&&!f.controller.hasUndo(),"undo deletes only this suffix");f.undo();check(f.deletes==1,"undo single use");}
   try(F f=new F()){f.saved=false;f.request();check(f.personalReads==0,"builtin only never reads saved phrase store");check(f.visible.revision==0&&f.visible.choices.get(0).builtin,"builtin independent of personal revision");f.revision=99;f.controller.accept(f.visible);check(f.inserts==1,"builtin unaffected by unrelated personal revision");}

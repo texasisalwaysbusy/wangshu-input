@@ -2,6 +2,12 @@
 #include <memory>
 #include <mutex>
 #include "engine.h"
+#ifdef WANGSHU_NEXT_WORD_MODEL
+#include "chinese_next_word.h"
+#include <android/asset_manager_jni.h>
+#include <dlfcn.h>
+#include <onnxruntime_c_api.h>
+#endif
 static std::shared_ptr<const wangshu::Engine> activeEngine=std::make_shared<wangshu::Engine>();
 static std::mutex loadMutex;
 
@@ -41,13 +47,7 @@ static bool predictionText(JNIEnv* e,jstring source,std::string& output){
     if(valid)output=wangshu::utf8(std::u16string(reinterpret_cast<const char16_t*>(data),static_cast<size_t>(length)));
     e->ReleaseStringChars(source,data);return valid;
 }
-static jobjectArray prediction(JNIEnv* env,jstring before,jstring after,bool english,bool numericPanel){
-    std::string left,right;
-    if(!predictionText(env,before,left)||!predictionText(env,after,right)){
-        if(env->ExceptionCheck())return nullptr;
-        return env->NewObjectArray(0,env->FindClass("java/lang/String"),nullptr);
-    }
-    auto list=engineSnapshot()->predictForDisplay(left,right,english,numericPanel);
+static jobjectArray predictionRows(JNIEnv* env,const std::vector<wangshu::Candidate>& list){
     jobjectArray out=env->NewObjectArray(static_cast<jsize>(list.size()*2),env->FindClass("java/lang/String"),nullptr);
     if(!out)return nullptr;
     for(size_t i=0;i<list.size();i++){
@@ -59,9 +59,87 @@ static jobjectArray prediction(JNIEnv* env,jstring before,jstring after,bool eng
     }
     return out;
 }
+static jobjectArray prediction(JNIEnv* env,jstring before,jstring after,bool english,bool numericPanel){
+    std::string left,right;
+    if(!predictionText(env,before,left)||!predictionText(env,after,right)){
+        if(env->ExceptionCheck())return nullptr;
+        return predictionRows(env,{});
+    }
+    return predictionRows(env,engineSnapshot()->predictForDisplay(left,right,english,numericPanel));
+}
 extern "C" JNIEXPORT jobjectArray JNICALL Java_org_wangshu_ime_NativeBridge_predict(JNIEnv* env,jclass,jstring before,jstring after,jboolean english){
     return prediction(env,before,after,english,false);
 }
 extern "C" JNIEXPORT jobjectArray JNICALL Java_org_wangshu_ime_NativeBridge_predictInNumbers(JNIEnv* env,jclass,jstring before,jstring after,jboolean english){
     return prediction(env,before,after,english,true);
+}
+
+#ifdef WANGSHU_NEXT_WORD_MODEL
+namespace {
+struct ModelRuntime {
+    using Library = std::unique_ptr<void,int(*)(void*)>;
+    Library library{dlopen("libonnxruntime.so",RTLD_NOW|RTLD_LOCAL),dlclose};
+    std::unique_ptr<wangshu::ChineseNextWord> model;
+
+    explicit ModelRuntime(AAssetManager* assets) {
+        if(!library||!assets)return;
+        const auto getApi=reinterpret_cast<const OrtApiBase*(ORT_API_CALL*)()>(
+            dlsym(library.get(),"OrtGetApiBase"));
+        if(!getApi)return;
+        using Asset=std::unique_ptr<AAsset,void(*)(AAsset*)>;
+        Asset graph(AAssetManager_open(assets,"prediction/model_int8_dynamic.onnx",AASSET_MODE_BUFFER),AAsset_close);
+        Asset vocab(AAssetManager_open(assets,"prediction/vocab.json",AASSET_MODE_BUFFER),AAsset_close);
+        if(!graph||!vocab)return;
+        const auto* graphData=AAsset_getBuffer(graph.get());
+        const auto* words=static_cast<const char*>(AAsset_getBuffer(vocab.get()));
+        if(!graphData||!words)return;
+        model=std::make_unique<wangshu::ChineseNextWord>(getApi(),graphData,
+            static_cast<size_t>(AAsset_getLength64(graph.get())),
+            std::string_view(words,static_cast<size_t>(AAsset_getLength64(vocab.get()))));
+    }
+};
+std::mutex modelWorker;
+}
+#endif
+
+extern "C" JNIEXPORT jobjectArray JNICALL Java_org_wangshu_ime_NativeBridge_enhanceChineseNextWords(
+    JNIEnv* env,jclass,jobject assets,jstring before,jstring after,jobjectArray base){
+#ifdef WANGSHU_NEXT_WORD_MODEL
+    std::unique_lock<std::mutex> lock(modelWorker,std::try_to_lock);
+    if(!lock.owns_lock()||!base)return predictionRows(env,{});
+    try{
+        const jsize count=env->GetArrayLength(base);
+        if(count<=0||count>16||count%2)return predictionRows(env,{});
+        std::string left,right;
+        if(!predictionText(env,before,left)||!predictionText(env,after,right))
+            return env->ExceptionCheck()?nullptr:predictionRows(env,{});
+        std::vector<wangshu::Candidate> prior;
+        for(jsize i=0;i<count;i+=2){
+            auto value=static_cast<jstring>(env->GetObjectArrayElement(base,i));
+            auto label=static_cast<jstring>(env->GetObjectArrayElement(base,i+1));
+            wangshu::Candidate item;
+            const bool ok=predictionText(env,value,item.text)&&predictionText(env,label,item.annotation);
+            env->DeleteLocalRef(value);
+            env->DeleteLocalRef(label);
+            if(!ok)return env->ExceptionCheck()?nullptr:predictionRows(env,{});
+            prior.push_back(std::move(item));
+        }
+        // The optional worker initializes the immutable package assets once.
+        // A permanently unavailable package falls back for this process.
+        static const auto runtime=[&]()->std::unique_ptr<ModelRuntime>{
+            try{return std::make_unique<ModelRuntime>(AAssetManager_fromJava(env,assets));}
+            catch(const std::exception&){return {};}
+        }();
+        if(runtime&&runtime->model)return predictionRows(env,
+            wangshu::addChineseNextWords(prior,left,right,*runtime->model));
+    }catch(const std::exception&){
+        if(env->ExceptionCheck())return nullptr;
+    }
+#else
+    (void)assets;
+    (void)before;
+    (void)after;
+    (void)base;
+#endif
+    return predictionRows(env,{});
 }

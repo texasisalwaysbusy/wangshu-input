@@ -34,6 +34,9 @@
 #include "tsf_extended.h"
 #include "symbol_panel.h"
 #include "prediction_task.h"
+#ifdef WANGSHU_NEXT_WORD_DEV
+#include "next_word_provider.h"
+#endif
 
 // Some SDK libraries omit the input-scope property defined by inputscope.h.
 #ifdef _MSC_VER
@@ -295,10 +298,17 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         unsigned long long generation, revision, epoch, due, expires;
         unsigned modes;
         bool english, numericPanel;
+        std::string before, after;
+        bool enhancing=false;
     };
     std::shared_ptr<PredictionRequest> predictionRequest;
     std::shared_ptr<wangshu::PredictionTask> predictionWork;
+    std::shared_ptr<wangshu::PredictionTask> predictionEnhancement;
+    wangshu::PredictionTask::Enhance predictionEnhancer;
     std::vector<wangshu::Candidate> builtinCandidates;
+    struct PredictionPointer {size_t row;unsigned long long generation;};
+    std::optional<PredictionPointer> predictionPointer;
+    unsigned long long paintedPredictionGeneration=0;
     HWND predictionWindow=nullptr;
     struct BackspaceClaim {
         std::shared_ptr<ITfContext> owner;
@@ -694,6 +704,13 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         }
         if(m==WM_MOUSEACTIVATE)return MA_NOACTIVATE;
         if(m==WM_CLIPBOARDUPDATE){self->AddRef();self->clipboardChanged();self->Release();return 0;}
+        if(m==WM_LBUTTONDOWN){
+            self->predictionPointer.reset();
+            if(!self->builtinCandidates.empty()){
+                const auto row=GET_Y_LPARAM(b)>=44?static_cast<size_t>((GET_Y_LPARAM(b)-44)/30):size_t(-1);
+                self->predictionPointer=PredictionPointer{row,self->paintedPredictionGeneration};
+            }
+        }
         if(m==WM_LBUTTONDOWN&&self->clipboardPanel){
             const auto row=(GET_Y_LPARAM(b)-44)/30;
             self->clipboardMouseGeneration=GET_Y_LPARAM(b)>=44&&static_cast<size_t>(row)<self->candidates.size()
@@ -707,6 +724,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         if(m==WM_LBUTTONUP){
             const auto row=(GET_Y_LPARAM(b)-44)/30;
             const auto generation=std::exchange(self->clipboardMouseGeneration,0);
+            const auto prediction=std::exchange(self->predictionPointer,{});
             if(self->clipboardPanel||generation){
                 try{
                     if(self->clipboardPanel&&generation==self->clipboardPanel->generation&&
@@ -715,6 +733,11 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 }catch(...){}
                 return 0;
             }
+            if((prediction||!self->builtinCandidates.empty())&&
+                    (!prediction||self->builtinCandidates.empty()||GET_Y_LPARAM(b)<44||
+                     prediction->row!=static_cast<size_t>(row)||
+                     prediction->generation!=self->calculationGeneration||
+                     prediction->generation!=self->paintedPredictionGeneration))return 0;
             if(GET_Y_LPARAM(b)>=44&&static_cast<size_t>(row)<self->candidates.size()){
                 ITfContext* c=self->focused();
                 if(c){self->selectCandidate(c,static_cast<size_t>(row),true);c->Release();}
@@ -799,6 +822,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             else hint=L"1–9选词 · 空格确认 · PgUp/PgDn翻页 · 右键个人排序";
         }
         TextOutW(dc,10,showSpeech?184:48+static_cast<int>(candidates.size())*30,hint.c_str(),static_cast<int>(hint.size()));SelectObject(dc,old);EndPaint(w,&p);
+        paintedPredictionGeneration=showSpeech||builtinCandidates.empty()?0:calculationGeneration;
     }
     void endCandidateUI(bool invalidateBatch=true){
         if(invalidateBatch){drop(candidateContext);displayed.context=nullptr;}
@@ -937,6 +961,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         predictionRequest.reset();
         if(predictionWindow)KillTimer(predictionWindow,PredictionTimer);
         if(predictionWork&&predictionWork->ready())predictionWork.reset();
+        if(predictionEnhancement&&predictionEnhancement->ready())predictionEnhancement.reset();
     }
     void destroyPredictionWindow(){
         if(!predictionWindow)return;
@@ -985,7 +1010,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         const auto now=GetTickCount64();
         predictionRequest=std::make_shared<PredictionRequest>(PredictionRequest{
             std::move(owner),{},std::move(settings),generation,requestRevision,focusEpoch,
-            now+60,now+750,candidateModes(),!chinese,math});
+            now+60,now+750,candidateModes(),!chinese,math,{},{},false});
         if(!SetTimer(predictionWindow,PredictionTimer,30,nullptr))stopPrediction();
     }
     std::shared_ptr<const wangshu::voice_position::Snapshot> predictionPosition(ITfContext* context){
@@ -998,11 +1023,15 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         return SUCCEEDED(result)&&SUCCEEDED(checked)?snapshot:nullptr;
     }
     void pollPrediction() noexcept{
+        if(notifyingUI)return;
         auto request=predictionRequest;
         auto stop=[&]{if(predictionRequest==request)stopPrediction();};
         try{
             if(!request||!predictionCurrent(*request)){stop();return;}
-            if(GetTickCount64()<request->due||(predictionWork&&!predictionWork->ready()))return;
+            if(GetTickCount64()<request->due)return;
+            if(request->enhancing){
+                if(predictionEnhancement&&!predictionEnhancement->ready())return;
+            }else if(predictionWork&&!predictionWork->ready())return;
             if(!predictionSettingsCurrent(*request)){stop();return;}
             auto fresh=predictionPosition(request->target.get());
             if(!fresh||!predictionCurrent(*request)){stop();return;}
@@ -1014,25 +1043,76 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 auto after=std::wstring_view(fresh->text).substr(fresh->caret,256);
                 if(!after.empty()&&after.back()>=0xd800&&after.back()<=0xdbff)after.remove_suffix(1);
                 request->position=std::move(fresh);
+                request->before=narrow(std::wstring(before));
+                request->after=narrow(std::wstring(after));
                 predictionWork=wangshu::PredictionTask::start(sharedEngine,
-                    narrow(std::wstring(before)),narrow(std::wstring(after)),request->english,request->numericPanel);
+                    request->before,request->after,request->english,request->numericPanel);
                 if(!predictionWork)stop();
                 return;
             }
-            if(!predictionWork||!(*fresh==*request->position)||
+            if(!(*fresh==*request->position)||
                     !predictionSettingsCurrent(*request)||!predictionCurrent(*request)){stop();return;}
+            if(request->enhancing){
+                publishPredictionEnhancement(request);
+                return;
+            }
+            if(!predictionWork){stop();return;}
             auto items=predictionWork->take();
+            predictionWork.reset();
             if(items.empty()){stop();return;}
+            if(predictionEnhancement&&predictionEnhancement->ready())predictionEnhancement.reset();
+            auto ordinary=[](const wangshu::Candidate& item){
+                return item.annotation=="语料补全"||item.annotation=="词典补全"||item.annotation=="语料下一词";
+            };
+            const bool enhance=predictionEnhancer&&!predictionEnhancement&&!request->english&&
+                !request->numericPanel&&std::all_of(items.begin(),items.end(),ordinary);
+            if(!enhance)stop();
             std::string first=items.front().text;
             std::wstring hint=L"本地补全与下一词 · 点击候选追加";
-            stop();
             calculation=std::move(first);
             builtinCandidates=std::move(items);
-            associationLearningRevision=std::move(request->settings);
+            associationLearningRevision=request->settings;
             calculationPosition=std::move(fresh);
             calculationTarget=request->target.get();calculationTarget->AddRef();
             status=std::move(hint);update();
+            if(!enhance)return;
+            if(!predictionCurrent(*request)){stop();return;}
+            request->enhancing=true;
+            request->expires=std::min(request->expires,GetTickCount64()+350);
+            predictionEnhancement=wangshu::PredictionTask::enhance(predictionEnhancer,builtinCandidates,
+                request->before,request->after);
+            if(!predictionEnhancement)stop();
         }catch(...){stop();}
+    }
+    void publishPredictionEnhancement(const std::shared_ptr<PredictionRequest>& request){
+        auto stop=[&]{if(predictionRequest==request)stopPrediction();};
+        if(!predictionEnhancement||builtinCandidates.empty()||calculationTarget!=request->target.get()){
+            stop();return;
+        }
+        auto items=predictionEnhancement->take();
+        if(items.empty()||items.size()>8||items.front().text!=builtinCandidates.front().text){
+            stop();return;
+        }
+        const auto same=[](const auto& a,const auto& b){return a.text==b.text&&a.annotation==b.annotation;};
+        if(items.size()==builtinCandidates.size()&&
+                std::equal(items.begin(),items.end(),builtinCandidates.begin(),same)){stop();return;}
+        for(const auto& original:builtinCandidates){
+            if(original.annotation=="语料下一词")continue;
+            if(std::none_of(items.begin(),items.end(),[&](const auto& item){return same(item,original);})){
+                stop();return;
+            }
+        }
+        // Retire the host's old object before indexes can refer to a different
+        // word. The host's EndUIElement callback can change focus reentrantly.
+        endCandidateUI(false);
+        if(!predictionCurrent(*request)){stop();return;}
+        auto fresh=predictionPosition(request->target.get());
+        if(!fresh||!(*fresh==*request->position)||!predictionSettingsCurrent(*request)||
+                !predictionCurrent(*request)){stop();return;}
+        stop();
+        ++calculationGeneration;
+        builtinCandidates=std::move(items);
+        update();
     }
     void requestCalculation(ITfContext* c,bool cursorMovement) noexcept{try{
         bool had=!calculation.empty();clearCalculation();if(had)status.clear();
@@ -1105,6 +1185,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     }catch(...){clearCalculation();update();}}
     bool selectCalculation(ITfContext* c,const CandidateProof& proof,std::string value,bool async){
         if(value.empty()||!validCandidate(c,proof)||proof.calculationGeneration!=calculationGeneration)return false;
+        stopPrediction();
         auto token=++revision;pendingRevision=0;auto session=new(std::nothrow)CalculationSession(this,c,proof,std::move(value),token);if(!session)return false;
         HRESULT result=E_FAIL,h=c->RequestEditSession(client,session,(async?TF_ES_ASYNCDONTCARE:TF_ES_SYNC)|TF_ES_READWRITE,&result);session->Release();
         if(FAILED(h)||FAILED(result)){if(token==revision&&proof.calculationGeneration==calculationGeneration){status=L"编辑器未确认计算结果写入；请核对原文，未自动重试";update();}return false;}
@@ -1612,8 +1693,25 @@ public:
     ULONG STDMETHODCALLTYPE Release() override{ULONG n=InterlockedDecrement(&refs);if(!n)delete this;return n;}
     HRESULT activateImpl(ITfThreadMgr* tm,TfClientId id){if(!tm)return E_POINTER;if(manager)return E_UNEXPECTED;manager=tm;tm->AddRef();client=id;auto directory=std::filesystem::path(modulePath()).parent_path()/L"data";sharedEngine=sharedLexicon(directory.wstring());loaded=static_cast<bool>(sharedEngine);if(!loaded){Deactivate();return E_FAIL;}ITfKeystrokeMgr* keys=nullptr;HRESULT h=tm->QueryInterface(IID_ITfKeystrokeMgr,reinterpret_cast<void**>(&keys));if(SUCCEEDED(h)){h=keys->AdviseKeyEventSink(id,this,TRUE);if(SUCCEEDED(h))keysAdvised=true;keys->Release();}if(SUCCEEDED(h)){ITfSource* source=nullptr;h=tm->QueryInterface(IID_ITfSource,reinterpret_cast<void**>(&source));if(SUCCEEDED(h)){h=source->AdviseSink(IID_ITfThreadMgrEventSink,static_cast<ITfThreadMgrEventSink*>(this),&sinkCookie);source->Release();}}if(FAILED(h))Deactivate();return h;}
     HRESULT STDMETHODCALLTYPE ActivateEx(ITfThreadMgr* tm,TfClientId id,DWORD flags) override{HRESULT result=Activate(tm,id);if(SUCCEEDED(result))activationFlags=flags;return result;}
-    HRESULT STDMETHODCALLTYPE Activate(ITfThreadMgr* tm,TfClientId id) override{try{return activateImpl(tm,id);}catch(const std::bad_alloc&){Deactivate();return E_OUTOFMEMORY;}catch(...){Deactivate();return E_FAIL;}}
+    HRESULT STDMETHODCALLTYPE Activate(ITfThreadMgr* tm,TfClientId id) override{
+        try{
+            auto result=activateImpl(tm,id);
+#ifdef WANGSHU_NEXT_WORD_DEV
+            if(SUCCEEDED(result)){
+                try{
+                    const auto path=std::filesystem::path(modulePath());
+                    if(path.is_absolute())predictionEnhancer=wangshu::makeBundledNextWord(path.parent_path()/L"prediction");
+                }catch(...){/* A development model failure leaves the base engine active. */}
+            }
+#endif
+            return result;
+        }catch(const std::bad_alloc&){Deactivate();return E_OUTOFMEMORY;}
+        catch(...){Deactivate();return E_FAIL;}
+    }
     HRESULT STDMETHODCALLTYPE Deactivate() override{
+        predictionEnhancer={};
+        predictionPointer.reset();
+        paintedPredictionGeneration=0;
         clearSelectedPreedit();
         clearEditorPanel();editorKeyClaim.reset();
         clearBatchDelete();batchBackClaim.reset();batchUndoClaim.reset();batchEscapeClaim.reset();

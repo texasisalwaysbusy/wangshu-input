@@ -1,4 +1,41 @@
 plugins { id 'com.android.application' }
+
+// Developer builds may use the frozen experimental predictor with the runtime
+// that Full already packages for speech. Both inputs are required together.
+def nextWordRoot = providers.environmentVariable('WANGSHU_NEXT_WORD_ASSETS').orNull
+def nextWordHeaders = providers.environmentVariable('WANGSHU_NEXT_WORD_HEADERS').orNull
+def withNextWord = nextWordRoot != null && nextWordHeaders != null
+if ((nextWordRoot != null) != (nextWordHeaders != null)) {
+    throw new GradleException('Supply both existing next-word build inputs')
+}
+if (withNextWord) {
+    def pinnedAssets = [
+        'prediction/model_int8_dynamic.onnx': [19720256L, '85b9e8915bd22a5ac1312146df37d77ee3453b9c836c89e666977e7c118a4225'],
+        'prediction/vocab.json': [141139L, '3f7a6aa773afe6dacf75701f7861257d36a46a26ac70c0f8ee6dd4032cc3b9c2']
+    ]
+    def expectedFiles = pinnedAssets.keySet().collect { new File(nextWordRoot, it).canonicalFile }.toSet()
+    if (fileTree(nextWordRoot).files.collect { it.canonicalFile }.toSet() != expectedFiles) {
+        throw new GradleException('Next-word asset root must contain only the two pinned prediction files')
+    }
+    pinnedAssets.each { name, identity ->
+        def asset = new File(nextWordRoot, name)
+        if (asset.length() != identity[0]) throw new GradleException('Next-word asset size mismatch: ' + name)
+        def digest = java.security.MessageDigest.getInstance('SHA-256')
+        asset.withInputStream { stream ->
+            byte[] buffer = new byte[65536]
+            int count
+            while ((count = stream.read(buffer)) > 0) digest.update(buffer, 0, count)
+        }
+        if (digest.digest().encodeHex().toString() != identity[1]) {
+            throw new GradleException('Next-word asset hash mismatch: ' + name)
+        }
+    }
+    def header = new File(nextWordHeaders, 'onnxruntime_c_api.h')
+    if (!header.isFile() || java.security.MessageDigest.getInstance('SHA-256')
+            .digest(header.bytes).encodeHex().toString() != 'd683537d0fdc29e977b5520f7f15d87a0ac212ae6d94fa9be8893a52655621ae') {
+        throw new GradleException('Next-word build requires the pinned ONNX Runtime 1.22 C header')
+    }
+}
 android {
     namespace 'org.wangshu.ime'
     compileSdk 36
@@ -17,12 +54,20 @@ android {
     buildFeatures { buildConfig true }
     flavorDimensions += 'capability'
     productFlavors {
-        full { dimension 'capability'; buildConfigField 'boolean', 'BASIC_TYPING_PREVIEW', 'false' }
+        full {
+            dimension 'capability'
+            buildConfigField 'boolean', 'BASIC_TYPING_PREVIEW', 'false'
+            buildConfigField 'boolean', 'NEXT_WORD_MODEL', withNextWord.toString()
+            if (withNextWord) {
+                externalNativeBuild { cmake { arguments "-DWANGSHU_NEXT_WORD_HEADERS=${new File(nextWordHeaders).canonicalPath}" } }
+            }
+        }
         typingPreview {
             dimension 'capability'
             applicationIdSuffix '.typingpreview'
             versionNameSuffix '-basic-typing-preview'
             buildConfigField 'boolean', 'BASIC_TYPING_PREVIEW', 'true'
+            buildConfigField 'boolean', 'NEXT_WORD_MODEL', 'false'
         }
     }
     sourceSets {
@@ -31,12 +76,16 @@ android {
             java.exclude 'org/wangshu/ime/OfflineVoice.java'
         }
         // Keep the production implementation at its original path, byte-for-byte.
-        full { java { srcDirs=['src/main/java']; include 'org/wangshu/ime/OfflineVoice.java' } }
+        full {
+            java { srcDirs=['src/main/java']; include 'org/wangshu/ime/OfflineVoice.java' }
+            if (withNextWord) assets.srcDir(nextWordRoot)
+        }
     }
     externalNativeBuild { cmake { path 'src/main/cpp/CMakeLists.txt';version '3.22.1' } }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17;targetCompatibility JavaVersion.VERSION_17 }
     buildTypes { debug { debuggable true;jniDebuggable false } }
     packaging { jniLibs { useLegacyPackaging true } }
+    if (withNextWord) androidResources { noCompress += 'onnx' }
     lint { abortOnError true }
 }
 
