@@ -52,6 +52,14 @@ public final class PresentationPolicyChecks {
         eq(calls[0],1,"numeric mode does not call the math converter");
         eq(VoiceNumberFormat.apply("二〇二四年二月二十九日，称了两千零六克。"),
                 "2024年2月29日，称了2006克。","valid leap day and unit positions");
+        String datedRatio="二〇二六年零二月零九日，增长百分之三点五。";
+        eq(VoiceResultPolicy.fromSetting(2).apply(datedRatio,false,converter),
+                "2026年2月9日，增长3.5%。","explicit ratio and spoken zeros keep punctuated sentence");
+        check(VoiceResultPolicy.RAW.apply(datedRatio,true,converter)==datedRatio,
+                "raw policy keeps the exact date and ratio wording");
+        String malformedRatio="规格是百分之三点五公斤，编号X_二〇二六年二月九日。";
+        eq(VoiceNumberFormat.apply(malformedRatio),malformedRatio,
+                "conflicting quantity and structured date stay unchanged");
         eq(VoiceNumberFormat.apply("序列号为〇〇四五，备件二十个。"),
                 "序列号为0045，备件20个。","identifier zeros and separate quantity");
         eq(VoiceNumberFormat.apply("仓库里有两百零七个零件，缺口为零点五毫米。"),

@@ -198,6 +198,9 @@ static void formatSuite(const std::filesystem::path& folder){
    {L"仓库里有两百零七个零件，缺口为零点五毫米。",L"仓库里有207个零件，缺口为0.5毫米。"},
    {L"它值一亿零五万元，另付十二点五元。",L"它值100050000元，另付12.5元。"},
    {L"包裹十二千克，样品两千零六克。",L"包裹12千克，样品2006克。"},
+   {L"二〇二六年零二月零九日，增长百分之三点五。",L"2026年2月9日，增长3.5%。"},
+   {L"规格是百分之三点五公斤，编号X_二〇二六年二月九日。",
+    L"规格是百分之三点五公斤，编号X_二〇二六年二月九日。"},
    {L"编号 A_三米；旧值-负三摄氏度。",L"编号 A_三米；旧值-负三摄氏度。"},
    {ambiguous,ambiguous},{prose,prose}};
   for(const auto& entry:examples)expect(wangshu::voice_format::numbers(entry.first)==entry.second);
@@ -214,8 +217,9 @@ static void formatSuite(const std::filesystem::path& folder){
   TextServiceTestAccess::mathPanel(numeric.s,true);
   TextServiceTestAccess::loadSpeechFormat(numeric.s,path);
   auto math=reopened.modifyLearning(numbers.revision,[](wangshu::LearningData& data){data.speechFormat=Mode::Math;});
-  TextServiceTestAccess::recognizeSpeech(numeric.s,u8"两千克，根号。");
-  expect(numeric.enter()&&numeric.c->doc.value==L"before2千克，根号。after");
+  const std::string datedRatio=u8"两千克，根号。二〇二六年零二月零九日，增长百分之三点五。";
+  TextServiceTestAccess::recognizeSpeech(numeric.s,datedRatio);
+  expect(numeric.enter()&&numeric.c->doc.value==L"before2千克，根号。2026年2月9日，增长3.5%。after");
   Fixture maths;expect(TextServiceTestAccess::beginVoice(maths.s,maths.c));
   TextServiceTestAccess::loadSpeechFormat(maths.s,path);
   const std::string spoken=u8"根号";
@@ -226,8 +230,8 @@ static void formatSuite(const std::filesystem::path& folder){
   Fixture original;expect(TextServiceTestAccess::beginVoice(original.s,original.c));
   TextServiceTestAccess::mathPanel(original.s,true);
   TextServiceTestAccess::loadSpeechFormat(original.s,path);
-  TextServiceTestAccess::recognizeSpeech(original.s,spoken);
-  expect(original.enter()&&original.c->doc.value==L"before根号after");
+  TextServiceTestAccess::recognizeSpeech(original.s,datedRatio);
+  expect(original.enter()&&original.c->doc.value==L"before两千克，根号。二〇二六年零二月零九日，增长百分之三点五。after");
  });
 }
 int main(int argc,char** argv){

@@ -112,23 +112,39 @@ inline bool embeddedQuantity(std::wstring_view text, size_t start, bool spokenMi
            (prefix >= L'0' && prefix <= L'9') || prefix == L'_';
 }
 
+inline bool structuredNumberStart(wchar_t previous) {
+    return previous&&(numberCharacter(previous)||(previous>=L'A'&&previous<=L'Z')||
+        (previous>=L'a'&&previous<=L'z')||std::wstring_view(L".@_/\\#=+-?&%").find(previous)!=std::wstring_view::npos);
+}
+
+inline std::int64_t dateField(std::wstring_view value) {
+    if (value.size()==2&&digit(value[0])==0&&digit(value[1])>=0) return digit(value[1]);
+    return integer(value);
+}
+
 // Same explicit contexts as Android VoiceNumberFormat. Uncertain forms and
 // existing punctuation are preserved.
 inline std::wstring numbers(const std::wstring& text) {
     if (text.size()>8192) return text;
     static const std::wstring digitClass=L"0-9零〇一二三四五六七八九";
     static const std::wstring integerClass=digitClass+L"两十百千万亿";
+    static const std::wstring numberClass=integerClass+L"点负";
+    static const std::wstring units=L"摄氏度|度|公斤|千克|克|公里|厘米|毫米|米|毫升|升|小时|个|件|元";
+    static const std::wstring percentPrefix=L"百分之";
     static const std::wregex date(L"(["+digitClass+L"]{4})年(["+integerClass+L"]{1,3})月(["+integerClass+L"]{1,3})([日号])");
     // Java's default regex whitespace is ASCII. The wide CRT class can
     // also include ideographic spaces, so state the accepted set explicitly.
     static const std::wstring space=LR"([ \t\n\x0B\f\r]*)";
     static const std::wregex identifier(L"((?:验证码|邮编|编号|序列号)(?:是|为|[：:])"+space+
         L")(["+digitClass+L"]{1,20})(?="+space+L"(?:[。！？!?，,；;]|$))");
-    static const std::wregex quantity(L"(负?["+integerClass+L"]{1,20}?)(?:点(["+digitClass+L"]{1,12}))?(?=摄氏度|度|公斤|千克|克|公里|厘米|毫米|米|毫升|升|小时|个|件|元)");
+    static const std::wregex quantity(L"(负?["+integerClass+L"]{1,20}?)(?:点(["+digitClass+L"]{1,12}))?(?="+units+L")");
+    static const std::wregex percent(L"(负?)"+percentPrefix+L"(负?)(["+integerClass+
+        L"]{1,20})(?:[点.](["+digitClass+L"]{1,12}))?(?!["+numberClass+L".%％]|"+units+
+        L"|[到至](?!负?"+percentPrefix+L")["+numberClass+L"])");
     auto dates=rewrite(text,date,[](const std::wsmatch& match,wchar_t previous) {
-        if (numberCharacter(previous)) return match.str();
+        if (structuredNumberStart(previous)) return match.str();
         const int year=std::stoi(digits(match[1].str()));
-        const auto month=integer(match[2].str()),day=integer(match[3].str());
+        const auto month=dateField(match[2].str()),day=dateField(match[3].str());
         constexpr int days[]={31,28,31,30,31,30,31,31,30,31,30,31};
         if (!year||month<1||month>12||day<1) return match.str();
         const bool leap=year%4==0&&(year%100!=0||year%400==0);
@@ -138,13 +154,27 @@ inline std::wstring numbers(const std::wstring& text) {
     auto ids=rewrite(dates,identifier,[](const std::wsmatch& match,wchar_t) {
         return match[1].str()+digits(match[2].str());
     });
-    return rewrite(ids,quantity,[&ids](const std::wsmatch& match,wchar_t previous) {
+    auto percentages=rewrite(ids,percent,[](const std::wsmatch& match,wchar_t previous) {
+        if (structuredNumberStart(previous)) return match.str();
+        const bool leadingMinus=match[1].length()!=0,internalMinus=match[2].length()!=0;
+        if (leadingMinus&&internalMinus) return match.str();
+        const auto whole=match[3].str();
+        const auto value=whole==L"百"?100:integer(whole);
+        if (value<0) return match.str();
+        return (leadingMinus||internalMinus?L"-":L"")+std::to_wstring(value)+
+            (match[4].matched?L"."+digits(match[4].str()):L"")+L"%";
+    });
+    return rewrite(percentages,quantity,[&percentages](const std::wsmatch& match,wchar_t previous) {
         if (numberCharacter(previous)||previous==L'.'||(previous>=L'A'&&previous<=L'Z')||
             (previous>=L'a'&&previous<=L'z')) return match.str();
+        const auto start=static_cast<size_t>(match.position());
+        // Leave the numeral of a rejected percentage intact.
+        if (start>=percentPrefix.size()&&percentages.compare(start-percentPrefix.size(),percentPrefix.size(),percentPrefix)==0)
+            return match.str();
         const auto whole=match[1].str();
         if (!match[2].matched&&asciiDigits(whole)) return match.str();
         const bool negative=whole.front()==L'负';
-        if (embeddedQuantity(ids, static_cast<size_t>(match.position()), negative)) return match.str();
+        if (embeddedQuantity(percentages,start,negative)) return match.str();
         const auto value=integer(std::wstring_view(whole).substr(negative?1:0));
         if (value<0||(!value&&!match[2].matched&&!negative)) return match.str();
         return (negative?L"-":L"")+std::to_wstring(value)+

@@ -29,8 +29,19 @@ if run('callback-compile',['java','-m','jdk.compiler/com.sun.tools.javac.Main','
 checks=[]
 def check(ok,label):
     checks.append({'name':label,'passed':bool(ok)});print(('PASS ' if ok else 'FAIL ')+label)
-check(ime.count('captureVoiceResultPolicy();')==3,'all three recognition starts capture immutable result policy')
-check(ime.count('formatVoiceResult(resultPolicy,')==3,'all three result paths share the transformer')
+held=extract('private final class HeldVoice')
+toolbar=extract('private void startVoice()')
+check('final VoiceResultPolicy resultPolicy' in held and 'resultPolicy=captureVoiceResultPolicy();' in held
+      and 'final VoiceResultPolicy policy' in extract('private static final class ToolbarVoice')
+      and 'VoiceResultPolicy policy=captureVoiceResultPolicy();' in toolbar
+      and 'new ToolbarVoice(editor,session,policy)' in toolbar
+      and 'startBundledVoice(capture)' in toolbar and 'startDeviceVoice(capture)' in toolbar,
+      'hold and both toolbar start paths bind the recording policy')
+check('formatVoiceResult(resultPolicy,text)' in held
+      and 'formatVoiceResult(capture.policy,raw)' in extract('private void completeToolbarVoice(')
+      and 'completeToolbarVoice(capture,text)' in extract('private void startBundledVoice(')
+      and 'completeToolbarVoice(capture,' in extract('private void startDeviceVoice('),
+      'hold, bundled toolbar, and device toolbar results use the bound formatter')
 check(ime.count('NativeBridge.voiceMath(')==1,'one production native math conversion callsite')
 check('mathVoice' not in ime and 'mathematical=math' not in ime,'no mutable shared mathVoice flag')
 check('math' not in extract('private VoiceResultPolicy captureVoiceResultPolicy('),'explicit voice output independent of keyboard panel')

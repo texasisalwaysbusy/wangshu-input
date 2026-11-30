@@ -12,6 +12,8 @@ final class VoiceNumberFormat {
     private static final String DIGITS = "0-9零〇一二三四五六七八九";
     private static final String INTEGER = DIGITS + "两十百千万亿";
     private static final String NUMBER = INTEGER + "点负";
+    private static final String UNIT = "摄氏度|度|公斤|千克|克|公里|厘米|毫米|米|毫升|升|小时|个|件|元";
+    private static final String PERCENT_PREFIX = "百分之";
     private static final Pattern DATE = Pattern.compile("(?<![" + NUMBER + "])([" + DIGITS
             + "]{4})年([" + INTEGER + "]{1,3})月([" + INTEGER + "]{1,3})([日号])");
     private static final Pattern IDENTIFIER = Pattern.compile(
@@ -19,15 +21,19 @@ final class VoiceNumberFormat {
                     + "]{1,20})(?=\\s*(?:[。！？!?，,；;]|$))");
     private static final Pattern QUANTITY = Pattern.compile("(?<![" + NUMBER + "A-Za-z.])"
             + "(负?[" + INTEGER + "]{1,20}?)(?:点([" + DIGITS + "]{1,12}))?"
-            + "(?=摄氏度|度|公斤|千克|克|公里|厘米|毫米|米|毫升|升|小时|个|件|元)");
+            + "(?=" + UNIT + ")");
+    private static final Pattern PERCENT = Pattern.compile("(负?)" + PERCENT_PREFIX + "(负?)(["
+            + INTEGER + "]{1,20})(?:[点.]([" + DIGITS + "]{1,12}))?"
+            + "(?![" + NUMBER + ".%％]|" + UNIT + "|[到至](?!负?" + PERCENT_PREFIX + ")[" + NUMBER + "])");
 
     private VoiceNumberFormat() { }
 
     static String apply(String raw) {
         if (raw.length() > 8192) return raw;
-        String dates = rewrite(DATE, raw, VoiceNumberFormat::formatDate);
+        String dates = rewrite(DATE, raw, match -> formatDate(match, raw));
         String identifiers = rewrite(IDENTIFIER, dates, match -> match.group(1) + digits(match.group(2)));
-        return rewrite(QUANTITY, identifiers, match -> formatQuantity(match, identifiers));
+        String percentages = rewrite(PERCENT, identifiers, match -> formatPercent(match, identifiers));
+        return rewrite(QUANTITY, percentages, match -> formatQuantity(match, percentages));
     }
 
     private static String rewrite(Pattern pattern, String text, Function<MatchResult, String> format) {
@@ -42,10 +48,11 @@ final class VoiceNumberFormat {
         return result.append(text, cursor, text.length()).toString();
     }
 
-    private static String formatDate(MatchResult match) {
+    private static String formatDate(MatchResult match, String text) {
+        if (structuredNumberStart(text, match.start())) return match.group();
         int year = Integer.parseInt(digits(match.group(1)));
-        long month = integer(match.group(2));
-        long day = integer(match.group(3));
+        long month = dateField(match.group(2));
+        long day = dateField(match.group(3));
         if (year == 0 || month < 1 || month > 12 || day < 1 || day > 31) return match.group();
         try {
             LocalDate.of(year, (int) month, (int) day);
@@ -55,8 +62,31 @@ final class VoiceNumberFormat {
         }
     }
 
+    private static long dateField(String value) {
+        if (value.length() == 2 && digit(value.charAt(0)) == 0 && digit(value.charAt(1)) >= 0) {
+            return digit(value.charAt(1));
+        }
+        return integer(value);
+    }
+
+    private static String formatPercent(MatchResult match, String text) {
+        if (structuredNumberStart(text, match.start())) return match.group();
+        boolean leadingMinus = !match.group(1).isEmpty();
+        boolean internalMinus = !match.group(2).isEmpty();
+        if (leadingMinus && internalMinus) return match.group();
+        String whole = match.group(3);
+        long value = whole.equals("百") ? 100 : integer(whole);
+        if (value < 0) return match.group();
+        String fraction = match.group(4);
+        return (leadingMinus || internalMinus ? "-" : "") + value
+                + (fraction == null ? "" : "." + digits(fraction)) + "%";
+    }
+
     private static String formatQuantity(MatchResult match, String text) {
         String whole = match.group(1);
+        // A rejected percentage owns its numeral. Do not format half of it as a quantity.
+        int prefix = match.start() - PERCENT_PREFIX.length();
+        if (prefix >= 0 && text.startsWith(PERCENT_PREFIX, prefix)) return match.group();
         if (embeddedQuantity(text, match.start(), whole.startsWith("负"))) return match.group();
         if (match.group(2) == null && whole.matches("[0-9]+")) return match.group();
         boolean negative = whole.startsWith("负");
@@ -66,6 +96,13 @@ final class VoiceNumberFormat {
         // An isolated zero before a classifier can be lexical, as in 零件.
         if (value < 0 || (value == 0 && fraction == null && !negative)) return match.group();
         return (negative ? "-" : "") + value + (fraction == null ? "" : "." + digits(fraction));
+    }
+
+    private static boolean structuredNumberStart(String text, int start) {
+        if (start == 0) return false;
+        char previous = text.charAt(start - 1);
+        return previous >= 'A' && previous <= 'Z' || previous >= 'a' && previous <= 'z'
+                || digit(previous) >= 0 || "十百千万亿点负.@_/\\#=+-?&%".indexOf(previous) >= 0;
     }
 
     private static boolean embeddedQuantity(String text, int start, boolean spokenMinus) {
