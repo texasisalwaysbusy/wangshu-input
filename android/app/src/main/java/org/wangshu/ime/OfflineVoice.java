@@ -16,6 +16,7 @@ final class OfflineVoice {
         void failure(String text);
     }
     private static OnlineRecognizer shared;
+    private static volatile boolean captureReleaseUnconfirmed;
     private static final java.util.concurrent.atomic.AtomicBoolean trimQueued=new java.util.concurrent.atomic.AtomicBoolean();
     static void trimMemory(){if(!trimQueued.compareAndSet(false,true))return;new Thread(()->{try{synchronized(OfflineVoice.class){if(shared!=null){shared.release();shared=null;}}}finally{trimQueued.set(false);}},"ime-voice-release").start();}
     private static synchronized OnlineRecognizer recognizer(Context c){
@@ -48,7 +49,18 @@ final class OfflineVoice {
     private static final class Microphone implements Capture {
         private final AudioRecord audio;
         @android.annotation.SuppressLint("MissingPermission") Microphone(){int min=AudioRecord.getMinBufferSize(16000,AudioFormat.CHANNEL_IN_MONO,AudioFormat.ENCODING_PCM_16BIT);if(min<=0)throw new IllegalStateException("audio format");audio=new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION,16000,AudioFormat.CHANNEL_IN_MONO,AudioFormat.ENCODING_PCM_16BIT,Math.max(min*2,16000));if(audio.getState()!=AudioRecord.STATE_INITIALIZED){audio.release();throw new IllegalStateException("microphone unavailable");}}
-        public void start(){audio.startRecording();}public int read(short[] samples){return audio.read(samples,0,samples.length);}public void stop(){try{audio.stop();}catch(IllegalStateException ignored){}}public void close(){audio.release();}
+        public void start(){
+            audio.startRecording();
+            if(audio.getRecordingState()!=AudioRecord.RECORDSTATE_RECORDING)
+                throw new IllegalStateException("capture did not start");
+        }
+        public int read(short[] samples){return audio.read(samples,0,samples.length);}
+        public void stop(){
+            audio.stop();
+            if(audio.getRecordingState()!=AudioRecord.RECORDSTATE_STOPPED)
+                throw new IllegalStateException("capture did not stop");
+        }
+        public void close(){audio.release();}
     }
     static final class Task {
         private final Context context;private final Listener listener;private final CaptureFactory factory;private final Handler ui=new Handler(Looper.getMainLooper());
@@ -56,6 +68,8 @@ final class OfflineVoice {
         private final Object captureLock = new Object();
         private Capture recording;
         private boolean captureStarted;
+        private String captureFailure;
+        private static final String RELEASE_NOT_CONFIRMED="本地录音释放未确认，请核对系统麦克风指示";
         private final VoicePreviewDelivery preview;
         Task(Context c,Listener l){this(c,l,Microphone::new);}
         // Package-private source injection tests the production session with synthetic PCM, not a physical microphone.
@@ -70,7 +84,9 @@ final class OfflineVoice {
         void finish(){
             finish=true;
             preview.close();
-            synchronized(captureLock){stopCaptureLocked();}
+            synchronized(captureLock){
+                if(!stopCaptureLocked())closeCaptureLocked();
+            }
         }
         void cancel(){cancelled=true;finish();}
         private boolean startCapture(){
@@ -82,23 +98,35 @@ final class OfflineVoice {
                 return true;
             }
         }
-        private void stopCaptureLocked(){
-            if(captureStarted){
+        private boolean stopCaptureLocked(){
+            if(!captureStarted)return true;
+            captureStarted=false;
+            try{
                 recording.stop();
-                captureStarted=false;
+                return true;
+            }catch(RuntimeException|LinkageError unconfirmed){
+                captureFailure="本地录音停止未确认，请核对系统麦克风指示";
+                return false;
+            }
+        }
+        private void closeCaptureLocked(){
+            if(recording==null)return;
+            Capture audio=recording;
+            recording=null;
+            try{audio.close();}
+            catch(RuntimeException|LinkageError unconfirmed){
+                captureFailure=RELEASE_NOT_CONFIRMED;
+                captureReleaseUnconfirmed=true;
             }
         }
         private void releaseCapture(){
             synchronized(captureLock){
-                if(recording==null)return;
-                try{stopCaptureLocked();}
-                finally{
-                    Capture audio=recording;
-                    recording=null;
-                    captureStarted=false;
-                    audio.close();
-                }
+                stopCaptureLocked();
+                closeCaptureLocked();
             }
+        }
+        private String captureFailure(){
+            synchronized(captureLock){return captureFailure;}
         }
         private void state(String s){ui.post(()->{if(!cancelled)listener.state(s);});}
         private void result(String text){ui.post(()->{if(!cancelled)listener.result(text);});}
@@ -111,9 +139,9 @@ final class OfflineVoice {
                 failure="本地语音未完成（"+e.getClass().getSimpleName()+"），未转云";
             }finally{
                 preview.close();
-                try{releaseCapture();}
-                catch(RuntimeException cleanup){failure="本地录音释放未确认，请核对系统麦克风指示";}
             }
+            String unconfirmed=captureFailure();
+            if(unconfirmed!=null)failure=unconfirmed;
             // A final UI callback is enqueued only after capture cleanup completes.
             if(failure!=null){String message=failure;ui.post(()->{if(!cancelled)listener.failure(message);});}
             else if(transcript!=null)result(transcript);
@@ -124,48 +152,74 @@ final class OfflineVoice {
             state("正在准备本地语音…");
             synchronized(OfflineVoice.class){
                 if(cancelled||finish)return "";
-                OnlineRecognizer recognizer=recognizer(context);
-                if(cancelled||finish)return "";
-                Capture audio=factory.create();
-                synchronized(captureLock){recording=audio;}
-                if(cancelled||finish)return "";
-                OnlineStream stream=recognizer.createStream("");
+                if(captureReleaseUnconfirmed){
+                    synchronized(captureLock){captureFailure=RELEASE_NOT_CONFIRMED;}
+                    return "";
+                }
                 try{
-                    if(!startCapture())return "";
-                    if(cancelled||finish)return "";
-                    state("本地聆听 · 点击“完成”后核对文字");
-                    short[] pcm=new short[1600];
-                    int count=0;
-                    long deadline=SystemClock.elapsedRealtime()+30000;
-                    long nextPreview=0;
-                    String lastPreview="";
-                    while(!cancelled&&!finish&&SystemClock.elapsedRealtime()<deadline){
-                        int size=audio.read(pcm);
-                        if(size<0){if(finish||cancelled)break;throw new IllegalStateException("audio read");}
-                        if(size==0){SystemClock.sleep(10);continue;}
-                        if(size>pcm.length)throw new IllegalStateException("audio buffer size");
-                        float[] samples=new float[size];
-                        for(int i=0;i<size;i++)samples[i]=pcm[i]/32768f;
-                        stream.acceptWaveform(samples,16000);
-                        count+=size;
-                        while(!cancelled&&recognizer.isReady(stream))recognizer.decode(stream);
-                        long now=SystemClock.elapsedRealtime();
-                        if(!cancelled&&!finish&&now>=nextPreview){
-                            String hypothesis=recognizer.getResult(stream).getText().trim();
-                            if(!hypothesis.equals(lastPreview)){preview.offer(hypothesis);lastPreview=hypothesis;}
-                            nextPreview=now+200;
-                        }
-                    }
+                    return recognizeWithCapture();
+                }finally{
                     preview.close();
-                    synchronized(captureLock){stopCaptureLocked();}
-                    if(cancelled)return "";
-                    state("本地识别中…");
-                    stream.acceptWaveform(new float[8000],16000);
-                    stream.inputFinished();
-                    while(!cancelled&&recognizer.isReady(stream))recognizer.decode(stream);
-                    return count<1600?"":recognizer.getResult(stream).getText().trim();
-                }finally{stream.release();}
+                    // The next session may acquire the recognizer as soon as
+                    // this monitor exits, so release belongs inside it.
+                    releaseCapture();
+                }
             }
+        }
+
+        private String recognizeWithCapture() throws Exception {
+            OnlineRecognizer recognizer=recognizer(context);
+            if(cancelled||finish)return "";
+            Capture audio=factory.create();
+            synchronized(captureLock){recording=audio;}
+            if(cancelled||finish)return "";
+            OnlineStream stream=recognizer.createStream("");
+            try{
+                int count;
+                try{
+                    count=readCapture(audio,recognizer,stream);
+                }finally{
+                    preview.close();
+                    releaseCapture();
+                }
+                if(cancelled||captureFailure()!=null||count<1600)return "";
+                state("本地识别中…");
+                stream.acceptWaveform(new float[8000],16000);
+                stream.inputFinished();
+                while(!cancelled&&recognizer.isReady(stream))recognizer.decode(stream);
+                return cancelled?"":recognizer.getResult(stream).getText().trim();
+            }finally{
+                stream.release();
+            }
+        }
+
+        private int readCapture(Capture audio,OnlineRecognizer recognizer,OnlineStream stream){
+            if(!startCapture()||cancelled||finish)return 0;
+            state("本地聆听 · 点击“完成”后核对文字");
+            short[] pcm=new short[1600];
+            int count=0;
+            long deadline=SystemClock.elapsedRealtime()+30000;
+            long nextPreview=0;
+            String lastPreview="";
+            while(!cancelled&&!finish&&SystemClock.elapsedRealtime()<deadline){
+                int size=audio.read(pcm);
+                if(cancelled)break;
+                if(size<0){if(finish)break;throw new IllegalStateException("audio read");}
+                if(size==0){SystemClock.sleep(10);continue;}
+                if(size>pcm.length)throw new IllegalStateException("audio buffer size");
+                float[] samples=new float[size];
+                for(int i=0;i<size;i++)samples[i]=pcm[i]/32768f;
+                stream.acceptWaveform(samples,16000);
+                count+=size;
+                while(!cancelled&&recognizer.isReady(stream))recognizer.decode(stream);
+                long now=SystemClock.elapsedRealtime();
+                if(!cancelled&&!finish&&now>=nextPreview){
+                    String hypothesis=recognizer.getResult(stream).getText().trim();
+                    if(!hypothesis.equals(lastPreview)){preview.offer(hypothesis);lastPreview=hypothesis;}
+                    nextPreview=now+200;
+                }
+            }
+            return count;
         }
     }
 }

@@ -25,8 +25,10 @@ public static void sleep(long millis){try{Thread.sleep(millis);}catch(Interrupte
     'android/media/AudioFormat.java': 'package android.media; public class AudioFormat {public static final int CHANNEL_IN_MONO=1,ENCODING_PCM_16BIT=2;}',
     'android/media/MediaRecorder.java': 'package android.media; public class MediaRecorder {public static class AudioSource {public static final int VOICE_RECOGNITION=1;}}',
     'android/media/AudioRecord.java': '''package android.media; public class AudioRecord {
-public static final int STATE_INITIALIZED=1;public AudioRecord(int a,int b,int c,int d,int e){throw new AssertionError("No microphone permitted");}
+public static final int STATE_INITIALIZED=1,RECORDSTATE_STOPPED=1,RECORDSTATE_RECORDING=3;
+public AudioRecord(int a,int b,int c,int d,int e){throw new AssertionError("No microphone permitted");}
 public static int getMinBufferSize(int a,int b,int c){return 16000;}public int getState(){return 1;}
+public int getRecordingState(){return RECORDSTATE_STOPPED;}
 public void startRecording(){}public int read(short[] a,int b,int c){return -1;}public void stop(){}public void release(){}}''',
     'com/k2fsa/sherpa/onnx/OnlineModelConfig.java': '''package com.k2fsa.sherpa.onnx;
 public class OnlineModelConfig {public void setTokens(String s){}public void setModelType(String s){}
@@ -43,8 +45,8 @@ public class OnlineRecognizerConfig {
     public void setMaxActivePaths(int limit){paths=limit;}
 }''',
     'com/k2fsa/sherpa/onnx/OnlineStream.java': '''package com.k2fsa.sherpa.onnx;
-public class OnlineStream {int pending;public void acceptWaveform(float[] samples,int rate){pending++;}
-public void inputFinished(){}public void release(){}}''',
+public class OnlineStream {public static Runnable beforeInputFinished;int pending;public void acceptWaveform(float[] samples,int rate){pending++;}
+public void inputFinished(){if(beforeInputFinished!=null)beforeInputFinished.run();}public void release(){}}''',
     'com/k2fsa/sherpa/onnx/OnlineRecognizer.java': '''package com.k2fsa.sherpa.onnx;
 public class OnlineRecognizer {
 public static Runnable beforeCreateStream;
@@ -62,12 +64,28 @@ static File folder(Context c){return new File("unused-model-double");}}''',
     'org/wangshu/ime/VoiceStreamChecks.java': '''package org.wangshu.ime;
 import android.content.Context;import android.os.Handler;import android.os.SystemClock;
 import com.k2fsa.sherpa.onnx.OnlineRecognizer;
+import com.k2fsa.sherpa.onnx.OnlineStream;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 public class VoiceStreamChecks {
  static void require(boolean value,String message){if(!value)throw new AssertionError(message);}
  static class Source implements OfflineVoice.Capture {
-  volatile boolean closed,stopped;int starts,reads,stops;boolean fail;
-  public void start(){starts++;} public int read(short[] samples){reads++;if(fail)return -3;if(reads==1)return samples.length;SystemClock.sleep(2);return 0;}
-  public void stop(){stops++;stopped=true;}public void close(){closed=true;}
+  volatile boolean closed,stopped;int starts,reads,stops,closes;boolean fail,failStart,failStop,failClose;
+  final CountDownLatch started=new CountDownLatch(1);
+  CountDownLatch closeEntered, allowClose;
+  public void start(){starts++;started.countDown();if(failStart)throw new IllegalStateException("synthetic start failure");}
+  public int read(short[] samples){reads++;if(fail)return -3;if(reads==1)return samples.length;SystemClock.sleep(2);return 0;}
+  public void stop(){stops++;if(failStop){failStop=false;throw new IllegalStateException("synthetic stop failure");}stopped=true;}
+  public void close(){
+   closes++;
+   if(closeEntered!=null){
+    closeEntered.countDown();
+    try{require(allowClose.await(5,TimeUnit.SECONDS),"Timed out waiting for synthetic release");}
+    catch(InterruptedException e){throw new AssertionError(e);}
+   }
+   closed=true;
+   if(failClose)throw new IllegalStateException("synthetic close failure");
+  }
  }
  static class Events implements OfflineVoice.Listener {
   Source source;int partials,results,failures;
@@ -92,6 +110,79 @@ public class VoiceStreamChecks {
    require(events.results==(cancel?0:1),"Only early finish delivers an empty result");
   } finally {OnlineRecognizer.beforeCreateStream=null;}
  }
+ static void stopFailure(Context context,boolean cancel)throws Exception {
+  Source source=new Source();source.failStop=true;
+  Events events=new Events();events.source=source;
+  OfflineVoice.Task task=new OfflineVoice.Task(context,events,()->source);
+  task.start();preview(events);
+  RuntimeException leaked=null;
+  try{if(cancel)task.cancel();else task.finish();}catch(RuntimeException error){leaked=error;}
+  require(task.awaitStopped(3000),"Worker stopped after capture stop error");Handler.drain();
+  require(leaked==null,"Capture stop error escaped onto the UI caller");
+  require(source.closed&&source.closes==1&&source.stops==1,"One close attempt after the stop error");
+  require(events.results==0&&events.failures==(cancel?0:1),"Stop error must suppress final transcript");
+ }
+ static void releaseOrdersTheNextCapture(Context context)throws Exception {
+  Source first=new Source(),second=new Source();
+  first.closeEntered=new CountDownLatch(1);first.allowClose=new CountDownLatch(1);
+  Events events=new Events();events.source=first;
+  Events following=new Events();following.source=second;
+  OfflineVoice.Task old=new OfflineVoice.Task(context,events,()->first);
+  OfflineVoice.Task next=new OfflineVoice.Task(context,following,()->second);
+  old.start();preview(events);old.cancel();
+  boolean startedBeforeClose;
+  try{
+   require(first.closeEntered.await(2,TimeUnit.SECONDS),"First capture reached a deliberately blocked release");
+   next.start();
+   startedBeforeClose=second.started.await(300,TimeUnit.MILLISECONDS);
+  }finally{first.allowClose.countDown();}
+  require(old.awaitStopped(3000),"Retired recording completed release");
+  require(second.started.await(2,TimeUnit.SECONDS),"Second recording starts after release");
+  next.cancel();require(next.awaitStopped(3000),"Second recording cleaned up");Handler.drain();
+  require(!startedBeforeClose,"Another recording started before the first capture released");
+ }
+ static void unconfirmedReleaseRefusesNextCapture(Context context)throws Exception {
+  Source first=new Source();first.failClose=true;
+  Events events=new Events();events.source=first;
+  OfflineVoice.Task old=new OfflineVoice.Task(context,events,()->first);
+  old.start();preview(events);old.finish();
+  require(old.awaitStopped(3000),"Worker exited after release error");Handler.drain();
+  require(events.failures==1&&events.results==0&&first.closes==1,"Close error suppresses the result");
+  Source next=new Source();
+  Events following=new Events(){
+   @Override public void failure(String message){failures++;}
+  };
+  following.source=next;
+  OfflineVoice.Task refused=new OfflineVoice.Task(context,following,()->next);
+  refused.start();
+  boolean exited=refused.awaitStopped(300);
+  if(!exited)refused.cancel();
+  require(refused.awaitStopped(3000),"Following request terminated");Handler.drain();
+  require(exited&&next.starts==0&&next.closes==0&&following.failures==1&&following.results==0,
+      "Following request must refuse capture after unconfirmed close");
+ }
+ static void releaseBeforeFinalDecode(Context context)throws Exception {
+  Source source=new Source();Events events=new Events();events.source=source;
+  OfflineVoice.Task task=new OfflineVoice.Task(context,events,()->source);
+  try{
+   OnlineStream.beforeInputFinished=()->require(source.closed,"Capture closed before decoder finalization");
+   task.start();preview(events);task.finish();
+   require(task.awaitStopped(3000),"Worker finished");Handler.drain();
+   require(events.results==1&&events.failures==0&&source.closes==1,"Closed capture still yields normal result");
+  }finally{OnlineStream.beforeInputFinished=null;}
+ }
+ static void startsWithError(Context context)throws Exception {
+  Source source=new Source();source.failStart=true;Events events=new Events();events.source=source;
+  OfflineVoice.Task task=new OfflineVoice.Task(context,events,()->source);
+  task.start();require(task.awaitStopped(3000),"Failed start completes");Handler.drain();
+  require(source.starts==1&&source.stops==1&&source.closes==1&&source.reads==0&&events.results==0&&events.failures==1,
+      "Failed start still runs bounded cleanup");
+ }
+ static int checkCleanup(String name,Checked action){
+  try{action.run();System.out.println("PASS "+name);return 0;}
+  catch(Exception|AssertionError error){System.out.println("FAIL "+name+": "+error);return 1;}
+ }
+ interface Checked{void run()throws Exception;}
  public static void main(String[] args)throws Exception {
   Context context=new Context();endDuringStreamCreation(context,true);endDuringStreamCreation(context,false);
   Source source=new Source();Events events=new Events();events.source=source;
@@ -105,6 +196,13 @@ public class VoiceStreamChecks {
   Source broken=new Source();broken.fail=true;Events be=new Events();be.source=broken;
   OfflineVoice.Task bad=new OfflineVoice.Task(context,be,()->broken);bad.start();require(bad.awaitStopped(3000),"Read failure stopped worker");Handler.drain();
   require(be.failures==1&&be.results==0&&broken.closed,"Read failure has one failure and cleanup");
+  int failures=checkCleanup("release before next recording",()->releaseOrdersTheNextCapture(context));
+  failures+=checkCleanup("stop error during finish",()->stopFailure(context,false));
+  failures+=checkCleanup("stop error during cancel",()->stopFailure(context,true));
+  failures+=checkCleanup("capture release before decoder finalization",()->releaseBeforeFinalDecode(context));
+  failures+=checkCleanup("failed start still stops and closes",()->startsWithError(context));
+  failures+=checkCleanup("no restart after unconfirmed release",()->unconfirmedReleaseRefusesNextCapture(context));
+  require(failures==0,"Capture cleanup boundary failures: "+failures);
   System.out.println("VoiceStreamChecks PASS: streaming, finish, cancellation, early end during stream setup, read failure; synthetic decoder/capture only");
  }
 }''',
