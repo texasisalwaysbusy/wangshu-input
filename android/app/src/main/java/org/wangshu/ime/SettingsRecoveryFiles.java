@@ -40,6 +40,7 @@ final class SettingsRecoveryFiles {
         paths.add(preferences.resolve(AppPreferences.FILE+".xml"));
         paths.add(preferences.resolve(AppPreferences.FILE+".xml.bak"));
         paths.add(files.resolve(AppPreferences.FILE+".migration-attempted"));
+        for(String group:AppPreferences.CAPTURE_GROUPS) paths.add(captureMarker(files,group));
         paths.addAll(fences(files));
         List<Entry> entries=new ArrayList<>();long total=0;
         for(Path path:paths){Entry entry=inspect(path);total+=entry.length;if(total>MAX_EVIDENCE_BYTES)throw new IOException("设置证据合计超过 16 MiB；尚未写入设置，请保留现场后联系维护者");entries.add(entry);}
@@ -69,6 +70,41 @@ final class SettingsRecoveryFiles {
         writeNew(expected.files.resolve(FENCE_PREFIX+UUID.randomUUID()),new byte[0]);
         forceDirectory(expected.files);
         return currentFence(expected.files.toFile());
+    }
+    private static Path captureMarker(Path files,String group){
+        return files.resolve(AppPreferences.FILE+".capture-"+group+".pending");
+    }
+    static boolean captureBlocked(File files,String group){
+        try { return inspect(captureMarker(files.toPath(),group)).exists; }
+        catch(IOException|RuntimeException unavailable){return true;}
+    }
+    static final class CaptureChange {
+        private final Entry marker;
+        private CaptureChange(Entry marker){this.marker=marker;}
+        void confirm()throws IOException {
+            if(!marker.equals(inspect(marker.path)))throw new IOException("记录许可凭据已变化");
+            Files.delete(marker.path);
+            try{forceDirectory(marker.path.getParent());}
+            catch(IOException unconfirmed){
+                // A failed acknowledgement stays pending if storage lets us
+                // re-establish the marker. Never update the backing settings twice.
+                try{writeNew(marker.path,new byte[0]);forceDirectory(marker.path.getParent());}
+                catch(IOException unavailable){unconfirmed.addSuppressed(unavailable);}
+                throw unconfirmed;
+            }
+        }
+    }
+    static CaptureChange beginCaptureChange(File directory,String group)throws IOException {
+        Path files=directory.toPath();
+        Path path=captureMarker(files,group);
+        Entry marker=inspect(path);
+        if(!marker.exists){
+            writeNew(path,new byte[0]);
+            marker=inspect(path);
+        }
+        if(!marker.exists||marker.length!=0)throw new IOException("记录许可凭据异常；历史和设置已保留");
+        forceDirectory(files);
+        return new CaptureChange(marker);
     }
     private static MessageDigest digest(){try{return MessageDigest.getInstance("SHA-256");}catch(NoSuchAlgorithmException impossible){throw new AssertionError(impossible);}}
     private static Entry inspect(Path path)throws IOException {

@@ -11,9 +11,14 @@ final class AppPreferences {
     static final String FILE="wangshu-settings-v2",MIGRATED="@legacy-imported",RECOVERY_FENCE="@recovery-fence";
     private static final Object LOCK=new Object();
     private static final String[] LEGACY={"keyboard","associations","fuzzy-pinyin-v1","clipboard","candidate-learning"};
+    static final List<String> CAPTURE_GROUPS=Collections.unmodifiableList(Arrays.asList("clipboard","candidate-learning"));
     private static final WeakHashMap<SharedPreferences,Store> STORES=new WeakHashMap<>();
     private static final class Store {
         final SharedPreferences file;final Context context;final Map<String,Group> groups=new HashMap<>();final boolean ready;boolean recoveryAttempted;
+        Map<String,Object> confirmed=Collections.emptyMap();
+        final Set<String> capturePaused=new HashSet<>();
+        final List<Runnable> deferred=new ArrayList<>();
+        boolean publishing,writeUnconfirmed;
         Store(Context context,SharedPreferences file){this.context=context;this.file=file;boolean ok=false;
             try{
                 File files=context.getFilesDir(),data=context.getDataDir();
@@ -34,7 +39,73 @@ final class AppPreferences {
                     for(String group:LEGACY)for(Map.Entry<String,?> entry:context.getSharedPreferences(group,0).getAll().entrySet())put(edit,group+':'+entry.getKey(),entry.getValue());
                     ok=edit.putBoolean(MIGRATED,true).commit();
                 }
+                if(ok){
+                    confirmed=memory(this);
+                    for(String group:CAPTURE_GROUPS)
+                        if(SettingsRecoveryFiles.captureBlocked(files,group))capturePaused.add(group);
+                }
             }catch(IOException|RuntimeException unavailable){ok=false;}ready=ok;
+        }
+        boolean writable(){return ready&&!publishing&&!writeUnconfirmed;}
+        void changed(Runnable callback){
+            synchronized(LOCK){ if(publishing){deferred.add(callback);return;} }
+            callback.run();
+        }
+        boolean publish(Map<String,Object> changes,String captureGroup){
+            if(!writable()){
+                if(captureGroup!=null&&ready&&!publishing&&writeUnconfirmed){
+                    // A refused off request must still take effect for capture, even
+                    // though earlier tentative settings cannot safely be written.
+                    capturePaused.add(captureGroup);
+                    try{SettingsRecoveryFiles.beginCaptureChange(context.getFilesDir(),captureGroup);}
+                    catch(IOException|RuntimeException unavailable){/* Pause remains active in process. */}
+                    Group group=groups.get(captureGroup);
+                    if(group!=null)group.captureChanged();
+                }
+                return false;
+            }
+            if(changes.isEmpty())return true;
+            publishing=true;
+            boolean saved=false;
+            try{
+                SettingsRecoveryFiles.CaptureChange capture=null;
+                if(captureGroup!=null){
+                    capturePaused.add(captureGroup);
+                    capture=SettingsRecoveryFiles.beginCaptureChange(context.getFilesDir(),captureGroup);
+                }
+                Map<String,Object> expected=new HashMap<>(confirmed);
+                SharedPreferences.Editor edit=file.edit();
+                for(Map.Entry<String,Object> item:changes.entrySet()){
+                    String key=item.getKey();
+                    Object value=item.getValue();
+                    if(value==null)expected.remove(key);else expected.put(key,value);
+                    put(edit,key,value);
+                }
+                if(!edit.commit())return false;
+                Map<String,Object> committed=memory(this);
+                if(!expected.equals(committed))return false;
+                if(capture!=null){
+                    capture.confirm();
+                    capturePaused.remove(captureGroup);
+                }
+                confirmed=committed;
+                saved=true;
+                return true;
+            }catch(IOException|RuntimeException unconfirmed){
+                return false;
+            }finally{
+                publishing=false;
+                writeUnconfirmed=!saved;
+                List<Runnable> callbacks=new ArrayList<>(deferred);
+                deferred.clear();
+                if(saved) for(Runnable callback:callbacks)notifySafely(callback);
+                // A new explicit attempt after a paused restart can leave the raw
+                // value unchanged; notify using the effective consent instead.
+                if(captureGroup!=null){
+                    Group group=groups.get(captureGroup);
+                    if(group!=null)group.captureChanged();
+                }
+            }
         }
     }
     private static void markAttempt(File path)throws IOException {
@@ -51,7 +122,8 @@ final class AppPreferences {
             Group view=store.groups.get(group);if(view==null){view=new Group(store,group);store.groups.put(group,view);}return view;
         }
     }
-    static boolean writable(Context context){synchronized(LOCK){return ((Group)open(context,LEGACY[0])).store.ready;}}
+    static boolean writable(Context context){synchronized(LOCK){return ((Group)open(context,LEGACY[0])).store.writable();}}
+    private static void notifySafely(Runnable callback){try{callback.run();}catch(RuntimeException unavailable){/* Committed state is still authoritative. */}}
     private static void put(SharedPreferences.Editor editor,String key,Object value){
         if(value==null)editor.remove(key);else if(value instanceof String)editor.putString(key,(String)value);
         else if(value instanceof Boolean)editor.putBoolean(key,(Boolean)value);else if(value instanceof Integer)editor.putInt(key,(Integer)value);
@@ -62,19 +134,53 @@ final class AppPreferences {
     private static final class Group implements SharedPreferences {
         final Store store;final String name,prefix;final Map<OnSharedPreferenceChangeListener,OnSharedPreferenceChangeListener> listeners=new IdentityHashMap<>();
         Group(Store store,String name){this.store=store;this.name=name;prefix=name+':';}
-        SharedPreferences source(){return store.file;}
         String key(String value){return prefix+value;}
-        public Map<String,?> getAll(){synchronized(LOCK){Map<String,Object> copy=new HashMap<>();if(!store.ready)return copy;for(Map.Entry<String,?> entry:source().getAll().entrySet())if(entry.getKey().startsWith(prefix)){Object value=entry.getValue();if(value instanceof Set)value=new HashSet<>((Set<?>)value);copy.put(entry.getKey().substring(prefix.length()),value);}return copy;}}
-        public String getString(String key,String fallback){synchronized(LOCK){return store.ready?source().getString(key(key),fallback):fallback;}}
-        public Set<String> getStringSet(String key,Set<String> fallback){synchronized(LOCK){Set<String> value=store.ready?source().getStringSet(key(key),fallback):fallback;return value==null?null:new HashSet<>(value);}}
-        public int getInt(String key,int fallback){synchronized(LOCK){return store.ready?source().getInt(key(key),fallback):fallback;}}
-        public long getLong(String key,long fallback){synchronized(LOCK){return store.ready?source().getLong(key(key),fallback):fallback;}}
-        public float getFloat(String key,float fallback){synchronized(LOCK){return store.ready?source().getFloat(key(key),fallback):fallback;}}
-        public boolean getBoolean(String key,boolean fallback){synchronized(LOCK){if(!store.ready&&key.equals("enabled")&&(name.equals("clipboard")||name.equals("candidate-learning")))return false;return store.ready?source().getBoolean(key(key),fallback):fallback;}}
-        public boolean contains(String key){synchronized(LOCK){return store.ready&&source().contains(key(key));}}
+        boolean consentKey(String name){return "enabled".equals(name)&&CAPTURE_GROUPS.contains(this.name);}
+        Object effective(String name){
+            if(consentKey(name)&&(!store.ready||store.capturePaused.contains(this.name)))return false;
+            return store.ready?store.confirmed.get(key(name)):null;
+        }
+        <T> T read(String key,T fallback,Class<T> type){
+            synchronized(LOCK){Object value=effective(key);return value==null?fallback:type.cast(value);}
+        }
+        public Map<String,?> getAll(){
+            synchronized(LOCK){
+                Map<String,Object> copy=new HashMap<>();
+                if(!store.ready)return copy;
+                for(String entry:store.confirmed.keySet())if(entry.startsWith(prefix)){
+                    String name=entry.substring(prefix.length());
+                    Object value=effective(name);
+                    copy.put(name,value instanceof Set?new HashSet<>((Set<?>)value):value);
+                }
+                return copy;
+            }
+        }
+        public String getString(String key,String fallback){return read(key,fallback,String.class);}
+        @SuppressWarnings("unchecked")
+        public Set<String> getStringSet(String key,Set<String> fallback){Set<String> value=read(key,fallback,Set.class);return value==null?null:new HashSet<>(value);}
+        public int getInt(String key,int fallback){return read(key,fallback,Integer.class);}
+        public long getLong(String key,long fallback){return read(key,fallback,Long.class);}
+        public float getFloat(String key,float fallback){return read(key,fallback,Float.class);}
+        public boolean getBoolean(String key,boolean fallback){return read(key,fallback,Boolean.class);}
+        public boolean contains(String key){synchronized(LOCK){return store.ready&&store.confirmed.containsKey(key(key));}}
         public Editor edit(){return new Changes(this);}
-        public void registerOnSharedPreferenceChangeListener(OnSharedPreferenceChangeListener listener){synchronized(LOCK){if(!store.ready||listeners.containsKey(listener))return;OnSharedPreferenceChangeListener bridge=(prefs,key)->{if(key!=null&&(!store.ready||key.startsWith(prefix)))listener.onSharedPreferenceChanged(this,store.ready?key.substring(prefix.length()):key);};listeners.put(listener,bridge);source().registerOnSharedPreferenceChangeListener(bridge);}}
-        public void unregisterOnSharedPreferenceChangeListener(OnSharedPreferenceChangeListener listener){synchronized(LOCK){OnSharedPreferenceChangeListener bridge=listeners.remove(listener);if(bridge!=null)source().unregisterOnSharedPreferenceChangeListener(bridge);}}
+        public void registerOnSharedPreferenceChangeListener(OnSharedPreferenceChangeListener listener){
+            synchronized(LOCK){
+                if(!store.ready||listeners.containsKey(listener))return;
+                OnSharedPreferenceChangeListener bridge=(prefs,key)->{
+                    if(key==null||!key.startsWith(prefix))return;
+                    String name=key.substring(prefix.length());
+                    if(!consentKey(name))store.changed(()->listener.onSharedPreferenceChanged(this,name));
+                };
+                listeners.put(listener,bridge);
+                store.file.registerOnSharedPreferenceChangeListener(bridge);
+            }
+        }
+        void captureChanged(){
+            for(OnSharedPreferenceChangeListener listener:new ArrayList<>(listeners.keySet()))
+                notifySafely(()->listener.onSharedPreferenceChanged(this,"enabled"));
+        }
+        public void unregisterOnSharedPreferenceChangeListener(OnSharedPreferenceChangeListener listener){synchronized(LOCK){OnSharedPreferenceChangeListener bridge=listeners.remove(listener);if(bridge!=null)store.file.unregisterOnSharedPreferenceChangeListener(bridge);}}
     }
     private static final class Changes implements SharedPreferences.Editor {
         final Group group;final Map<String,Object> values=new HashMap<>();boolean clear;
@@ -87,21 +193,30 @@ final class AppPreferences {
         public SharedPreferences.Editor putBoolean(String key,boolean value){synchronized(LOCK){values.put(key,value);return this;}}
         public SharedPreferences.Editor remove(String key){synchronized(LOCK){values.put(key,null);return this;}}
         public SharedPreferences.Editor clear(){synchronized(LOCK){clear=true;return this;}}
-        private SharedPreferences.Editor prepared(){SharedPreferences.Editor edit=group.store.file.edit();if(clear)for(String key:group.store.file.getAll().keySet())if(key.startsWith(group.prefix))edit.remove(key);for(Map.Entry<String,Object> entry:values.entrySet())put(edit,group.prefix+entry.getKey(),entry.getValue());values.clear();clear=false;return edit;}
-        public boolean commit(){synchronized(LOCK){return group.store.ready&&prepared().commit();}}
-        public void apply(){synchronized(LOCK){if(group.store.ready)prepared().apply();}}
+        public boolean commit(){
+            synchronized(LOCK){
+                boolean changesConsent=group.consentKey("enabled")&&(clear||values.containsKey("enabled"));
+                Map<String,Object> changes=new HashMap<>();
+                if(clear)for(String key:group.store.confirmed.keySet())if(key.startsWith(group.prefix))changes.put(key,null);
+                for(Map.Entry<String,Object> entry:values.entrySet())changes.put(group.key(entry.getKey()),entry.getValue());
+                if(changesConsent&&clear&&!values.containsKey("enabled"))changes.put(group.key("enabled"),null);
+                values.clear();clear=false;
+                return group.store.publish(changes,changesConsent?group.name:null);
+            }
+        }
+        public void apply(){commit();}
     }
     static byte[] snapshot(Context context)throws IOException {
-        synchronized(LOCK){return SettingsBackup.encode(key->{SharedPreferences preferences=open(context,key.group);Group group=(Group)preferences;if(!group.store.ready)throw new IOException("设置完整性或迁移保存未确认；原文件保留，自动记录及设置写入已暂停，请核对后修复");Object value=preferences.getAll().get(key.name);return value==null?key.fallback:value;});}
+        synchronized(LOCK){return SettingsBackup.encode(key->{Group group=(Group)open(context,key.group);if(!group.store.writable())throw new IOException("设置保存或完整性未确认；写入及导出已暂停，请先自行重启后核对");Object value=group.effective(key.name);return value==null?key.fallback:value;});}
     }
     static void restore(Context context,byte[] expected,Map<SettingsBackup.Key,Object> incoming)throws IOException {
         synchronized(LOCK){if(!Arrays.equals(expected,snapshot(context)))throw new IOException("预览后本机设置已变化，请重新选择文件并核对");
             // Validate again through the production codec before constructing the single transaction.
             Map<SettingsBackup.Key,Object> checked=SettingsBackup.decode(SettingsBackup.encode(incoming::get));
             Store store=((Group)open(context,SettingsBackup.KEYS.get(0).group)).store;
-            SharedPreferences.Editor edit=store.file.edit();for(Map.Entry<SettingsBackup.Key,Object> item:checked.entrySet())put(edit,item.getKey().group+':'+item.getKey().name,item.getValue());
-            if(!edit.commit())throw new IOException("整组设置保存结果未确认；当前进程可能已生效，重启后可能保留旧组。请逐项核对，未自动重试");
-            if(!Arrays.equals(SettingsBackup.encode(checked::get),snapshot(context)))throw new IOException("整组设置读回不一致，请核对；未自动重试");
+            Map<String,Object> changes=new HashMap<>();
+            for(Map.Entry<SettingsBackup.Key,Object> item:checked.entrySet())changes.put(item.getKey().group+':'+item.getKey().name,item.getValue());
+            if(!store.publish(changes,null))throw new IOException("整组设置保存或读回未确认；当前继续显示上次确认值，写入及导出已暂停。请自行重启后核对");
         }
     }
     /** Opaque, single-use confirmation token. Constructed only from a fully valid backup. */
@@ -119,7 +234,7 @@ final class AppPreferences {
         synchronized(LOCK){
             Map<SettingsBackup.Key,Object> checked=SettingsBackup.decode(backup);
             Store store=((Group)open(context,LEGACY[0])).store;
-            if(store.ready)throw new IOException("本地设置未暂停，请使用普通还原并重新核对");
+            if(store.ready)throw new IOException(store.writeUnconfirmed?"设置保存未确认，请先自行重启后核对；未自动重试":"本地设置未暂停，请使用普通还原并重新核对");
             if(store.recoveryAttempted)throw new IOException("本次进程已尝试修复，请先自行重启应用及输入法后核对；未自动重试");
             return new RecoveryPreview(store,memory(store),SettingsRecoveryFiles.inspect(store.context.getFilesDir(),store.context.getDataDir()),checked);
         }

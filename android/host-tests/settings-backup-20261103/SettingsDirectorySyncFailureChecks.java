@@ -32,6 +32,19 @@ public final class SettingsDirectorySyncFailureChecks {
         require(!AppPreferences.writable(new AppPreferencesChecks.Owner(migration.disk)),"observed marker blocks legacy reimport in restart model");
         require(migration.getSharedPreferences("clipboard",0).getBoolean("enabled",false),"legacy consent bytes/model are untouched");
 
+        AppPreferencesChecks.Owner consent=new AppPreferencesChecks.Owner();
+        AppPreferencesChecks.Memory consentDisk=consent.getSharedPreferences(AppPreferences.FILE,0);
+        consentDisk.edit().putBoolean(AppPreferences.MIGRATED,true).putBoolean("clipboard:enabled",true).commit();
+        Files.writeString(consent.getFilesDir().toPath().resolve(AppPreferences.FILE+".migration-attempted"),"existing marker");
+        var clipboard=AppPreferences.open(consent,"clipboard");
+        require(clipboard.getBoolean("enabled",false),"confirmed prior consent loads without touching the marker");
+        int beforeDisable=consentDisk.commits;
+        require(!clipboard.edit().putBoolean("enabled",false).commit()&&consentDisk.commits==beforeDisable,
+            "consent marker sync failure precedes any preference modification");
+        require(!clipboard.getBoolean("enabled",true),"failed consent marker sync pauses capture in process");
+        require(!AppPreferences.open(new AppPreferencesChecks.Owner(consent.disk),"clipboard").getBoolean("enabled",true),
+            "an observed pending consent file blocks old consent on reopen");
+
         SettingsRecoveryChecks.fixtures=root;
         AppPreferencesChecks.Owner owner=SettingsRecoveryChecks.corrupt("recovery-sync-failure");
         Path xml=SettingsRecoveryChecks.xml(owner),files=owner.getFilesDir().toPath();

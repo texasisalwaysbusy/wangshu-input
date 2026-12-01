@@ -39,6 +39,7 @@ def main():
     (stub / 'SharedPreferences.java').write_text('''package android.content;import java.util.*;public interface SharedPreferences {Map<String,?> getAll();String getString(String k,String d);Set<String> getStringSet(String k,Set<String>d);int getInt(String k,int d);long getLong(String k,long d);float getFloat(String k,float d);boolean getBoolean(String k,boolean d);boolean contains(String k);Editor edit();void registerOnSharedPreferenceChangeListener(OnSharedPreferenceChangeListener l);void unregisterOnSharedPreferenceChangeListener(OnSharedPreferenceChangeListener l);interface OnSharedPreferenceChangeListener{void onSharedPreferenceChanged(SharedPreferences p,String k);}interface Editor{Editor putString(String k,String v);Editor putStringSet(String k,Set<String>v);Editor putInt(String k,int v);Editor putLong(String k,long v);Editor putFloat(String k,float v);Editor putBoolean(String k,boolean v);Editor remove(String k);Editor clear();boolean commit();void apply();}}''', encoding='utf-8')
     files = [src / name for name in ('SettingsBackup.java', 'AppPreferences.java', 'SettingsRecoveryFiles.java', 'MathSidebar.java')]
     files += [here / name for name in ('SettingsBackupChecks.java', 'AppPreferencesChecks.java', 'SettingsRecoveryChecks.java', 'SettingsHostFilesystemProbe.java', 'SettingsDirectorySyncFailureChecks.java')]
+    files.append(here / 'SettingsPublicationChecks.java')
     files += sorted(stub.glob('*.java'))
     tracked = files + [here / 'HostDirectorySyncModel.java']
     result = {'scope': 'Host-only production codec, adapter and recovery files with synthetic SharedPreferences. Separate labelled directory-sync model when needed. No Android acceptance.',
@@ -112,6 +113,7 @@ def main():
         if result['host_directory_sync'] == 'WINDOWS_DIRECTORY_SYNC_ACCESS_DENIED' or args.exercise_synthetic_protocol:
             print('SYNTHETIC DIRECTORY-SYNC PROTOCOL LANE: no real directory sync, no Android durability claim.', flush=True)
             java('synthetic-adapter', synthetic_classes, 'AppPreferencesChecks', sync_model='acknowledge')
+            java('synthetic-publication', synthetic_classes, 'SettingsPublicationChecks', sync_model='acknowledge')
             recovery = java('synthetic-recovery', synthetic_classes, 'SettingsRecoveryChecks',
                             out / 'synthetic-fixtures', sync_model='acknowledge')
             result['synthetic_protocol'] = 'PASSED_SYNTHETIC_DIRECTORY_SYNC_ONLY'
