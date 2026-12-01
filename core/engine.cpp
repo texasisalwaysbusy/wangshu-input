@@ -212,18 +212,18 @@ std::vector<Candidate> Engine::lookup(const std::string& raw,size_t limit,size_t
                     abbreviated[0].push_back({"","",0});
                     size_t budget=pinyin::kMaxExpandedStates;
                     for(size_t i=0;i<key.size()&&budget;++i)if(!abbreviated[i].empty()) {
-                        auto matches=pinyin::abbreviatedWords(key,i,words_,choices,budget);
+                        auto matches=pinyin::abbreviatedWords(key,i,words_,choices,budget,pureInitials && i == 0);
                         std::vector<std::vector<Candidate>> parts(key.size()+1);
                         for(const auto& match:matches) {
                             for(size_t k=0;k<std::min<size_t>(3,match.words->size());++k) {
                                 const auto& word=(*match.words)[k];
                                 int score=clampScore(static_cast<int64_t>(word.score)/100-pinyin::kLexicalNormalizer+
                                     static_cast<int64_t>(match.letters*match.letters*20)-static_cast<int64_t>(match.omitted*pinyin::kOmittedLetterCost));
-                                if(pureInitials&&i==0&&match.end==key.size()) {
+                                if(match.initialCount >= 3 && match.end == key.size()) {
                                     const auto text=utf16(word.text);
                                     // One Han character per initial supports the complete word.
                                     // Its ranking uses lexical frequency without an omitted-final penalty.
-                                    if(text.size()==key.size()&&std::all_of(text.begin(),text.end(),local_prediction::han))
+                                    if(text.size()==match.initialCount&&std::all_of(text.begin(),text.end(),local_prediction::han))
                                         score=word.score/100;
                                 }
                                 parts[match.end].push_back({word.text,"",score});

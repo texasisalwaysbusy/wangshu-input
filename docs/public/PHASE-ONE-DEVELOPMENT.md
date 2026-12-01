@@ -2,6 +2,10 @@
 
 本分支汇总 Android、Windows 和共享核心的一期开发改动。公开 Beta.2 以其发布页和绑定的源码/产物为准；后续开发分支内容不会自动改变该 APK。
 
+## `zh`、`ch`、`sh` 简拼整词
+
+整词排序按匹配到的声母数核对词长。`zshh` 能匹配「早上好」，`shjsh` 能匹配「设计师」，`chzhsh` 能匹配「初中生」。至少三个实际声母才获得整词权重，保留 `wsh`、`csh` 等已有短简拼。追加的 11 个固定样本，前九命中由 4 增至 11，首选由 0 增至 5。原简拼和历史样本的原首屏目标均保留。48 项原生核心断言通过。Android 实际设备和 Windows 真实宿主待验。四字双词组合仍待改善。
+
 ## 中英语音整段与纯英文诊断
 
 带标点 X-ASR 整段贪心和四路的 60 条历史结果逐条重现。新增无标点整段的最优英文 WER 为 15.5%，最差单句仍为 61.5%，四条混合句未过逐句门槛。与历次结果合并后，开发集按参考辅助的混合英文词上限仍为 28/31。Moonshine v2 Base English 在同样 10 条纯英文开发音频的 WER 为 32.0%，最差句 71.4%。所有新配置未入选。新说话人和实际麦克风仍未运行。 [X-ASR 官方发布件](https://k2-fsa.github.io/sherpa/onnx/x-asr/index.html) · [Moonshine 英文模型](https://k2-fsa.github.io/sherpa/onnx/moonshine/models-v2.html#sherpa-onnx-moonshine-base-en-quantized-2026-02-27-english)

@@ -54,6 +54,16 @@ int main(int argc,char**argv) {
             "dictionary word survives pure-initial ranking "+item.first);
         check(collect(e,item.first)==collect(e,item.first,50),"pure-initial paging agrees "+item.first);
     }
+    for (const auto& item : std::vector<std::pair<std::string, std::string>>{
+            {"zshh", "早上好"}, {"shjsh", "设计师"}, {"chzhsh", "初中生"}}) {
+        const auto values = collect(e, item.first);
+        const auto place = rank(values, item.second);
+        check(place > 0 && place <= 9, "whole word matches digraph initials " + item.first);
+        check(values == collect(e, item.first, 50), "digraph initial paging agrees " + item.first);
+    }
+    const auto shortInitials = collect(e, "wsh");
+    check(rank(shortInitials, "晚上好") > 0 && rank(shortInitials, "晚上好") <= 9,
+          "three single-letter initials retain priority over two-syllable readings");
     check(e.lookup("nihao").front().text=="你好"&&e.lookup("shi").front().text=="是","exact common-word priorities unchanged");
     const auto glassOfWater = collect(e,"niyaohebeishui");
     check(rank(glassOfWater,"你要喝杯水")==1,"full spelling ranks an independently composed phrase first");

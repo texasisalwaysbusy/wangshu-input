@@ -7,6 +7,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -77,14 +78,17 @@ inline std::vector<Spelling> spellings(const std::string& key,size_t start,const
     });
     return result;
 }
-struct WordMatch {size_t end;const std::vector<Candidate>* words;size_t letters;size_t omitted;};
+struct WordMatch {size_t end;const std::vector<Candidate>* words;size_t letters;size_t omitted;size_t initialCount;};
 inline std::vector<WordMatch> abbreviatedWords(const std::string& key,size_t start,
         const std::map<std::string,std::vector<Candidate>>& dictionary,
-        const std::vector<std::vector<Spelling>>& choices,size_t& budget) {
-    struct State {std::string prefix;size_t at;size_t omitted;};
-    std::deque<State> queue{{"",start,0}};
-    std::map<std::pair<std::string,size_t>,size_t> visited;
-    std::map<std::pair<std::string,size_t>,WordMatch> found;
+        const std::vector<std::vector<Spelling>>& choices,size_t& budget,bool trackInitials) {
+    struct State {std::string prefix;size_t at;size_t omitted;size_t initialCount;};
+    std::deque<State> queue{{"",start,0,0}};
+    // The same expanded letters can have different syllable divisions.
+    // Preserve both when deciding which whole words match the typed initials.
+    using MatchKey = std::tuple<std::string,size_t,size_t>;
+    std::map<MatchKey,size_t> visited;
+    std::map<MatchKey,WordMatch> found;
     while(!queue.empty()&&budget) {
         State state=std::move(queue.front());queue.pop_front();
         if(state.at==key.size())continue;
@@ -95,12 +99,13 @@ inline std::vector<WordMatch> abbreviatedWords(const std::string& key,size_t sta
             auto it=dictionary.lower_bound(prefix);
             if(it==dictionary.end()||it->first.compare(0,prefix.size(),prefix)!=0)continue;
             const size_t at=state.at+spelling.consumed,omitted=state.omitted+spelling.omitted;
-            auto identity=std::make_pair(prefix,at);
+            const size_t initialCount = trackInitials ? state.initialCount + 1 : 0;
+            MatchKey identity{prefix,at,initialCount};
             auto prior=visited.find(identity);
             if(prior!=visited.end()&&prior->second<=omitted)continue;
             visited[identity]=omitted;--budget;
-            if(it->first==prefix)found[identity]={at,&it->second,prefix.size(),omitted};
-            if(at<key.size())queue.push_back({std::move(prefix),at,omitted});
+            if(it->first==prefix)found[identity]={at,&it->second,prefix.size(),omitted,initialCount};
+            if(at<key.size())queue.push_back({std::move(prefix),at,omitted,initialCount});
         }
     }
     std::vector<WordMatch> result;
