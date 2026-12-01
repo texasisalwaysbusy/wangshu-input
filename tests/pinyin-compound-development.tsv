@@ -1,0 +1,11 @@
+id	category	keys	correct_key	expected	mask
+mail	compound	yjdz	youjiandizhi	邮件地址	0
+weekend	compound	zmkl	zhoumokuaile	周末快乐	0
+meeting	compound	hyjy	huiyijiyao	会议纪要	0
+schedule	compound	xmjd	xiangmujindu	项目进度	0
+address	compound	gsdz	gongsidizhi	公司地址	0
+phone	compound	lxdh	lianxidianhua	联系电话	0
+service	compound	fwsj	fuwushijian	服务时间	0
+save	compound	bcsz	baocunshezhi	保存设置	0
+payment	dictionary-control	fkfs	fukuanfangshi	付款方式	0
+file	dictionary-control	wjgs	wenjiangeshi	文件格式	0

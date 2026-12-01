@@ -1,0 +1,14 @@
+id	category	keys	correct_key	expected	mask
+task	compound	wcrw	wanchengrenwu	完成任务	0
+update	compound	gxjh	gengxinjihua	更新计划	0
+identity	compound	sfxx	shenfenxinxi	身份信息	0
+verification	vowel-control	aqyz	anquanyanzheng	安全验证	0
+train	compound	hcsk	huocheshike	火车时刻	0
+weather	compound	jttq	jintiantianqi	今天天气	0
+school	compound	xxdt	xuexiaoditu	学校地图	0
+notice	compound	yjtz	youjiantongzhi	邮件通知	0
+traffic	compound	jtzk	jiaotongzhuangkuang	交通状况	0
+training	compound	pxzl	peixunziliao	培训资料	0
+price	compound	spjg	shangpinjiage	商品价格	0
+shuttle	compound	hcbc	huochebanche	火车班车	0
+hotel	compound	jdyd	jiudianyuding	酒店预订	0
