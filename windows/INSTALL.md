@@ -26,11 +26,15 @@ Installation scripts change the project's COM/TSF registration state. Source ava
 
 在获准注册或更新前，记下当前默认输入法、旧版本和两个架构各自的注册文件路径及哈希。分别保留旧包、旧版本目录和本地个人数据备份，并按原版本支持的格式另存兼容备份。将新版放在独立目录。若出现中途失败，先暂停并保存两步结果。核实各架构生效的路径后，用已确认的原版匹配文件恢复，再核对默认输入法和个人数据读回。签名异常、文件不一致或状态无法确认时暂停注册及回退。
 
+卸载前核对该架构当前登记的 DLL 路径与候选目录。新版 DLL 只清理自己登记的路径，读取失败、路径不符或中途发生变化立即停止。使用登记路径的原拼写运行，旧目录只作为回退材料保留。旧包的卸载脚本可能没有路径保护。升级、卸载与回退应串行执行。
+
 ## File preflight and recovery preparation
 
 Keep the development ZIP and its `artifact.json`. Use `tools/verify_windows_package.py` from the matching source version with the SHA-256 from the handoff. Verify the ZIP first, then run the verifier with `--extracted` on a fresh directory. After checking the files and PE architectures, use `install.cmd --preflight` or `uninstall.cmd --preflight` in that directory to check the presence of files and registrars. An x64 host checks both architectures. Verify signing separately against the candidate handoff.
 
 Before approved registration or upgrade, record the default input method and the previous version's registered paths and hashes for both architectures. Keep the old package and version directory, a local personal-data backup, and a compatibility export if the old version requires one. Use a separate directory for the upgrade. If an operation fails partway, preserve the two results and confirm the registered path for each architecture. Follow the approved recovery procedure with the matching prior files, then check the default input method and personal-data readback.
+
+Before uninstalling, confirm the registered DLL path for each architecture. The new DLL checks its registered path and stops on an unresolved or changed owner. Use the registered path as written. Retain previous packages for recovery, and run installation, removal and recovery one at a time. Older uninstallers may lack this check.
 
 项目代码沿用仓库 Apache-2.0 许可。词典及依赖保留自己的许可。
 

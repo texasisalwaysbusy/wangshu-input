@@ -2310,6 +2310,21 @@ static HRESULT registryValue(const std::wstring& key, const wchar_t* name, const
     return HRESULT_FROM_WIN32(result);
 }
 
+static HRESULT verifyRegisteredServer(const std::wstring& inproc, const std::wstring& module) {
+    std::vector<wchar_t> registered(module.size() + 1);
+    const auto expectedBytes = static_cast<DWORD>(registered.size() * sizeof(wchar_t));
+    DWORD bytes = expectedBytes;
+    const LSTATUS result = RegGetValueW(HKEY_CURRENT_USER, inproc.c_str(), nullptr,
+        RRF_RT_REG_SZ | RRF_NOEXPAND, nullptr, registered.data(), &bytes);
+    if (result == ERROR_MORE_DATA) return HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
+    if (result != ERROR_SUCCESS) return HRESULT_FROM_WIN32(result);
+    if (bytes != expectedBytes || registered.back() != L'\0' ||
+        !std::equal(module.begin(), module.end(), registered.begin())) {
+        return HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
+    }
+    return S_OK;
+}
+
 class RegistrationManagers {
     const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 public:
@@ -2370,14 +2385,30 @@ extern "C" __declspec(dllexport) HRESULT __stdcall DllRegisterServer() {
 
 extern "C" __declspec(dllexport) HRESULT __stdcall DllUnregisterServer() {
     try {
+        const auto module = modulePath();
+        if (module.empty()) return E_FAIL;
         const auto key = L"Software\\Classes\\CLSID\\" + guidString(CLSID_Wangshu);
-        RegistrationManagers managers;
-        HRESULT result = managers.open();
+        const auto inproc = key + L"\\InprocServer32";
+        // Check the same HKCU registry view that registration wrote. A retained
+        // package with the same CLSID must not tear down a different server.
+        HRESULT result = verifyRegisteredServer(inproc, module);
         if (FAILED(result)) return result;
 
+        RegistrationManagers managers;
+        result = managers.open();
+        if (FAILED(result)) return result;
+
+        result = verifyRegisteredServer(inproc, module);
+        if (FAILED(result)) return result;
         result = managers.categories->UnregisterCategory(CLSID_Wangshu, GUID_TFCAT_TIP_KEYBOARD, CLSID_Wangshu);
         if (FAILED(result)) return result;
+
+        result = verifyRegisteredServer(inproc, module);
+        if (FAILED(result)) return result;
         result = managers.profiles->Unregister(CLSID_Wangshu);
+        if (FAILED(result)) return result;
+
+        result = verifyRegisteredServer(inproc, module);
         if (FAILED(result)) return result;
 
         // Preserve the DLL registration as long as TSF may still reference it.

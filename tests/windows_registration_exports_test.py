@@ -11,6 +11,7 @@ PROJECT = Path(__file__).resolve().parents[1]
 DOUBLES = r'''
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <cwchar>
 #include <iostream>
 #include <iterator>
@@ -37,6 +38,9 @@ constexpr HRESULT E_INVALIDARG = -5;
 constexpr int ERROR_SUCCESS = 0;
 constexpr int ERROR_FILE_NOT_FOUND = 2;
 constexpr int ERROR_ACCESS_DENIED = 5;
+constexpr int ERROR_MORE_DATA = 234;
+constexpr int ERROR_UNSUPPORTED_TYPE = 1630;
+constexpr int ERROR_REVISION_MISMATCH = 1306;
 constexpr int COINIT_APARTMENTTHREADED = 1;
 constexpr int CLSCTX_INPROC_SERVER = 1;
 constexpr int CLSID_TF_InputProcessorProfiles = 1;
@@ -49,6 +53,8 @@ constexpr int GUID_TFCAT_TIP_KEYBOARD = 5;
 constexpr int Chinese = 0x804;
 constexpr int KEY_SET_VALUE = 1;
 constexpr int REG_SZ = 1;
+constexpr int RRF_RT_REG_SZ = 2;
+constexpr int RRF_NOEXPAND = 0x10000000;
 constexpr int TRUE = 1;
 int fakeKey = 0;
 HKEY HKEY_CURRENT_USER = &fakeKey;
@@ -68,6 +74,11 @@ struct TestState {
     LSTATUS setValue = ERROR_SUCCESS;
     LSTATUS deleteClass = ERROR_SUCCESS;
     std::wstring dll = L"E:\\candidate\\wangshu-ime-x64.dll";
+    std::wstring registered = L"E:\\candidate\\wangshu-ime-x64.dll";
+    LSTATUS readServer = ERROR_SUCCESS;
+    bool replaceAfterManagers = false;
+    bool replaceAfterCategory = false;
+    bool replaceAfterProfiles = false;
     std::vector<std::string_view> trace;
     bool correctTargets = true;
 } state;
@@ -110,6 +121,7 @@ struct ITfInputProcessorProfiles {
     HRESULT Unregister(int service) {
         state.correctTargets &= service == CLSID_Wangshu;
         state.trace.push_back("unregister-profiles");
+        if (state.replaceAfterProfiles) state.registered = L"E:\\previous\\wangshu-ime-x64.dll";
         return state.removeProfiles;
     }
     void Release() { state.trace.push_back("release-profiles"); }
@@ -128,6 +140,7 @@ struct ITfCategoryMgr {
     HRESULT UnregisterCategory(int service, int category, int item) {
         check(service, category, item);
         state.trace.push_back("unregister-category");
+        if (state.replaceAfterCategory) state.registered = L"E:\\previous\\wangshu-ime-x64.dll";
         return state.removeCategory;
     }
     void Release() { state.trace.push_back("release-categories"); }
@@ -143,6 +156,7 @@ HRESULT CoCreateInstance(int cls, void*, int context, int iid, void** result) {
     }
     if (cls == CLSID_TF_CategoryMgr) {
         state.trace.push_back("open-categories");
+        if (state.replaceAfterManagers) state.registered = L"E:\\previous\\wangshu-ime-x64.dll";
         if (SUCCEEDED(state.getCategories)) *result = &categories;
         return state.getCategories;
     }
@@ -164,6 +178,19 @@ LSTATUS RegSetValueExW(HKEY key, const wchar_t* name, DWORD, DWORD type, const B
         (!name || std::wstring_view(name) == L"ThreadingModel");
     state.trace.push_back("set-class-value");
     return state.setValue;
+}
+LSTATUS RegGetValueW(HKEY root, const wchar_t* key, const wchar_t* name, DWORD flags,
+                       DWORD* type, void* buffer, DWORD* bytes) {
+    const auto inproc = std::wstring(classKey) + L"\\InprocServer32";
+    state.correctTargets &= root == HKEY_CURRENT_USER && key == inproc && !name &&
+        flags == (RRF_RT_REG_SZ | RRF_NOEXPAND) && !type && buffer && bytes;
+    state.trace.push_back("read-registered-path");
+    if (state.readServer != ERROR_SUCCESS) return state.readServer;
+    const DWORD available = *bytes;
+    *bytes = static_cast<DWORD>((state.registered.size() + 1) * sizeof(wchar_t));
+    if (*bytes > available) return ERROR_MORE_DATA;
+    std::memcpy(buffer, state.registered.c_str(), *bytes);
+    return ERROR_SUCCESS;
 }
 void RegCloseKey(HKEY key) { state.correctTargets &= key == &fakeKey; }
 LSTATUS RegDeleteTreeW(HKEY key, const wchar_t* target) {
@@ -223,6 +250,38 @@ int main() {
         before("set-class-value", "register-service") && before("add-profile", "register-category") &&
         before("register-category", "enable-profile") && before("release-profiles", "uninitialize"),
         "successful install publishes an enabled profile only after its prerequisites");
+    state.registered = L"E:\\previous\\wangshu-ime-x64.dll";
+    check(DllUnregisterServer() == HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH) &&
+        untouched() && !called("initialize"), "uninstall from a retained package leaves the registered version active");
+    state.registered = L"E:\\a-much-longer-previous-version\\wangshu-ime-x64.dll";
+    check(DllUnregisterServer() == HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH) &&
+        untouched() && !called("initialize"), "longer registered path is also recognized as a different owner");
+    state.readServer = ERROR_FILE_NOT_FOUND;
+    check(DllUnregisterServer() == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) &&
+        untouched() && !called("initialize"), "missing registration path stops teardown");
+    state.readServer = ERROR_ACCESS_DENIED;
+    check(DllUnregisterServer() == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED) &&
+        untouched() && !called("initialize"), "unreadable registered path stops teardown");
+    state.readServer = ERROR_UNSUPPORTED_TYPE;
+    check(DllUnregisterServer() == HRESULT_FROM_WIN32(ERROR_UNSUPPORTED_TYPE) &&
+        untouched() && !called("initialize"), "unsupported registration value type stops teardown");
+    state.registered = state.dll + std::wstring(L"\0suffix", 7);
+    check(DllUnregisterServer() == HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH) &&
+        untouched() && !called("initialize"), "embedded-NUL path is not accepted as the owner");
+    state.dll.clear();
+    check(DllUnregisterServer() == E_FAIL && untouched() && !called("initialize"),
+        "missing executing module path stops teardown");
+    state.replaceAfterManagers = true;
+    check(DllUnregisterServer() == HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH) && untouched(),
+        "ownership changes while opening COM prevent all teardown");
+    state.replaceAfterCategory = true;
+    check(DllUnregisterServer() == HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH) &&
+        called("unregister-category") && !called("unregister-profiles") && !called("delete-class"),
+        "observed ownership changes after category removal stop later teardown");
+    state.replaceAfterProfiles = true;
+    check(DllUnregisterServer() == HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH) &&
+        called("unregister-profiles") && !called("delete-class"),
+        "observed ownership changes after profile removal preserve the new COM entry");
     state.apartment = E_ACCESSDENIED;
     check(DllUnregisterServer() == E_ACCESSDENIED && untouched() && !called("uninitialize"),
         "failed apartment setup leaves uninstallation unchanged");
