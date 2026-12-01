@@ -34,3 +34,14 @@ In a separate Whisper Small copy, the equal-weight average of the Mandarin and E
 Both experiments failed the frozen development selection. Reference-assisted candidate coverage stayed at 28/31. The raw WAV replay was completed on Windows x64. Speaker holdout, application integration, microphone validation and device validation were NOT_RUN.
 
 [Adaptation method and checkpoints](https://arxiv.org/html/2506.11130v1) · [Breeze INT8 conversion](https://huggingface.co/shdennlin/breeze-asr-25-ct2/tree/70660216b01a6f6b7b8c5690767a4763df61755f/int8) · [Base INT8 conversion](https://huggingface.co/mukowaty/faster-whisper-int8/tree/db1cdb5990df067cf53670d86241330c7ea454cf/faster-whisper-large-v2-int8)
+
+
+## Quiet speech, pauses and non-speech controls
+
+The frozen Windows x64 file replay used the current bilingual Zipformer helper and a previously fixed X-ASR research configuration. All 30 clean transcripts reproduced their prior results. At 30 dB digital attenuation, English WER was 80/103 for Zipformer and 30/103 for X-ASR. At 18 dB attenuation with added broadband noise at 10 dB SNR the corresponding counts were 74/103 and 36/103. Mixed CER at 30 dB attenuation was 133/302 and 40/302, respectively. Both use the same PCM in these comparisons. Model weights, streaming chunk size, search and final padding differ.
+
+With 44 negative controls, the current Zipformer emitted one letter in two synthetic pulse trains. X-ASR had empty final transcripts and no reported nonempty preview onset on all 44. Audio includes synthetic controls and the environmental categories from a fixed ESC-10 snapshot. No microphone was opened.
+
+Six Silero VAD configurations were compared. The stricter pair blocked both of the current model's pulse outputs and suppressed 18 or 20 nonempty speech transcripts. At a threshold of 0.25 and a minimum speech duration of 96 ms, adding a single 512-sample zero window only to the detector recovered its one missed short speech clip. These two configurations still accepted 10 or 9 negative controls, respectively. All profiles failed the development selection. Holdout and target-device validation were NOT_RUN.
+
+[Detector exports](https://k2-fsa.github.io/sherpa/onnx/vad/silero-vad.html) · [ESC-10 source and attribution](https://github.com/karolpiczak/ESC-50/tree/33c8ce9eb2cf0b1c2f8bcf322eb349b6be34dbb6)
