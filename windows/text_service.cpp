@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <iterator>
 #include <mutex>
 #include <functional>
 #include "../core/engine.h"
@@ -2298,12 +2299,93 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE instance,DWORD reason,LPVOID){if(reason
 WANGSHU_COM_ENTRY DllCanUnloadNow(){return objectCount==0&&serverLocks==0?S_OK:S_FALSE;}
 WANGSHU_COM_ENTRY DllGetClassObject(REFCLSID id,REFIID iid,void** p){if(id!=CLSID_Wangshu)return CLASS_E_CLASSNOTAVAILABLE;auto f=new(std::nothrow)Factory;if(!f)return E_OUTOFMEMORY;HRESULT h=f->QueryInterface(iid,p);f->Release();return h;}
 #undef WANGSHU_COM_ENTRY
-static HRESULT registryValue(const std::wstring& key,const wchar_t* name,const std::wstring& value){HKEY h=nullptr;LSTATUS s=RegCreateKeyExW(HKEY_CURRENT_USER,key.c_str(),0,nullptr,0,KEY_SET_VALUE,nullptr,&h,nullptr);if(s!=ERROR_SUCCESS)return HRESULT_FROM_WIN32(s);s=RegSetValueExW(h,name,0,REG_SZ,reinterpret_cast<const BYTE*>(value.c_str()),static_cast<DWORD>((value.size()+1)*sizeof(wchar_t)));RegCloseKey(h);return HRESULT_FROM_WIN32(s);}
-extern "C" __declspec(dllexport) HRESULT __stdcall DllRegisterServer(){
-    auto path=modulePath();if(path.empty())return E_FAIL;std::wstring key=L"Software\\Classes\\CLSID\\"+guidString(CLSID_Wangshu);HRESULT h=registryValue(key,nullptr,L"望舒中文与数学输入法");if(SUCCEEDED(h))h=registryValue(key+L"\\InprocServer32",nullptr,path);if(SUCCEEDED(h))h=registryValue(key+L"\\InprocServer32",L"ThreadingModel",L"Apartment");if(FAILED(h))return h;
-    HRESULT init=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);ITfInputProcessorProfiles* p=nullptr;h=CoCreateInstance(CLSID_TF_InputProcessorProfiles,nullptr,CLSCTX_INPROC_SERVER,IID_ITfInputProcessorProfiles,reinterpret_cast<void**>(&p));if(SUCCEEDED(h)){h=p->Register(CLSID_Wangshu);const wchar_t* name=L"望舒拼音 · 数学与本地语音";if(SUCCEEDED(h))h=p->AddLanguageProfile(CLSID_Wangshu,Chinese,PROFILE_Wangshu,name,static_cast<ULONG>(wcslen(name)),path.c_str(),static_cast<ULONG>(path.size()),0);if(SUCCEEDED(h))h=p->EnableLanguageProfile(CLSID_Wangshu,Chinese,PROFILE_Wangshu,TRUE);p->Release();}
-    if(SUCCEEDED(h)){ITfCategoryMgr* categories=nullptr;h=CoCreateInstance(CLSID_TF_CategoryMgr,nullptr,CLSCTX_INPROC_SERVER,IID_ITfCategoryMgr,reinterpret_cast<void**>(&categories));if(SUCCEEDED(h)){h=categories->RegisterCategory(CLSID_Wangshu,GUID_TFCAT_TIP_KEYBOARD,CLSID_Wangshu);categories->Release();}}
-    if(SUCCEEDED(init))CoUninitialize();
-    return h;
+static HRESULT registryValue(const std::wstring& key, const wchar_t* name, const std::wstring& value) {
+    HKEY handle = nullptr;
+    LSTATUS result = RegCreateKeyExW(HKEY_CURRENT_USER, key.c_str(), 0, nullptr, 0, KEY_SET_VALUE,
+                                    nullptr, &handle, nullptr);
+    if (result != ERROR_SUCCESS) return HRESULT_FROM_WIN32(result);
+    result = RegSetValueExW(handle, name, 0, REG_SZ, reinterpret_cast<const BYTE*>(value.c_str()),
+                           static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(handle);
+    return HRESULT_FROM_WIN32(result);
 }
-extern "C" __declspec(dllexport) HRESULT __stdcall DllUnregisterServer(){HRESULT init=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);ITfCategoryMgr* c=nullptr;HRESULT result=S_OK;if(SUCCEEDED(CoCreateInstance(CLSID_TF_CategoryMgr,nullptr,CLSCTX_INPROC_SERVER,IID_ITfCategoryMgr,reinterpret_cast<void**>(&c)))){result=c->UnregisterCategory(CLSID_Wangshu,GUID_TFCAT_TIP_KEYBOARD,CLSID_Wangshu);c->Release();}ITfInputProcessorProfiles* p=nullptr;if(SUCCEEDED(CoCreateInstance(CLSID_TF_InputProcessorProfiles,nullptr,CLSCTX_INPROC_SERVER,IID_ITfInputProcessorProfiles,reinterpret_cast<void**>(&p)))){HRESULT h=p->Unregister(CLSID_Wangshu);if(FAILED(h))result=h;p->Release();}auto key=L"Software\\Classes\\CLSID\\"+guidString(CLSID_Wangshu);LSTATUS s=RegDeleteTreeW(HKEY_CURRENT_USER,key.c_str());if(s!=ERROR_SUCCESS&&s!=ERROR_FILE_NOT_FOUND)result=HRESULT_FROM_WIN32(s);if(SUCCEEDED(init))CoUninitialize();return result;}
+
+class RegistrationManagers {
+    const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+public:
+    ITfInputProcessorProfiles* profiles = nullptr;
+    ITfCategoryMgr* categories = nullptr;
+
+    RegistrationManagers() = default;
+    RegistrationManagers(const RegistrationManagers&) = delete;
+    RegistrationManagers& operator=(const RegistrationManagers&) = delete;
+
+    HRESULT open() {
+        // COM is already usable on an existing apartment of a different kind.
+        if (FAILED(apartment) && apartment != RPC_E_CHANGED_MODE) return apartment;
+        const HRESULT result = CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr, CLSCTX_INPROC_SERVER,
+            IID_ITfInputProcessorProfiles, reinterpret_cast<void**>(&profiles));
+        if (FAILED(result)) return result;
+        return CoCreateInstance(CLSID_TF_CategoryMgr, nullptr, CLSCTX_INPROC_SERVER,
+            IID_ITfCategoryMgr, reinterpret_cast<void**>(&categories));
+    }
+
+    ~RegistrationManagers() {
+        drop(categories);
+        drop(profiles);
+        if (SUCCEEDED(apartment)) CoUninitialize();
+    }
+};
+
+extern "C" __declspec(dllexport) HRESULT __stdcall DllRegisterServer() {
+    try {
+        const auto path = modulePath();
+        if (path.empty()) return E_FAIL;
+        const auto key = L"Software\\Classes\\CLSID\\" + guidString(CLSID_Wangshu);
+        const auto inproc = key + L"\\InprocServer32";
+        RegistrationManagers managers;
+        HRESULT result = managers.open();
+        if (FAILED(result)) return result;
+
+        result = registryValue(key, nullptr, L"望舒中文与数学输入法");
+        if (SUCCEEDED(result)) result = registryValue(inproc, nullptr, path);
+        if (SUCCEEDED(result)) result = registryValue(inproc, L"ThreadingModel", L"Apartment");
+        if (SUCCEEDED(result)) result = managers.profiles->Register(CLSID_Wangshu);
+        constexpr wchar_t name[] = L"望舒拼音 · 数学与本地语音";
+        if (SUCCEEDED(result)) {
+            result = managers.profiles->AddLanguageProfile(CLSID_Wangshu, Chinese, PROFILE_Wangshu, name,
+                static_cast<ULONG>(std::size(name) - 1), path.c_str(), static_cast<ULONG>(path.size()), 0);
+        }
+        if (SUCCEEDED(result))
+            result = managers.categories->RegisterCategory(CLSID_Wangshu, GUID_TFCAT_TIP_KEYBOARD, CLSID_Wangshu);
+        if (SUCCEEDED(result))
+            result = managers.profiles->EnableLanguageProfile(CLSID_Wangshu, Chinese, PROFILE_Wangshu, TRUE);
+        return result;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    } catch (...) {
+        return E_FAIL;
+    }
+}
+
+extern "C" __declspec(dllexport) HRESULT __stdcall DllUnregisterServer() {
+    try {
+        const auto key = L"Software\\Classes\\CLSID\\" + guidString(CLSID_Wangshu);
+        RegistrationManagers managers;
+        HRESULT result = managers.open();
+        if (FAILED(result)) return result;
+
+        result = managers.categories->UnregisterCategory(CLSID_Wangshu, GUID_TFCAT_TIP_KEYBOARD, CLSID_Wangshu);
+        if (FAILED(result)) return result;
+        result = managers.profiles->Unregister(CLSID_Wangshu);
+        if (FAILED(result)) return result;
+
+        // Preserve the DLL registration as long as TSF may still reference it.
+        const LSTATUS removed = RegDeleteTreeW(HKEY_CURRENT_USER, key.c_str());
+        return removed == ERROR_FILE_NOT_FOUND ? S_OK : HRESULT_FROM_WIN32(removed);
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    } catch (...) {
+        return E_FAIL;
+    }
+}

@@ -106,6 +106,32 @@ The check leaves fixtures for review and performs no registration. The package's
 `install.cmd --preflight` and `uninstall.cmd --preflight` perform the same file
 checks on the extracted package without invoking a registrar.
 
+Run `python -B tests/windows_registration_exports_test.py <new-E-drive-directory> --cxx <existing MSVC cl.exe>`
+from a configured E-drive SDK environment for fault injection in the native
+registration exports. The fixture compiles the production function bodies
+with in-memory API doubles. It makes no real COM registration, registry, or
+system settings calls.
+
+### Upgrade and recovery
+
+Keep the verified archive and installed directory of the previous build until
+both architectures and the user's selected input method have been checked.
+Record the old and new DLL hashes and their paths. Verify the new archive
+against the separately recorded hash, then run the extracted install
+preflight. Obtain confirmation for that exact package before registering it.
+Keep the original input method available while verifying the new build.
+
+The registrar opens both TSF managers before modifying registration. Install
+enables the profile after the COM class, language profile and keyboard
+category have been registered. Uninstall preserves the COM class if either
+TSF removal fails. If a registrar fails after any operation, retain the
+output, both package directories and the observed state of each architecture.
+The exit code describes the operation it attempted. For a confirmed upgrade
+recovery, use the previous verified package from its original directory and
+check that each architecture resolves the previous DLL again. For a
+confirmed fresh-install cleanup, use the package matching the observed
+registration. Keep unrelated input methods and personal stores intact.
+
 `python -B tests/windows_package_identity_test.py <new-E-drive-directory>`
 checks the detached verifier with synthetic files and PE header fixtures.
 The fixtures remain available for review. Use the actual ZIP and external
