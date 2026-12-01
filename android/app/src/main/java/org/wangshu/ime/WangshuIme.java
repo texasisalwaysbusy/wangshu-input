@@ -692,7 +692,31 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     public SplitSelection.Snapshot snapshotSplit(Object candidate){if(!splitCurrent(candidate))return null;SplitSelection.Snapshot value=snapshotFrom(((SplitOwner)candidate).connection);return splitCurrent(candidate)?value:null;}
     // Close our successfully started batch on its captured connection even when ownership changes.
     // Cleanup is attempted once; it does not confirm, retry, or roll back the text operation.
-    public boolean replaceSplit(Object candidate,int start,int end,String value,int caretAfter){if(!splitCurrent(candidate))return false;InputConnection connection=((SplitOwner)candidate).connection;if(!connection.beginBatchEdit())return false;boolean accepted=false;try{accepted=splitCurrent(candidate)&&connection.setSelection(start,end)&&splitCurrent(candidate)&&connection.commitText(value,1)&&splitCurrent(candidate)&&connection.setSelection(caretAfter,caretAfter)&&splitCurrent(candidate);}finally{if(!connection.endBatchEdit())accepted=false;}return accepted&&splitCurrent(candidate);}
+    public boolean replaceSplit(Object candidate, SplitSelection.Snapshot before, int start, int end,
+                                String value, int caretAfter) {
+        if (!splitCurrent(candidate)) return false;
+        InputConnection connection = ((SplitOwner)candidate).connection;
+        if (!connection.beginBatchEdit()) return false;
+        boolean closed;
+        try {
+            // A batch defers notifications; the host can still change its text or selection.
+            if (!SplitSelection.Snapshot.matches(snapshotSplit(candidate), before.text, before.start, before.end))
+                return false;
+            if (!connection.setSelection(start, end) ||
+                    !SplitSelection.Snapshot.matches(snapshotSplit(candidate), before.text, start, end))
+                return false;
+            if (!connection.commitText(value, 1) || !splitCurrent(candidate)) return false;
+            int committedCaret = start + value.length();
+            if (caretAfter != committedCaret) {
+                String edited = before.text.substring(0, start) + value + before.text.substring(end);
+                if (!SplitSelection.Snapshot.matches(snapshotSplit(candidate), edited, committedCaret, committedCaret) ||
+                        !connection.setSelection(caretAfter, caretAfter)) return false;
+            }
+        } finally {
+            closed = connection.endBatchEdit();
+        }
+        return closed && splitCurrent(candidate);
+    }
     private void stopClipboard(){
         ClipboardManager.OnPrimaryClipChangedListener old=clipboardListener;ClipboardManager manager=clipboardManager;
         clipboardRegistration=null;clipboardListener=null;clipboardListening=false; // invalidate queued callbacks before unregistering

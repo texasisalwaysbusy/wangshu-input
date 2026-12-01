@@ -11,7 +11,7 @@ public final class SplitReentrantChecks {
     static final class Fake implements SplitSelection.Editor {
         String text="XSAFE";int caret=1,calls;boolean nested,nestedOnRead,afterFailure,throwAfter,failAfter;Boolean inner;SplitSelection session;CountDownLatch started,release;
         public SplitSelection.Snapshot read(){if(nestedOnRead){nestedOnRead=false;inner=session.toggle(7,"A");}return new SplitSelection.Snapshot(text,caret,caret);}
-        public boolean replace(int start,int end,String value,int after){
+        public boolean replace(SplitSelection.Snapshot before, int start,int end,String value,int after){
             calls++;
             if(started!=null){started.countDown();try{if(!release.await(3,TimeUnit.SECONDS))throw new AssertionError("test timeout");}catch(InterruptedException e){Thread.currentThread().interrupt();throw new IllegalStateException(e);}}
             if(nested){nested=false;inner=session.toggle(7,"A");}
@@ -31,7 +31,7 @@ public final class SplitReentrantChecks {
         final class Swap implements SplitSelection.Editor {
             String first="XSAFE",second="XSAFE";int reads;boolean switched;
             public SplitSelection.Snapshot read(){String before=switched?second:first;if(++reads==2)switched=true;return new SplitSelection.Snapshot(before,1,1);}
-            public boolean replace(int start,int end,String value,int caretAfter){String source=switched?second:first;String changed=source.substring(0,start)+value+source.substring(end);if(switched)second=changed;else first=changed;return true;}
+            public boolean replace(SplitSelection.Snapshot before, int start,int end,String value,int caretAfter){String source=switched?second:first;String changed=source.substring(0,start)+value+source.substring(end);if(switched)second=changed;else first=changed;return true;}
         }
         Swap host=new Swap();SplitSelection s=new SplitSelection(host);boolean accepted=s.toggle(7,"A");
         if(!accepted||!host.first.equals("XSAFE")||!host.second.equals("XASAFE"))throw new AssertionError("identity-risk fixture did not demonstrate precondition");

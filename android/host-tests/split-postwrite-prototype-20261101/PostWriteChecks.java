@@ -4,7 +4,7 @@ public final class PostWriteChecks {
  static class Host implements SplitSelection.Editor {
   String[] text={"A|END","A|END"};int caret=2,which,reads,writes;boolean noOp,hideAfter,late,wrongTarget,slowAfter;String lateText;int lateCaret;
   public SplitSelection.Snapshot read(){reads++;if(slowAfter&&writes>0)try{Thread.sleep(120);}catch(InterruptedException e){Thread.currentThread().interrupt();throw new IllegalStateException(e);}return hideAfter&&writes>0?null:new SplitSelection.Snapshot(text[which],caret,caret);}
-  public boolean replace(int start,int end,String value,int after){writes++;int target=wrongTarget?1:which;String updated=text[target].substring(0,start)+value+text[target].substring(end);if(late){lateText=updated;lateCaret=after;}else if(!noOp){text[target]=updated;which=target;caret=after;}return true;}
+  public boolean replace(SplitSelection.Snapshot before, int start,int end,String value,int after){writes++;int target=wrongTarget?1:which;String updated=text[target].substring(0,start)+value+text[target].substring(end);if(late){lateText=updated;lateCaret=after;}else if(!noOp){text[target]=updated;which=target;caret=after;}return true;}
  }
  static int n;static void check(boolean x,String label){if(!x)throw new AssertionError(label);n++;System.out.println("PASS "+label);}
  public static void main(String[] args){

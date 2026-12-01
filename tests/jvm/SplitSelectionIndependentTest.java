@@ -12,7 +12,7 @@ public final class SplitSelectionIndependentTest {
         String text;int start,end,calls,readLimit=Integer.MAX_VALUE;boolean unavailable,reject,applyThenReject;
         Host(String value,int caret){text=value;start=end=caret;}
         public SplitSelection.Snapshot read(){return unavailable||text.length()>readLimit?null:new SplitSelection.Snapshot(text,start,end);}
-        public boolean replace(int a,int b,String value,int caretAfter){calls++;if(reject)return false;text=text.substring(0,a)+value+text.substring(b);start=end=applyThenReject?a+value.length():caretAfter;return !applyThenReject;}
+        public boolean replace(SplitSelection.Snapshot before, int a,int b,String value,int caretAfter){calls++;if(reject)return false;text=text.substring(0,a)+value+text.substring(b);start=end=applyThenReject?a+value.length():caretAfter;return !applyThenReject;}
     }
     static int passed,failed;static Host current;static String original;static final List<String> details=new ArrayList<>();
     static Host host(String text,int caret){original=text;return current=new Host(text,caret);}

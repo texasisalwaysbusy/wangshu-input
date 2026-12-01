@@ -10,7 +10,7 @@ public class EditorSwitchRed {
    if(switchOnRead){switchOnRead=false;focused=1;caret=5;session++;}
    return result;
   }
-  public boolean replace(int s,int e,String value,int after){String v=editors[focused];editors[focused]=v.substring(0,s)+value+v.substring(e);caret=after;return true;}
+  public boolean replace(SplitSelection.Snapshot before, int s,int e,String value,int after){String v=editors[focused];editors[focused]=v.substring(0,s)+value+v.substring(e);caret=after;return true;}
  }
  static void split(boolean async){
   Edit h=new Edit();SplitSelection s=new SplitSelection(h);check(s.toggle(3,"x"),"initial insertion");

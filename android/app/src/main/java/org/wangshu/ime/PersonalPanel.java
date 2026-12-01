@@ -9,7 +9,7 @@ import java.util.*;
 
 /** Native keyboard panels. Clipboard is opt-in and every new opening starts there. */
 final class PersonalPanel {
-    interface Host {Context context();boolean insert(Object owner,String value);void close();void redraw();boolean privateInput();SplitSelection.Snapshot snapshot();Object splitOwner();boolean splitCurrent(Object owner);SplitSelection.Snapshot snapshotSplit(Object owner);boolean replaceSplit(Object owner,int start,int end,String value,int caretAfter);}
+    interface Host {Context context();boolean insert(Object owner,String value);void close();void redraw();boolean privateInput();SplitSelection.Snapshot snapshot();Object splitOwner();boolean splitCurrent(Object owner);SplitSelection.Snapshot snapshotSplit(Object owner);boolean replaceSplit(Object owner,SplitSelection.Snapshot before,int start,int end,String value,int caretAfter);}
     private final Host host;private final Context c;private boolean phrases,confirmClear;private String splitText;private SplitSelection split;private ArrayList<String> tokens;private int tokenPage;
     private long viewGeneration;private Object splitEditorOwner;
     PersonalPanel(Host value){host=value;c=host.context();}
@@ -54,7 +54,13 @@ final class PersonalPanel {
     private void startSplit(String text,long generation,Object owner){
         if(!current(generation,owner))return;
         ArrayList<String> nextTokens=tokenize(text);
-        SplitSelection next=new SplitSelection(new SplitSelection.Editor(){public boolean current(){return host.splitCurrent(owner);}public SplitSelection.Snapshot read(){return host.snapshotSplit(owner);}public boolean replace(int start,int end,String value,int caretAfter){return host.replaceSplit(owner,start,end,value,caretAfter);}});
+        SplitSelection next = new SplitSelection(new SplitSelection.Editor() {
+            public boolean current() { return host.splitCurrent(owner); }
+            public SplitSelection.Snapshot read() { return host.snapshotSplit(owner); }
+            public boolean replace(SplitSelection.Snapshot before, int start, int end, String value, int caretAfter) {
+                return host.replaceSplit(owner, before, start, end, value, caretAfter);
+            }
+        });
         // A snapshot may synchronously trigger lifecycle cleanup or a newer panel.
         if(!current(generation,owner))return;
         splitText=text;tokens=nextTokens;tokenPage=0;split=next;splitEditorOwner=owner;host.redraw();

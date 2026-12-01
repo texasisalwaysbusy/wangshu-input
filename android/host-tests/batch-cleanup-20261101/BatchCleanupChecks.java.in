@@ -5,7 +5,8 @@ public final class BatchCleanupChecks {
     enum Fault { NONE, BEGIN_SWITCH, BEGIN_PRIVATE, BEGIN_QUERY_THROW,
         SELECT_SWITCH, SELECT_THROW, SELECT_THROW_SWITCH, COMMIT_SWITCH,
         COMMIT_PRIVATE, COMMIT_QUERY_THROW, COMMIT_THROW, END_SWITCH,
-        END_QUERY_THROW, END_FALSE, END_THROW, END_REENTER, BEGIN_FALSE }
+        END_QUERY_THROW, END_FALSE, END_THROW, END_REENTER, BEGIN_FALSE, BEGIN_MUTATION, BEGIN_MOVED,
+        SELECT_WRONG, SELECT_NOOP, COMMIT_MUTATION }
     int inputSession = 1;
     boolean priv, queryThrows, nestedRejected;
     final InputConnection original = new InputConnection();
@@ -30,10 +31,15 @@ public final class BatchCleanupChecks {
             if (fault == Fault.BEGIN_SWITCH) switchOwner();
             if (fault == Fault.BEGIN_PRIVATE) priv = true;
             if (fault == Fault.BEGIN_QUERY_THROW) queryThrows = true;
+            if (fault == Fault.BEGIN_MUTATION) text = "Z" + text;
+            if (fault == Fault.BEGIN_MOVED) start = end = 1;
             return true;
         }
         boolean setSelection(int s, int e) {
-            selections++; start = s; end = e;
+            selections++;
+            if (fault == Fault.SELECT_NOOP) return true;
+            start = fault == Fault.SELECT_WRONG ? 0 : s;
+            end = fault == Fault.SELECT_WRONG ? 1 : e;
             if (selections == 1) {
                 if (fault == Fault.SELECT_SWITCH || fault == Fault.SELECT_THROW_SWITCH) switchOwner();
                 if (fault == Fault.SELECT_THROW || fault == Fault.SELECT_THROW_SWITCH)
@@ -48,6 +54,7 @@ public final class BatchCleanupChecks {
             if (fault == Fault.COMMIT_SWITCH) switchOwner();
             if (fault == Fault.COMMIT_PRIVATE) priv = true;
             if (fault == Fault.COMMIT_QUERY_THROW) queryThrows = true;
+            if (fault == Fault.COMMIT_MUTATION) text += "!";
             if (fault == Fault.COMMIT_THROW) throw new IllegalStateException("synthetic applied commit");
             return true;
         }
@@ -69,7 +76,9 @@ public final class BatchCleanupChecks {
         return new SplitSelection(new SplitSelection.Editor() {
             public boolean current() { return splitCurrent(owner); }
             public SplitSelection.Snapshot read() { return snapshotSplit(owner); }
-            public boolean replace(int s, int e, String v, int after) { return replaceSplit(owner, s, e, v, after); }
+            public boolean replace(SplitSelection.Snapshot before, int s, int e, String v, int after) {
+                return replaceSplit(owner, before, s, e, v, after);
+            }
         });
     }
     static int cases, assertions, failed;
@@ -101,7 +110,43 @@ public final class BatchCleanupChecks {
         check(!selection.toggle(1, "x") && original.commits == expectedCommits && original.begins == beforeBegins && original.ends == beforeEnds,
               "frozen selection neither retries edit nor repeats cleanup");
     }
+    void withdrawal(Fault injected, String preserved, int writes) {
+        selection = make();
+        check(selection.toggle(1, "x") && selection.toggle(2, "y"), "two confirmed tokens");
+        fault = injected;
+        boolean confirmed = selection.toggle(1, "x");
+        System.out.println("OBSERVED " + injected + " text=" + original.text
+                           + " selection=" + original.start + "," + original.end
+                           + " commits=" + original.commits + " confirmed=" + confirmed);
+        check(!confirmed, "unverified withdrawal should stop");
+        check(original.commits == writes + 2, "unexpected withdrawal dispatched");
+        check(original.text.equals(preserved), "unexpected editor content: " + original.text);
+        if (injected == Fault.COMMIT_MUTATION) check(original.start == 4, "stale caret move dispatched");
+        check(original.begins == 3 && original.ends == 3 && original.depth == 0, "one batch close per open");
+        check(!selection.ready() && !selection.toggle(1, "x"), "uncertain selection cannot be retried");
+        untouchedReplacement();
+    }
     public static void main(String[] args) {
+        run("changed body during begin prevents stale withdrawal",
+            () -> new BatchCleanupChecks(Fault.NONE).withdrawal(Fault.BEGIN_MUTATION, "ZROOTxy", 0));
+        run("moved selection during begin prevents stale withdrawal",
+            () -> new BatchCleanupChecks(Fault.NONE).withdrawal(Fault.BEGIN_MOVED, "ROOTxy", 0));
+        run("accepted but incorrect selection cannot delete original text",
+            () -> new BatchCleanupChecks(Fault.NONE).withdrawal(Fault.SELECT_WRONG, "ROOTxy", 0));
+        run("accepted but unchanged selection prevents commit",
+            () -> new BatchCleanupChecks(Fault.NONE).withdrawal(Fault.SELECT_NOOP, "ROOTxy", 0));
+        run("intervening edit after withdrawal prevents stale caret move",
+            () -> new BatchCleanupChecks(Fault.NONE).withdrawal(Fault.COMMIT_MUTATION, "ROOTy!", 1));
+        run("earlier withdrawal restores caret after remaining token before the suffix", () -> {
+            BatchCleanupChecks h = new BatchCleanupChecks(Fault.NONE);
+            h.original.text = "ROOTTAIL";
+            h.selection = h.make();
+            check(h.selection.toggle(1, "x") && h.selection.toggle(2, "y"), "two tokens inserted");
+            check(h.selection.toggle(1, "x") && h.original.text.equals("ROOTyTAIL"), "only earlier token removed");
+            check(h.original.start == 5 && h.original.end == 5, "caret after remaining token");
+            check(h.selection.toggle(2, "y") && h.original.text.equals("ROOTTAIL"), "last token removed");
+            check(h.original.start == 4 && h.original.end == 4, "initial caret restored");
+        });
         run("normal insert and withdrawal pair batches", () -> {
             BatchCleanupChecks h = new BatchCleanupChecks(Fault.NONE); h.selection = h.make();
             check(h.selection.toggle(1, "x") && h.original.text.equals("ROOTx"), "insert observed");
