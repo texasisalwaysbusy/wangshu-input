@@ -2,6 +2,10 @@
 
 本分支汇总 Android、Windows 和共享核心的一期开发改动。公开 Beta.2 以其发布页和绑定的源码/产物为准；后续开发分支内容不会自动改变该 APK。
 
+## 中英语音整段与纯英文诊断
+
+带标点 X-ASR 整段贪心和四路的 60 条历史结果逐条重现。新增无标点整段的最优英文 WER 为 15.5%，最差单句仍为 61.5%，四条混合句未过逐句门槛。与历次结果合并后，开发集按参考辅助的混合英文词上限仍为 28/31。Moonshine v2 Base English 在同样 10 条纯英文开发音频的 WER 为 32.0%，最差句 71.4%。所有新配置未入选。新说话人和实际麦克风仍未运行。 [X-ASR 官方发布件](https://k2-fsa.github.io/sherpa/onnx/x-asr/index.html) · [Moonshine 英文模型](https://k2-fsa.github.io/sherpa/onnx/moonshine/models-v2.html#sherpa-onnx-moonshine-base-en-quantized-2026-02-27-english)
+
 ## 个人数据恢复确认
 
 Windows 的词库和个人排序恢复会绑定确认窗口打开时的主文件与备份。两个进程之间的四项变化原来都能被旧确认覆盖，修复后都拒绝写入，两项正常恢复通过独立进程读回。现行 Windows 原生诊断、编辑和管理程序构建通过。Android 用隔离 JVM 回放，确认拒绝变化的故障文件，并可用 Windows 生成的合成备份恢复和跨进程读回。真实管理界面和设备重启仍待验。
