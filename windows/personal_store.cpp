@@ -166,20 +166,50 @@ PersonalSnapshot WindowsPersonalStore::merge(const PersonalData& source){
     writeAtomic(current,next);
     return read();
 }
-PersonalSnapshot WindowsPersonalStore::restoreBackup(const std::string& expected){WriteLock guard(file_);auto current=readUncached();if(current.revision!=expected||!current.fromBackup)throw std::runtime_error("Recovery state changed; refresh first");writeAtomic(current,current.data);return read();}
-std::optional<PersonalImportPreview::FileState> WindowsPersonalStore::inspectImportFile(const std::wstring& path){
+std::optional<PersonalFileState> WindowsPersonalStore::inspectFile(const std::wstring& path){
     auto state=metadata(path);
     if(!state.exists)return std::nullopt;
-    if(state.size>1024*1024)return PersonalImportPreview::FileState{hashImportFile(path),true};
-    return PersonalImportPreview::FileState{readBytes(path),false};
+    if(state.size>1024*1024)return PersonalFileState{hashImportFile(path),true};
+    return PersonalFileState{readBytes(path),false};
+}
+BackupRecoveryPreview WindowsPersonalStore::inspectRecovery(const std::wstring& path){
+    BackupRecoveryPreview preview;
+    preview.path_=path;
+    preview.main_=inspectFile(path);
+    preview.backup_=inspectFile(path+L".bak");
+    return preview;
+}
+void WindowsPersonalStore::checkRecovery(const std::wstring& path,const BackupRecoveryPreview& preview){
+    if(preview.path_!=path)throw std::runtime_error("恢复预览与当前存储不匹配，请刷新后重新确认");
+    auto current=inspectRecovery(path);
+    if(preview.main_!=current.main_||preview.backup_!=current.backup_)
+        throw std::runtime_error("预览后本机恢复文件已变化，请刷新后重新确认");
+}
+BackupRecoveryPreview WindowsPersonalStore::previewBackup(const std::string& expected) const{
+    WriteLock guard(file_);
+    auto current=readUncached();
+    if(!current.fromBackup||current.revision!=expected)
+        throw std::runtime_error("恢复状态已变化，请刷新后重新确认");
+    auto preview=inspectRecovery(file_);
+    preview.revision_=expected;
+    return preview;
+}
+PersonalSnapshot WindowsPersonalStore::restoreBackup(const BackupRecoveryPreview& preview){
+    WriteLock guard(file_);
+    checkRecovery(file_,preview);
+    auto current=readUncached();
+    if(!current.fromBackup||current.revision!=preview.revision_)
+        throw std::runtime_error("恢复状态已变化，请刷新后重新确认");
+    writeAtomic(current,current.data);
+    return read();
 }
 PersonalImportPreview WindowsPersonalStore::previewImport(const PersonalData& incoming){
     auto checked=normalizeWords(incoming);
     WriteLock guard(file_);
     PersonalImportPreview preview;
     preview.path_=file_;
-    preview.main_=inspectImportFile(file_);
-    preview.backup_=inspectImportFile(file_+L".bak");
+    preview.main_=inspectFile(file_);
+    preview.backup_=inspectFile(file_+L".bak");
     auto decode=[](const auto& file){
         return file&&!file->hashed?decodeImportBase(file->content):std::nullopt;
     };
@@ -198,7 +228,7 @@ PersonalSnapshot WindowsPersonalStore::confirmImport(const PersonalImportPreview
     if(preview.path_!=file_)throw std::runtime_error("导入预览已失效，请重新选择文件并预览");
     WriteLock guard(file_);
     auto backup=file_+L".bak";
-    if(preview.main_!=inspectImportFile(file_)||preview.backup_!=inspectImportFile(backup))
+    if(preview.main_!=inspectFile(file_)||preview.backup_!=inspectFile(backup))
         throw std::runtime_error("预览后本机个人数据已更新，请重新选择文件并预览");
     if(preview.repair_&&preview.backup_){
         auto retained=backup+L"."+uniqueSuffix()+L".invalid";
@@ -403,7 +433,26 @@ void WindowsPersonalStore::writeLearningAtomic(const LearningSnapshot& old,const
     catch(...){if(!temporary.discard())throw std::runtime_error("Learning save failed; temporary cleanup not confirmed, private temporary may remain");throw;}
 }
 LearningSnapshot WindowsPersonalStore::modifyLearning(const std::string& expected,const std::function<void(LearningData&)>& action,const LearningWriteGate* gate){WriteLock guard(learningPath());auto current=readLearningUncached();if(current.revision!=expected)throw LearningDiscarded("Personal ranking changed; refresh before editing");if(current.fromBackup)throw LearningDiscarded("Personal ranking uses backup; explicitly restore before editing");auto next=current.data;action(next);if(next.serialize()==current.revision)return current;writeLearningAtomic(current,next,gate);return readLearningUncached();}
-LearningSnapshot WindowsPersonalStore::restoreLearningBackup(const std::string& expected){WriteLock guard(learningPath());auto current=readLearningUncached();if(current.revision!=expected||!current.fromBackup)throw std::runtime_error("Learning recovery state changed; refresh first");writeLearningAtomic(current,current.data);return readLearningUncached();}
+BackupRecoveryPreview WindowsPersonalStore::previewLearningBackup(const std::string& expected) const{
+    auto path=learningPath();
+    WriteLock guard(path);
+    auto current=readLearningUncached();
+    if(!current.fromBackup||current.revision!=expected)
+        throw std::runtime_error("个人排序恢复状态已变化，请刷新后重新确认");
+    auto preview=inspectRecovery(path);
+    preview.revision_=expected;
+    return preview;
+}
+LearningSnapshot WindowsPersonalStore::restoreLearningBackup(const BackupRecoveryPreview& preview){
+    auto path=learningPath();
+    WriteLock guard(path);
+    checkRecovery(path,preview);
+    auto current=readLearningUncached();
+    if(!current.fromBackup||current.revision!=preview.revision_)
+        throw std::runtime_error("个人排序恢复状态已变化，请刷新后重新确认");
+    writeLearningAtomic(current,current.data);
+    return readLearningUncached();
+}
 
 namespace {
 constexpr char PortableV1[]="WANGSHU-PORTABLE-SETTINGS\t1";

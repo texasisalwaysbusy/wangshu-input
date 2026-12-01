@@ -19,22 +19,28 @@ struct PersonalSnapshot {
     std::string revision; // Exact canonical bytes, not a collision-prone revision hash.
     bool fromBackup=false;
 };
+struct PersonalFileState {
+    std::string content;
+    bool hashed=false;
+    bool operator==(const PersonalFileState& other)const{return hashed==other.hashed&&content==other.content;}
+    bool operator!=(const PersonalFileState& other)const{return !(*this==other);}
+};
 class PersonalImportPreview {
     friend class WindowsPersonalStore;
-    struct FileState {
-        std::string content;
-        bool hashed=false;
-        bool operator==(const FileState& other)const{return hashed==other.hashed&&content==other.content;}
-        bool operator!=(const FileState& other)const{return !(*this==other);}
-    };
     std::wstring path_;
-    std::optional<FileState> main_,backup_;
+    std::optional<PersonalFileState> main_,backup_;
     PersonalData data_;
     bool repair_=false,fromBackup_=false;
 public:
     const PersonalData& data()const{return data_;}
     bool repair()const{return repair_;}
     bool usesLocalBackup()const{return fromBackup_;}
+};
+class BackupRecoveryPreview {
+    friend class WindowsPersonalStore;
+    std::wstring path_;
+    std::optional<PersonalFileState> main_,backup_;
+    std::string revision_;
 };
 struct LearnedCandidate {std::string key,text;unsigned count=0;bool pinned=false;unsigned long long updated=0;};
 struct LearningData {
@@ -87,7 +93,9 @@ class WindowsPersonalStore {
     PersonalSnapshot cache_;
     bool haveCache_=false;
     PersonalSnapshot readUncached()const;
-    static std::optional<PersonalImportPreview::FileState> inspectImportFile(const std::wstring& path);
+    static std::optional<PersonalFileState> inspectFile(const std::wstring& path);
+    static BackupRecoveryPreview inspectRecovery(const std::wstring& path);
+    static void checkRecovery(const std::wstring& path,const BackupRecoveryPreview& preview);
     LearningSnapshot readLearningUncached()const;
     void writeLearningAtomic(const LearningSnapshot& old,const LearningData& next,const LearningWriteGate* gate=nullptr);
     void writeAtomic(const PersonalSnapshot& old,const PersonalData& next);
@@ -101,13 +109,15 @@ public:
     std::wstring learningPath()const{return file_+L".learning-v1.json";}
     LearningSnapshot readLearningFresh()const;
     LearningSnapshot modifyLearning(const std::string& expected,const std::function<void(LearningData&)>& action,const LearningWriteGate* gate=nullptr);
-    LearningSnapshot restoreLearningBackup(const std::string& expected);
+    BackupRecoveryPreview previewLearningBackup(const std::string& expected) const;
+    LearningSnapshot restoreLearningBackup(const BackupRecoveryPreview& preview);
     static unsigned long long learningNow();
     // A displayed edit may never overwrite a concurrently changed file.
     PersonalSnapshot modify(const std::string& expected,const std::function<void(PersonalData&)>& action);
     PersonalSnapshot merge(const PersonalData& incoming);
     PersonalImportPreview previewImport(const PersonalData& incoming);
-    PersonalSnapshot restoreBackup(const std::string& expected);
+    BackupRecoveryPreview previewBackup(const std::string& expected) const;
+    PersonalSnapshot restoreBackup(const BackupRecoveryPreview& preview);
     // Confirm exactly the displayed merge or repair while the original files match.
     PersonalSnapshot confirmImport(const PersonalImportPreview& preview);
     static PersonalData normalizeWords(PersonalData data);

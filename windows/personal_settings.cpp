@@ -347,8 +347,19 @@ struct App {
     }
     void recover(){
         if(clipboardMode()){clearClipboard(false);return;}
-        if(ranking()){if(MessageBoxW(window,L"确认恢复有效个人排序备份？损坏原文件会另存保留，不改变手动词库。",L"恢复排序确认",MB_OKCANCEL|MB_ICONQUESTION)==IDOK){learningSnapshot=store->restoreLearningBackup(learningSnapshot.revision);reload();}}
-        else if(MessageBoxW(window,L"将有效备份恢复为当前数据？损坏原文件将另行保留。",L"恢复确认",MB_OKCANCEL|MB_ICONQUESTION)==IDOK){snapshot=store->restoreBackup(snapshot.revision);reload();}
+        if(ranking()){
+            auto preview=store->previewLearningBackup(learningSnapshot.revision);
+            if(MessageBoxW(window,L"确认恢复有效个人排序备份？损坏原文件会另存保留，不改变手动词库。",L"恢复排序确认",MB_OKCANCEL|MB_ICONQUESTION)==IDOK){
+                learningSnapshot=store->restoreLearningBackup(preview);
+                reload();
+            }
+        }else{
+            auto preview=store->previewBackup(snapshot.revision);
+            if(MessageBoxW(window,L"将有效备份恢复为当前数据？损坏原文件将另行保留。",L"恢复确认",MB_OKCANCEL|MB_ICONQUESTION)==IDOK){
+                snapshot=store->restoreBackup(preview);
+                reload();
+            }
+        }
     }
     void select(){if(loading)return;LRESULT index=SendMessageW(item(List),LB_GETCURSEL,0,0);if(index==LB_ERR)return;selected=static_cast<int>(index);if(favoritesMode()){selectFavorite();return;}if(clipboardMode()){selectClipboard();return;}if(ranking()){if(static_cast<size_t>(selected)>=learningSnapshot.data.entries.size())return;const auto& value=learningSnapshot.data.entries[selected];SetWindowTextW(item(Key),wide(value.key).c_str());SetWindowTextW(item(Text),wide(value.text).c_str());SendMessageW(item(Key),EM_SETREADONLY,TRUE,0);SendMessageW(item(Text),EM_SETREADONLY,TRUE,0);SetWindowTextW(item(Save),value.pinned?L"取消固定":L"固定候选");return;}if(phrases()){if(static_cast<size_t>(selected)>=snapshot.data.phrases.size())return;const auto& p=snapshot.data.phrases[selected];SetWindowTextW(item(Key),wide(p.shortcut).c_str());SetWindowTextW(item(Text),wide(p.text).c_str());}else{if(static_cast<size_t>(selected)>=snapshot.data.words.size())return;const auto& w=snapshot.data.words[selected];SetWindowTextW(item(Key),wide(w.pinyin).c_str());SetWindowTextW(item(Text),wide(w.text).c_str());}}
     void reload(){

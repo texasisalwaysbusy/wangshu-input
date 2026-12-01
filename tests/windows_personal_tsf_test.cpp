@@ -11,7 +11,7 @@ struct WindowsPersonalTestAccess {
 static int personalCount=0;
 static void personalCheck(bool value,const char* label){if(!value)throw std::runtime_error(label);++personalCount;std::cout<<"PASS "<<label<<std::endl;}
 static std::wstring personalGuid(){GUID id{};CoCreateGuid(&id);wchar_t buffer[40];StringFromGUID2(id,buffer,40);return buffer;}
-int main(){if(existing_tsf_main()!=0)return 1;try{
+int main(){if(existing_tsf_main(0,nullptr)!=0)return 1;try{
     auto directory=std::filesystem::path(modulePath()).parent_path()/L"personal-tsf-tests"/personalGuid();std::filesystem::create_directories(directory);auto path=(directory/L"personal-v1.json").wstring();wangshu::WindowsPersonalStore store(path);wangshu::PersonalData data;data.words={{"nihao","专属词条"}};data.phrases={{"thanks","First line\n数学 α + 👩‍🔬"}};store.merge(data);
     auto service=new TextService;auto manager=new Manager;auto context=new Context;BOOL eat=FALSE;personalCheck(SUCCEEDED(service->Activate(manager,70)),"personal-data TSF fixture activates production service");WindowsPersonalTestAccess::file(service,path);
     for(WPARAM key:{'N','I','H','A','O'})scriptedKeyDown(service,context,key,&eat);personalCheck(WindowsPersonalTestAccess::first(service)=="专属词条","production TSF candidate chain reads custom full-pinyin word from Win32 store");scriptedKeyDown(service,context,VK_SPACE,&eat);personalCheck(eat&&context->doc.value==L"before专属词条after","actual production key routing commits personal word and preserves host prefix/suffix");

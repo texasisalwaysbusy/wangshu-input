@@ -57,8 +57,8 @@ if action=='mutate-runner':
 if action=='mutate-data':
  with (Path.cwd()/'data/synthetic.tsv').open('a') as f:f.write('changed\\n')
 totals={'windows-personal-store-test.exe':'TOTAL 40 PASS; synthetic',
-'tsf-edit-test.exe':'TOTAL 85 PASS; synthetic',
-'windows-personal-tsf-test.exe':'TOTAL 85 PASS; synthetic\\nTOTAL 17 additional PASS; synthetic',
+'tsf-edit-test.exe':'TOTAL 99 PASS; synthetic',
+'windows-personal-tsf-test.exe':'TOTAL 99 PASS; synthetic\\nTOTAL 17 additional PASS; synthetic',
 'phrase-association-tsf-test.exe':'RESULT 16 passed, 0 failed; production Windows PE/mock TSF, no real device',
 'dll-smoke.exe':'TOTAL 17 PASS; synthetic'}
 line=totals[name]
