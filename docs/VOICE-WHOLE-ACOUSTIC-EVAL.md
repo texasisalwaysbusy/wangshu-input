@@ -23,3 +23,14 @@ A separate CTranslate2 4.8.2 CPU INT8 replay used the same 30 development clips 
 The raw decoder produced text on both zero-PCM files in every configuration. Those files became an identical input after fixed-length padding. Combined reference-assisted candidate coverage stayed at 28/31. Warm file latency P95 was about 2.06 seconds on this host. The offline screening result was FAIL. The holdout, microphone, devices, and product changes were NOT_RUN.
 
 [Published dual-language prefix method](https://www.isca-archive.org/interspeech_2023/peng23d_interspeech.html) · [Pinned Whisper Small conversion](https://huggingface.co/Systran/faster-whisper-small/tree/536b0662742c02347bc0e980a01041f333bce120)
+
+
+## Paired mixed-speech adaptation and a single-row experiment
+
+Two independently published INT8 CTranslate2 conversions of Whisper Large V2 and Breeze-ASR-25 were tested with the same configuration, 51,865-entry vocabulary, CPU backend, WAV files and decoding settings. Breeze raised mixed English retention from 7/31 to 19/31 and reduced strict mixed CER from 126/302 to 59/302. Its English WER was 16/103 with a worst clip of 38.5%. Mapping both reference and transcription to simplified Chinese for a separate diagnostic gave mixed CER of 108/302 and 31/302, respectively. The two models each produced text on both zero-PCM fixtures. Warm file P95 was approximately ten seconds for each model, with peak process working sets of approximately 2.05 GiB.
+
+In a separate Whisper Small copy, the equal-weight average of the Mandarin and English embeddings replaced one experimental token row of 768 coordinates. Under the original automatic prefix, all 32 token sequences reproduced exactly. Four mixed clips used the new row under the pre-existing 0.90 confidence route. That route increased mixed English retention from 8/31 to 11/31 and changed strict mixed CER from 128/302 to 126/302. All three recovered tokens came from one clip. Five mixed clips remained below half of their expected English words, and every silence probe still returned text.
+
+Both experiments failed the frozen development selection. Reference-assisted candidate coverage stayed at 28/31. The raw WAV replay was completed on Windows x64. Speaker holdout, application integration, microphone validation and device validation were NOT_RUN.
+
+[Adaptation method and checkpoints](https://arxiv.org/html/2506.11130v1) · [Breeze INT8 conversion](https://huggingface.co/shdennlin/breeze-asr-25-ct2/tree/70660216b01a6f6b7b8c5690767a4763df61755f/int8) · [Base INT8 conversion](https://huggingface.co/mukowaty/faster-whisper-int8/tree/db1cdb5990df067cf53670d86241330c7ea454cf/faster-whisper-large-v2-int8)
