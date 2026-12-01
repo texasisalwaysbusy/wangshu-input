@@ -15,3 +15,11 @@ Whisper Turbo lowered aggregate English WER by 4.9 percentage points and increas
 Both models failed development selection. Results cover native Windows file replay. The speaker holdout, microphone workflows, target-device performance, and product integration were NOT_RUN.
 
 [SenseVoice conversion](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/tree/355f4d4884d8afd08aef04b9007a8556d7b463b2) · [Whisper Turbo conversion](https://huggingface.co/csukuangfj/sherpa-onnx-whisper-turbo/tree/2ca6ff69fc878651b770880507669577ac41c2ff) · [ASCEND corpus paper](https://aclanthology.org/2022.lrec-1.788/)
+
+## Matched Mandarin–English prefixes in Whisper Small
+
+A separate CTranslate2 4.8.2 CPU INT8 replay used the same 30 development clips and the same Whisper Small weights across all prefixes. Automatic and Mandarin-or-English single-token assignment produced identical prompts. A 0.90 threshold used the two-language prefix on four mixed clips. Chinese CER was 66/207 and English WER was 21/103 in both the automatic and threshold configurations. Mixed CER changed from 128/302 to 117/302. Retention changed from 8/31 to 9/31, with six mixed clips below the per-utterance threshold in both configurations. Always supplying both tokens gave Chinese CER 47/207, English WER 18/103 and mixed CER 116/302, but retained only 7/31 mixed English tokens.
+
+The raw decoder produced text on both zero-PCM files in every configuration. Those files became an identical input after fixed-length padding. Combined reference-assisted candidate coverage stayed at 28/31. Warm file latency P95 was about 2.06 seconds on this host. The offline screening result was FAIL. The holdout, microphone, devices, and product changes were NOT_RUN.
+
+[Published dual-language prefix method](https://www.isca-archive.org/interspeech_2023/peng23d_interspeech.html) · [Pinned Whisper Small conversion](https://huggingface.co/Systran/faster-whisper-small/tree/536b0662742c02347bc0e980a01041f333bce120)
