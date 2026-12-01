@@ -22,3 +22,18 @@
 本轮基线和词频假设均为 x64 本机编译回放。两个词库扩展只作为开发对照。生产引擎、词库和 Beta APK 未采用这些扩展。后续导入需要逐项核对来源和分发条件。
 
 对照来源为雾凇拼音提交 `927e1cf1d3eeb9bf4be85e3f684dba4dd485b6f6` 的 `cn_dicts/base.dict.yaml`，以及 Rime 八股文提交 `d95eeae056df429ecf993038c325a216f0b28c5b` 的 `essay.txt`。Tatoeba 使用固定的普通话文本导出，其 SHA-256 为 `262a48cacb7693f6e47a2c4c42f216a5c45dd28b9b62014b159628cc908e8fcc`。 [雾凇拼音](https://github.com/iDvel/rime-ice/tree/927e1cf1d3eeb9bf4be85e3f684dba4dd485b6f6) · [Rime 八股文](https://github.com/rime/rime-essay/tree/d95eeae056df429ecf993038c325a216f0b28c5b) · [Tatoeba 导出](https://tatoeba.org/en/downloads)
+
+## 全拼组合评分
+
+全拼的分段组合原先只保留各词条的前三个读音候选。单独将这个上限提高到 6 或 12，两个分组的首屏命中没有改善，「你要喝杯水」仍不在前 64。共享引擎现将上限设为 6，并在每次剪枝前加入相邻汉字组合分数，分别累计词内和词间的字对。整词精确查找、候选分页和中英输入沿用原入口。
+
+| 条件 | [开发集](../tests/pinyin-full-development.tsv) 首选／前 9／前 64 | [确认集](../tests/pinyin-full-confirmation.tsv) 首选／前 9／前 64 |
+|---|---:|---:|
+| 原引擎 | 5／9／12 | 4／10／14 |
+| 上限 6 | 5／9／14 | 4／10／13 |
+| 上限 12 | 5／8／13 | 4／10／14 |
+| 上限 6 加相邻字对评分 | 7／17／18 | 6／13／16 |
+
+两个样本组各 20 条，自拟并在运行前冻结。完整目标与这次建表的普通话语料没有字面重合，较短的词和字对可共享。历史回放的 24 条首屏目标均保留。`ceshiye` 的「测试页」从第 5 到第 6，`ceshy` 仍为第 57，`shrf` 的「输入法」仍为第 1。「你要喝杯水」由前 64 无结果变为第 1。优化后的生产源码在新旧四套回放中与评分实验逐条一致，包括 Windows 的关闭学习与合成学习入口。结果来自本机自动回放，真实宿主待验。
+
+字对表由 `tools/generate_pinyin_context.py` 和上述固定普通话导出生成。生成命令为 `python -B tools/generate_pinyin_context.py <已核验的 cmn_sentences.tsv.bz2> <新输出路径>`。源码表包含 35,802 组相邻字对，SHA-256 为 `f98f02fb1c5d51a48801e3c700f902d94857a0c86f5140db7955abc2a8311906`。Android 和 Windows 使用同一份表。 [数据来源与授权](../data/notices/TATOEBA-NOTICE.txt)

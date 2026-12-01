@@ -15,3 +15,10 @@ The English next-word table also includes ordered histories of up to six words
 and histories with one or two omitted intervening words. See
 ../ENGLISH-NEXT-WORD-SOURCE.json for the verified build inputs.
 No source sentence corpus is distributed in the IME.
+
+Full-spelling pinyin composition also uses adjacent Han character weights
+from the Mandarin export. The generator deduplicates sentences, aggregates
+pair counts, and retains positive weights for observed pairs with at least
+three occurrences. Source: https://downloads.tatoeba.org/exports/per_language/cmn/cmn_sentences.tsv.bz2
+SHA-256: 262a48cacb7693f6e47a2c4c42f216a5c45dd28b9b62014b159628cc908e8fcc
+Generator: tools/generate_pinyin_context.py. CC BY 2.0 FR.

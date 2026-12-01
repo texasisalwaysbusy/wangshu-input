@@ -55,6 +55,9 @@ int main(int argc,char**argv) {
         check(collect(e,item.first)==collect(e,item.first,50),"pure-initial paging agrees "+item.first);
     }
     check(e.lookup("nihao").front().text=="你好"&&e.lookup("shi").front().text=="是","exact common-word priorities unchanged");
+    const auto glassOfWater = collect(e,"niyaohebeishui");
+    check(rank(glassOfWater,"你要喝杯水")==1,"full spelling ranks an independently composed phrase first");
+    check(collect(e,"niyaohebeishui",50)==glassOfWater,"contextual composition is independent of page size");
     auto mixed=e.lookup("ceshiye`test`shrf");
     check(!mixed.empty()&&mixed.front().text.find("test")!=std::string::npos,"explicit mixed literal segment remains exact");
     check(e.lookup("\\alpha").front().text=="α"&&e.lookup("\\X").front().text=="𝕏","symbol and non-BMP aliases unchanged");

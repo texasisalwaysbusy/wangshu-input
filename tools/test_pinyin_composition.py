@@ -21,6 +21,7 @@ output.mkdir(parents=True)
 test = project / 'tests/pinyin_composition_test.cpp'
 result = {'scope': 'Portable Linux host only. No APK build, device, microphone, installation, Windows runtime, contextual-language accuracy or product acceptance.', 'checks': [], 'success': False}
 inputs = [project / path for path in ['core/engine.cpp', 'core/engine.h', 'core/pinyin_composition.h', 'data/pinyin.tsv', 'data/symbols.tsv', 'tests/pinyin_composition_test.cpp', 'tools/test_pinyin_composition.py']]
+inputs += [project / path for path in ['core/pinyin_context.h', 'core/pinyin_context_data.inc']]
 result['inputs_sha256'] = {str(path.relative_to(project)): hashlib.sha256(path.read_bytes()).hexdigest() for path in inputs}
 
 def run(label, command, env=None, expected=0, expected_failure=None):

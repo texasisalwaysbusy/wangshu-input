@@ -1,5 +1,6 @@
 #include "engine.h"
 #include "pinyin_composition.h"
+#include "pinyin_context.h"
 #include "mixed_composition.h"
 #include "local_predictions.h"
 #include "context_predictions.h"
@@ -166,14 +167,35 @@ std::vector<Candidate> Engine::lookup(const std::string& raw,size_t limit,size_t
                 for(size_t i=0;i<std::min<size_t>(3,it->second.size());i++){auto c=it->second[i];c.score=clampScore(static_cast<int64_t>(c.score)-static_cast<int64_t>(it->first.size()-key.size())*40);out.push_back(c);}
             // Beam segmentation handles full phrases without requiring a pre-existing exact entry.
             if(key.size()>=2){
+                constexpr size_t maxFullSpellingWords = 6;
+                struct FullSpellingWord {
+                    char16_t first = 0;
+                    int internalBonus = 0;
+                };
                 std::vector<std::vector<Candidate>> dp(key.size()+1);dp[0].push_back({"","",0});
                 for(size_t i=0;i<key.size();i++)if(!dp[i].empty())for(size_t len=1;len<=24&&i+len<=key.size();len++){
                     auto it=words_.find(key.substr(i,len));if(it==words_.end())continue;
-                    for(const auto& prefix:dp[i])for(size_t k=0;k<std::min<size_t>(3,it->second.size());k++){
-                        const auto& word=it->second[k];
-                        if(prefix.text.size()+word.text.size()>512)continue;
-                        int score=clampScore(static_cast<int64_t>(prefix.score)+word.score/100-pinyin::kLexicalNormalizer+static_cast<int64_t>(len*len*20));
-                        dp[i+len].push_back({prefix.text+word.text,key,score});
+                    const auto count = std::min(maxFullSpellingWords, it->second.size());
+                    std::array<FullSpellingWord,maxFullSpellingWords> context{};
+                    for (size_t k = 0; k < count; ++k) {
+                        const auto text = utf16(it->second[k].text);
+                        if (text.empty()) continue;
+                        context[k].first = text.front();
+                        for (size_t j = 1; j < text.size(); ++j)
+                            context[k].internalBonus += pinyin::adjacentCharacterBonus(text[j-1], text[j]);
+                    }
+                    for (const auto& prefix : dp[i]) {
+                        const auto text = utf16(prefix.text);
+                        for (size_t k = 0; k < count; ++k) {
+                            const auto& word = it->second[k];
+                            if (prefix.text.size() + word.text.size() > 512) continue;
+                            const int boundary = text.empty() || context[k].first == 0 ? 0 :
+                                pinyin::adjacentCharacterBonus(text.back(), context[k].first);
+                            const int score = clampScore(static_cast<int64_t>(prefix.score) +
+                                word.score/100 - pinyin::kLexicalNormalizer +
+                                static_cast<int64_t>(len*len*20) + boundary + context[k].internalBonus);
+                            dp[i+len].push_back({prefix.text+word.text,key,score});
+                        }
                     }
                     trim(dp[i+len],pinyin::kBeamWidth);
                 }
