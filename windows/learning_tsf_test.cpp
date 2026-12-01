@@ -70,7 +70,7 @@ struct Fixture {
     unsigned count(const std::string& word){WindowsPersonalTestAccess::idle(service);for(auto& value:store->readLearningFresh().data.entries)if(value.key=="nihao"&&value.text==word)return value.count;return 0;}
 };
 struct LearningStorageHold {
-    HANDLE ready=CreateEventW(nullptr,TRUE,FALSE,nullptr),stop=CreateEventW(nullptr,TRUE,FALSE,nullptr);std::thread thread;bool owned=false;
+    HANDLE ready=CreateEventW(nullptr,TRUE,FALSE,nullptr),stop=CreateEventW(nullptr,TRUE,FALSE,nullptr);bool owned=false;std::thread thread;
     explicit LearningStorageHold(const std::wstring& path):thread([&,path]{std::vector<wchar_t> full(32768);DWORD n=GetFullPathNameW(path.c_str(),full.size(),full.data(),nullptr);unsigned long long hash=1469598103934665603ULL;for(DWORD i=0;i<n&&i<full.size();++i){auto c=full[i];if(c>=L'A'&&c<=L'Z')c+=32;if(c==L'/')c=L'\\';hash^=static_cast<unsigned short>(c);hash*=1099511628211ULL;}auto name=L"Local\\WangshuImePersonal-"+std::to_wstring(hash);HANDLE mutex=n&&n<full.size()?CreateMutexW(nullptr,FALSE,name.c_str()):nullptr;if(mutex){auto result=WaitForSingleObject(mutex,1000);owned=result==WAIT_OBJECT_0||result==WAIT_ABANDONED;}SetEvent(ready);WaitForSingleObject(stop,10000);if(mutex){if(owned)ReleaseMutex(mutex);CloseHandle(mutex);}}){if(WaitForSingleObject(ready,2000)!=WAIT_OBJECT_0||!owned){unlock();CloseHandle(ready);CloseHandle(stop);throw std::runtime_error("Owned blocked-storage fixture unavailable");}}
     void unlock(){SetEvent(stop);if(thread.joinable())thread.join();}
     ~LearningStorageHold(){unlock();CloseHandle(ready);CloseHandle(stop);}
@@ -109,6 +109,29 @@ int main(){
     test("menu snapshot cannot apply pin to replacement candidate after modal reentry",[]{Fixture f(false);f.type();auto proof=WindowsPersonalTestAccess::snapshot(f.service);auto state=f.store->readLearningFresh();f.store->modifyLearning(state.revision,[](wangshu::LearningData& data){data.pin("nihao","second",true,100);});WindowsPersonalTestAccess::refresh(f.service);expect(FAILED(WindowsPersonalTestAccess::staleAction(f.service,f.context,1,proof,"second"))&&!f.store->readLearningFresh().data.pinned("nihao","first"),"Old menu acted on replacement row");});
     test("host edit returns while storage is blocked and focus cancels unclaimed learning",[]{Fixture f;f.type();LearningStorageHold hold(f.store->learningPath());auto began=GetTickCount64();bool inserted=f.key('2');auto elapsed=GetTickCount64()-began;auto queue=WindowsPersonalTestAccess::queue(f.service);bool background=queue&&queue->stats().pending>0;std::cout<<"OBSERVED generated_mock_host_key_elapsed_ms="<<elapsed<<std::endl;f.service->OnSetFocus(FALSE);hold.unlock();WindowsPersonalTestAccess::idle(f.service);expect(inserted&&background&&elapsed<3000&&f.context->doc.text==L"beforesecondafter"&&f.count("second")==0&&queue->stats().cancelled==1,"Host waited on storage or obsolete focus published learning");});
     test("temporary no-learn cancels already confirmed but unclaimed background word",[]{Fixture f;f.type();LearningStorageHold hold(f.store->learningPath());expect(f.key('2'),"First confirmed insertion failed");f.type();expect(SUCCEEDED(WindowsPersonalTestAccess::action(f.service,f.context,0,LearningCommand::Pause)),"Pause with blocked pending storage failed");hold.unlock();WindowsPersonalTestAccess::idle(f.service);expect(f.count("second")==0&&WindowsPersonalTestAccess::paused(f.service)&&f.context->doc.text==L"beforesecondnihaoafter","Pending confirmed word survived privacy cancellation or text was rolled back");});
+    test("forget from the visible menu wins over a prior unclaimed learned selection",[]{
+        Fixture f;
+        auto original=f.store->readLearningFresh();
+        f.store->modifyLearning(original.revision,[](wangshu::LearningData& data){
+            data.record("nihao","second",wangshu::WindowsPersonalStore::learningNow());
+        });
+        f.type();
+        expect(WindowsPersonalTestAccess::first(f.service)=="second","Frequency fixture not visible");
+        LearningStorageHold hold(f.store->learningPath());
+        expect(f.key('1')&&f.context->doc.text==L"beforesecondafter","Selected text was not committed");
+        f.type();
+        expect(WindowsPersonalTestAccess::first(f.service)=="second","Forget target not at selected candidate");
+        auto before=f.context->doc.text;
+        expect(SUCCEEDED(WindowsPersonalTestAccess::action(f.service,f.context,0,LearningCommand::Forget)),
+               "Forget action rejected before the worker");
+        hold.unlock();
+        WindowsPersonalTestAccess::idle(f.service);
+        auto stats=WindowsPersonalTestAccess::queue(f.service)->stats();
+        expect(f.context->doc.text==before&&stats.saved==1&&stats.superseded==1&&!stats.cancelled&&!stats.conflicts&&
+               !WindowsPersonalTestAccess::saveWarning(f.service)&&
+               f.store->readLearningFresh().data.entries.empty(),
+               "Background learning won or the explicit forget changed the host document");
+    });
     test("manual action returns under blocked storage and focus cancels before claim",[]{Fixture f(false);f.type();auto before=f.store->readLearningFresh();LearningStorageHold hold(f.store->learningPath());auto began=GetTickCount64();auto result=WindowsPersonalTestAccess::action(f.service,f.context,1,LearningCommand::Pin);auto elapsed=GetTickCount64()-began;auto queue=WindowsPersonalTestAccess::queue(f.service);f.service->OnSetFocus(FALSE);hold.unlock();WindowsPersonalTestAccess::idle(f.service);expect(SUCCEEDED(result)&&elapsed<3000&&queue&&queue->stats().cancelled==1&&f.store->readLearningFresh().revision==before.revision,"manual focus cancellation blocked or published");});
     test("detected private or password scope cancels pending manual action",[]{for(InputScope scope:{IS_PRIVATE,IS_PASSWORD}){Fixture f(false);f.type();auto before=f.store->readLearningFresh();LearningStorageHold hold(f.store->learningPath());expect(SUCCEEDED(WindowsPersonalTestAccess::action(f.service,f.context,1,LearningCommand::Pin)),"enqueue failed");f.context->doc.scope=scope;expect(!WindowsPersonalTestAccess::checkScope(f.service,f.context),"private scope accepted");hold.unlock();WindowsPersonalTestAccess::idle(f.service);expect(f.store->readLearningFresh().revision==before.revision&&WindowsPersonalTestAccess::queue(f.service)->stats().cancelled==1,"detected private transition published");}});
     test("manual write conflict reports unsaved and keeps actual data",[]{Fixture f(false);f.type();LearningStorageHold hold(f.store->learningPath());expect(SUCCEEDED(WindowsPersonalTestAccess::action(f.service,f.context,1,LearningCommand::Pin)),"enqueue failed");auto state=f.store->readLearningFresh();wangshu::LearningData changed=state.data;changed.pin("nihao","other",true,100);{std::ofstream out(std::filesystem::path(f.store->learningPath()),std::ios::binary);out<<changed.serialize();}hold.unlock();WindowsPersonalTestAccess::idle(f.service);auto actual=f.store->readLearningFresh();expect(WindowsPersonalTestAccess::saveWarning(f.service)&&actual.data.pinned("nihao","other")&&!actual.data.pinned("nihao","second"),"conflict was silent or replaced concurrent data");});

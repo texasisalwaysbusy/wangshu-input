@@ -36,17 +36,22 @@ int wmain(int argc,wchar_t** argv){if(argc!=2&&argc!=3)return 2;auto directory=s
     test("backup write refusal leaves canonical frequency unchanged",[&]{WindowsPersonalStore store(path(L"failure.json"));auto state=store.readLearningFresh();state=store.modifyLearning(state.revision,[](LearningData& data){data.enabled=true;});state=store.modifyLearning(state.revision,[](LearningData& data){data.record("test","first",Now);});auto before=WindowsPersonalStore::readExternal(store.learningPath());HANDLE handle=CreateFileW((store.learningPath()+L".bak").c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);expect(handle!=INVALID_HANDLE_VALUE,"Generated backup lock unavailable");bool denied=rejects([&]{store.modifyLearning(state.revision,[](LearningData& data){data.record("test","first",Now+1);});});CloseHandle(handle);expect(denied&&WindowsPersonalStore::readExternal(store.learningPath())==before&&store.readLearningFresh().data.entries[0].count==1,"Refused persistence changed visible count");});
     test("corrupt canonical uses backup but does not automatically repair or learn",[&]{WindowsPersonalStore store(path(L"recover.json"));auto state=store.readLearningFresh();state=store.modifyLearning(state.revision,[](LearningData& data){data.enabled=true;data.record("test","first",Now);});store.modifyLearning(state.revision,[](LearningData& data){data.record("test","second",Now);});ownedWrite(store.learningPath(),"owned damaged ranking");auto backup=store.readLearningFresh();expect(backup.fromBackup&&backup.data.entries.size()==1&&rejects([&]{store.modifyLearning(backup.revision,[](LearningData& data){data.record("test","guess",Now);});})&&WindowsPersonalStore::readExternal(store.learningPath())=="owned damaged ranking","Corrupt ranking silently reset/repaired");store.restoreLearningBackup(store.previewLearningBackup(backup.revision));expect(!store.readLearningFresh().fromBackup&&store.readLearningFresh().data.entries.size()==1,"Explicit recovery failed");bool archived=false;for(const auto& entry:std::filesystem::directory_iterator(directory))if(entry.path().extension()==L".invalid")archived|=WindowsPersonalStore::readExternal(entry.path().wstring())=="owned damaged ranking";expect(archived,"Recovery lost damaged original");});
     test("unrecoverable ranking is reported without overwriting main or backup",[&]{WindowsPersonalStore store(path(L"broken.json"));ownedWrite(store.learningPath(),"broken main");ownedWrite(store.learningPath()+L".bak","broken backup");expect(rejects([&]{store.readLearningFresh();})&&WindowsPersonalStore::readExternal(store.learningPath())=="broken main"&&WindowsPersonalStore::readExternal(store.learningPath()+L".bak")=="broken backup","Unreadable data was reset");});
-    test("same ranking revision with changed backup bytes invalidates restore",[&]{
+    test("same parsed ranking with changed backup bytes invalidates restore",[&]{
         WindowsPersonalStore store(path(L"changed-ranking-backup.json"));
         const auto initial=store.readLearningFresh();
         const auto first=store.modifyLearning(initial.revision,[](LearningData& data){data.pin("test","first",true,Now);});
         store.modifyLearning(first.revision,[](LearningData& data){data.record("test","second",Now);});
         const auto primary=store.learningPath(),backup=primary+L".bak";
         ownedWrite(primary,"generated damaged ranking");
-        const auto preview=store.previewLearningBackup(first.revision);
+        const auto fallback=store.readLearningFresh();
+        expect(fallback.fromBackup&&fallback.revision!=first.revision&&
+               fallback.data.serialize()==first.data.serialize(),"Preview must bind the backup file");
+        const auto preview=store.previewLearningBackup(fallback.revision);
         const auto edited=WindowsPersonalStore::readExternal(backup)+"\n";
         ownedWrite(backup,edited);
-        expect(store.readLearningFresh().revision==first.revision,"Fixture should keep the backup's logical revision");
+        const auto changed=store.readLearningFresh();
+        expect(changed.revision!=fallback.revision&&changed.data.serialize()==fallback.data.serialize(),
+               "Equal parsed ranking must not hide changed backup bytes");
         expect(rejects([&]{store.restoreLearningBackup(preview);})&&
             WindowsPersonalStore::readExternal(primary)=="generated damaged ranking"&&
             WindowsPersonalStore::readExternal(backup)==edited,
@@ -106,7 +111,7 @@ int wmain(int argc,wchar_t** argv){if(argc!=2&&argc!=3)return 2;auto directory=s
             data.fuzzyMask=0x81;data.pin("test","local",true,Now);
         });
         auto reopened=WindowsPersonalStore(store.path()).readLearningFresh();
-        expect(reopened.data.fuzzyMask==0x81&&reopened.revision.find("\"version\":6")!=std::string::npos,
+        expect(reopened.data.fuzzyMask==0x81&&WindowsPersonalStore::readExternal(store.learningPath()).find("\"version\":6")!=std::string::npos,
                "v6 fuzzy mask not persisted");
         auto merged=store.modifyLearning(configured.revision,[](LearningData& data){PortableSettings{}.apply(data);});
         expect(merged.data.fuzzyMask==0x81&&merged.data.pinned("test","local"),"portable merge changed fuzzy rules or ranking");
@@ -115,7 +120,7 @@ int wmain(int argc,wchar_t** argv){if(argc!=2&&argc!=3)return 2;auto directory=s
         invalid.replace(at,std::string("\"fuzzyMask\":129").size(),"\"fuzzyMask\":256");
         expect(rejects([&]{LearningData::parse(invalid);}),"unknown rule accepted");
         auto restored=store.modifyLearning(merged.revision,[](LearningData& data){data.fuzzyMask=0;});
-        expect(restored.revision.find("\"version\":1")!=std::string::npos&&restored.data.pinned("test","local"),
+        expect(WindowsPersonalStore::readExternal(store.learningPath()).find("\"version\":1")!=std::string::npos&&restored.data.pinned("test","local"),
                "default schema or ranking lost");
     });
     test("legacy Windows numeric opt-in survives, v7 stores independence and invalid v7 fails",[&]{
@@ -127,12 +132,17 @@ int wmain(int argc,wchar_t** argv){if(argc!=2&&argc!=3)return 2;auto directory=s
         auto old=store.readLearningFresh();
         auto disabled=store.modifyLearning(old.revision,[](LearningData& model){model.numericPredictions=false;});
         auto reopened=WindowsPersonalStore(store.path()).readLearningFresh();
-        expect(reopened.revision==disabled.revision&&reopened.revision.find("\"version\":7")!=std::string::npos&&
+        expect(reopened.revision==disabled.revision&&WindowsPersonalStore::readExternal(store.learningPath()).find("\"version\":7")!=std::string::npos&&
                reopened.data.builtinPredictions&&!reopened.data.numericPredictions,"Independent v7 override was lost");
         const auto bad=std::string(R"({"kind":"wangshu-windows-learning","version":7,"enabled":false,"entries":[],"phraseAssociations":false,"builtinPredictions":true,"cursorPredictions":true,"speechFormat":0,"fuzzyMask":0})");
         expect(rejects([&]{LearningData::parse(bad);}),"Missing v7 numeric setting accepted");
         store.modifyLearning(reopened.revision,[](LearningData& model){model.numericPredictions=true;});
-        expect(store.readLearningFresh().revision==old.revision,"Equal settings failed to use legacy encoding");
+        auto restored=store.readLearningFresh();
+        expect(restored.revision!=old.revision&&
+               WindowsPersonalStore::readExternal(store.learningPath())==old.data.serialize(),
+               "Returning to legacy encoding must preserve exact settings with a fresh revision");
+        expect(store.modifyLearning(restored.revision,[](LearningData& model){model.numericPredictions=true;}).revision==restored.revision,
+               "An ordinary no-op must not replace the ranking file");
     });
     test("portable v1 retains the numeric setting, v2 preserves false and rejects malformed fields",[]{
         LearningData data;

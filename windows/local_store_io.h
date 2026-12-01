@@ -39,9 +39,12 @@ inline std::wstring uniqueSuffix(){GUID id{};if(FAILED(CoCreateGuid(&id)))throw 
 struct Stamp {bool exists=false;unsigned long long time=0,size=0;};
 inline Stamp metadata(const std::wstring& path){WIN32_FILE_ATTRIBUTE_DATA value{};if(!GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&value)){DWORD error=GetLastError();if(error==ERROR_FILE_NOT_FOUND||error==ERROR_PATH_NOT_FOUND)return {};throw std::runtime_error("Personal-data file metadata is unavailable");}if(value.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)throw std::runtime_error("Expected a personal-data file, not a directory");Stamp out;out.exists=true;out.time=(static_cast<unsigned long long>(value.ftLastWriteTime.dwHighDateTime)<<32)|value.ftLastWriteTime.dwLowDateTime;out.size=(static_cast<unsigned long long>(value.nFileSizeHigh)<<32)|value.nFileSizeLow;return out;}
 inline std::string signature(const std::wstring& path){auto a=metadata(path),b=metadata(path+L".bak");return std::to_string(a.exists)+":"+std::to_string(a.time)+":"+std::to_string(a.size)+":"+std::to_string(b.exists)+":"+std::to_string(b.time)+":"+std::to_string(b.size);}
-inline std::string readBytes(const std::wstring& path){
+inline std::string readBytes(const std::wstring& path,BY_HANDLE_FILE_INFORMATION* identity=nullptr){
     Handle handle(CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr));
     if(handle.value==INVALID_HANDLE_VALUE)throw std::runtime_error("Cannot read selected personal-data file");
+    if(identity&&(!GetFileInformationByHandle(handle.value,identity)||
+                  (!identity->nFileIndexHigh&&!identity->nFileIndexLow)))
+        throw std::runtime_error("Personal-data file identity is unavailable");
     LARGE_INTEGER size{};if(!GetFileSizeEx(handle.value,&size)||size.QuadPart<0||size.QuadPart>1024*1024)throw std::runtime_error("Personal file exceeds 1MiB or size is unavailable");
     std::string bytes;bytes.reserve(static_cast<size_t>(size.QuadPart));char buffer[16384];DWORD n=0;
     do{if(!ReadFile(handle.value,buffer,sizeof(buffer),&n,nullptr))throw std::runtime_error("Personal-data read did not complete");if(bytes.size()+n>1024*1024)throw std::runtime_error("Personal file grew beyond 1MiB");bytes.append(buffer,n);}while(n);

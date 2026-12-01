@@ -411,10 +411,29 @@ std::vector<Candidate> LearningData::lookup(const Engine& base,const PersonalDat
     for(size_t p=0;p<=page&&values.size()<needed;++p){auto chunk=manual.lookup(base,input,p);for(auto& value:chunk)if(seen.insert(value.text).second)values.push_back(std::move(value));if(chunk.size()<9)break;}
     size_t from=page*9;if(from>=values.size())return {};return {values.begin()+static_cast<std::ptrdiff_t>(from),values.begin()+static_cast<std::ptrdiff_t>(std::min(values.size(),needed))};
 }
+static LearningSnapshot readLearningFile(const std::wstring& path,bool fromBackup){
+    BY_HANDLE_FILE_INFORMATION identity{};
+    const auto bytes=readBytes(path,&identity);
+    auto data=LearningData::parse(bytes);
+    std::string revision=fromBackup?"backup:":"primary:";
+    for(DWORD part:{identity.dwVolumeSerialNumber,identity.nFileIndexHigh,identity.nFileIndexLow,
+                    identity.ftCreationTime.dwHighDateTime,identity.ftCreationTime.dwLowDateTime,
+                    identity.ftLastWriteTime.dwHighDateTime,identity.ftLastWriteTime.dwLowDateTime}){
+        revision+=std::to_string(part);
+        revision+=':';
+    }
+    revision+=bytes;
+    return {std::move(data),std::move(revision),fromBackup};
+}
 LearningSnapshot WindowsPersonalStore::readLearningUncached()const{
-    auto path=learningPath();bool main=metadata(path).exists,backup=metadata(path+L".bak").exists;
-    if(main){try{auto data=LearningData::parse(readBytes(path));return {data,data.serialize(),false};}catch(const std::exception&){if(!backup)throw;}}
-    if(backup){auto data=LearningData::parse(readBytes(path+L".bak"));return {data,data.serialize(),true};}LearningData empty;return {empty,empty.serialize(),false};
+    auto path=learningPath();
+    const bool main=metadata(path).exists,backup=metadata(path+L".bak").exists;
+    if(main){
+        try{return readLearningFile(path,false);}
+        catch(const std::exception&){if(!backup)throw;}
+    }
+    if(backup)return readLearningFile(path+L".bak",true);
+    return {LearningData{},"missing",false};
 }
 LearningSnapshot WindowsPersonalStore::readLearningFresh()const{return readLearningUncached();}
 void WindowsPersonalStore::writeLearningAtomic(const LearningSnapshot& old,const LearningData& data,const LearningWriteGate* gate){
@@ -432,7 +451,28 @@ void WindowsPersonalStore::writeLearningAtomic(const LearningSnapshot& old,const
     catch(const std::exception& e){std::string message=e.what();if(!temporary.discard())message+="; temporary cleanup not confirmed, private temporary may remain";throw std::runtime_error(message);}
     catch(...){if(!temporary.discard())throw std::runtime_error("Learning save failed; temporary cleanup not confirmed, private temporary may remain");throw;}
 }
-LearningSnapshot WindowsPersonalStore::modifyLearning(const std::string& expected,const std::function<void(LearningData&)>& action,const LearningWriteGate* gate){WriteLock guard(learningPath());auto current=readLearningUncached();if(current.revision!=expected)throw LearningDiscarded("Personal ranking changed; refresh before editing");if(current.fromBackup)throw LearningDiscarded("Personal ranking uses backup; explicitly restore before editing");auto next=current.data;action(next);if(next.serialize()==current.revision)return current;writeLearningAtomic(current,next,gate);return readLearningUncached();}
+LearningSnapshot WindowsPersonalStore::updateLearning(const std::string& expected,
+    const std::function<void(LearningData&)>& action,const LearningWriteGate* gate,bool publishUnchanged){
+    WriteLock guard(learningPath());
+    if(gate&&gate->current&&!gate->current())throw LearningDiscarded("Learning preparation cancelled");
+    auto current=readLearningUncached();
+    if(current.revision!=expected)throw LearningDiscarded("Personal ranking changed; refresh before editing");
+    if(current.fromBackup)throw LearningDiscarded("Personal ranking uses backup; explicitly restore before editing");
+    auto next=current.data;
+    action(next);
+    if(!publishUnchanged&&next.serialize()==current.data.serialize())return current;
+    writeLearningAtomic(current,next,gate);
+    return readLearningUncached();
+}
+LearningSnapshot WindowsPersonalStore::modifyLearning(const std::string& expected,
+    const std::function<void(LearningData&)>& action,const LearningWriteGate* gate){
+    return updateLearning(expected,action,gate,false);
+}
+LearningSnapshot WindowsPersonalStore::forgetLearning(const std::string& expected,const std::string& key,
+    const std::string& word,const LearningWriteGate* gate){
+    // An explicit forget fences off old writers even if the word has no weight yet.
+    return updateLearning(expected,[&](LearningData& data){data.forget(key,word);},gate,true);
+}
 BackupRecoveryPreview WindowsPersonalStore::previewLearningBackup(const std::string& expected) const{
     auto path=learningPath();
     WriteLock guard(path);

@@ -185,11 +185,11 @@ static int builtinSuite(){
      wangshu::WindowsPersonalStore reopened(f.store->path());
      auto saved=reopened.readLearningFresh();
      expect(saved.data.phraseAssociations&&saved.data.builtinPredictions&&!saved.data.numericPredictions&&saved.data.pinned("nihao","你好"));
-     expect(saved.revision.find("\"version\":7")!=std::string::npos);
+     expect(wangshu::WindowsPersonalStore::readExternal(reopened.learningPath()).find("\"version\":7")!=std::string::npos);
      f.builtin(false);
      auto restored=reopened.readLearningFresh();
      expect(restored.data.phraseAssociations&&!restored.data.builtinPredictions&&restored.data.pinned("nihao","你好"));
-     expect(restored.revision.find("\"version\":2")!=std::string::npos);
+     expect(wangshu::WindowsPersonalStore::readExternal(reopened.learningPath()).find("\"version\":2")!=std::string::npos);
  });
  test("default off does not request editor text",[]{
      Fixture f;bool read=false;f.c->doc.onRead=[&]{read=true;};
@@ -197,12 +197,15 @@ static int builtinSuite(){
  });
  test("disabled caret preference persists and legacy defaults preserve navigation behavior",[]{
      Fixture f;f.enabled();f.builtin();f.numeric();auto previous=f.store->readLearningFresh();
-     expect(previous.data.cursorPredictions&&previous.revision.find("\"version\":3")!=std::string::npos);
+     expect(previous.data.cursorPredictions&&wangshu::WindowsPersonalStore::readExternal(f.store->learningPath()).find("\"version\":3")!=std::string::npos);
      f.cursorPredictions(false);
      wangshu::WindowsPersonalStore reopened(f.store->path());auto changed=reopened.readLearningFresh();
      expect(!changed.data.cursorPredictions&&changed.data.builtinPredictions&&changed.data.phraseAssociations&&
-            changed.revision.find("\"version\":4")!=std::string::npos);
-     f.cursorPredictions(true);expect(reopened.readLearningFresh().revision==previous.revision);
+            wangshu::WindowsPersonalStore::readExternal(reopened.learningPath()).find("\"version\":4")!=std::string::npos);
+     f.cursorPredictions(true);
+     auto restored=reopened.readLearningFresh();
+     expect(restored.revision!=previous.revision&&
+            wangshu::WindowsPersonalStore::readExternal(reopened.learningPath())==previous.data.serialize());
  });
  test("disabled movement avoids provider reads but ordinary input still refreshes",[]{
      Fixture f;f.builtin();f.cursorPredictions(false);WindowsPersonalTestAccess::english(f.s);f.text(L"THE WEATH");

@@ -226,7 +226,8 @@ static void formatSuite(const std::filesystem::path& folder){
   TextServiceTestAccess::recognizeSpeech(maths.s,spoken);
   expect(maths.enter()&&maths.c->doc.value==L"before√after");
   auto raw=reopened.modifyLearning(math.revision,[](wangshu::LearningData& data){data.speechFormat=Mode::Raw;});
-  expect(raw.revision==base.revision);
+  expect(raw.revision!=base.revision&&
+         wangshu::WindowsPersonalStore::readExternal(reopened.learningPath())==base.data.serialize());
   Fixture original;expect(TextServiceTestAccess::beginVoice(original.s,original.c));
   TextServiceTestAccess::mathPanel(original.s,true);
   TextServiceTestAccess::loadSpeechFormat(original.s,path);

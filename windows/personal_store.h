@@ -72,7 +72,14 @@ struct LearningWriteGate {
     std::function<bool()> current; // Preparing may be cancelled without waiting for disk.
     std::function<bool()> claim;   // Linearization point: already-claimed commit may finish.
 };
-struct LearningSnapshot {LearningData data;std::string revision;bool fromBackup=false;};
+struct LearningSnapshot {
+    // Revision includes the opened file's identity and exact bytes. A replacement
+    // with equal data still invalidates an older write intent.
+    static constexpr size_t MaxRevisionBytes=LearningData::MaxBytes+96;
+    LearningData data;
+    std::string revision;
+    bool fromBackup=false;
+};
 
 struct PortableSettings {
     voice_format::Mode speechFormat=voice_format::Mode::Raw;
@@ -97,6 +104,8 @@ class WindowsPersonalStore {
     static BackupRecoveryPreview inspectRecovery(const std::wstring& path);
     static void checkRecovery(const std::wstring& path,const BackupRecoveryPreview& preview);
     LearningSnapshot readLearningUncached()const;
+    LearningSnapshot updateLearning(const std::string& expected,const std::function<void(LearningData&)>& action,
+                                    const LearningWriteGate* gate,bool publishUnchanged);
     void writeLearningAtomic(const LearningSnapshot& old,const LearningData& next,const LearningWriteGate* gate=nullptr);
     void writeAtomic(const PersonalSnapshot& old,const PersonalData& next);
 public:
@@ -109,6 +118,8 @@ public:
     std::wstring learningPath()const{return file_+L".learning-v1.json";}
     LearningSnapshot readLearningFresh()const;
     LearningSnapshot modifyLearning(const std::string& expected,const std::function<void(LearningData&)>& action,const LearningWriteGate* gate=nullptr);
+    LearningSnapshot forgetLearning(const std::string& expected,const std::string& key,const std::string& word,
+                                    const LearningWriteGate* gate=nullptr);
     BackupRecoveryPreview previewLearningBackup(const std::string& expected) const;
     LearningSnapshot restoreLearningBackup(const BackupRecoveryPreview& preview);
     static unsigned long long learningNow();

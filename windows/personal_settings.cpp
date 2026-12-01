@@ -343,7 +343,9 @@ struct App {
     void removeLearning(){
         if(selected<0||static_cast<size_t>(selected)>=learningSnapshot.data.entries.size()){MessageBoxW(window,L"先选择要忘记的个人排序项。",L"选择条目",MB_OK);return;}
         if(MessageBoxW(window,L"只忘记该词的个人选择次数与固定状态；内置词库和手动词条不会删除。是否继续？",L"忘记个人权重",MB_YESNO|MB_ICONQUESTION)!=IDYES)return;
-        auto value=learningSnapshot.data.entries[selected];learningSnapshot=store->modifyLearning(learningSnapshot.revision,[&](wangshu::LearningData& data){data.forget(value.key,value.text);});reload();
+        auto value=learningSnapshot.data.entries[selected];
+        learningSnapshot=store->forgetLearning(learningSnapshot.revision,value.key,value.text);
+        reload();
     }
     void recover(){
         if(clipboardMode()){clearClipboard(false);return;}
