@@ -25,5 +25,7 @@ final class WangshuIme extends BaseService {
  void textWriteWarning(PendingTextCommit.Result result){}void type(String text){for(char c:text.toCharArray())key(String.valueOf(c));}void confirmSpace(){space();}void confirmEnter(){enter(false);}void confirmCandidate(){choose(0);}void staleCandidate(long generation){chooseBound(0,generation);}void typePunctuation(char c){punctuation(c);}boolean confirmRaw(){return finishRaw();}boolean escape(){return commitPending("");}
  // Reflection lets the unchanged baseline compile while reporting its missing local command entry.
  void commandButton(){try{getClass().getDeclaredMethod("startLocalCommand").invoke(this);}catch(ReflectiveOperationException e){throw new IllegalStateException(e);}}
+ int composingSession;
+ boolean hostComposing;
 PRODUCTION_METHODS
 }

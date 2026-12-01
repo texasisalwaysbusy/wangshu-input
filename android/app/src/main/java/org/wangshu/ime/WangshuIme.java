@@ -76,6 +76,8 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     private Button candidateToggle;
     private boolean expandedCandidates=false;
     private int inputSession=0;
+    private int composingSession;
+    private boolean hostComposing;
     private final Handler keyHandler=new Handler(Looper.getMainLooper());
     private BackspaceGesture backspaceGesture;
     private BeforeCaretEditor beforeCaret;
@@ -685,11 +687,21 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     public void redraw(){rebuild();}
     public boolean privateInput(){EditorInfo info=getCurrentInputEditorInfo();return password||info==null||(info.imeOptions&EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING)!=0;}
     public SplitSelection.Snapshot snapshot(){try{return snapshotFrom(getCurrentInputConnection());}catch(RuntimeException unavailable){return null;}}
-    private SplitSelection.Snapshot snapshotFrom(InputConnection connection){try{if(connection==null||privateInput())return null;ExtractedTextRequest request=new ExtractedTextRequest();request.hintMaxChars=32768;request.hintMaxLines=1000;ExtractedText value=connection.getExtractedText(request,0);if(value==null||value.text==null||value.text.length()>32768||value.startOffset!=0||value.partialStartOffset!=-1||value.selectionStart<0||value.selectionEnd<0||value.selectionStart>value.text.length()||value.selectionEnd>value.text.length())return null;android.icu.text.BreakIterator boundary=android.icu.text.BreakIterator.getCharacterInstance(Locale.ROOT);boundary.setText(value.text.toString());if(!boundary.isBoundary(value.selectionStart)||!boundary.isBoundary(value.selectionEnd))return null;return new SplitSelection.Snapshot(value.text.toString(),value.selectionStart,value.selectionEnd);}catch(RuntimeException unavailable){return null;}}
+    private SplitSelection.Snapshot snapshotFrom(InputConnection connection) {
+        try {
+            return privateInput() ? null : connectionSnapshot(connection);
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
+    }
     private static final class SplitOwner {final int session;final InputConnection connection;SplitOwner(int s,InputConnection c){session=s;connection=c;}}
     public Object splitOwner(){try{int session=inputSession;InputConnection connection=getCurrentInputConnection();SplitOwner owner=new SplitOwner(session,connection);return splitCurrent(owner)?owner:null;}catch(RuntimeException unavailable){return null;}}
     public boolean splitCurrent(Object candidate){if(!(candidate instanceof SplitOwner))return false;SplitOwner owner=(SplitOwner)candidate;if(owner.connection==null||owner.session!=inputSession||privateInput())return false;InputConnection current=getCurrentInputConnection();return owner.connection==current&&owner.session==inputSession&&!privateInput()&&owner.session==inputSession;}
-    public SplitSelection.Snapshot snapshotSplit(Object candidate){if(!splitCurrent(candidate))return null;SplitSelection.Snapshot value=snapshotFrom(((SplitOwner)candidate).connection);return splitCurrent(candidate)?value:null;}
+    public SplitSelection.Snapshot snapshotSplit(Object candidate) {
+        if (!splitCurrent(candidate)) return null;
+        SplitSelection.Snapshot snapshot = writableSnapshot(((SplitOwner)candidate).connection);
+        return splitCurrent(candidate) && !hostReportsComposing() ? snapshot : null;
+    }
     // Close our successfully started batch on its captured connection even when ownership changes.
     // Cleanup is attempted once; it does not confirm, retry, or roll back the text operation.
     public boolean replaceSplit(Object candidate, SplitSelection.Snapshot before, int start, int end,
@@ -1148,6 +1160,8 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         super.onUpdateSelection(oldStart,oldEnd,newStart,newEnd,candidatesStart,candidatesEnd);
         boolean moved=oldStart!=newStart||oldEnd!=newEnd;
         boolean composing=candidatesStart>=0&&candidatesEnd>candidatesStart;
+        composingSession = inputSession;
+        hostComposing = composing;
         boolean cleared=preeditSelection.externalMove(oldStart,oldEnd,newStart,newEnd)
                 &&buffer.length()>0&&reconcilePreeditSelection();
         if(moved){
@@ -1321,7 +1335,18 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         return null;
     }
     /** Null means the host did not expose a bounded, complete, Unicode-boundary-safe snapshot. */
-    private SplitSelection.Snapshot voiceSnapshot(InputConnection editor){return password?null:connectionSnapshot(editor);}
+    private SplitSelection.Snapshot voiceSnapshot(InputConnection editor) {
+        return password ? null : writableSnapshot(editor);
+    }
+    private boolean hostReportsComposing() {
+        return hostComposing && composingSession == inputSession;
+    }
+    private SplitSelection.Snapshot writableSnapshot(InputConnection editor) {
+        if (hostReportsComposing()) return null;
+        SplitSelection.Snapshot snapshot = connectionSnapshot(editor, true);
+        // Some hosts return plain text despite the styled request.
+        return hostReportsComposing() ? null : snapshot;
+    }
     static SplitSelection.Snapshot connectionSnapshot(InputConnection editor){
         return connectionSnapshot(editor,false);
     }
@@ -1333,18 +1358,23 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             request.hintMaxLines=1000;
             if(rejectComposing)request.flags=InputConnection.GET_TEXT_WITH_STYLES;
             ExtractedText x=editor.getExtractedText(request,0);
-            if(x==null||x.text==null||x.text.length()>32768||x.startOffset!=0||x.partialStartOffset!=-1||x.selectionStart<0||x.selectionEnd<0||x.selectionStart>x.text.length()||x.selectionEnd>x.text.length())return null;
-            if(rejectComposing&&x.text instanceof android.text.Spanned){
-                android.text.Spanned styled=(android.text.Spanned)x.text;
+            if (x == null || x.startOffset != 0 || x.partialStartOffset != -1) return null;
+            CharSequence value = x.text;
+            int start = x.selectionStart, end = x.selectionEnd;
+            if (value == null || value.length() > 32768) return null;
+            if(rejectComposing&&value instanceof android.text.Spanned){
+                android.text.Spanned styled=(android.text.Spanned)value;
                 for(Object span:styled.getSpans(0,styled.length(),Object.class)){
                     if((styled.getSpanFlags(span)&android.text.Spanned.SPAN_COMPOSING)!=0)return null;
                 }
             }
-            String text=x.text.toString();
+            String text = value.toString();
+            if (text.length() > 32768 || start < 0 || end < 0 || start > text.length() ||
+                    end > text.length() || !EditorActions.validUtf16(text)) return null;
             android.icu.text.BreakIterator boundary=android.icu.text.BreakIterator.getCharacterInstance(Locale.ROOT);
             boundary.setText(text);
-            if(!boundary.isBoundary(x.selectionStart)||!boundary.isBoundary(x.selectionEnd))return null;
-            return new SplitSelection.Snapshot(text,x.selectionStart,x.selectionEnd);
+            if(!boundary.isBoundary(start)||!boundary.isBoundary(end))return null;
+            return new SplitSelection.Snapshot(text,start,end);
         }catch(RuntimeException unavailable){return null;}
     }
     static boolean sameVoiceSnapshot(SplitSelection.Snapshot first,SplitSelection.Snapshot second){return first!=null&&second!=null&&first.start==second.start&&first.end==second.end&&first.text.equals(second.text);}
@@ -1385,7 +1415,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             SplitSelection.Snapshot before=buffer.length()==0?voiceSnapshot(editor):null;
             if(!voiceResultCurrent(editor,session,revision,epoch))return;
             if(manual)expected=before;
-            if(selection!=emojiSelectionRevision||buffer.length()>0||expected==null
+            if(selection!=emojiSelectionRevision||buffer.length()>0||hostReportsComposing()||expected==null
                     ||expected.start!=expected.end||!sameVoiceSnapshot(expected,before)){
                 if(manual)toast("请先结束拼音并将选区收为光标；结果仍保留，可选择复制");
                 else showVoiceReview(text,"请先确认输入位置并结束拼音组合",editor,session,true);
@@ -1400,7 +1430,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             SplitSelection.Snapshot ready=finished?voiceSnapshot(editor):null;
             // Reading the old connection can deliver a newer field or selection callback.
             if(!voiceResultCurrent(editor,session,revision,epoch))return;
-            if(selection!=emojiSelectionRevision||buffer.length()>0||!sameVoiceSnapshot(expected,ready)){
+            if(selection!=emojiSelectionRevision||buffer.length()>0||hostReportsComposing()||!sameVoiceSnapshot(expected,ready)){
                 showVoiceReview(text,"编辑器状态变化，结果保留供核对",editor,session,true);
                 return;
             }

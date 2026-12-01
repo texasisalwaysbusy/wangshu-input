@@ -1,5 +1,8 @@
 package org.wangshu.ime;
 
+import android.text.Spanned;
+import android.view.inputmethod.ExtractedText;
+import android.view.inputmethod.ExtractedTextRequest;
 import java.util.Locale;
 
 public final class VoiceCommitChecks {
@@ -7,7 +10,21 @@ public final class VoiceCommitChecks {
     private final InputConnection b = new InputConnection();
     private InputConnection active = a, reviewConnection;
     private int inputSession = 8, reviewSession = -1;
-    private boolean password, reviewCanInsert, voiceCommitInFlight;
+    private boolean password, reviewCanInsert, voiceCommitInFlight, hostComposing;
+    private int composingSession;
+    static final class EditorActions {
+        /* UTF16 */
+    }
+    static final class Styled implements Spanned {
+        final String value;
+        Styled(String value) { this.value = value; }
+        public int length() { return value.length(); }
+        public char charAt(int offset) { return value.charAt(offset); }
+        public CharSequence subSequence(int s, int e) { return value.subSequence(s, e); }
+        public String toString() { return value; }
+        public Object[] getSpans(int s, int e, Class<?> type) { return new Object[]{this}; }
+        public int getSpanFlags(Object value) { return SPAN_COMPOSING; }
+    }
     private long emojiSelectionRevision, voiceReviewRevision, voiceEditEpoch;
     private final StringBuilder buffer = new StringBuilder();
     private String voiceReview, voiceReviewReason;
@@ -16,7 +33,9 @@ public final class VoiceCommitChecks {
     private static int tests, failures;
 
     private final class InputConnection {
+        static final int GET_TEXT_WITH_STYLES = 1;
         String document = "AZ";
+        boolean styledComposition;
         int start = 1, end = 1, reads, finishes, writes;
         boolean acknowledge = true, failAfterWrite, finishAccepted = true, silentlyIgnoreWrite;
         Runnable firstRead = () -> {}, secondRead = () -> {}, onFinish = () -> {}, onCommit = () -> {};
@@ -27,6 +46,15 @@ public final class VoiceCommitChecks {
             if (reads == 1) firstRead.run();
             if (reads == 2) secondRead.run();
             return before;
+        }
+        public ExtractedText getExtractedText(ExtractedTextRequest request, int options) {
+            SplitSelection.Snapshot read = snapshot();
+            ExtractedText extracted = new ExtractedText();
+            extracted.text = request.flags == GET_TEXT_WITH_STYLES && styledComposition
+                ? new Styled(read.text) : read.text;
+            extracted.selectionStart = read.start;
+            extracted.selectionEnd = read.end;
+            return extracted;
         }
         boolean finishComposingText() {
             ++finishes;
@@ -47,8 +75,15 @@ public final class VoiceCommitChecks {
         }
     }
 
-    private InputConnection getCurrentInputConnection() { return active; }
-    private SplitSelection.Snapshot voiceSnapshot(InputConnection editor) { return editor.snapshot(); }
+    private int reportCompositionOnLookupAfterRead = -1;
+    private InputConnection getCurrentInputConnection() {
+        if (a.reads == reportCompositionOnLookupAfterRead) {
+            reportCompositionOnLookupAfterRead = -1;
+            composingSession = inputSession;
+            hostComposing = true;
+        }
+        return active;
+    }
     private void rebuild() {}
     private void toast(String message) { notice = message; }
     private void switchToB() { active = b; ++inputSession; }
@@ -144,6 +179,34 @@ public final class VoiceCommitChecks {
         h.a.onFinish = () -> otherInput.voiceEditEpoch++;
         h.auto();
         check(h.unchanged(), "other input during finish invalidates the held result");
+        h = new VoiceCommitChecks();
+        h.a.styledComposition = true;
+        h.auto();
+        check(h.unchanged() && h.a.finishes == 0 && h.voiceReview != null,
+              "active styled composition keeps held voice in review without touching the editor");
+        h = new VoiceCommitChecks();
+        final VoiceCommitChecks compositionAfterFinish = h;
+        h.a.onFinish = () -> compositionAfterFinish.a.styledComposition = true;
+        h.auto();
+        check(h.unchanged() && h.a.finishes == 1 && h.voiceReview != null,
+              "a new styled composition after finish blocks the final voice commit");
+        h = new VoiceCommitChecks();
+        h.prepare("语音");
+        h.composingSession = h.inputSession;
+        h.hostComposing = true;
+        h.press(h.voiceReviewRevision);
+        check(h.unchanged() && h.a.finishes == 0 && "语音".equals(h.voiceReview),
+              "manual review respects host-reported composition even with plain text");
+        h = new VoiceCommitChecks();
+        h.reportCompositionOnLookupAfterRead = 1;
+        h.auto();
+        check(h.unchanged() && h.a.finishes == 0 && h.voiceReview != null,
+              "composition reported during owner lookup after the first snapshot blocks finish");
+        h = new VoiceCommitChecks();
+        h.reportCompositionOnLookupAfterRead = 2;
+        h.auto();
+        check(h.unchanged() && h.a.finishes == 1 && h.voiceReview != null,
+              "composition reported during owner lookup after the final snapshot blocks commit");
         System.out.printf("TOTAL %d checks; %d failures%n", tests, failures);
         if (failures != 0) System.exit(1);
     }

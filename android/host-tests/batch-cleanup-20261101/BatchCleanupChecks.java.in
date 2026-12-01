@@ -1,13 +1,39 @@
 package org.wangshu.ime;
 
+import android.text.Spanned;
+import java.util.Locale;
+
 /** Fake local connections with separate text and batch counters. Not Android IPC. */
 public final class BatchCleanupChecks {
     enum Fault { NONE, BEGIN_SWITCH, BEGIN_PRIVATE, BEGIN_QUERY_THROW,
         SELECT_SWITCH, SELECT_THROW, SELECT_THROW_SWITCH, COMMIT_SWITCH,
         COMMIT_PRIVATE, COMMIT_QUERY_THROW, COMMIT_THROW, END_SWITCH,
         END_QUERY_THROW, END_FALSE, END_THROW, END_REENTER, BEGIN_FALSE, BEGIN_MUTATION, BEGIN_MOVED,
-        SELECT_WRONG, SELECT_NOOP, COMMIT_MUTATION }
+        SELECT_WRONG, SELECT_NOOP, COMMIT_MUTATION, COMPOSING_AT_SELECT, REPORT_DURING_READ }
     int inputSession = 1;
+    int composingSession;
+    boolean hostComposing;
+    static final class EditorActions {
+        /* ACTUAL_UTF16_CHECK */
+    }
+    static final class ExtractedTextRequest {
+        int hintMaxChars, hintMaxLines, flags;
+    }
+    static final class ExtractedText {
+        CharSequence text;
+        int startOffset, partialStartOffset = -1, partialEndOffset = -1, selectionStart, selectionEnd;
+    }
+    static final class Styled implements Spanned {
+        final String value;
+        final boolean composing;
+        Styled(String value, boolean composing) { this.value = value; this.composing = composing; }
+        public int length() { return value.length(); }
+        public char charAt(int offset) { return value.charAt(offset); }
+        public CharSequence subSequence(int first, int last) { return value.subSequence(first,last); }
+        public String toString() { return value; }
+        public Object[] getSpans(int from, int to, Class<?> type) { return new Object[]{this}; }
+        public int getSpanFlags(Object unused) { return composing ? SPAN_COMPOSING : 0; }
+    }
     boolean priv, queryThrows, nestedRejected;
     final InputConnection original = new InputConnection();
     final InputConnection replacement = new InputConnection();
@@ -22,7 +48,32 @@ public final class BatchCleanupChecks {
     }
     void switchOwner() { inputSession++; current = replacement; }
     final class InputConnection {
+        static final int GET_TEXT_WITH_STYLES = 1;
         String text = "ROOT";
+        int composingStart = -1, composingEnd, partialStart = -1, documentOffset, reads;
+        boolean styled;
+        ExtractedText getExtractedText(ExtractedTextRequest request, int options) {
+            reads++;
+            ExtractedText result = new ExtractedText();
+            result.text = (request.flags & GET_TEXT_WITH_STYLES) != 0 && styled ?
+                new Styled(text, composingStart >= 0) : text;
+            result.selectionStart = start;
+            result.selectionEnd = end;
+            result.startOffset = documentOffset;
+            result.partialStartOffset = partialStart;
+            result.partialEndOffset = text.length();
+            if (fault == Fault.REPORT_DURING_READ) {
+                fault = Fault.NONE;
+                hostComposing = true;
+                composingSession = inputSession;
+            }
+            return result;
+        }
+        void composition() {
+            styled = true;
+            composingStart = 1;
+            composingEnd = 3;
+        }
         int start = 4, end = 4, begins, ends, commits, selections, depth;
         boolean beginBatchEdit() {
             begins++;
@@ -40,6 +91,7 @@ public final class BatchCleanupChecks {
             if (fault == Fault.SELECT_NOOP) return true;
             start = fault == Fault.SELECT_WRONG ? 0 : s;
             end = fault == Fault.SELECT_WRONG ? 1 : e;
+            if (fault == Fault.COMPOSING_AT_SELECT) composition();
             if (selections == 1) {
                 if (fault == Fault.SELECT_SWITCH || fault == Fault.SELECT_THROW_SWITCH) switchOwner();
                 if (fault == Fault.SELECT_THROW || fault == Fault.SELECT_THROW_SWITCH)
@@ -49,6 +101,11 @@ public final class BatchCleanupChecks {
         }
         boolean commitText(String value, int cursor) {
             commits++;
+            if (composingStart >= 0) {
+                start = composingStart;
+                end = composingEnd;
+                composingStart = -1;
+            }
             text = text.substring(0, start) + value + text.substring(end);
             start = end = start + value.length();
             if (fault == Fault.COMMIT_SWITCH) switchOwner();
@@ -66,9 +123,6 @@ public final class BatchCleanupChecks {
             if (fault == Fault.END_THROW) throw new IllegalStateException("synthetic end outcome unknown");
             return fault != Fault.END_FALSE;
         }
-    }
-    SplitSelection.Snapshot snapshotFrom(InputConnection c) {
-        return c == null || priv ? null : new SplitSelection.Snapshot(c.text, c.start, c.end);
     }
     /* ACTUAL_OWNER_METHODS */
     SplitSelection make() {
@@ -127,6 +181,62 @@ public final class BatchCleanupChecks {
         untouchedReplacement();
     }
     public static void main(String[] args) {
+        run("styled composing range prevents replacement beyond the caret", () -> {
+            BatchCleanupChecks h = new BatchCleanupChecks(Fault.NONE);
+            h.original.composition();
+            h.selection = h.make();
+            boolean accepted = h.selection.toggle(1, "x");
+            System.out.println("styled composing retained=" + h.original.text + ", writes=" + h.original.commits);
+            check(!accepted && h.original.commits == 0 && h.original.text.equals("ROOT"),
+                "composing body changed or a commit was sent");
+        });
+        run("composing span created by selecting a token blocks its removal", () -> {
+            BatchCleanupChecks h = new BatchCleanupChecks(Fault.NONE);
+            h.withdrawal(Fault.COMPOSING_AT_SELECT, "ROOTxy", 0);
+        });
+        run("last host-reported composition protects connections which return plain snapshots", () -> {
+            BatchCleanupChecks h = new BatchCleanupChecks(Fault.NONE);
+            h.hostComposing = true;
+            h.composingSession = h.inputSession;
+            h.selection = h.make();
+            check(!h.selection.toggle(1, "x") && h.original.commits == 0,
+                "plain snapshot allowed a mutation during reported composition");
+        });
+        run("composition reported while reading invalidates the snapshot", () -> {
+            BatchCleanupChecks h = new BatchCleanupChecks(Fault.REPORT_DURING_READ);
+            h.selection = h.make();
+            check(!h.selection.toggle(1, "x") && h.original.commits == 0,
+                "read reentry returned stale proof");
+        });
+        run("report from an earlier input session does not block new input", () -> {
+            BatchCleanupChecks h = new BatchCleanupChecks(Fault.NONE);
+            h.hostComposing = true;
+            h.composingSession = h.inputSession - 1;
+            h.selection = h.make();
+            check(h.selection.toggle(1, "x") && h.original.text.equals("ROOTx"), "stale composition carried across sessions");
+        });
+        run("unpaired surrogate is rejected before opening the editor batch", () -> {
+            BatchCleanupChecks h = new BatchCleanupChecks(Fault.NONE);
+            h.original.text = "ROOT\uD800";
+            h.selection = h.make();
+            check(!h.selection.toggle(1, "x") && h.original.begins == 0, "ill-formed UTF-16 admitted");
+        });
+        run("full Chromium metadata and ordinary styling allow the usual split flow", () -> {
+            BatchCleanupChecks h = new BatchCleanupChecks(Fault.NONE);
+            h.original.styled = true;
+            h.selection = h.make();
+            check(h.selection.toggle(1, "x") && h.selection.toggle(1, "x") && h.original.text.equals("ROOT"),
+                "valid full snapshot or ordinary styling rejected");
+        });
+        run("partial or displaced text never opens an editing batch", () -> {
+            for (boolean partial : new boolean[]{false, true}) {
+                BatchCleanupChecks h = new BatchCleanupChecks(Fault.NONE);
+                if (partial) h.original.partialStart = 0;
+                else h.original.documentOffset = 1;
+                h.selection = h.make();
+                check(!h.selection.toggle(1, "x") && h.original.begins == 0, "partial snapshot admitted");
+            }
+        });
         run("changed body during begin prevents stale withdrawal",
             () -> new BatchCleanupChecks(Fault.NONE).withdrawal(Fault.BEGIN_MUTATION, "ZROOTxy", 0));
         run("moved selection during begin prevents stale withdrawal",

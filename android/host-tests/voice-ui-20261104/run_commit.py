@@ -1,4 +1,5 @@
 """Exercise actual voice commit methods against an isolated, reentrant editor."""
+import ast
 import hashlib
 import json
 import os
@@ -19,8 +20,13 @@ text = source.read_text(encoding="utf-8")
 signatures = [
     "static boolean sameVoiceSnapshot(", "static boolean voiceCommitVisible(",
     "private boolean voiceScope(", "private void showVoiceReview(", "private void attemptVoiceCommit(",
-    "private void insertVoiceReview(",
+    "private void insertVoiceReview(", "private SplitSelection.Snapshot voiceSnapshot(",
+    "static SplitSelection.Snapshot connectionSnapshot(InputConnection editor){",
+    "private static SplitSelection.Snapshot connectionSnapshot(",
 ]
+signatures.extend(sig for sig in (
+    "private boolean hostReportsComposing(", "private SplitSelection.Snapshot writableSnapshot(")
+    if sig in text)
 if "private boolean voiceWriteCurrent(" in text:
     signatures.append("private boolean voiceWriteCurrent(")
 if "private boolean voiceResultCurrent(" in text:
@@ -31,13 +37,26 @@ bodies = [body.replace("android.icu.text.BreakIterator", "java.text.BreakIterato
 insert = "insertVoiceReview(generation);" if "insertVoiceReview(long " in text else "insertVoiceReview();"
 output.mkdir()
 test = output / "VoiceCommitChecks.java"
+editor_actions = java_root / "EditorActions.java"
+utf16 = namespace["take"](editor_actions.read_text(encoding="utf-8"), "static boolean validUtf16(")
 test.write_text(template.read_text(encoding="utf-8").replace("/* METHODS */", "\n".join(bodies))
-                .replace("/* PRESS */", insert), encoding="utf-8")
+                .replace("/* PRESS */", insert).replace("/* UTF16 */", utf16), encoding="utf-8")
+existing_stubs = extractor.parent.parent / "editor-boundary-20261103/run.py"
+tree = ast.parse(existing_stubs.read_text(encoding="utf-8"))
+table = ast.literal_eval(next(node.value for node in tree.body if isinstance(node, ast.Assign)
+                              and any(isinstance(t, ast.Name) and t.id == "stubs" for t in node.targets)))
+stubs = []
+for name in ("android/view/inputmethod/ExtractedText.java",
+             "android/view/inputmethod/ExtractedTextRequest.java", "android/text/Spanned.java"):
+    path = output / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(table[name], encoding="utf-8")
+    stubs.append(path)
 java = Path(os.environ["JAVA_HOME"]) / "bin/java.exe"
 assert java.resolve().drive == output.drive == "E:"
 commands = [
     [java, "-m", "jdk.compiler/com.sun.tools.javac.Main", "-encoding", "UTF-8", "-d", output,
-     test, java_root / "SplitSelection.java", java_root / "VoiceCommitUndo.java"],
+     test, *stubs, java_root / "SplitSelection.java", java_root / "VoiceCommitUndo.java"],
     [java, "-cp", output, "org.wangshu.ime.VoiceCommitChecks"],
 ]
 steps = []
@@ -48,7 +67,8 @@ for label, command in zip(("compile", "run"), commands, strict=True):
     steps.append({"name": label, "exit_code": process.returncode})
     if process.returncode:
         break
-inputs = [source, template, Path(__file__), extractor, java_root / "SplitSelection.java",
+inputs = [source, template, Path(__file__), extractor, existing_stubs, editor_actions, *stubs,
+          java_root / "SplitSelection.java",
           java_root / "VoiceCommitUndo.java"]
 (output / "RESULT.json").write_text(json.dumps({
     "steps": steps, "source_sha256": {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in inputs},

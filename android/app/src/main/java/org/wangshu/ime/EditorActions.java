@@ -40,7 +40,7 @@ final class EditorActions {
             return owner;
         }catch(RuntimeException unavailable){busy=false;return null;}
     }
-    private static boolean validUtf16(String text){
+    static boolean validUtf16(String text){
         for(int i=0;i<text.length();i++){
             char c=text.charAt(i);
             if(Character.isHighSurrogate(c)){if(++i>=text.length()||!Character.isLowSurrogate(text.charAt(i)))return false;}

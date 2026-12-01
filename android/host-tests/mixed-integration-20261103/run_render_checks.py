@@ -36,7 +36,7 @@ public class RenderChecks extends Base {
  static final class Connection {String document="ORIGINAL";boolean accept=true;int writes,finishes,commits;boolean setComposingText(String value,int p){writes++;if(accept)document=value;return accept;}boolean finishComposingText(){finishes++;return true;}boolean commitText(String value,int p){commits++;return accept;}}
  final Connection owner=new Connection();Connection preeditOwner; SplitSelection.Snapshot preeditSnapshot, hostSnapshot;
  boolean pendingCommitInFlight,candidateChoiceInFlight,inputEntryInFlight;
- final PreeditSelection preeditSelection=new PreeditSelection();StringBuilder buffer=new StringBuilder();int inputSession,page,refreshes;boolean compositionWriteWarned,editing;long emojiSelectionRevision,shownGeneration;
+ final PreeditSelection preeditSelection=new PreeditSelection();StringBuilder buffer=new StringBuilder();int inputSession,page,refreshes,composingSession;boolean compositionWriteWarned,editing,hostComposing;long emojiSelectionRevision,shownGeneration;
  Connection getCurrentInputConnection(){return owner;}void toast(String s){}void refresh(){refreshes++;}void refreshAfterCandidate(boolean b){refresh();}boolean textWriteCurrent(TextWrite s,String p){return s.owner==owner&&buffer.toString().equals(p);}void rebuild(){}boolean emojiPanelActive(){return false;}void cancelBackspace(){}
  static final class TextWrite {TextWrite(RenderChecks host){this(host.owner,host.buffer.toString());}Connection owner;String raw;TextWrite(Connection c,String s){owner=c;raw=s;}}
  SplitSelection.Snapshot snapshotFrom(Connection c){return hostSnapshot;}

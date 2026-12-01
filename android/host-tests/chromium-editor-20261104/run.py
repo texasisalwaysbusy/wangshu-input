@@ -8,7 +8,9 @@ helper=(here.parent/'mixed-integration-20261103/run_render_checks.py').read_text
 service=(src/'WangshuIme.java').read_text()
 sigs=['int editorSession()', 'private void createBackspace()', 'private void cancelBackspace()', 'private BackspaceGesture.DeleteResult backspaceStep(', 'private void updateEntryComposition(', 'private static final class TextWrite', 'private boolean textWriteFields(', 'private boolean textWriteCurrent(', '@Override public void onStartInput(', '@Override public void onFinishInput()', '@Override public void onWindowHidden()', '@Override public void onUpdateSelection(', 'private SplitSelection.Snapshot snapshotFrom(', 'private void discardPreedit()', 'private boolean reconcilePreeditSelection()', 'private boolean insertEditorText(', 'static boolean sameVoiceSnapshot(']
 sigs += ['private void key(String key)', 'private void space()', 'private void punctuation(char c)', 'private void enter(boolean forceNewline)', 'private boolean candidatesReady()', 'private boolean chooseEntry(', 'private boolean finishEntry(', 'private void commitEntry(', 'private boolean prepareTextWrite(', 'private PendingTextCommit.Result writeBound(', 'private boolean commitText(', 'private boolean commit(', 'private boolean commitPending(', 'private boolean finishRaw()', 'private boolean commitCandidate(', 'private boolean choose(int index)', 'private boolean candidateContinuationCurrent(', 'static boolean verifiedCandidateInsertion(', 'private static final class CandidateClick', 'private boolean candidateClickFields(', 'private boolean candidateClickCurrent(', 'private boolean candidateAfterCommitCurrent(']
-sigs += ['private void startLocalCommand()']
+sigs += ['private void startLocalCommand()',
+         'static SplitSelection.Snapshot connectionSnapshot(InputConnection editor){',
+         'private static SplitSelection.Snapshot connectionSnapshot(']
 fragments={sig:take(service,sig) for sig in sigs}
 
 # Reuse explicit Android stubs, never production replacements for the editing classes.
