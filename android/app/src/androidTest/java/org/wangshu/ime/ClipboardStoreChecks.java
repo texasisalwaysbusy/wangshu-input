@@ -25,7 +25,15 @@ final class ClipboardStoreChecks {
         store.remove(id,"edited");check(store.list(now,7).length()==1&&store.list(now,7).getJSONObject(0).getString("text").equals("recent"),"individual deletion preserves unrelated history");
         for(int i=0;i<110;i++)store.add("row"+i,now+i,7);check(store.list(now+200,7).length()==100,"bounded history evicts only oldest unpinned content");
         JSONArray rows=store.list(now+200,7);for(int i=0;i<rows.length();i++)store.pin(rows.getJSONObject(i).getString("id"),true);check(!store.add("must not evict a pin",now+300,7)&&store.list(now+300,7).length()==100,"all pinned capacity refuses new record without losing pins");
-        store.clear();check(new ClipboardStore(path).list(now,7).length()==0,"explicit clear persists an empty history");
+        ClipboardStore.ClearPreview clear=store.previewClear();
+        check(clear.count==100,"clear preview counts all records including pins");
+        store.pin(rows.getJSONObject(0).getString("id"),false);
+        boolean staleClear=false;
+        try{store.confirmClear(clear);}catch(ClipboardStore.StaleClearException expected){staleClear=true;}
+        check(staleClear&&new ClipboardStore(path).list(now,7).length()==100,
+                "old clear confirmation preserves newer history");
+        store.confirmClear(store.previewClear());
+        check(new ClipboardStore(path).list(now,7).length()==0,"explicit clear persists an empty history");
         class Host implements SplitSelection.Editor {String text="same|original";int start=5,end=5;public SplitSelection.Snapshot read(){return new SplitSelection.Snapshot(text,start,end);}public boolean replace(SplitSelection.Snapshot before, int a,int b,String value,int caret){text=text.substring(0,a)+value+text.substring(b);start=end=caret;return true;}}
         Host host=new Host();SplitSelection split=new SplitSelection(host);check(split.toggle(2,"丙")&&split.toggle(0,"甲")&&host.text.equals("same|丙甲original"),"split inserts non-contiguous blocks in click order at existing caret");check(split.toggle(2,"丙")&&host.text.equals("same|甲original"),"deselect removes only its earlier insertion and preserves surrounding text");check(split.toggle(2,"丙")&&host.text.equals("same|甲丙original"),"reselect appends at new selection time");
         check(split.toggle(4,"same")&&split.toggle(5,"same")&&split.toggle(4,"same")&&host.text.equals("same|甲丙sameoriginal"),"identical source strings tracked by distinct insertion IDs without global replacement");

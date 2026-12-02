@@ -10,11 +10,12 @@ import java.util.*;
 /** Native keyboard panels. Clipboard is opt-in and every new opening starts there. */
 final class PersonalPanel {
     interface Host {Context context();boolean insert(Object owner,String value);void close();void redraw();boolean privateInput();SplitSelection.Snapshot snapshot();Object splitOwner();boolean splitCurrent(Object owner);SplitSelection.Snapshot snapshotSplit(Object owner);boolean replaceSplit(Object owner,SplitSelection.Snapshot before,int start,int end,String value,int caretAfter);}
-    private final Host host;private final Context c;private boolean phrases,confirmClear;private String splitText;private SplitSelection split;private ArrayList<String> tokens;private int tokenPage;
+    private final Host host;private final Context c;private boolean phrases;private String splitText;private SplitSelection split;private ArrayList<String> tokens;private int tokenPage;
+    private ClipboardStore.ClearPreview clearPreview;
     private long viewGeneration;private Object splitEditorOwner;
     PersonalPanel(Host value){host=value;c=host.context();}
-    void open(){phrases=false;confirmClear=false;resetSplit();}
-    void resetSplit(){viewGeneration++;splitText=null;split=null;tokens=null;tokenPage=0;splitEditorOwner=null;}
+    void open(){phrases=false;resetSplit();}
+    void resetSplit(){viewGeneration++;splitText=null;split=null;tokens=null;tokenPage=0;splitEditorOwner=null;clearPreview=null;}
     private boolean current(long generation,Object owner){try{return generation==viewGeneration&&host.splitCurrent(owner)&&generation==viewGeneration;}catch(RuntimeException unavailable){return false;}}
     private boolean historyHidden(){try{return host.privateInput();}catch(RuntimeException unavailable){return true;}}
     private int dp(int n){return Math.round(n*c.getResources().getDisplayMetrics().density);}
@@ -23,16 +24,42 @@ final class PersonalPanel {
     private Button button(String text,Runnable click){Button b=new Button(c);b.setText(text);b.setAllCaps(false);b.setTextColor(c.getColor(R.color.ink));b.setTextSize(14);b.setMinWidth(0);b.setMinimumWidth(0);b.setPadding(dp(4),dp(3),dp(4),dp(3));b.setMaxLines(1);b.setEllipsize(android.text.TextUtils.TruncateAt.END);b.setAutoSizeTextTypeUniformWithConfiguration(10,14,1,android.util.TypedValue.COMPLEX_UNIT_SP);KeyboardSkin.key(c,b,false);final long generation=viewGeneration;b.setOnClickListener(v->{if(generation==viewGeneration)click.run();});return b;}
     private void action(LinearLayout row,String title,float weight,int height,Runnable click){row.addView(button(title,click),new LinearLayout.LayoutParams(0,dp(height),weight));}
     private void text(LinearLayout target,String content){TextView v=new TextView(c);v.setText(content);v.setTextColor(c.getColor(R.color.muted));v.setTextSize(14);v.setPadding(dp(12),dp(10),dp(12),dp(10));target.addView(v);}
-    private void failure(Exception error){Toast.makeText(c,error instanceof PersonalStore.UnconfirmedSaveException||error instanceof ClipboardStore.UnconfirmedSaveException?error.getMessage():"操作未完成，请重新打开后检查",Toast.LENGTH_LONG).show();}
+    private void failure(Exception error){Toast.makeText(c,error instanceof PersonalStore.UnconfirmedSaveException||error instanceof ClipboardStore.UnconfirmedSaveException||error instanceof ClipboardStore.StaleClearException?error.getMessage():"操作未完成，请重新打开后检查",Toast.LENGTH_LONG).show();}
+    private void previewClear(){
+        if(historyHidden())return;
+        try{
+            if(clearPreview==null){
+                ClipboardStore.ClearPreview preview=ClipboardStore.get(c).previewClear();
+                if(preview.count==0)return;
+                clearPreview=preview;
+            }else clearPreview=null;
+            host.redraw();
+        }catch(java.io.IOException error){failure(error);}
+    }
     View build(boolean compact,int height){
         final long generation=++viewGeneration;
         if(splitText!=null){boolean hidden=historyHidden();if(generation!=viewGeneration)return column();if(hidden)resetSplit();else return splitView(compact,height);}
-        LinearLayout panel=column(),header=row();action(header,"返回",1,height,host::close);action(header,"剪贴板",2,height,()->{phrases=false;confirmClear=false;host.redraw();});action(header,"常用语",2,height,()->{phrases=true;confirmClear=false;host.redraw();});action(header,phrases?"＋":"清空",1,height,()->{if(phrases)c.startActivity(new Intent(c,PersonalActivity.class).putExtra("phrases",true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));else{confirmClear=!confirmClear;host.redraw();}});header.getChildAt(1).setContentDescription("剪贴板标签");header.getChildAt(2).setContentDescription("常用语标签");header.getChildAt(1).setSelected(!phrases);header.getChildAt(2).setSelected(phrases);KeyboardSkin.key(c,header.getChildAt(1),!phrases);KeyboardSkin.key(c,header.getChildAt(2),phrases);panel.addView(header);
-        if(historyHidden()){text(panel,"此输入框不展示个人历史或常用语");return panel;}
+        LinearLayout panel=column(),header=row();action(header,"返回",1,height,host::close);action(header,"剪贴板",2,height,()->{phrases=false;clearPreview=null;host.redraw();});action(header,"常用语",2,height,()->{phrases=true;clearPreview=null;host.redraw();});action(header,phrases?"＋":"清空",1,height,()->{if(phrases)c.startActivity(new Intent(c,PersonalActivity.class).putExtra("phrases",true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));else previewClear();});header.getChildAt(1).setContentDescription("剪贴板标签");header.getChildAt(2).setContentDescription("常用语标签");header.getChildAt(1).setSelected(!phrases);header.getChildAt(2).setSelected(phrases);KeyboardSkin.key(c,header.getChildAt(1),!phrases);KeyboardSkin.key(c,header.getChildAt(2),phrases);panel.addView(header);
+        if(historyHidden()){clearPreview=null;text(panel,"此输入框不展示个人历史或常用语");return panel;}
         final Object editorOwner=host.splitOwner();
         if(generation!=viewGeneration)return panel;
-        if(historyHidden()){text(panel,"此输入框不展示个人历史或常用语");return panel;}
-        if(confirmClear){text(panel,"清空全部历史，包括置顶？不会清除系统剪贴板。");LinearLayout confirmation=row();action(confirmation,"取消",1,height,()->{confirmClear=false;host.redraw();});action(confirmation,"确认清空",1,height,()->{try{ClipboardStore.get(c).clear();confirmClear=false;host.redraw();}catch(Exception e){failure(e);}});panel.addView(confirmation);return panel;}
+        if(historyHidden()){clearPreview=null;text(panel,"此输入框不展示个人历史或常用语");return panel;}
+        ClipboardStore.ClearPreview preview=clearPreview;
+        if(preview!=null){
+            text(panel,"清空这 "+preview.count+" 条历史，包括置顶？系统剪贴板保留。");
+            LinearLayout confirmation=row();
+            action(confirmation,"取消",1,height,()->{clearPreview=null;host.redraw();});
+            action(confirmation,"确认清空",1,height,()->{
+                if(!current(generation,editorOwner)||historyHidden()||
+                        generation!=viewGeneration||clearPreview!=preview)return;
+                clearPreview=null;
+                try{ClipboardStore.get(c).confirmClear(preview);}
+                catch(java.io.IOException error){failure(error);}
+                host.redraw();
+            });
+            panel.addView(confirmation);
+            return panel;
+        }
         ScrollView scroll=new ScrollView(c);LinearLayout list=column();scroll.addView(list);panel.addView(scroll,new LinearLayout.LayoutParams(-1,dp(compact?100:180)));
         try{
             JSONArray items=phrases?PersonalStore.get(c).snapshot().getJSONArray("phrases"):ClipboardStore.get(c).list(System.currentTimeMillis(),AppPreferences.open(c,"clipboard").getInt("days",7));

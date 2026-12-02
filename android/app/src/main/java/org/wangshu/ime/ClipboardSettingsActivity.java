@@ -19,7 +19,32 @@ public final class ClipboardSettingsActivity extends Activity {
             .setMessage("本进程已暂停剪贴板记录。已有历史保留，重启应用及输入法后请重新核对。")
             .setPositiveButton("知道了",null).show();
     }
-    private void error(java.io.IOException e){if(e instanceof ClipboardStore.UnconfirmedSaveException)new AlertDialog.Builder(this).setTitle("历史结果未确认").setMessage(e.getMessage()).setPositiveButton("知道了",null).show();else error();}
+    private void error(java.io.IOException e){
+        if(e instanceof ClipboardStore.UnconfirmedSaveException||e instanceof ClipboardStore.StaleClearException){
+            String title=e instanceof ClipboardStore.StaleClearException?"历史未清空":"历史结果未确认";
+            new AlertDialog.Builder(this).setTitle(title).setMessage(e.getMessage())
+                .setPositiveButton("知道了",null).show();
+        }else error();
+    }
+    private void previewClear(){
+        try{
+            ClipboardStore store=ClipboardStore.get(this);
+            ClipboardStore.ClearPreview preview=store.previewClear();
+            if(preview.count==0){
+                Toast.makeText(this,"暂无剪贴板历史",Toast.LENGTH_SHORT).show();
+                return;
+            }
+            new AlertDialog.Builder(this).setTitle("清空剪贴板历史？")
+                .setMessage("清空这 "+preview.count+" 条历史，包括置顶条目。系统当前剪贴板、常用语和词库均保留。")
+                .setNegativeButton("取消",null).setPositiveButton("确认清空",(dialog,which)->{
+                    if(isFinishing()||isDestroyed())return;
+                    try{
+                        store.confirmClear(preview);
+                        Toast.makeText(this,"历史已清空",Toast.LENGTH_SHORT).show();
+                    }catch(java.io.IOException failure){error(failure);}
+                }).show();
+        }catch(java.io.IOException failure){error(failure);}
+    }
     @Override public void onCreate(Bundle saved){super.onCreate(saved);android.content.SharedPreferences preferences=getSharedPreferences("clipboard",0);LinearLayout panel=new LinearLayout(this);panel.setOrientation(LinearLayout.VERTICAL);panel.setPadding(dp(20),dp(20),dp(20),dp(24));panel.setBackgroundColor(getColor(R.color.paper));ScrollView scroll=new ScrollView(this);scroll.addView(panel);if(Build.VERSION.SDK_INT>=30)scroll.setOnApplyWindowInsetsListener((v,insets)->{android.graphics.Insets bars=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());v.setPadding(bars.left,bars.top,bars.right,bars.bottom);return insets;});setContentView(scroll);
         TextView title=new TextView(this);title.setText("剪贴板历史");title.setTextSize(26);title.setTextColor(getColor(R.color.ink));panel.addView(title);
         TextView explanation=new TextView(this);explanation.setText("默认关闭。开启后只在键盘显示时记录纯文本，打开面板也会读取当前纯文本。不会读取图片、文件或链接指向的内容。\n\n跳过系统敏感标记、密码输入框和禁止个性化学习的输入框；无法保证辨认所有未标记的秘密。关闭记录会保留已有历史，仍可手动清空。");explanation.setTextColor(getColor(R.color.muted));explanation.setPadding(0,dp(12),0,dp(16));panel.addView(explanation);
@@ -27,7 +52,7 @@ public final class ClipboardSettingsActivity extends Activity {
         enabled.setOnClickListener(v->{if(enabled.isChecked()){enabled.setChecked(false);new AlertDialog.Builder(this).setTitle("开启本机剪贴板历史？").setMessage("普通文本可能包含敏感信息。只在键盘显示时记录，最多100条；你可随时关闭、删除或清空。不会上传或包含在词库备份中。").setNegativeButton("取消",null).setPositiveButton("开启",(d,w)->saveConsent(preferences,enabled,true)).show();}else saveConsent(preferences,enabled,false);});
         TextView duration=new TextView(this);duration.setText("未置顶内容的保存期限");duration.setTextColor(getColor(R.color.ink));duration.setPadding(0,dp(20),0,dp(8));panel.addView(duration);RadioGroup group=new RadioGroup(this);int chosen=preferences.getInt("days",7);for(int days:new int[]{1,7,30}){RadioButton option=new RadioButton(this);option.setId(days);option.setText(days==1?"24 小时":days+" 天");option.setTextColor(getColor(R.color.ink));option.setMinHeight(dp(48));group.addView(option);if(days==chosen)option.setChecked(true);}panel.addView(group);group.setOnCheckedChangeListener((g,id)->{if(!preferences.edit().putInt("days",id).commit())error();});
         TextView limits=new TextView(this);limits.setText(R.string.clipboard_retention_limits);limits.setTextColor(getColor(R.color.muted));limits.setPadding(0,dp(12),0,dp(16));panel.addView(limits);
-        Button clear=new Button(this);clear.setText("清空全部历史（含置顶）");KeyboardSkin.key(this,clear,false);clear.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("清空全部剪贴板历史？").setMessage("包括置顶条目，不会清除系统当前剪贴板，也不影响常用语或词库。").setNegativeButton("取消",null).setPositiveButton("确认清空",(d,w)->{try{ClipboardStore.get(this).clear();Toast.makeText(this,"历史已清空",Toast.LENGTH_SHORT).show();}catch(java.io.IOException e){error(e);}}).show());panel.addView(clear,new LinearLayout.LayoutParams(-1,dp(56)));
+        Button clear=new Button(this);clear.setText("清空全部历史（含置顶）");KeyboardSkin.key(this,clear,false);clear.setOnClickListener(v->previewClear());panel.addView(clear,new LinearLayout.LayoutParams(-1,dp(56)));
         Button back=new Button(this);back.setText("返回");KeyboardSkin.key(this,back,false);back.setOnClickListener(v->finish());panel.addView(back,new LinearLayout.LayoutParams(-1,dp(48)));ThemeBars.navigation(this,getWindow());
     }
 }

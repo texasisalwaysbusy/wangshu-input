@@ -22,6 +22,9 @@ final class ClipboardStore {
     private byte[] baseline;
     private boolean frozen,initialized;
     static final class UnconfirmedSaveException extends IOException {UnconfirmedSaveException(){super("剪贴板历史结果未确认，已暂停记录和修改；请保留本机文件，不要重复操作");}UnconfirmedSaveException(Throwable cause){super("剪贴板历史结果未确认，已暂停记录和修改；请保留本机文件，不要重复操作",cause);}}
+    static final class StaleClearException extends IOException {
+        StaleClearException(){super("剪贴板历史已更新，请重新核对后再清空。");}
+    }
     static synchronized ClipboardStore get(Context context)throws IOException {if(startupFailure!=null)throw startupFailure;if(instance==null)try{instance=new ClipboardStore(new File(context.getFilesDir(),"clipboard-v1.json"));}catch(IOException e){startupFailure=new UnconfirmedSaveException(e);throw startupFailure;}instance.ensureReady();return instance;}
     ClipboardStore(File target)throws IOException {
         path=target;marker=new File(target+".pending");file=new AtomicFile(target);rows=new JSONArray();ensureReady();baseline=readBase();if(baseline!=null)try{JSONObject source=new JSONObject(decodeUtf8(baseline));if(!(source.get("version") instanceof Integer)||source.getInt("version")!=1)throw new IOException("不支持的剪贴板版本");rows=validate(source.getJSONArray("items"));}catch(JSONException e){throw new IOException("剪贴板历史不可读，原文件保留",e);}initialized=true;
@@ -65,5 +68,30 @@ final class ClipboardStore {
     synchronized void edit(String id,String expected,String value)throws IOException {ensureReady();PersonalStore.text(value,MAX_TEXT,true);JSONArray next=copy();try{for(int i=0;i<next.length();i++){JSONObject other=next.getJSONObject(i);if(!id.equals(other.getString("id"))&&value.equals(other.getString("text")))throw new IOException("已有相同内容的条目");}for(int i=0;i<next.length();i++){JSONObject item=next.getJSONObject(i);if(id.equals(item.getString("id"))){if(!expected.equals(item.getString("text")))throw new IOException("条目已经改变，请重新打开");item.put("text",value);save(next);return;}}throw new IOException("条目不存在");}catch(JSONException e){throw new IOException("历史保存失败",e);}}
     synchronized void pin(String id,boolean pin)throws IOException {ensureReady();JSONArray next=copy();try{for(int i=0;i<next.length();i++){JSONObject item=next.getJSONObject(i);if(id.equals(item.getString("id"))){item.put("pinned",pin);save(next);return;}}throw new IOException("条目不存在");}catch(JSONException e){throw new IOException("历史保存失败",e);}}
     synchronized void remove(String id,String expected)throws IOException {ensureReady();JSONArray next=copy();try{for(int i=0;i<next.length();i++)if(id.equals(next.getJSONObject(i).getString("id"))){if(!expected.equals(next.getJSONObject(i).getString("text")))throw new IOException("条目已改变，请重新打开");next.remove(i);save(next);return;}}catch(JSONException e){throw new IOException("历史保存失败",e);}}
-    synchronized void clear()throws IOException {save(new JSONArray());}
+    static final class ClearPreview {
+        private final ClipboardStore owner;
+        private final byte[] expected;
+        private boolean used;
+        final int count;
+
+        private ClearPreview(ClipboardStore owner,byte[] expected,int count) {
+            this.owner=owner;
+            this.expected=expected;
+            this.count=count;
+        }
+    }
+
+    synchronized ClearPreview previewClear()throws IOException {
+        ensureReady();
+        // Each confirmed save replaces this byte array, even if its length is unchanged.
+        return new ClearPreview(this,baseline,rows.length());
+    }
+
+    synchronized void confirmClear(ClearPreview preview)throws IOException {
+        if(preview==null||preview.owner!=this||preview.used||preview.expected!=baseline)
+            throw new StaleClearException();
+        preview.used=true;
+        ensureReady();
+        if(preview.count!=0)save(new JSONArray());
+    }
 }
