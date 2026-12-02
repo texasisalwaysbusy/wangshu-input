@@ -47,9 +47,9 @@ inline std::u16string_view eligibleLine(std::u16string_view before,std::u16strin
  // Never truncate an unsafe code/URL prefix into apparently safe prose.
  if(line.size()>256||!safeLine(line)||
     (!after.empty()&&!separator(after.front())&&!sentencePeriod(after,0)))return {};
- const auto period=line.find_last_of(u'.');
- if(period!=std::u16string_view::npos){
-  line.remove_prefix(period+1);
+ const auto sentenceEnd = line.find_last_of(u".!?。！？");
+ if(sentenceEnd != std::u16string_view::npos){
+  line.remove_prefix(sentenceEnd + 1);
   while(!line.empty()&&(line.front()==u' '||line.front()==u'\t'))line.remove_prefix(1);
  }
  return line;

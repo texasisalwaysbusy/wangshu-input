@@ -55,6 +55,17 @@ int main(int argc,char**argv){try{wangshu::Engine e;check(argc==2&&e.load(argv[1
        "complete an English word after sentence whitespace");
  check(sameSuggestions(e.predict("换上太阳能电","",false),e.predict("前一句写完了. 换上太阳能电","",false)),
        "complete a Chinese word after an ASCII sentence period");
+ check(sameSuggestions(e.predict("I would ","",true),e.predict("The note ended! I would ","",true)) &&
+       sameSuggestions(e.predict("I would ","",true),e.predict("Did it end? I would ","",true)),
+       "restart complete examples after ASCII sentence punctuation");
+ check(sameSuggestions(e.predict("I would ","",true),e.predict("上句写完了。I would ","",true)) &&
+       sameSuggestions(e.predict("I would ","",true),e.predict("你看见了？\tI would ","",true)) &&
+       sameSuggestions(e.predict("I would ","",true),e.predict("等等！ I would ","",true)),
+       "restart complete examples after Chinese sentence punctuation");
+ check(e.predict("https://example.com? I would ","",true).empty() &&
+       e.predict("mail@example.com。I would ","",true).empty() &&
+       e.predict("I would! ","",true).empty(),
+       "new sentence boundaries preserve unsafe and empty context guards");
  check(sameSuggestions(e.predict("The weath","",true),e.predict("The weath",". Thanks.",true))&&
        sameSuggestions(e.predict("The weath","",true),e.predict("The weath",".",true)),
        "allow a proper period at the insertion boundary");
