@@ -343,16 +343,46 @@ struct App {
         catch(...){SendMessageW(item(LearnEnabled),BM_SETCHECK,learningSnapshot.data.enabled?BST_CHECKED:BST_UNCHECKED,0);throw;}
     }
     void saveLearning(){
-        int index=selected;std::string key,text;bool fixed=true;
-        if(index>=0){if(static_cast<size_t>(index)>=learningSnapshot.data.entries.size())throw std::runtime_error("Ranking entry changed; refresh");const auto& value=learningSnapshot.data.entries[index];key=value.key;text=value.text;fixed=!value.pinned;}
-        else{key=narrow(controlText(item(Key)));text=narrow(controlText(item(Text)));}
-        learningSnapshot=store->modifyLearning(learningSnapshot.revision,[&](wangshu::LearningData& data){data.pin(key,text,fixed,wangshu::WindowsPersonalStore::learningNow());});reload();
+        if(readError||loading||learningReadError||learningSnapshot.fromBackup)
+            throw std::runtime_error("Refresh ranking before editing");
+        const int index=selected;
+        const auto revision=learningSnapshot.revision;
+        std::string key,text;
+        bool fixed=true;
+        if(index>=0){
+            if(static_cast<size_t>(index)>=learningSnapshot.data.entries.size())
+                throw std::runtime_error("Ranking entry changed; refresh");
+            const auto& entry=learningSnapshot.data.entries[index];
+            key=entry.key;
+            text=entry.text;
+            fixed=!entry.pinned;
+        }else{
+            key=narrow(controlText(item(Key)));
+            text=narrow(controlText(item(Text)));
+        }
+        if(!ranking()||selected!=index||readError||loading||learningReadError||
+           learningSnapshot.revision!=revision)
+            throw std::runtime_error("Ranking entry changed while reading the edit; select it again");
+        learningSnapshot=store->modifyLearning(revision,[&](wangshu::LearningData& data){
+            data.pin(key,text,fixed,wangshu::WindowsPersonalStore::learningNow());
+        });
+        reload();
     }
     void removeLearning(){
-        if(selected<0||static_cast<size_t>(selected)>=learningSnapshot.data.entries.size()){MessageBoxW(window,L"先选择要忘记的个人排序项。",L"选择条目",MB_OK);return;}
-        if(MessageBoxW(window,L"只忘记该词的个人选择次数与固定状态；内置词库和手动词条不会删除。是否继续？",L"忘记个人权重",MB_YESNO|MB_ICONQUESTION)!=IDYES)return;
-        auto value=learningSnapshot.data.entries[selected];
-        learningSnapshot=store->forgetLearning(learningSnapshot.revision,value.key,value.text);
+        if(readError||loading||learningReadError||learningSnapshot.fromBackup)
+            throw std::runtime_error("Refresh ranking before editing");
+        if(selected<0||static_cast<size_t>(selected)>=learningSnapshot.data.entries.size()){
+            MessageBoxW(window,L"先选择要忘记的个人排序项。",L"选择条目",MB_OK);
+            return;
+        }
+        const auto value=learningSnapshot.data.entries[selected];
+        const auto revision=learningSnapshot.revision;
+        const auto message=wide(value.key)+L" · "+preview(value.text)+
+            L"\n\n只忘记这条个人排序，保留内置词库和手动词条。是否继续？";
+        if(MessageBoxW(window,message.c_str(),L"忘记个人权重",
+                       MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES)return;
+        if(!ranking()||readError||loading||learningReadError||learningSnapshot.revision!=revision)return;
+        learningSnapshot=store->forgetLearning(revision,value.key,value.text);
         reload();
     }
     void recover(){
