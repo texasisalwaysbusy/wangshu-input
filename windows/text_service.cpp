@@ -296,7 +296,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     std::shared_ptr<const UppercaseLatch> uppercaseLatch;
     std::optional<UppercaseKey> uppercaseClaim;
     std::shared_ptr<const wangshu::voice_position::Snapshot> voicePosition;unsigned long long voiceGeneration=0;bool voiceLastStopPreserved=false;
-    bool voiceStopInProgress=false;
+    bool voiceStopInProgress=false,voiceSapiStarting=false;
     bool calculationAssociation=false;std::string associationPersonalRevision,associationLearningRevision;
     std::string calculation;wangshu::context_math::Kind calculationKind=wangshu::context_math::Kind::Value;std::shared_ptr<const wangshu::voice_position::Snapshot> calculationPosition;ITfContext* calculationTarget=nullptr;unsigned long long calculationGeneration=0;
     struct PredictionRequest {
@@ -1602,7 +1602,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             update();
         }catch(...){}
     }
-    bool eats(ITfContext* c,WPARAM k){if(!loaded||disabled(c))return false;if(listening&&k==VK_ESCAPE)return true;if(!voiceReview.empty()&&(k==VK_RETURN||k==VK_SPACE||k==VK_ESCAPE))return true;if(ctrl()&&shift()&&(k=='M'||k=='V'))return true;if(ctrl()||(GetKeyState(VK_MENU)&0x8000))return false;if(k==VK_SPACE&&shift())return true;if(!chinese)return false;if(!buffer.empty()&&(k==VK_SPACE||k==VK_RETURN||k==VK_BACK||k==VK_ESCAPE||k==VK_NEXT||k==VK_PRIOR||(k>='1'&&k<='9')))return true;if(!buffer.empty()&&buffer[0]=='\\'&&k>='0'&&k<='9'&&!dictionary().lookup(buffer+static_cast<char>(k)).empty())return true;char a=character(k);if((buffer.empty()||buffer[0]!='\\')&&(a=='`'||(wangshu::mixed::active(buffer)&&a>=32&&a<=126)))return true;return (a>='a'&&a<='z')||(a>='A'&&a<='Z')||a=='\\'||(!buffer.empty()&&a=='\'')||(a&&std::strchr(",.?!;:",a));}
+    bool eats(ITfContext* c,WPARAM k){if(!loaded||disabled(c))return false;if((listening||voiceSapiStarting)&&k==VK_ESCAPE)return true;if(!voiceReview.empty()&&(k==VK_RETURN||k==VK_SPACE||k==VK_ESCAPE))return true;if(ctrl()&&shift()&&(k=='M'||k=='V'))return true;if(ctrl()||(GetKeyState(VK_MENU)&0x8000))return false;if(k==VK_SPACE&&shift())return true;if(!chinese)return false;if(!buffer.empty()&&(k==VK_SPACE||k==VK_RETURN||k==VK_BACK||k==VK_ESCAPE||k==VK_NEXT||k==VK_PRIOR||(k>='1'&&k<='9')))return true;if(!buffer.empty()&&buffer[0]=='\\'&&k>='0'&&k<='9'&&!dictionary().lookup(buffer+static_cast<char>(k)).empty())return true;char a=character(k);if((buffer.empty()||buffer[0]!='\\')&&(a=='`'||(wangshu::mixed::active(buffer)&&a>=32&&a<=126)))return true;return (a>='a'&&a<='z')||(a>='A'&&a<='Z')||a=='\\'||(!buffer.empty()&&a=='\'')||(a&&std::strchr(",.?!;:",a));}
     HRESULT bindVoice(ITfContext* c){
         if(!c||disabled(c)||composition)return E_ABORT;
         ITfContext* current=focused();bool focusedHere=current==c;drop(current);if(!focusedHere)return E_ABORT;
@@ -1702,8 +1702,127 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         drop(oldGrammar);drop(oldContext);drop(oldRecognizer);drop(oldTarget);
         return localStopped;
     }
+    void startSapiVoice(){
+        if(!voiceTarget||!voicePosition||!popup)return;
+        struct Starting {
+            bool& flag;
+            explicit Starting(bool& value):flag(value){flag=true;}
+            ~Starting(){flag=false;}
+        } starting(voiceSapiStarting);
+        const auto generation=voiceGeneration, epoch=focusEpoch;
+        const auto position=voicePosition;
+        auto* const target=voiceTarget;
+        const HWND window=popup;
+        auto ownsBinding=[&]{
+            return generation==voiceGeneration&&target==voiceTarget&&position==voicePosition;
+        };
+        auto current=[&]{return ownsBinding()&&epoch==focusEpoch&&popup==window;};
+        auto releaseTarget=[](ITfContext* value){value->Release();};
+        target->AddRef();
+        std::unique_ptr<ITfContext,decltype(releaseTarget)> heldTarget(target,releaseTarget);
+        struct Setup {
+            ISpObjectTokenCategory* category=nullptr;
+            ISpObjectTokenCategory* audioCategory=nullptr;
+            IEnumSpObjectTokens* tokens=nullptr;
+            ISpObjectToken* language=nullptr;
+            ISpObjectToken* audio=nullptr;
+            wchar_t* audioId=nullptr;
+            ISpRecognizer* engine=nullptr;
+            ISpRecoContext* context=nullptr;
+            ISpRecoGrammar* rules=nullptr;
+            bool inputAttempted=false, dictationAttempted=false;
+
+            void releaseTokens(){
+                drop(audio);drop(language);drop(tokens);drop(audioCategory);drop(category);
+                CoTaskMemFree(std::exchange(audioId,nullptr));
+            }
+            ~Setup(){
+                if(rules&&dictationAttempted)rules->SetDictationState(SPRS_INACTIVE);
+                if(engine&&inputAttempted)engine->SetRecoState(SPRST_INACTIVE_WITH_PURGE);
+                drop(rules);drop(context);drop(engine);
+                releaseTokens();
+            }
+        };
+        HRESULT h=S_OK;
+        bool timerArmed=false;
+        {
+            Setup setup;
+            // Run one external call at a time. Setup owns the references even
+            // when that call synchronously cancels the service's binding.
+            auto step=[&](auto call){
+                if(SUCCEEDED(h))h=current()?call():E_ABORT;
+            };
+            step([&]{return CoCreateInstance(CLSID_SpObjectTokenCategory,nullptr,CLSCTX_INPROC_SERVER,
+                         IID_ISpObjectTokenCategory,reinterpret_cast<void**>(&setup.category));});
+            step([&]{return setup.category->SetId(SPCAT_RECOGNIZERS,FALSE);});
+            step([&]{return setup.category->EnumTokens(L"Language=804;Vendor=Microsoft",nullptr,&setup.tokens);});
+            step([&]{
+                ULONG count=0;
+                const HRESULT result=setup.tokens->Next(1,&setup.language,&count);
+                return FAILED(result)?result:count==1&&setup.language?S_OK:E_FAIL;
+            });
+            step([&]{return CoCreateInstance(CLSID_SpObjectTokenCategory,nullptr,CLSCTX_INPROC_SERVER,
+                IID_ISpObjectTokenCategory,reinterpret_cast<void**>(&setup.audioCategory));});
+            step([&]{return setup.audioCategory->SetId(SPCAT_AUDIOIN,FALSE);});
+            step([&]{return setup.audioCategory->GetDefaultTokenId(&setup.audioId);});
+            step([&]{return setup.audioId&&*setup.audioId
+                ?CoCreateInstance(CLSID_SpObjectToken,nullptr,CLSCTX_INPROC_SERVER,
+                                  IID_ISpObjectToken,reinterpret_cast<void**>(&setup.audio))
+                :E_FAIL;});
+            step([&]{return setup.audio->SetId(nullptr,setup.audioId,FALSE);});
+            step([&]{return CoCreateInstance(CLSID_SpInprocRecognizer,nullptr,CLSCTX_INPROC_SERVER,
+                         IID_ISpRecognizer,reinterpret_cast<void**>(&setup.engine));});
+            step([&]{return setup.engine->SetRecognizer(setup.language);});
+            step([&]{return checkVoiceRead();});
+            step([&]{
+                setup.inputAttempted=true;
+                return setup.engine->SetInput(setup.audio,TRUE);
+            });
+            step([&]{return setup.engine->CreateRecoContext(&setup.context);});
+            step([&]{return setup.context->SetNotifyWindowMessage(window,VoiceMessage,0,0);});
+            step([&]{return setup.context->SetInterest(SPFEI(SPEI_RECOGNITION),SPFEI(SPEI_RECOGNITION));});
+            step([&]{return setup.context->CreateGrammar(1,&setup.rules);});
+            step([&]{return setup.rules->LoadDictation(nullptr,SPLO_STATIC);});
+            // Release temporary token references before the final ownership check.
+            setup.releaseTokens();
+            step([&]{return checkVoiceRead();});
+            step([&]{timerArmed=SetTimer(window,VoiceTimer,250,nullptr)!=0;return timerArmed?S_OK:E_FAIL;});
+            step([&]{
+                setup.dictationAttempted=true;
+                return setup.rules->SetDictationState(SPRS_ACTIVE);
+            });
+            step([&]{return setup.engine->SetRecoState(SPRST_ACTIVE_ALWAYS);});
+            step([&]{return checkVoiceRead();});
+            if(SUCCEEDED(h)&&current()){
+                status=L"Ctrl+Shift+V 停止；切换输入框自动停止";
+                recognizer=std::exchange(setup.engine,nullptr);
+                recoContext=std::exchange(setup.context,nullptr);
+                grammar=std::exchange(setup.rules,nullptr);
+                listening=true;
+                // An event sent during setup may have been observed before publication.
+                PostMessageW(window,VoiceMessage,0,0);
+                update();
+                return;
+            }
+        }
+        if(timerArmed&&popup==window)KillTimer(window,VoiceTimer);
+        if(!ownsBinding())return;
+        const bool editorChanged=!current();
+        stopVoice();
+        if(h==E_ACCESSDENIED)voiceRecovery.clear();
+        if(editorChanged)return;
+        status=h==E_ACCESSDENIED?L"隐私输入框已取消语音":
+            L"无法在当前输入位置启动本地语音；请检查本地模型和麦克风";
+        update();
+    }
     void startVoice(ITfContext* c){
         if(voiceStopInProgress)return;
+        if(voiceSapiStarting){
+            stopVoice();
+            status.clear();
+            update();
+            return;
+        }
         clearVoiceUndo();
         if(activationFlags&(TF_TMAE_SECUREMODE|TF_TMAE_COMLESS|TF_TMAE_CONSOLE|TF_TMAE_UIELEMENTENABLEDONLY)){stopVoice();status=L"当前 Windows 输入上下文仅启用键盘文字，未启动麦克风";update();return;}
         if(localVoice.active()){
@@ -1726,26 +1845,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             }
             listening=true;status=L"正在准备本地模型；Ctrl+Shift+V 完成，切换输入框取消";update();return;
         }
-        ISpObjectTokenCategory* category=nullptr;IEnumSpObjectTokens* tokens=nullptr;ISpObjectToken* token=nullptr;
-        HRESULT h=CoCreateInstance(CLSID_SpObjectTokenCategory,nullptr,CLSCTX_INPROC_SERVER,IID_ISpObjectTokenCategory,reinterpret_cast<void**>(&category));
-        if(SUCCEEDED(h))h=category->SetId(SPCAT_RECOGNIZERS,FALSE);
-        // Only an already installed Microsoft Chinese desktop recognizer. Never download a model.
-        if(SUCCEEDED(h))h=category->EnumTokens(L"Language=804;Vendor=Microsoft",nullptr,&tokens);
-        if(SUCCEEDED(h)){ULONG n=0;h=tokens->Next(1,&token,&n);if(n!=1)h=E_FAIL;}
-        if(SUCCEEDED(h))h=CoCreateInstance(CLSID_SpInprocRecognizer,nullptr,CLSCTX_INPROC_SERVER,IID_ISpRecognizer,reinterpret_cast<void**>(&recognizer));
-        if(SUCCEEDED(h))h=recognizer->SetRecognizer(token);
-        if(SUCCEEDED(h))h=recognizer->SetInput(nullptr,TRUE);
-        if(SUCCEEDED(h))h=recognizer->CreateRecoContext(&recoContext);
-        if(SUCCEEDED(h))h=recoContext->SetNotifyWindowMessage(popup,VoiceMessage,0,0);
-        if(SUCCEEDED(h))h=recoContext->SetInterest(SPFEI(SPEI_RECOGNITION),SPFEI(SPEI_RECOGNITION));
-        if(SUCCEEDED(h))h=recoContext->CreateGrammar(1,&grammar);
-        if(SUCCEEDED(h))h=grammar->LoadDictation(nullptr,SPLO_STATIC);
-        if(SUCCEEDED(h))h=grammar->SetDictationState(SPRS_ACTIVE);
-        if(SUCCEEDED(h))h=recognizer->SetRecoState(SPRST_ACTIVE_ALWAYS);
-        drop(token);drop(tokens);drop(category);
-        if(FAILED(h)){stopVoice();status=L"未找到可用的本地中文语音模型或麦克风；未转云识别";}
-        else{listening=true;status=L"Ctrl+Shift+V 停止；切换输入框自动停止";SetTimer(popup,VoiceTimer,250,nullptr);}
-        update();
+        startSapiVoice();
     }
     void pollVoice() noexcept{const auto generation=voiceGeneration;try{
         if(localVoice.stopPending()){
@@ -2091,9 +2191,9 @@ public:
             else if(!buffer.empty()&&!(candidates.empty()?commit(c,wangshu::mixed::raw(buffer)):selectCandidate(c,0)))return S_OK;
             startVoice(c);return S_OK;
         }
-        if(listening&&k==VK_ESCAPE){const bool stopped=stopVoice();voiceRecovery.clear();status=stopped?L"":VoiceStopPendingHint;update();return S_OK;}
+        if((listening||voiceSapiStarting)&&k==VK_ESCAPE){const bool stopped=stopVoice();voiceRecovery.clear();status=stopped?L"":VoiceStopPendingHint;update();return S_OK;}
         if(!voiceReview.empty()){if(k==VK_RETURN||k==VK_SPACE){std::string value=voiceReview;commit(c,value);*eat=TRUE;return S_OK;}if(k==VK_ESCAPE){stopVoice();voiceRecovery.clear();status.clear();update();return S_OK;}stopVoice(true);}
-        if(listening)stopVoice();
+        if(listening||voiceSapiStarting)stopVoice();
         if(ctrl()&&shift()&&k=='M'){math=!math;status=math?L"数学模式 · \\alpha 符号 · 算式 = 后点选精确结果":L"";update();return S_OK;}
         if(k==VK_SPACE&&shift()){if(!buffer.empty()&&!commit(c,emojiPicker?"":wangshu::mixed::raw(buffer)))return S_OK;chinese=!chinese;status=chinese?L"中文输入":L"English";update();return S_OK;}
         if(k==VK_NEXT||k==VK_PRIOR){
@@ -2234,7 +2334,7 @@ public:
         clearUppercase();
         clearVoiceUndo();
         if(clipboardPanel){clearClipboard();status.clear();if(popup)ShowWindow(popup,SW_HIDE);}
-        if(c!=voiceTarget&&(listening||!voiceReview.empty())){stopVoice(true);status.clear();if(popup)ShowWindow(popup,SW_HIDE);}
+        if(c!=voiceTarget&&(listening||voiceSapiStarting||!voiceReview.empty())){stopVoice(true);status.clear();if(popup)ShowWindow(popup,SW_HIDE);}
         clearCalculation();
         cancelLearning();
         ++focusEpoch;
