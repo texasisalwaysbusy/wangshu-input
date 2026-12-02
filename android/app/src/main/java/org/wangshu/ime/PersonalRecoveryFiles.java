@@ -218,14 +218,18 @@ final class PersonalRecoveryFiles {
             Path pending = sidecar(file, SUFFIXES[PENDING]);
             if (plan.originals[PENDING] == null) SettingsRecoveryFiles.writeNew(pending, new byte[]{1});
             SettingsRecoveryFiles.forceDirectory(parent);
-            for (int i : new int[]{BACKUP, STAGED}) {
-                if (plan.originals[i] != null) Files.delete(sidecar(file, SUFFIXES[i]));
-            }
+
+            // Keep a readable local backup available if publishing the replacement fails.
             Files.move(replacement, file, ATOMIC_MOVE, REPLACE_EXISTING);
             if (!Arrays.equals(plan.payload, readOriginal(file, PersonalStore.MAX_BYTES))) {
                 throw new PersonalStore.UnconfirmedSaveException();
             }
             SettingsRecoveryFiles.forceDirectory(archive);
+            SettingsRecoveryFiles.forceDirectory(parent);
+
+            for (int i : new int[]{BACKUP, STAGED}) {
+                if (plan.originals[i] != null) Files.delete(sidecar(file, SUFFIXES[i]));
+            }
             SettingsRecoveryFiles.forceDirectory(parent);
             // A reboot before this unlink persists can only cause another blocked recovery.
             Files.delete(pending);
