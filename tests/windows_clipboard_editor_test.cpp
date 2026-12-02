@@ -159,6 +159,79 @@ int main(int argc,char** argv) {
         first->doc.value=L"Hi BZ";
         check(press(first,'1')&&first->doc.value==L"Hi BZ"&&first->doc.textWrites==0,
               "same-offset document change rejects a pending paste");
+        auto lateBodyChange=[&](const std::wstring& changed, bool splitUndo) {
+            reset();
+            check(panel(),"open before final input-scope verification");
+            if(splitUndo) {
+                check(press(first,'2')&&press(first,'1')&&first->doc.value==L"Hi AHiZ",
+                      "insert an owned block before testing late withdrawal");
+            }
+            const auto initialWrites=first->doc.textWrites;
+            const auto captureTarget=first->fullReads+2; // verification and read/write capture
+            const auto caret=first->doc.cursor;
+            bool changedDuringScope=false;
+            first->onInputScope=[&] {
+                if(changedDuringScope||first->fullReads!=captureTarget)return;
+                changedDuringScope=true;
+                first->doc.value=changed;
+            };
+            const bool acceptedKey=press(first,'1');
+            first->onInputScope={};
+            const bool preserved=first->doc.value==changed&&first->doc.cursor==caret&&
+                first->doc.textWrites==initialWrites&&!WindowsClipboardTestAccess::visible(service);
+            std::cout<<"LATE "<<(splitUndo?"withdraw":"insert")<<" callback="<<changedDuringScope
+                     <<" body_preserved="<<(first->doc.value==changed)
+                     <<" additional_writes="<<(first->doc.textWrites-initialWrites)<<" panel_closed="
+                     <<!WindowsClipboardTestAccess::visible(service)<<'\n';
+            check(acceptedKey&&changedDuringScope,"fixture applies same-offset change at the final scope query");
+            return preserved;
+        };
+        const bool withdrawalPreserved=lateBodyChange(L"Hi AXXZ",true);
+        const bool insertionPreserved=lateBodyChange(L"Hi BZ",false);
+        check(withdrawalPreserved,"late host replacement survives obsolete split withdrawal");
+        check(insertionPreserved,"late host edit rejects whole insertion before SetText");
+
+        auto lateStateChange=[&](const std::function<void()>& change) {
+            reset();
+            check(panel(),"open before late host state change");
+            const auto target=first->fullReads+2;
+            bool invoked=false;
+            first->onInputScope=[&] {
+                if(invoked||first->fullReads!=target)return;
+                invoked=true;
+                change();
+            };
+            const bool accepted=press(first,'1');
+            first->onInputScope={};
+            const bool stopped=accepted&&invoked&&first->doc.value==L"Hi AZ"&&
+                first->doc.textWrites==0&&!WindowsClipboardTestAccess::visible(service);
+            first->doc.noFull=first->doc.noRead=false;
+            return stopped;
+        };
+        check(lateStateChange([&]{first->doc.selectionEnd=1;}),
+              "late noncollapsed selection rejects the original insertion range");
+        check(lateStateChange([&]{first->doc.cursor=1;}),
+              "late caret movement stops insertion without restoring the old caret");
+        check(lateStateChange([&]{first->scope=IS_PRIVATE;}),
+              "late private scope rejects insertion");
+        check(lateStateChange([&]{first->doc.noFull=true;}),
+              "late snapshot failure stops before SetText");
+        check(lateStateChange([&]{first->doc.noRead=true;}),
+              "late text read failure stops before SetText");
+        check(lateStateChange([&]{focus(second);focus(first);})&&second->doc.value==secondText&&
+              second->doc.textWrites==0,
+              "focus away and back during final scope query retires the old session");
+
+        reset();
+        check(panel(),"open before successful write with unreadable result");
+        auto* unconfirmed=candidate();
+        first->doc.afterWrite=[&]{first->doc.noRead=true;};
+        check(press(first,'1')&&first->doc.textWrites==1&&!WindowsClipboardTestAccess::visible(service),
+              "successful write with failed readback closes the clipboard session");
+        check(unconfirmed->Finalize()==E_UNEXPECTED&&first->doc.textWrites==1,
+              "unconfirmed clipboard write cannot be replayed by its old candidate");
+        unconfirmed->Release();
+
         reset();
         check(panel(),"open before another instance replaces a history identity");
         auto state=history->read(now);

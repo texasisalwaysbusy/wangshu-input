@@ -152,6 +152,14 @@ bool TextService::applyClipboard(const std::shared_ptr<ClipboardPanel>& panel,st
                                 const wangshu::clipboard_edit::Edit& edit,bool& attempted) {
     auto current=[&]{return clipboardCurrent(panel,generation);};
     if (!current()) return false;
+    const auto stamp=revision;
+    // This check must not call the host after the final text/range verification.
+    auto owned=[&] {
+        return clipboardPanel==panel&&panel->generation==generation&&focusEpoch==panel->epoch&&
+            revision==stamp&&manager&&loaded&&!composition&&buffer.empty()&&!privateInput&&
+            !listening&&voiceReview.empty()&&
+            !(activationFlags&(TF_TMAE_SECUREMODE|TF_TMAE_COMLESS|TF_TMAE_CONSOLE));
+    };
     auto* context=panel->owner.get();
     const auto result=runSynchronousEdit(context,TF_ES_READWRITE,[&](TfEditCookie cookie) {
         if (!current()||FAILED(clipboardScope(context,cookie))||!current()) return E_ABORT;
@@ -162,6 +170,17 @@ bool TextService::applyClipboard(const std::shared_ptr<ClipboardPanel>& panel,st
         const auto range=wangshu::clipboard_edit::editRange(caret.get(),cookie,before,edit);
         if (!range||!current()||FAILED(clipboardScope(context,cookie))||
             !wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get())||!current()) return E_ABORT;
+        // Scope and focus queries may synchronously change the document while
+        // leaving the caret at the same offset. Rebind the original edit range
+        // to a fresh snapshot before issuing the single write.
+        wangshu::voice_position::Snapshot fresh;
+        if (!owned()||FAILED(wangshu::voice_position::capture(context,cookie,fresh))||
+            !(fresh==before)||!owned()) return E_ABORT;
+        const auto checked=wangshu::clipboard_edit::editRange(caret.get(),cookie,fresh,edit);
+        LONG start=1,end=1;
+        if (!checked||FAILED(range->CompareStart(cookie,checked.get(),TF_ANCHOR_START,&start))||start||
+            FAILED(range->CompareEnd(cookie,checked.get(),TF_ANCHOR_END,&end))||end||
+            !wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get())||!owned()) return E_ABORT;
         attempted=true;
         if (FAILED(range->SetText(cookie,0,edit.replacement.c_str(),static_cast<LONG>(edit.replacement.size())))||
             !current()||FAILED(clipboardScope(context,cookie))||!current()) return E_ABORT;
