@@ -296,6 +296,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     std::shared_ptr<const UppercaseLatch> uppercaseLatch;
     std::optional<UppercaseKey> uppercaseClaim;
     std::shared_ptr<const wangshu::voice_position::Snapshot> voicePosition;unsigned long long voiceGeneration=0;bool voiceLastStopPreserved=false;
+    bool voiceStopInProgress=false;
     bool calculationAssociation=false;std::string associationPersonalRevision,associationLearningRevision;
     std::string calculation;wangshu::context_math::Kind calculationKind=wangshu::context_math::Kind::Value;std::shared_ptr<const wangshu::voice_position::Snapshot> calculationPosition;ITfContext* calculationTarget=nullptr;unsigned long long calculationGeneration=0;
     struct PredictionRequest {
@@ -1650,6 +1651,10 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             drop(target);if(retain){voiceRecovery=std::move(text);status=L"语音位置已变化，结果暂存内存；Ctrl+Shift+V 重新定位后再确认";update();}return;
         }
         stopVoice();
+        if(voiceGeneration!=generation+1){
+            drop(target);
+            return;
+        }
         if(position==E_ACCESSDENIED){voiceRecovery.clear();status=L"隐私输入框已取消语音";}
         else if(FAILED(position)){voiceRecovery=std::move(text);status=L"语音位置已变化，结果暂存内存；Ctrl+Shift+V 重新定位后再确认";}
         else{voiceTarget=target;target=nullptr;voicePosition=std::move(bound);voiceReview=std::move(text);status=L"请核对：Enter/空格插入 · Esc取消";SetTimer(popup,VoiceTimer,250,nullptr);}
@@ -1659,18 +1664,31 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     bool stopVoice(bool preserve=false){
         voiceLastStopPreserved=preserve;if(preserve&&!voiceReview.empty())voiceRecovery=std::move(voiceReview);
         voiceReview.clear();voicePosition.reset();++voiceGeneration;
+        struct StopInProgress {
+            bool& flag;
+            bool previous;
+            explicit StopInProgress(bool& value):flag(value),previous(std::exchange(value,true)){}
+            ~StopInProgress(){flag=previous;}
+        } inProgress(voiceStopInProgress);
+        // COM calls can reenter focus and shutdown handlers. Detach the whole
+        // session before the first call; the local references own its teardown.
+        auto* oldGrammar=std::exchange(grammar,nullptr);
+        auto* oldContext=std::exchange(recoContext,nullptr);
+        auto* oldRecognizer=std::exchange(recognizer,nullptr);
+        auto* oldTarget=std::exchange(voiceTarget,nullptr);
         const bool localStopped=localVoice.cancel();
         if(popup){
             KillTimer(popup,VoiceTimer);
             if(!localStopped)SetTimer(popup,VoiceTimer,100,nullptr);
         }
         listening=false;
-        if(grammar)grammar->SetDictationState(SPRS_INACTIVE);
-        if(recognizer)recognizer->SetRecoState(SPRST_INACTIVE_WITH_PURGE);
-        drop(grammar);drop(recoContext);drop(recognizer);drop(voiceTarget);
+        if(oldGrammar)oldGrammar->SetDictationState(SPRS_INACTIVE);
+        if(oldRecognizer)oldRecognizer->SetRecoState(SPRST_INACTIVE_WITH_PURGE);
+        drop(oldGrammar);drop(oldContext);drop(oldRecognizer);drop(oldTarget);
         return localStopped;
     }
     void startVoice(ITfContext* c){
+        if(voiceStopInProgress)return;
         clearVoiceUndo();
         if(activationFlags&(TF_TMAE_SECUREMODE|TF_TMAE_COMLESS|TF_TMAE_CONSOLE|TF_TMAE_UIELEMENTENABLEDONLY)){stopVoice();status=L"当前 Windows 输入上下文仅启用键盘文字，未启动麦克风";update();return;}
         if(localVoice.active()){

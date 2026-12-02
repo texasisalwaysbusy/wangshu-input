@@ -2,7 +2,7 @@
 """Extract actual voiceEvents and model reentrant SAPI callbacks on Linux."""
 from pathlib import Path
 import hashlib, os, subprocess,sys
-p=Path(__file__).resolve().parent/'text_service.cpp';s=p.read_text();a=s.index('    void voiceEvents(){');b=s.index('{',a);d=0
+p=Path(__file__).resolve().parent/'text_service.cpp';s=p.read_text(encoding='utf-8');a=s.index('    void voiceEvents(){');b=s.index('{',a);d=0
 for e in range(b,len(s)):
  if s[e]=='{': d+=1
  elif s[e]=='}':
@@ -30,7 +30,7 @@ struct ISpRecoContext{ISpRecoResult* result;bool sent=false;int refs=1;void AddR
 struct ITfContext{int id;};template<class T>void drop(T*&p){p=nullptr;}void CoTaskMemFree(void*p){std::free(p);}std::string narrow(const wchar_t*s){return std::string(s,s+std::wcslen(s));}
 struct Dictionary{std::string voiceMath(std::string s){return s;}};
 struct TextService{ITfContext a{1},b{2};ITfContext* voiceTarget=&a;unsigned long long voiceGeneration=1;ISpRecoResult result;ISpRecoContext old{&result},next{&result};ISpRecoContext* recoContext=&old;bool listening=true,math=false;int reviews=0;Dictionary dict;
- ITfContext* focused(){return voiceTarget;}bool disabled(ITfContext*){return false;}Dictionary& dictionary(){return dict;}void reviewVoice(std::string){reviews++;}
+ ITfContext* focused(){return voiceTarget;}bool disabled(ITfContext*){return false;}Dictionary& dictionary(){return dict;}void recognizeVoice(std::string){reviews++;}
 ''' + method + r'''
 };
 int main(){int pass=0,fail=0;auto check=[&](bool v,const char*n){std::cout<<(v?"PASS ":"FAIL ")<<n<<"\n";(v?pass:fail)++;};
