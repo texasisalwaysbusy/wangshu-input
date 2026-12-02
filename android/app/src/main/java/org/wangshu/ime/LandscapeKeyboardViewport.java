@@ -1,6 +1,7 @@
 package org.wangshu.ime;
 
 import android.content.Context;
+import android.content.res.Configuration;
 import android.graphics.Insets;
 import android.os.Build;
 import android.view.View;
@@ -8,8 +9,10 @@ import android.view.WindowInsets;
 import android.widget.FrameLayout;
 import android.widget.ScrollView;
 
-/** A bounded landscape surface, with scrolling keys and a separate fitted voice layer. */
+/** A bounded surface for landscape and short portrait windows. */
 final class LandscapeKeyboardViewport extends FrameLayout {
+    // Six regular rows and a 96 dp editor need about 390 dp before optional content.
+    private static final int COMPACT_HEIGHT_DP = 400;
     private final ScrollView keyboard;
     private int verticalSystemInsets;
     private View voiceLayer;
@@ -33,6 +36,11 @@ final class LandscapeKeyboardViewport extends FrameLayout {
         keyboard.setVisibility(layer == null ? VISIBLE : GONE);
         if (layer != null) addView(layer, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         requestApplyInsets();
+    }
+
+    static boolean usesCompactLayout(Configuration configuration) {
+        return configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                || (configuration.screenHeightDp > 0 && configuration.screenHeightDp <= COMPACT_HEIGHT_DP);
     }
 
     static boolean configurationIncludesInsets(int sdk, int targetSdk) {

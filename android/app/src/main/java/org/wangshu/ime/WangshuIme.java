@@ -105,7 +105,9 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     private HorizontalScrollView emojiOuterScroll,emojiTabsScroll;private ScrollView emojiItemsScroll;private EmojiScrollMemory.Offsets emojiPendingOffsets;
     private long emojiScrollSession;private String emojiScrollSymbol="",emojiScrollCategory="";
     private int dp(int n){return (int)(n*getResources().getDisplayMetrics().density+.5f);}
-    private boolean compact(){return getResources().getConfiguration().orientation==android.content.res.Configuration.ORIENTATION_LANDSCAPE;}
+    private boolean compact() {
+        return LandscapeKeyboardViewport.usesCompactLayout(getResources().getConfiguration());
+    }
     private int keyHeight(){return compact()?30:48;}
     private int candidateTextSizeSp(){return CandidateTextSize.sizeSp(compact(),CandidateTextSize.read(()->getSharedPreferences("keyboard",0).getInt("candidateFontDelta",CandidateTextSize.DEFAULT)));}
     @Override public boolean onEvaluateFullscreenMode(){return false;}

@@ -9,12 +9,13 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 
-/** Measures native views using a synthetic landscape configuration. No host or setting changes. */
+/** Measures native views using synthetic window configurations. No host or setting changes. */
 final class LandscapeViewportChecks {
     private LandscapeViewportChecks() { }
 
     static String run(Instrumentation test) {
         test.runOnMainSync(() -> {
+            checkShortPortrait(test.getTargetContext());
             Configuration landscape = new Configuration(test.getTargetContext().getResources().getConfiguration());
             landscape.orientation = Configuration.ORIENTATION_LANDSCAPE;
             landscape.screenHeightDp = 200;
@@ -62,7 +63,41 @@ final class LandscapeViewportChecks {
             require(overlay.getParent() == null && scroll.getVisibility() == View.VISIBLE && scroll.getHeight() > 0,
                     "leaving voice restores the scrolling keys");
         });
-        return "PASS synthetic landscape cap, key scrolling, fitted voice including resize, and return to keys\n";
+        return "PASS short portrait and landscape caps, key scrolling, fitted voice including resize, and return to keys\n";
+    }
+
+    private static void checkShortPortrait(Context target) {
+        Configuration portrait = new Configuration(target.getResources().getConfiguration());
+        portrait.orientation = Configuration.ORIENTATION_PORTRAIT;
+        portrait.screenWidthDp = 320;
+        portrait.screenHeightDp = 330;
+        Context context = target.createConfigurationContext(portrait);
+        require(LandscapeKeyboardViewport.usesCompactLayout(context.getResources().getConfiguration()),
+                "short portrait chooses the bounded layout");
+        float density = context.getResources().getDisplayMetrics().density;
+        LandscapeKeyboardViewport viewport = new LandscapeKeyboardViewport(context);
+        LinearLayout rows = new LinearLayout(context);
+        rows.setOrientation(LinearLayout.VERTICAL);
+        rows.addView(new View(context), new LinearLayout.LayoutParams(-1, Math.round(48 * density)));
+        View last = new View(context);
+        for (int index = 0; index < 5; index++) {
+            rows.addView(index == 4 ? last : new View(context),
+                    new LinearLayout.LayoutParams(-1, Math.round(30 * density)));
+        }
+        rows.setPadding(0, Math.round(3 * density), 0, Math.round(3 * density));
+        viewport.setKeyboard(rows);
+        int width = View.MeasureSpec.makeMeasureSpec(Math.round(320 * density), View.MeasureSpec.EXACTLY);
+        measure(viewport, width, 0, View.MeasureSpec.UNSPECIFIED);
+        int editorHeight = Math.round(330 * density) - viewport.getMeasuredHeight();
+        require(editorHeight >= Math.round(96 * density), "short portrait reserves the editor height");
+        ScrollView scroll = (ScrollView) rows.getParent();
+        require(rows.getHeight() > scroll.getHeight(), "bottom controls remain in the scroll content");
+        scroll.scrollTo(0, rows.getHeight());
+        require(last.getTop() >= scroll.getScrollY()
+                        && last.getBottom() <= scroll.getScrollY() + scroll.getHeight(),
+                "short portrait can reveal the entire bottom row");
+        portrait.screenHeightDp = 401;
+        require(!LandscapeKeyboardViewport.usesCompactLayout(portrait), "ordinary portrait keeps its regular layout");
     }
 
     static void measure(View view, int width, int height, int mode) {
