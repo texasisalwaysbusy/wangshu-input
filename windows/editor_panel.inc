@@ -8,9 +8,13 @@
         if (status == CursorPanelHint || status == SelectionPanelHint) status.clear();
     }
 
-    bool editorContext(ITfContext* context, unsigned long long stamp, unsigned long long epoch) {
+    bool editorAvailable() const {
         return !(activationFlags & TF_TMAE_UIELEMENTENABLEDONLY) && hostShowsOwnUI &&
-            !clipboardPanel && !batchBackDown && !pendingRevision && backspaceCurrent(context, stamp, epoch);
+            !clipboardPanel && !batchBackDown && !pendingRevision;
+    }
+
+    bool editorContext(ITfContext* context, unsigned long long stamp, unsigned long long epoch) {
+        return editorAvailable() && backspaceCurrent(context, stamp, epoch);
     }
 
     static bool editorControl(WPARAM key) {
@@ -66,6 +70,9 @@
             auto current = [&]{
                 return editorContext(context, claim.stamp, claim.epoch) && editorPanel == panel;
             };
+            auto owned = [&]{
+                return editorPanel == panel && editorAvailable() && ownsBackspace(claim.stamp, claim.epoch);
+            };
             if (!current()) return true;
             if (panel && !panel->selecting && (key == VK_ESCAPE || key == 'E')) {
                 clearEditorPanel();
@@ -91,10 +98,12 @@
                     }
                     const auto next = destination(*boundaries, before->position, key, !toggle && panel->selecting);
                     if (!(next == before->position)) {
+                        if (guard.DoEditSession(cookie) != S_OK || !current()) return E_ABORT;
                         auto range = makeRange(context, cookie, next);
-                        auto oldRange = makeRange(context, cookie, before->position);
-                        if (!range || !oldRange || guard.DoEditSession(cookie) != S_OK ||
-                            !sameSelection(context, cookie, oldRange.get(), before->position) || !current()) return E_ABORT;
+                        if (!range || !owned()) return E_ABORT;
+                        // Cursor boundaries come from the text, even when the host kept the same offsets.
+                        const auto fresh = capture(context, cookie);
+                        if (!fresh || !(*fresh == *before) || !owned()) return E_ABORT;
                         const TF_SELECTION request{range.get(), {next.active, FALSE}};
                         if (context->SetSelection(cookie, 1, &request) != S_OK || !current() ||
                             guard.DoEditSession(cookie) != S_OK || !current()) return E_ABORT;

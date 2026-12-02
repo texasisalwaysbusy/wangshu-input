@@ -125,6 +125,35 @@ int main() {
             f.context->doc.value[0] = L'B';
             require(f.dispatch(VK_LEFT) && f.context->selections == 0, "external body change");
         });
+        scenario("late host text change preserves cursor and selection", []{
+            bool preserved = true;
+            for (const auto key : {VK_RIGHT, VK_END, VK_RETURN}) {
+                Fixture f;
+                auto& doc = f.context->doc;
+                doc.value = L"AexZ";
+                doc.cursor = 1;
+                if (key != VK_RIGHT) {
+                    doc.selectionEnd = 2;
+                    f.context->selectionStyle.ase = TF_AE_END;
+                }
+                require(f.open(), "open before changing body");
+                const auto previousEnd = doc.selectionEnd;
+                const auto previousActive = f.context->selectionStyle.ase;
+                int queries = 0;
+                f.context->onInputScope = [&]{
+                    if (++queries == 2) doc.value[2] = L'\x0301';
+                };
+                require(f.key(key) && queries >= 2, "late scope callback reached");
+                std::cout << "OBS editor panel key=" << key << " queries=" << queries
+                          << " selection=" << doc.cursor << "," << doc.selectionEnd
+                          << " writes=" << f.context->selections << "\n";
+                preserved &= doc.value == L"Ae\x0301Z" && doc.cursor == 1 &&
+                    doc.selectionEnd == previousEnd && f.context->selectionStyle.ase == previousActive &&
+                    doc.textWrites == 0 && f.context->selections == 0;
+                require(!f.key(VK_RIGHT), "changed document closes the panel");
+            }
+            require(preserved, "editor panel used positions computed for old text");
+        });
         scenario("late key after document switch is consumed without write", []{
             Fixture f;
             auto* other = new Context;
