@@ -34,7 +34,7 @@ final class VoiceHoldChecks {
         void describe(String phase){TestViewScreenBounds.Snapshot key=TestViewScreenBounds.capture(space),outer=TestViewScreenBounds.capture(surface);log.append("VOICE_STAGE ").append(phase).append(" uptime=").append(SystemClock.uptimeMillis()).append(" activityFocus=").append(activity.getWindow().getDecorView().hasWindowFocus()).append(" dialogFocus=").append(dialog.getWindow().getDecorView().hasWindowFocus()).append(" surfaceFocus=").append(surface.hasWindowFocus()).append(" key={").append(key).append("} surface={").append(outer).append("} windowType=").append(dialog.getWindow().getAttributes().type).append(" softInputMode=0x").append(Integer.toHexString(dialog.getWindow().getAttributes().softInputMode)).append(" counters spaces=").append(spaces).append(" begins=").append(begins).append(" finishes=").append(finishes).append(" cancels=").append(cancels).append(" phase=").append(controller.state().phase).append('\n');}
         void dumpTrace(){log.append(dialogTrace.summary()).append('\n').append(dialogTrace.history).append(surfaceTrace.summary()).append('\n').append(surfaceTrace.history);}
         int dp(int n){return Math.round(n*activity.getResources().getDisplayMetrics().density);}
-        void keys(){overlay=null;surface.removeAllViews();LinearLayout body=new LinearLayout(activity);body.setOrientation(LinearLayout.VERTICAL);TextView label=new TextView(activity);label.setText("语音手势原生触摸测试：识别为假回调，无录音");body.addView(label,new LinearLayout.LayoutParams(-1,0,1));space=new Button(activity);space.setText("测试空格");space.setOnClickListener(v->tapSpace(100));body.addView(space,new LinearLayout.LayoutParams(-1,dp(52)));surface.addView(body,new android.widget.FrameLayout.LayoutParams(-1,-1));surface.spaceKey(space);}
+        void keys(){overlay=null;surface.voiceLayer(null);surface.removeAllViews();LinearLayout body=new LinearLayout(activity);body.setOrientation(LinearLayout.VERTICAL);TextView label=new TextView(activity);label.setText("语音手势原生触摸测试：识别为假回调，无录音");body.addView(label,new LinearLayout.LayoutParams(-1,0,1));space=new Button(activity);space.setText("测试空格");space.setOnClickListener(v->tapSpace(100));body.addView(space,new LinearLayout.LayoutParams(-1,dp(52)));surface.addView(body,new android.widget.FrameLayout.LayoutParams(-1,-1));surface.spaceKey(space);}
         public boolean beginVoice(VoiceHoldController.Token token){begins++;return true;}
         public void finishVoice(VoiceHoldController.Token token){finishes++;}
         public void cancelVoice(VoiceHoldController.Token token,VoiceHoldController.CancelReason reason){cancels++;}
@@ -42,7 +42,22 @@ final class VoiceHoldChecks {
         public void commitPreview(VoiceHoldController.Token token,String text,VoiceHoldController.Completion action){commits++;written+=text+(action.appendNewline()?"\n":"");}
         public void discardPreview(VoiceHoldController.Token token,VoiceHoldController.CancelReason reason){}
         public void failed(VoiceHoldController.Token token,String message){throw new AssertionError("unexpected fake recognizer failure");}
-        public void update(VoiceHoldController.State state){if(state.showVoiceLayer()){if(overlay==null){surface.spaceKey(null);surface.removeAllViews();overlay=new VoiceHoldOverlay(activity,new VoiceHoldOverlay.Palette(activity.getColor(R.color.paper),activity.getColor(R.color.surface),activity.getColor(R.color.ink),activity.getColor(R.color.muted),activity.getColor(R.color.selected),0xffb13030),activity.getResources().getConfiguration().orientation==2);surface.addView(overlay,new android.widget.FrameLayout.LayoutParams(-1,-1));overlay.coordinateSpace(surface,(token,left,right)->controller.targets(token,left,right));overlay.waitingCancel(token->controller.cancel(token,VoiceHoldController.CancelReason.USER_ABORT));}overlay.setState(state);}else if(overlay!=null)keys();}
+        public void update(VoiceHoldController.State state) {
+            if (state.showVoiceLayer()) {
+                if (overlay == null) {
+                    surface.spaceKey(null);
+                    surface.removeAllViews();
+                    overlay = new VoiceHoldOverlay(activity);
+                    surface.addView(overlay, new FrameLayout.LayoutParams(-1, -1));
+                    overlay.coordinateSpace(surface, controller::targets);
+                    overlay.waitingCancel(token -> controller.cancel(token, VoiceHoldController.CancelReason.USER_ABORT));
+                    surface.voiceLayer(overlay);
+                }
+                overlay.setState(state);
+            } else if (overlay != null) {
+                keys();
+            }
+        }
     }
     static long down(Instrumentation test,Fixture fixture)throws Exception{Rect space=bounds(test,fixture.space);long now=SystemClock.uptimeMillis();pointer(test,now,MotionEvent.ACTION_DOWN,space.centerX(),space.centerY());return now;}
     static void shortTap(Instrumentation test,Fixture fixture)throws Exception{
@@ -86,6 +101,15 @@ final class VoiceHoldChecks {
             time=hold(test,f);left=target(test,f,"撤回");VoiceHoldController.Token second=token(test,f);test.runOnMainSync(()->f.controller.result(second,"must discard"));pointer(test,time,MotionEvent.ACTION_MOVE,left.centerX(),left.centerY());pointer(test,time,MotionEvent.ACTION_UP,left.centerX(),left.centerY());await(test,()->f.cancels==1,"left release");test.runOnMainSync(()->f.controller.result(second,"late"));check(f.commits==1&&f.written.equals("BEFORE|synthetic center"),"native left release discards only this fake preview; stale result does not change earlier fake text");
             time=hold(test,f);right=target(test,f,"换行");VoiceHoldController.Token third=token(test,f);pointer(test,time,MotionEvent.ACTION_MOVE,right.centerX(),right.centerY());await(test,()->f.controller.state().highlighted==VoiceHoldController.Target.RIGHT_ACTION,"right highlight");LayoutChecks.screenshot(context,evidenceTag+"/native-voice-hold-right-preview.png");pointer(test,time,MotionEvent.ACTION_UP,right.centerX(),right.centerY());await(test,()->f.controller.state().phase==VoiceHoldController.Phase.WAITING_RESULT,"waiting for fake final");check(f.commits==1&&f.finishes==2,"right UP stops once and waits for a later fake final result");LayoutChecks.screenshot(context,evidenceTag+"/native-voice-hold-waiting.png");test.runOnMainSync(()->{f.controller.result(third,"synthetic right");f.controller.result(third,"duplicate");});await(test,()->f.commits==2,"right final");check(f.written.equals("BEFORE|synthetic centersynthetic right\n"),"right release retains fake text and appends one newline without duplicate callback output");
             time=hold(test,f);surface=bounds(test,f.surface);VoiceHoldController.Token fourth=token(test,f);pointer(test,time,MotionEvent.ACTION_CANCEL,surface.centerX(),surface.centerY());await(test,()->f.controller.state().phase==VoiceHoldController.Phase.IDLE,"system cancel");test.runOnMainSync(()->f.controller.result(fourth,"late cancelled"));check(f.commits==2&&f.cancels==2,"native ACTION_CANCEL stops the fake session and makes its late result inert");
+            test.runOnMainSync(() -> f.controller.rightAction(VoiceHoldController.RightAction.KEEP_TEXT, "仅保留", ""));
+            time = hold(test, f);
+            right = target(test, f, "仅保留");
+            VoiceHoldController.Token fifth = token(test, f);
+            test.runOnMainSync(() -> f.controller.result(fifth, "synthetic keep"));
+            pointer(test, time, MotionEvent.ACTION_UP, right.centerX(), right.centerY());
+            await(test, () -> f.commits == 3, "keep-text right release without a final MOVE");
+            check(f.written.equals("BEFORE|synthetic centersynthetic right\nsynthetic keep"),
+                    "same synthetic editor retains text without an extra newline");
             SplitSelection.Snapshot originalSnapshot=new SplitSelection.Snapshot("a𝕏e\u0301",1,1);
             check(WangshuIme.sameVoiceSnapshot(originalSnapshot,new SplitSelection.Snapshot("a𝕏e\u0301",1,1)),"production snapshot equality preserves exact mathematical and combining text");
             check(!WangshuIme.sameVoiceSnapshot(originalSnapshot,new SplitSelection.Snapshot("a𝕏e\u0301",0,0)),"production snapshot guard rejects a moved caret");

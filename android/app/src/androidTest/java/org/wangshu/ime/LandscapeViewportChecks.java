@@ -20,6 +20,7 @@ final class LandscapeViewportChecks {
             landscape.orientation = Configuration.ORIENTATION_LANDSCAPE;
             landscape.screenHeightDp = 200;
             landscape.screenWidthDp = 560;
+            landscape.fontScale = 2.0f;
             Context context = test.getTargetContext().createConfigurationContext(landscape);
             float density = context.getResources().getDisplayMetrics().density;
             int width = Math.round(560 * density);
@@ -58,12 +59,34 @@ final class LandscapeViewportChecks {
                     "voice follows a smaller parent without a fixed-height scroll layer");
             if (Build.VERSION.SDK_INT >= 30) LandscapeViewportModernInsets.check(viewport, surface, overlay,
                     widthSpec, shortParent, density);
+            checkShortVoice(surface, overlay, widthSpec, density);
             viewport.setVoiceLayer(null);
             measure(surface, widthSpec, 0, View.MeasureSpec.UNSPECIFIED);
             require(overlay.getParent() == null && scroll.getVisibility() == View.VISIBLE && scroll.getHeight() > 0,
                     "leaving voice restores the scrolling keys");
         });
-        return "PASS short portrait and landscape caps, key scrolling, fitted voice including resize, and return to keys\n";
+        return "PASS short portrait and landscape caps, key scrolling, large-font voice actions, and return to keys\n";
+    }
+
+    private static void checkShortVoice(View surface, VoiceHoldOverlay overlay, int width, float density) {
+        String preview = "A long synthetic preview with no microphone or editor writes";
+        int actionHeight = Math.round(48 * density);
+        overlay.setState(new VoiceHoldController.State(VoiceHoldController.Phase.HOLDING, null,
+                VoiceHoldController.Target.CENTER, preview, "等待", "换行", false));
+        measure(surface, width, Math.round(64 * density), View.MeasureSpec.AT_MOST);
+        View left = VoiceHoldChecks.find(overlay, "撤回");
+        View right = VoiceHoldChecks.find(overlay, "换行");
+        require(left != null && right != null && left.getHeight() >= actionHeight && right.getHeight() >= actionHeight,
+                "holding targets keep their space under a large-font preview");
+        overlay.setState(new VoiceHoldController.State(VoiceHoldController.Phase.WAITING_RESULT, null,
+                VoiceHoldController.Target.RIGHT_ACTION, preview, "等待", "换行", false));
+        measure(surface, width, Math.round(52 * density), View.MeasureSpec.AT_MOST);
+        View cancel = VoiceHoldChecks.find(overlay, "取消本次语音");
+        int contentBottom = overlay.getHeight() - overlay.getPaddingBottom();
+        int expected = Math.min(actionHeight, contentBottom - overlay.getPaddingTop());
+        require(cancel != null && cancel.getVisibility() == View.VISIBLE && cancel.getHeight() == expected
+                        && cancel.getBottom() <= contentBottom,
+                "waiting cancel button remains entirely in the measured surface");
     }
 
     private static void checkShortPortrait(Context target) {

@@ -82,9 +82,17 @@ public final class VoiceHoldController {
         if(phase==Phase.ARMED){float dx=x-downX,dy=y-downY;if(dx*dx+dy*dy>slopSquared)cancel(CancelReason.PRE_HOLD_MOVED);}
         else if(phase==Phase.HOLDING)hover();
     }
-    public boolean targets(Token owned,Region discard,Region action){
-        thread();if(!current(owned)||phase!=Phase.HOLDING)return false;
-        if(discard==null||action==null||discard.overlaps(action)){boolean changed=left!=null||right!=null||target!=Target.CENTER;left=right=null;target=Target.CENTER;if(changed)publish();return false;}left=discard;right=action;hover();return true;
+    public boolean targets(Token owned, Region discard, Region action) {
+        thread();
+        if (!current(owned) || phase != Phase.HOLDING) return false;
+        if (discard != null && action != null && discard.overlaps(action)) {
+            discard = null;
+            action = null;
+        }
+        left = discard;
+        right = action;
+        hover();
+        return discard != null || action != null;
     }
     private Target hit(float px,float py){if(left!=null&&left.contains(px,py))return Target.LEFT_DISCARD;if(right!=null&&right.contains(px,py))return Target.RIGHT_ACTION;return Target.CENTER;}
     private void hover(){Target next=hit(x,y);if(next!=target){target=next;publish();}}

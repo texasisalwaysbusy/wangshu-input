@@ -8,11 +8,13 @@ import android.widget.FrameLayout;
 /** Keep this outer surface attached while the inner keyboard keys are replaced by the voice layer. */
 public final class VoiceHoldTouchSurface extends FrameLayout {
     private VoiceHoldController controller;private View spaceKey,pressedKey;private VoiceHoldController.Token active,owned;
+    private VoiceHoldOverlay voiceLayer;
     private boolean consuming;private int pointer;private long downTime;
     private BackspaceGesture eraser;private View eraseKey,pressedErase;private boolean erasing;private int erasePointer;private long eraseToken,eraseDownTime;
     public VoiceHoldTouchSurface(Context context){super(context);}
     public void controller(VoiceHoldController value){if(controller!=null&&controller!=value)controller.cancel(owned,VoiceHoldController.CancelReason.WINDOW_CHANGED);releasePressed();active=owned=null;consuming=false;controller=value;}
     public void spaceKey(View value){spaceKey=value;}
+    void voiceLayer(VoiceHoldOverlay value) { voiceLayer = value; }
     public void backspaceController(BackspaceGesture value){if(eraser!=null)eraser.cancel();endErase();eraser=value;}
     public void backspaceKey(View value){eraseKey=value;}
     private boolean over(View key,float x,float y){
@@ -27,6 +29,16 @@ public final class VoiceHoldTouchSurface extends FrameLayout {
     private void endErase(){if(pressedErase!=null)pressedErase.setPressed(false);pressedErase=null;erasing=false;if(getParent()!=null)getParent().requestDisallowInterceptTouchEvent(false);}
     private void releasePressed(){if(pressedKey!=null){pressedKey.setPressed(false);pressedKey=null;}}
     private void endCapture(){releasePressed();active=null;consuming=false;}
+    private void releaseVoice(float x, float y, long at) {
+        VoiceHoldController.Token owner = active;
+        VoiceHoldController.State state = controller.state();
+        if (state.phase == VoiceHoldController.Phase.HOLDING && owner != null && owner.equals(state.token)
+                && (voiceLayer == null || !voiceLayer.refreshReleaseRegions(owner, x, y))) {
+            controller.cancel(owner, VoiceHoldController.CancelReason.WINDOW_CHANGED);
+            return;
+        }
+        controller.up(owner, pointer, x, y, at);
+    }
     @Override public boolean dispatchTouchEvent(MotionEvent event){
         int action=event.getActionMasked();
         if(erasing&&action==MotionEvent.ACTION_DOWN){if(event.getDownTime()<=eraseDownTime)return true;eraser.cancel(eraseToken);endErase();}
@@ -59,7 +71,16 @@ public final class VoiceHoldTouchSurface extends FrameLayout {
         if(action==MotionEvent.ACTION_POINTER_DOWN){controller.additionalPointer(active);releasePressed();return true;}
         if(action==MotionEvent.ACTION_MOVE){int index=event.findPointerIndex(pointer);if(index<0){controller.cancel(active,VoiceHoldController.CancelReason.POINTER_LOST);releasePressed();}else{for(int h=0;h<event.getHistorySize();h++)controller.move(active,pointer,event.getHistoricalX(index,h),event.getHistoricalY(index,h),event.getHistoricalEventTime(h));controller.move(active,pointer,event.getX(index),event.getY(index),event.getEventTime());}return true;}
         if(action==MotionEvent.ACTION_POINTER_UP){if(event.getPointerId(event.getActionIndex())==pointer){controller.cancel(active,VoiceHoldController.CancelReason.POINTER_LOST);releasePressed();}return true;}
-        if(action==MotionEvent.ACTION_UP){if(event.getPointerId(event.getActionIndex())==pointer)controller.up(active,pointer,event.getX(event.getActionIndex()),event.getY(event.getActionIndex()),event.getEventTime());else controller.cancel(active,VoiceHoldController.CancelReason.POINTER_LOST);endCapture();return true;}
+        if(action==MotionEvent.ACTION_UP){
+            int index = event.getActionIndex();
+            if (event.getPointerId(index) == pointer) {
+                releaseVoice(event.getX(index), event.getY(index), event.getEventTime());
+            } else {
+                controller.cancel(active, VoiceHoldController.CancelReason.POINTER_LOST);
+            }
+            endCapture();
+            return true;
+        }
         return true;
     }
     @Override protected void onWindowVisibilityChanged(int visibility){super.onWindowVisibilityChanged(visibility);if(visibility!=VISIBLE){if(controller!=null)controller.cancel(owned,VoiceHoldController.CancelReason.WINDOW_CHANGED);if(eraser!=null)eraser.cancel();endErase();endCapture();}}
