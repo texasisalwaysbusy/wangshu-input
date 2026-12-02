@@ -31,7 +31,7 @@ static void test(const char* name,const std::function<void()>& run){try{run();++
 struct Fixture {
  TextService* s=new TextService;Manager* m=new Manager;Context* c=new Context;
  std::unique_ptr<wangshu::WindowsPersonalStore> store;
- Fixture(){moduleHandle=GetModuleHandleW(nullptr);GUID id{};CoCreateGuid(&id);wchar_t name[40];StringFromGUID2(id,name,40);auto folder=std::filesystem::path(modulePath()).parent_path()/L"phrase-association-fixtures"/name;store=std::make_unique<wangshu::WindowsPersonalStore>((folder/L"personal.json").wstring());wangshu::PersonalData data;data.phrases={{"",u8"你好世界"},{"","hello wonderful world"}};store->merge(data);m->supportsUI=true;m->document=new DocumentManager(c);c->documentManager=m->document;expect(SUCCEEDED(s->ActivateEx(m,409,TF_TMAE_UIELEMENTENABLEDONLY)));WindowsPersonalTestAccess::store(s,store->path());text(L"he");}
+ explicit Fixture(bool observe=false){moduleHandle=GetModuleHandleW(nullptr);GUID id{};CoCreateGuid(&id);wchar_t name[40];StringFromGUID2(id,name,40);auto folder=std::filesystem::path(modulePath()).parent_path()/L"phrase-association-fixtures"/name;store=std::make_unique<wangshu::WindowsPersonalStore>((folder/L"personal.json").wstring());wangshu::PersonalData data;data.phrases={{"",u8"你好世界"},{"","hello wonderful world"}};store->merge(data);m->supportsUI=true;m->document=new DocumentManager(c);c->documentManager=m->document;c->supportsEditSink=observe;expect(SUCCEEDED(s->ActivateEx(m,409,TF_TMAE_UIELEMENTENABLEDONLY)));WindowsPersonalTestAccess::store(s,store->path());text(L"he");}
  ~Fixture(){c->flush();s->Deactivate();s->Release();c->Release();m->Release();}
  void text(const std::wstring& value){c->doc.value=value;c->doc.cursor=static_cast<LONG>(value.size());c->doc.selectionEnd=-1;}
  void enabled(bool value=true){auto old=store->readLearningFresh();store->modifyLearning(old.revision,[&](wangshu::LearningData& x){x.phraseAssociations=value;});}
@@ -71,6 +71,165 @@ struct Fixture {
 };
 
 namespace {
+class TextUpdates final : public IEnumTfRanges {
+    ULONG references=1;
+    Document& document;
+    bool pending=true;
+public:
+    explicit TextUpdates(Document& value):document(value){}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** out) override{
+        if(!out)return E_POINTER;
+        *out=nullptr;
+        if(id!=IID_IUnknown&&id!=IID_IEnumTfRanges)return E_NOINTERFACE;
+        *out=static_cast<IEnumTfRanges*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override{return ++references;}
+    ULONG STDMETHODCALLTYPE Release() override{
+        const auto count=--references;
+        if(!count)delete this;
+        return count;
+    }
+    HRESULT STDMETHODCALLTYPE Clone(IEnumTfRanges**) override{return E_NOTIMPL;}
+    HRESULT STDMETHODCALLTYPE Next(ULONG count,ITfRange** out,ULONG* fetched) override{
+        if(count!=1||!out||!fetched)return E_INVALIDARG;
+        *out=nullptr;
+        *fetched=0;
+        if(!std::exchange(pending,false))return S_FALSE;
+        *out=new Range(document,0,static_cast<LONG>(document.value.size()));
+        *fetched=1;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Reset() override{pending=true;return S_OK;}
+    HRESULT STDMETHODCALLTYPE Skip(ULONG) override{return E_NOTIMPL;}
+};
+
+class SelectionEditRecord final : public ITfEditRecord {
+    ULONG references=1;
+    BOOL changed;
+    Document* updated;
+public:
+    SelectionEditRecord(bool selected,Document* edited):changed(selected),updated(edited){}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** out) override{
+        if(!out)return E_POINTER;
+        *out=nullptr;
+        if(id!=IID_IUnknown&&id!=IID_ITfEditRecord)return E_NOINTERFACE;
+        *out=static_cast<ITfEditRecord*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override{return ++references;}
+    ULONG STDMETHODCALLTYPE Release() override{
+        const auto count=--references;
+        if(!count)delete this;
+        return count;
+    }
+    HRESULT STDMETHODCALLTYPE GetSelectionStatus(BOOL* out) override{
+        if(!out)return E_POINTER;
+        *out=changed;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetTextAndPropertyUpdates(DWORD flags,const GUID**,ULONG properties,IEnumTfRanges** out) override{
+        if(!out||flags!=TF_GTP_INCL_TEXT||properties)return E_INVALIDARG;
+        *out=updated?new TextUpdates(*updated):nullptr;
+        return S_OK;
+    }
+};
+
+static void notifySelection(Context* context,bool changed=true,bool updated=false){
+    expect(context->editSink!=nullptr);
+    const auto sink=retain(context->editSink);
+    auto record=new SelectionEditRecord(changed,updated?&context->doc:nullptr);
+    const auto result=sink->OnEndEdit(context,99,record);
+    record->Release();
+    expect(SUCCEEDED(result));
+}
+
+static void dispatchHostChanges(){
+    MSG message{};
+    while(PeekMessageW(&message,nullptr,WM_APP,0xBFFF,PM_REMOVE))DispatchMessageW(&message);
+}
+
+static void selectionNotificationChecks(){
+    test("host selection queues a read-only refresh after the callback",[]{
+        Fixture f(true);f.enabled();f.cursorPredictions(true);
+        f.c->doc.cursor=1;
+        notifySelection(f.c);dispatchHostChanges();
+        expect(!f.m->element);
+        const auto reads=f.c->fullReads;
+        f.c->doc.cursor=2;
+        notifySelection(f.c);
+        expect(!f.m->element&&f.c->fullReads==reads);
+        dispatchHostChanges();
+        expect(f.first()==L"llo"&&f.c->doc.value==L"he"&&f.c->doc.textWrites==0);
+    });
+    test("host selection invalidates a candidate even when cursor predictions are disabled",[]{
+        Fixture f(true);f.enabled();f.cursorPredictions(false);f.release('E');
+        expect(f.c->editSink!=nullptr);
+        auto* item=f.ui();
+        f.c->doc.cursor=1;notifySelection(f.c);
+        f.c->doc.cursor=2;notifySelection(f.c);
+        const auto selection=item->Finalize();item->Release();
+        expect(FAILED(selection)&&f.c->doc.textWrites==0);
+        expect(FAILED(f.choose())&&f.c->doc.textWrites==0);
+        dispatchHostChanges();
+        expect(!f.m->element&&f.c->doc.value==L"he");
+    });
+    test("same-position external text update refreshes with movement disabled",[]{
+        Fixture f(true);f.enabled();f.cursorPredictions(false);f.release('E');
+        expect(f.first()==L"llo");
+        const auto reads=f.c->fullReads;
+        f.c->doc.value=L"HE";
+        notifySelection(f.c,false,true);
+        expect(f.c->fullReads==reads);
+        dispatchHostChanges();
+        expect(f.first()==L"LLO"&&f.c->doc.value==L"HE"&&f.c->doc.textWrites==0);
+    });
+    test("own writes and unchanged selection cause no notification refresh",[]{
+        Fixture f(true);f.enabled();f.cursorPredictions(true);
+        const auto reads=f.c->fullReads;
+        notifySelection(f.c,false);
+        f.c->ownWriteSession=true;notifySelection(f.c);
+        dispatchHostChanges();
+        expect(!f.m->element&&f.c->fullReads==reads);
+    });
+    test("password selection notifications never read document text",[]{
+        Fixture f(true);f.enabled();f.cursorPredictions(true);f.c->scope=IS_PASSWORD;
+        const auto reads=f.c->fullReads;
+        notifySelection(f.c);dispatchHostChanges();
+        expect(!f.m->element&&f.c->fullReads==reads);
+    });
+    test("focus loss detaches the sink and cancels a queued refresh",[]{
+        Fixture f(true);f.enabled();f.cursorPredictions(true);
+        notifySelection(f.c);
+        f.s->OnSetFocus(FALSE);dispatchHostChanges();
+        expect(!f.c->editSink&&!f.m->element&&f.c->fullReads==0);
+        f.s->OnSetFocus(TRUE);
+        notifySelection(f.c);dispatchHostChanges();
+        expect(f.first()==L"llo");
+    });
+    test("context push and pop bind only the current document top",[]{
+        Fixture f(true);f.enabled();f.cursorPredictions(true);
+        notifySelection(f.c);
+        auto* document=static_cast<DocumentManager*>(f.m->document);
+        auto* rawTop=new Context;
+        auto top=retain(rawTop);rawTop->Release();
+        top->supportsEditSink=true;top->documentManager=document;
+        top->doc.value=L"你好";top->doc.cursor=2;
+        document->setTop(top.get());
+        f.s->OnPushContext(top.get());dispatchHostChanges();
+        expect(!f.c->editSink&&!f.m->element);
+        notifySelection(top.get());dispatchHostChanges();
+        expect(f.first()==L"世界");
+        document->setTop(f.c);
+        f.s->OnPopContext(top.get());dispatchHostChanges();
+        expect(!top->editSink);
+        notifySelection(f.c);dispatchHostChanges();
+        expect(f.first()==L"llo"&&f.c->doc.textWrites==0);
+    });
+}
+
 constexpr wchar_t ModelText[]=L"竞争对手的价格远低于";
 struct DelayedModel {
     std::atomic<bool> release{false},finished{false};
@@ -390,6 +549,7 @@ int main(int argc,char** argv){
  test("async caret change rejects",[]{Fixture f;f.enabled();f.release();f.c->deferred=true;expect(SUCCEEDED(f.choose()));f.c->doc.cursor=1;auto result=f.c->flush();expect(result.size()==1&&FAILED(result[0])&&f.c->doc.value==L"he");});
  test("focus loss rejects queued choice",[]{Fixture f;f.enabled();f.release();f.c->deferred=true;expect(SUCCEEDED(f.choose()));f.s->OnSetFocus(FALSE);auto result=f.c->flush();expect(result.size()==1&&FAILED(result[0])&&f.c->doc.value==L"he");});
  test("Space and Enter do not select association",[]{Fixture f;f.enabled();f.release();BOOL eaten=TRUE;scriptedTestKeyDown(f.s,f.c,VK_SPACE,&eaten);expect(!eaten&&f.c->doc.value==L"he");f.release();scriptedTestKeyDown(f.s,f.c,VK_RETURN,&eaten);expect(!eaten&&f.c->doc.value==L"he");});
+ selectionNotificationChecks();
  test("fixture releases COM objects",[]{expect(objectCount==0);});
  std::cout<<"RESULT "<<passed<<" passed, "<<failed<<" failed; production Windows PE/mock TSF, no real device"<<std::endl;return failed?1:0;
 }

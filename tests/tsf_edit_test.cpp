@@ -90,8 +90,36 @@ public:
     HRESULT STDMETHODCALLTYPE EnumContexts(IEnumTfContexts**)override{return E_NOTIMPL;}
 };
 
-class Context final:public ContextStub {
+class Context final:public ContextStub, public ITfSource {
 public:
+    bool supportsEditSink=false, ownWriteSession=false;
+    ITfTextEditSink* editSink=nullptr;
+    ~Context(){drop(editSink);}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** out) override{
+        if(id!=IID_ITfSource||!supportsEditSink)return ContextStub::QueryInterface(id,out);
+        if(!out)return E_POINTER;
+        *out=static_cast<ITfSource*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override{return ContextStub::AddRef();}
+    ULONG STDMETHODCALLTYPE Release() override{return ContextStub::Release();}
+    HRESULT STDMETHODCALLTYPE AdviseSink(REFIID id,IUnknown* sink,DWORD* cookie) override{
+        if(!cookie||!sink||editSink||id!=IID_ITfTextEditSink)return E_INVALIDARG;
+        auto result=sink->QueryInterface(id,reinterpret_cast<void**>(&editSink));
+        if(SUCCEEDED(result))*cookie=71;
+        return result;
+    }
+    HRESULT STDMETHODCALLTYPE UnadviseSink(DWORD cookie) override{
+        if(cookie!=71||!editSink)return E_INVALIDARG;
+        drop(editSink);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE InWriteSession(TfClientId,BOOL* own) override{
+        if(!own)return E_POINTER;
+        *own=ownWriteSession;
+        return S_OK;
+    }
     ITfDocumentMgr* documentManager=nullptr; // weak, owned by the manager fixture
     HRESULT STDMETHODCALLTYPE GetDocumentMgr(ITfDocumentMgr** out)override{if(!out)return E_POINTER;*out=documentManager;if(*out)(*out)->AddRef();return *out?S_OK:E_FAIL;}
     Document doc;int starts=0,selections=0,fullReads=0;InputScope scope=IS_DEFAULT;RECT layout{100,200,140,225};BOOL clipped=FALSE;HRESULT layoutResult=S_OK;bool layoutAvailable=false;bool deferred=false,deferSynchronous=false;std::function<void()> afterRead,beforeCompositionReturn,afterSelection;std::vector<ITfEditSession*> queued;

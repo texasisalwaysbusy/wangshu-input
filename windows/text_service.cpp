@@ -57,6 +57,7 @@ const CLSID CLSID_Wangshu={0x2158928d,0x82f3,0x4d52,{0x91,0x4e,0xa8,0x3a,0x56,0x
 const GUID PROFILE_Wangshu={0x297331cb,0x1972,0x4d66,{0xb7,0x3b,0xa7,0x64,0x4f,0x28,0x53,0x9d}};
 static constexpr LANGID Chinese=MAKELANGID(LANG_CHINESE,SUBLANG_CHINESE_SIMPLIFIED);
 static constexpr UINT VoiceMessage=WM_APP+31;
+static constexpr UINT HostEditMessage=WM_APP+32;
 static constexpr UINT VoiceTimer=32;
 static constexpr wchar_t VoiceStopPendingHint[]=L"本地录音停止请求已发出，尚未确认进程退出";
 static constexpr UINT LearningTimer=33;
@@ -255,7 +256,7 @@ public:
     ULONG STDMETHODCALLTYPE Release() override{ULONG n=InterlockedDecrement(&refs);if(!n)delete this;return n;}
     HRESULT STDMETHODCALLTYPE DoEditSession(TfEditCookie cookie) override;
 };
-class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,public ITfThreadMgrEventSink,public ITfCompositionSink {
+class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,public ITfThreadMgrEventSink,public ITfCompositionSink,public ITfTextEditSink {
     friend struct TextServiceTestAccess;
     friend struct WindowsPersonalTestAccess;
     friend struct WindowsClipboardTestAccess;
@@ -318,6 +319,16 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     std::optional<PredictionPointer> predictionPointer;
     unsigned long long paintedPredictionGeneration=0;
     HWND predictionWindow=nullptr;
+    struct HostEdit {
+        unsigned long long revision, focus, generation;
+        bool cursorMovement;
+    };
+    std::optional<HostEdit> pendingHostEdit;
+    ITfSource* textEditSource=nullptr;
+    ITfContext* textEditContext=nullptr;
+    DWORD textEditCookie=TF_INVALID_COOKIE;
+    unsigned long long textEditBinding=0;
+    bool textEditFocus=false;
     struct BackspaceClaim {
         std::shared_ptr<ITfContext> owner;
         wangshu::grapheme_backspace::Plan plan;
@@ -718,6 +729,11 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         if(m==WM_NCCREATE){self=static_cast<TextService*>(reinterpret_cast<CREATESTRUCTW*>(b)->lpCreateParams);SetWindowLongPtrW(w,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(self));}
         if(!self)return DefWindowProcW(w,m,a,b);
         if(w==self->predictionWindow){
+            if(m==HostEditMessage){
+                const auto service=retain(self);
+                service->refreshHostEdit();
+                return 0;
+            }
             if(m==WM_TIMER&&a==PredictionTimer){
                 self->AddRef();self->pollPrediction();self->Release();return 0;
             }
@@ -782,6 +798,73 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         return DefWindowProcW(w,m,a,b);
     }
     ITfContext* focused(){ITfDocumentMgr* d=nullptr;ITfContext* c=nullptr;if(manager&&SUCCEEDED(manager->GetFocus(&d))&&d){d->GetTop(&c);d->Release();}return c;}
+    void detachTextEditSink(){
+        pendingHostEdit.reset();
+        ++textEditBinding;
+        auto* source=std::exchange(textEditSource,nullptr);
+        auto* context=std::exchange(textEditContext,nullptr);
+        const auto cookie=std::exchange(textEditCookie,TF_INVALID_COOKIE);
+        if(source)source->UnadviseSink(cookie);
+        drop(source);
+        drop(context);
+    }
+    bool textEditAllowed() const{
+        return textEditFocus&&manager&&loaded&&
+            !(activationFlags&(TF_TMAE_SECUREMODE|TF_TMAE_COMLESS|TF_TMAE_CONSOLE));
+    }
+    void bindTextEditSink(ITfContext* context){
+        if(context==textEditContext)return;
+        const auto expected=textEditBinding+1;
+        const auto target=retain(context);
+        detachTextEditSink();
+        if(!context||!textEditAllowed()||textEditBinding!=expected)return;
+        ITfSource* source=nullptr;
+        if(FAILED(context->QueryInterface(IID_ITfSource,reinterpret_cast<void**>(&source)))||!source)return;
+        DWORD cookie=TF_INVALID_COOKIE;
+        if(textEditAllowed()&&textEditBinding==expected&&
+                SUCCEEDED(source->AdviseSink(IID_ITfTextEditSink,static_cast<ITfTextEditSink*>(this),&cookie))&&
+                cookie!=TF_INVALID_COOKIE){
+            if(textEditAllowed()&&textEditBinding==expected){
+                textEditSource=source;
+                textEditContext=target.get();
+                textEditContext->AddRef();
+                textEditCookie=cookie;
+                return;
+            }
+            source->UnadviseSink(cookie);
+        }
+        drop(source);
+    }
+    void bindFocusedTextEditSink(ITfContext* popped=nullptr){
+        if(!textEditAllowed())return;
+        const auto binding=textEditBinding;
+        auto* context=focused();
+        if(popped&&context==popped){
+            // Some hosts announce the pop before the new top is visible.
+            ITfDocumentMgr* document=nullptr;
+            drop(context);
+            if(SUCCEEDED(popped->GetDocumentMgr(&document))&&document)document->GetBase(&context);
+            drop(document);
+            if(context==popped)drop(context);
+        }
+        if(textEditBinding==binding)bindTextEditSink(context);
+        drop(context);
+    }
+    bool canRefreshHostEdit() const{
+        return textEditAllowed()&&!composition&&buffer.empty()&&!editorPanel&&!clipboardPanel&&
+            !listening&&!voiceSapiStarting&&voiceReview.empty();
+    }
+    void refreshHostEdit() noexcept{
+        const auto pending=std::exchange(pendingHostEdit,{});
+        if(!pending||!canRefreshHostEdit()||!textEditContext)return;
+        auto current=[&]{return pending->focus==focusEpoch&&pending->revision==revision&&
+            pending->generation==calculationGeneration&&canRefreshHostEdit();};
+        const auto target=retain(textEditContext);
+        auto* foreground=focused();
+        const bool matches=foreground==target.get();
+        drop(foreground);
+        if(matches&&target.get()==textEditContext&&current())requestCalculation(target.get(),pending->cursorMovement);
+    }
     void captureCaret(ITfContext* c,TfEditCookie cookie,ITfRange* range){
         const auto stamp=revision;
         caretValid=false;
@@ -955,6 +1038,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         finish->Release();drop(oldContext);return FAILED(h)?h:result;
     }
     void focusLost(){
+        pendingHostEdit.reset();
         ++focusEpoch;
         clearUppercase();
         clearVoiceUndo();
@@ -1071,22 +1155,25 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         auto settings=personalStore->readLearningFresh();
         return !settings.fromBackup&&settings.data.predictionsEnabled(request.numericPanel)&&settings.revision==request.settings;
     }
-    void requestPrediction(ITfContext* context,std::string settings,unsigned long long generation,
-                           unsigned long long requestRevision){
-        if(settings.empty()||generation!=calculationGeneration||requestRevision!=revision||
-                !manager||!loaded||noLearn||privateInput)return;
+    bool ensurePredictionWindow(){
         if(!predictionWindow){
             std::lock_guard<std::mutex> lock(predictionWindowGate);
             WNDCLASSW window{};
             window.lpfnWndProc=WindowProc;window.hInstance=moduleHandle;
             window.lpszClassName=PredictionWindowClass;
-            if(!predictionWindowCount&&!RegisterClassW(&window))return;
+            if(!predictionWindowCount&&!RegisterClassW(&window))return false;
             predictionWindow=CreateWindowExW(0,window.lpszClassName,L"",0,0,0,0,0,HWND_MESSAGE,
                                              nullptr,moduleHandle,this);
             if(predictionWindow)++predictionWindowCount;
             else if(!predictionWindowCount)UnregisterClassW(PredictionWindowClass,moduleHandle);
         }
-        if(!predictionWindow||generation!=calculationGeneration||requestRevision!=revision)return;
+        return predictionWindow!=nullptr;
+    }
+    void requestPrediction(ITfContext* context,std::string settings,unsigned long long generation,
+                           unsigned long long requestRevision){
+        if(settings.empty()||generation!=calculationGeneration||requestRevision!=revision||
+                !manager||!loaded||noLearn||privateInput||!ensurePredictionWindow())return;
+        if(generation!=calculationGeneration||requestRevision!=revision)return;
         context->AddRef();
         auto owner=std::shared_ptr<ITfContext>(context,[](ITfContext* value){value->Release();});
         const auto now=GetTickCount64();
@@ -1944,14 +2031,23 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
 public:
     TextService(){InterlockedIncrement(&objectCount);}
     ~TextService(){Deactivate();InterlockedDecrement(&objectCount);}
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** out) override{if(!out)return E_POINTER;*out=nullptr;if(id==IID_IUnknown||id==IID_ITfTextInputProcessor)*out=static_cast<ITfTextInputProcessor*>(this);else if(id==IID_ITfTextInputProcessorEx)*out=static_cast<ITfTextInputProcessorEx*>(this);else if(id==IID_ITfKeyEventSink)*out=static_cast<ITfKeyEventSink*>(this);else if(id==IID_ITfThreadMgrEventSink)*out=static_cast<ITfThreadMgrEventSink*>(this);else if(id==IID_ITfCompositionSink)*out=static_cast<ITfCompositionSink*>(this);else return E_NOINTERFACE;AddRef();return S_OK;}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** out) override{if(!out)return E_POINTER;*out=nullptr;if(id==IID_IUnknown||id==IID_ITfTextInputProcessor)*out=static_cast<ITfTextInputProcessor*>(this);else if(id==IID_ITfTextInputProcessorEx)*out=static_cast<ITfTextInputProcessorEx*>(this);else if(id==IID_ITfKeyEventSink)*out=static_cast<ITfKeyEventSink*>(this);else if(id==IID_ITfThreadMgrEventSink)*out=static_cast<ITfThreadMgrEventSink*>(this);else if(id==IID_ITfCompositionSink)*out=static_cast<ITfCompositionSink*>(this);else if(id==IID_ITfTextEditSink)*out=static_cast<ITfTextEditSink*>(this);else return E_NOINTERFACE;AddRef();return S_OK;}
     ULONG STDMETHODCALLTYPE AddRef() override{return InterlockedIncrement(&refs);}
     ULONG STDMETHODCALLTYPE Release() override{ULONG n=InterlockedDecrement(&refs);if(!n)delete this;return n;}
     HRESULT activateImpl(ITfThreadMgr* tm,TfClientId id){if(!tm)return E_POINTER;if(manager)return E_UNEXPECTED;manager=tm;tm->AddRef();client=id;auto directory=std::filesystem::path(modulePath()).parent_path()/L"data";sharedEngine=sharedLexicon(directory.wstring());loaded=static_cast<bool>(sharedEngine);if(!loaded){Deactivate();return E_FAIL;}ITfKeystrokeMgr* keys=nullptr;HRESULT h=tm->QueryInterface(IID_ITfKeystrokeMgr,reinterpret_cast<void**>(&keys));if(SUCCEEDED(h)){h=keys->AdviseKeyEventSink(id,this,TRUE);if(SUCCEEDED(h))keysAdvised=true;keys->Release();}if(SUCCEEDED(h)){ITfSource* source=nullptr;h=tm->QueryInterface(IID_ITfSource,reinterpret_cast<void**>(&source));if(SUCCEEDED(h)){h=source->AdviseSink(IID_ITfThreadMgrEventSink,static_cast<ITfThreadMgrEventSink*>(this),&sinkCookie);source->Release();}}if(FAILED(h))Deactivate();return h;}
-    HRESULT STDMETHODCALLTYPE ActivateEx(ITfThreadMgr* tm,TfClientId id,DWORD flags) override{HRESULT result=Activate(tm,id);if(SUCCEEDED(result))activationFlags=flags;return result;}
+    HRESULT STDMETHODCALLTYPE ActivateEx(ITfThreadMgr* tm,TfClientId id,DWORD flags) override{
+        if(manager)return E_UNEXPECTED;
+        if(!tm)return E_POINTER;
+        activationFlags=flags;
+        return Activate(tm,id);
+    }
     HRESULT STDMETHODCALLTYPE Activate(ITfThreadMgr* tm,TfClientId id) override{
         try{
             auto result=activateImpl(tm,id);
+            if(SUCCEEDED(result)){
+                textEditFocus=true;
+                bindFocusedTextEditSink();
+            }
 #ifdef WANGSHU_NEXT_WORD_DEV
             if(SUCCEEDED(result)){
                 try{
@@ -1965,6 +2061,8 @@ public:
         catch(...){Deactivate();return E_FAIL;}
     }
     HRESULT STDMETHODCALLTYPE Deactivate() override{
+        textEditFocus=false;
+        detachTextEditSink();
         predictionEnhancer={};
         predictionPointer.reset();
         paintedPredictionGeneration=0;
@@ -2139,7 +2237,12 @@ public:
             *confirmed=sameCompositionRange(c,cookie,range,text,256)&&revision==stamp;
         return h;
     }
-    HRESULT STDMETHODCALLTYPE OnSetFocus(BOOL foreground) override{if(!foreground)focusLost();return S_OK;}
+    HRESULT STDMETHODCALLTYPE OnSetFocus(BOOL foreground) override{
+        textEditFocus=foreground!=FALSE;
+        if(textEditFocus)bindFocusedTextEditSink();
+        else{detachTextEditSink();focusLost();}
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE OnTestKeyDown(ITfContext* c,WPARAM k,LPARAM message,BOOL* eat) override{
         if(!eat)return E_POINTER;
         if(claimEditorKey(c,k,message)){*eat=TRUE;return S_OK;}
@@ -2387,9 +2490,20 @@ public:
     }
     HRESULT STDMETHODCALLTYPE OnInitDocumentMgr(ITfDocumentMgr*) override{return S_OK;}
     HRESULT STDMETHODCALLTYPE OnUninitDocumentMgr(ITfDocumentMgr*) override{return S_OK;}
-    HRESULT STDMETHODCALLTYPE OnSetFocus(ITfDocumentMgr*,ITfDocumentMgr*) override{focusLost();return S_OK;}
+    HRESULT STDMETHODCALLTYPE OnSetFocus(ITfDocumentMgr* document,ITfDocumentMgr*) override{
+        textEditFocus=false;
+        detachTextEditSink();
+        const auto binding=textEditBinding;
+        focusLost();
+        if(!document||!manager||textEditBinding!=binding)return S_OK;
+        textEditFocus=true;
+        bindFocusedTextEditSink();
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE OnPushContext(ITfContext* c) override{
-        if(backgroundContext(c)||leaveCompositionFor(c))return S_OK;
+        if(backgroundContext(c))return S_OK;
+        if(textEditAllowed()&&c)bindTextEditSink(c);
+        if(leaveCompositionFor(c))return S_OK;
         clearUppercase();
         clearVoiceUndo();
         if(clipboardPanel){clearClipboard();status.clear();if(popup)ShowWindow(popup,SW_HIDE);}
@@ -2402,6 +2516,7 @@ public:
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE OnPopContext(ITfContext* c) override{
+        if(c&&c==textEditContext)bindFocusedTextEditSink(c);
         if(c&&c==preeditOwner()){focusLost();return S_OK;}
         if(backgroundContext(c))return S_OK;
         clearUppercase();
@@ -2412,6 +2527,37 @@ public:
         invalidatePending();
         if(c==voiceTarget){stopVoice(true);status.clear();if(popup)ShowWindow(popup,SW_HIDE);}
         if(uiCandidates&&uiCandidates->target==c)endCandidateUI();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnEndEdit(ITfContext* context,TfEditCookie,ITfEditRecord* record) override{
+        if(!context||!record||context!=textEditContext||!canRefreshHostEdit())return S_OK;
+        const auto binding=textEditBinding;
+        BOOL own=FALSE,selectionChanged=FALSE;
+        if(FAILED(context->InWriteSession(client,&own))||own)return S_OK;
+        const bool selection=SUCCEEDED(record->GetSelectionStatus(&selectionChanged))&&selectionChanged;
+        IEnumTfRanges* updates=nullptr;
+        ITfRange* changedRange=nullptr;
+        ULONG count=0;
+        const bool text=SUCCEEDED(record->GetTextAndPropertyUpdates(TF_GTP_INCL_TEXT,nullptr,0,&updates))&&
+            updates&&updates->Next(1,&changedRange,&count)==S_OK&&count==1&&changedRange;
+        drop(changedRange);
+        drop(updates);
+        if(!selection&&!text)return S_OK;
+        auto* foreground=focused();
+        const bool focusedHere=foreground==context;
+        drop(foreground);
+        if(!focusedHere||textEditBinding!=binding||!canRefreshHostEdit())return S_OK;
+        // Invalidate the current candidate proof immediately. The existing
+        // read path runs after TSF releases the edit notification lock.
+        const auto previousGeneration=calculationGeneration;
+        ++calculationGeneration;
+        calculationPosition.reset();
+        const bool alreadyPosted=pendingHostEdit.has_value();
+        const bool priorText=alreadyPosted&&pendingHostEdit->generation==previousGeneration&&
+            pendingHostEdit->revision==revision&&!pendingHostEdit->cursorMovement;
+        pendingHostEdit=HostEdit{revision,focusEpoch,calculationGeneration,!text&&!priorText};
+        if(!alreadyPosted&&(!ensurePredictionWindow()||!PostMessageW(predictionWindow,HostEditMessage,0,0)))
+            pendingHostEdit.reset();
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE OnCompositionTerminated(TfEditCookie,ITfComposition* c) override{if(c==composition){clearUppercase();invalidatePending();drop(composition);drop(composingContext);compositionText.clear();buffer.clear();page=0;update();}return S_OK;}
