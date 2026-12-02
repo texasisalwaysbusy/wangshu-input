@@ -20,14 +20,15 @@ TEST_OUTPUTS = {
 }
 TSF_EDIT_CHECKS = 99
 PERSONAL_TSF_CHECKS = 17
+ASSOCIATION_CHECKS = 23
 CHECKS = {'store': 40, 'tsf-edit': TSF_EDIT_CHECKS, 'tsf': TSF_EDIT_CHECKS + PERSONAL_TSF_CHECKS,
-          'association': 16, 'dll': 17}
+          'association': ASSOCIATION_CHECKS, 'dll': 17}
 TSF_EDIT_SUMMARY = rf'TOTAL {TSF_EDIT_CHECKS} PASS(?:;[^\r\n]*)?'
 TOTAL_PATTERNS = {
     'store': [r'TOTAL 40 PASS(?:;[^\r\n]*)?'],
     'tsf-edit': [TSF_EDIT_SUMMARY],
     'tsf': [TSF_EDIT_SUMMARY, rf'TOTAL {PERSONAL_TSF_CHECKS} additional PASS(?:;[^\r\n]*)?'],
-    'association': [r'RESULT 16 passed, 0 failed; production Windows PE/mock TSF, no real device'],
+    'association': [rf'RESULT {ASSOCIATION_CHECKS} passed, 0 failed; production Windows PE/mock TSF, no real device'],
     'dll': [r'TOTAL 17 PASS(?:;[^\r\n]*)?'],
 }
 

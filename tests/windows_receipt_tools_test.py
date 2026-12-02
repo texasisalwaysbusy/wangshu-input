@@ -59,7 +59,7 @@ if action=='mutate-data':
 totals={'windows-personal-store-test.exe':'TOTAL 40 PASS; synthetic',
 'tsf-edit-test.exe':'TOTAL 99 PASS; synthetic',
 'windows-personal-tsf-test.exe':'TOTAL 99 PASS; synthetic\\nTOTAL 17 additional PASS; synthetic',
-'phrase-association-tsf-test.exe':'RESULT 16 passed, 0 failed; production Windows PE/mock TSF, no real device',
+'phrase-association-tsf-test.exe':'RESULT 23 passed, 0 failed; production Windows PE/mock TSF, no real device',
 'dll-smoke.exe':'TOTAL 17 PASS; synthetic'}
 line=totals[name]
 if action=='wrong-total':line=line.replace('40','400')
