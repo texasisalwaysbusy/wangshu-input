@@ -1620,11 +1620,26 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     }
     HRESULT checkVoiceRead(){
         if(!voiceTarget||!voicePosition)return E_ABORT;
-        auto bound=voicePosition;auto generation=voiceGeneration;auto target=voiceTarget;
-        ITfContext* current=focused();bool here=current==voiceTarget;drop(current);if(!here)return E_ABORT;
-        auto guard=new(std::nothrow)VoicePositionSession(voiceTarget);if(!guard)return E_OUTOFMEMORY;HRESULT result=E_FAIL;
-        HRESULT h=voiceTarget->RequestEditSession(client,guard,TF_ES_SYNC|TF_ES_READ,&result);auto fresh=guard->snapshot;guard->Release();
-        return FAILED(h)?h:FAILED(result)?result:generation==voiceGeneration&&target==voiceTarget&&bound==voicePosition&&fresh&&*fresh==*bound?S_OK:E_ABORT;
+        const auto bound=voicePosition;
+        const auto generation=voiceGeneration;
+        auto* const target=voiceTarget; // reviewVoice holds this reference.
+        auto stillBound=[&]{
+            return generation==voiceGeneration&&target==voiceTarget&&bound==voicePosition;
+        };
+        ITfContext* current=focused();
+        const bool here=current==target;
+        drop(current);
+        if(!here||!stillBound())return E_ABORT;
+        auto guard=new(std::nothrow)VoicePositionSession(target);
+        if(!guard)return E_OUTOFMEMORY;
+        if(!stillBound()){guard->Release();return E_ABORT;}
+        HRESULT result=E_FAIL;
+        const HRESULT h=target->RequestEditSession(client,guard,TF_ES_SYNC|TF_ES_READ,&result);
+        const auto fresh=guard->snapshot;
+        guard->Release();
+        if(FAILED(h))return h;
+        if(FAILED(result))return result;
+        return stillBound()&&fresh&&*fresh==*bound?S_OK:E_ABORT;
     }
     void recognizeVoice(std::string text){
         if(voiceFormat==wangshu::voice_format::Mode::Math)text=dictionary().voiceMath(text);
