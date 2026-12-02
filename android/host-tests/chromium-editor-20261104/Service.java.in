@@ -1,5 +1,6 @@
 package org.wangshu.ime;
 import android.view.*;import android.view.inputmethod.*;import android.text.InputType;import java.util.*;
+import java.util.function.BooleanSupplier;
 class BaseService {public void onStartInput(EditorInfo e,boolean r){}public void onFinishInput(){}public void onWindowHidden(){}public void onUpdateSelection(int a,int b,int c,int d,int e,int f){}}
 final class WangshuIme extends BaseService {
  SplitSelection.Snapshot preeditSnapshot;InputConnection preeditOwner;final PreeditSelection preeditSelection=new PreeditSelection();boolean pendingCommitInFlight,candidateChoiceInFlight,inputEntryInFlight;final StringBuilder buffer=new StringBuilder();int inputSession,page;long shownGeneration,emojiSelectionRevision;boolean editing,phrasesOpen,password,numbers,math,suppressClipboardUntilChange;

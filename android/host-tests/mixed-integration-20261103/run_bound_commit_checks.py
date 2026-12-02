@@ -1,17 +1,21 @@
 from pathlib import Path
 import subprocess,sys,json,hashlib
 r=Path(__file__).resolve().parents[1];source=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else r/'source';out=Path(sys.argv[2]).resolve();out.mkdir(exist_ok=False,parents=True)
-helper=(Path(__file__).resolve().parent/'run_render_checks.py').read_text();ns={};exec(helper[helper.index('def take('):helper.index('fragments=')],ns);take=ns['take'];java=source/'android/app/src/main/java/org/wangshu/ime';s=(java/'WangshuIme.java').read_text();sigs=['private static final class TextWrite','private boolean textWriteFields(','private boolean textWriteCurrent(','private boolean prepareTextWrite(','private PendingTextCommit.Result writeBound(','private boolean commitText(','private boolean commitPending(','private boolean finishRaw(','private boolean commitCandidate(','private boolean insertEditorText(','static boolean verifiedCandidateInsertion('];parts={sig:take(s,sig) for sig in sigs}
+helper=(Path(__file__).resolve().parent/'run_render_checks.py').read_text();ns={};exec(helper[helper.index('def take('):helper.index('fragments=')],ns);take=ns['take'];java=source/'android/app/src/main/java/org/wangshu/ime';s=(java/'WangshuIme.java').read_text();sigs=['private static final class TextWrite','private boolean textWriteFields(','private boolean textWriteCurrent(','private boolean prepareTextWrite(','private PendingTextCommit.Result writeBound(','private boolean commitText(','private boolean commitPending(','private boolean finishRaw(','private boolean commitCandidate(','private boolean insertEditorText(','static boolean verifiedCandidateInsertion(','private boolean pendingTargetMatches(','static boolean sameVoiceSnapshot('];parts={sig:take(s,sig) for sig in sigs}
 code='''package org.wangshu.ime;
+import java.util.function.BooleanSupplier;
 public class BoundCommitChecks {
  interface InputConnection {boolean commitText(String text,int c);}
  String document="SELECTED";int writes,inputSession,page;long shownGeneration;boolean reject,pendingCommitInFlight,candidateChoiceInFlight,inputEntryInFlight;StringBuilder buffer=new StringBuilder();InputConnection owner=(text,c)->{writes++;if(reject)return false;document=text;return true;};Runnable onOwner=()->{};
- InputConnection preeditOwner;SplitSelection.Snapshot preeditSnapshot;final PreeditSelection preeditSelection=new PreeditSelection();
+ InputConnection preeditOwner;SplitSelection.Snapshot preeditSnapshot;final PreeditSelection preeditSelection=new PreeditSelection();long emojiSelectionRevision;
+ boolean privateInput(){return false;}
+ SplitSelection.Snapshot writableSnapshot(InputConnection editor){return editor==owner?new SplitSelection.Snapshot(document,0,document.length()):null;}
  InputConnection getCurrentInputConnection(){onOwner.run();return owner;}int candidateModes(){return 0;}boolean hasVoiceWork(){return false;}void cancelVoice(){}void refresh(){}void refreshAfterCandidate(boolean b){}void toast(String s){}void textWriteWarning(PendingTextCommit.Result r){}
  static final class Undo {boolean hasUndo(){return false;}void invalidate(){}}Undo beforeCaret=new Undo();
  static final class Association {void textEdited(){}}Association phraseAssociation;
  static final class CandidateClick {InputConnection owner;String raw;int session;CandidateClick(BoundCommitChecks h){owner=h.owner;raw=h.buffer.toString();session=h.inputSession;}}
  boolean candidateClickCurrent(CandidateClick c){return c.owner==owner&&c.session==inputSession&&c.raw.equals(buffer.toString());}
+ boolean candidateClickFields(CandidateClick c,boolean committed){return candidateClickCurrent(c);}
 '''+ '\n'.join(parts.values()).replace('TextWrite(WangshuIme host)','TextWrite(BoundCommitChecks host)')+'''
  static int checks,failures;static void check(boolean b,String label){checks++;if(!b)failures++;System.out.println((b?"PASS ":"FAIL ")+label);}
  public static void main(String[]args){

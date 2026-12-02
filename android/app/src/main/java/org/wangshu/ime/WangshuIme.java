@@ -876,7 +876,8 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                         if(candidateClickCurrent(selected))result=PendingTextCommit.sendBound(new PendingTextCommit.BoundHost(){
                             public boolean current(){return candidateClickCurrent(selected);}
                             public boolean commit(String text){
-                                return text.isEmpty()||insertEditorText(selected.owner,text);
+                                return text.isEmpty()||(pendingTargetMatches(selected.owner,
+                                        ()->candidateClickFields(selected,false))&&insertEditorText(selected.owner,text));
                             }
                             public boolean clearPendingIfCurrent(){
                                 if(!candidateClickCurrent(selected))return false;
@@ -967,6 +968,18 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         try{accepted=owner.commitText(text,1);return accepted;}
         finally{if(!accepted)preeditSelection.refused(insertion);}
     }
+    private boolean pendingTargetMatches(InputConnection owner,BooleanSupplier localBinding){
+        SplitSelection.Snapshot expected=preeditSnapshot;
+        // Hosts that withheld the initial full snapshot use the existing editor binding.
+        if(expected==null)return true;
+        long selection=emojiSelectionRevision;
+        if(privateInput()||getCurrentInputConnection()!=owner||preeditOwner!=owner
+                ||preeditSnapshot!=expected||selection!=emojiSelectionRevision||!localBinding.getAsBoolean())return false;
+        // Keep the document read last. A scope or connection lookup can change the host.
+        SplitSelection.Snapshot actual=writableSnapshot(owner);
+        return preeditOwner==owner&&preeditSnapshot==expected&&selection==emojiSelectionRevision
+                &&sameVoiceSnapshot(expected,actual)&&localBinding.getAsBoolean();
+    }
     private static final class TextWrite {
         final long generation;final int session,modes;final String raw;final InputConnection owner;
         TextWrite(WangshuIme host){
@@ -1001,7 +1014,12 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         if(!prepareTextWrite(selected,true))return PendingTextCommit.Result.STALE;
         return PendingTextCommit.sendBound(new PendingTextCommit.BoundHost(){
             public boolean current(){return textWriteCurrent(selected,selected.raw);}
-            public boolean commit(String text){return text.isEmpty()||insertEditorText(selected.owner,text);}
+            public boolean commit(String text){
+                if(text.isEmpty())return true;
+                if(clearPending&&!selected.raw.isEmpty()&&!pendingTargetMatches(selected.owner,
+                        ()->textWriteFields(selected,selected.raw)))return false;
+                return insertEditorText(selected.owner,text);
+            }
             public boolean clearPendingIfCurrent(){
                 if(!textWriteCurrent(selected,selected.raw))return false;
                 if(clearPending){preeditOwner=null;preeditSnapshot=null;buffer.setLength(0);page=0;}

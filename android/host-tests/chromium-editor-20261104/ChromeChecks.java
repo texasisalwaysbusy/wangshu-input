@@ -14,6 +14,25 @@ public final class ChromeChecks {
   public boolean setComposingText(CharSequence s,int p){compositions++;int a=composingStart<0?Math.min(start,end):composingStart,b=composingEnd<0?Math.max(start,end):composingEnd;text=text.substring(0,a)+s+text.substring(b);composingStart=a;composingEnd=a+s.length();start=end=composingEnd;return true;}
  }
  static void tap(WangshuIme service){long token=service.backspaceGesture.down(0,10,10);service.backspaceGesture.up(token,0,10,10);}
+ static void preservesPendingTarget(String label,
+                                    java.util.function.BiConsumer<WangshuIme, Connection> change,
+                                    java.util.function.Consumer<WangshuIme> confirm) {
+  Connection editor=new Connection("AfooBfooC",4);
+  editor.start=1;
+  WangshuIme service=new WangshuIme(editor);
+  service.type("ni");
+  change.accept(service,editor);
+  confirmPendingTarget(label,service,editor,confirm);
+ }
+ static void confirmPendingTarget(String label,WangshuIme service,Connection editor,
+                                  java.util.function.Consumer<WangshuIme> confirm) {
+  String expected=editor.text;
+  int start=editor.start,end=editor.end;
+  confirm.accept(service);
+  System.out.println("OBS "+label+" writes="+editor.commits+" selection="+editor.start+","+editor.end);
+  check(editor.commits==0&&editor.text.equals(expected)&&editor.start==start&&editor.end==end
+        &&service.buffer.toString().equals("ni"),label);
+ }
  public static void main(String[] args){
   Connection a=new Connection("A👩🏽‍💻e\u0301Z",10),b=new Connection("B_SAFE",6);WangshuIme h=new WangshuIme(a);tap(h);check(a.text.equals("A👩🏽‍💻Z")&&a.start==8&&a.deletes==1&&b.text.equals("B_SAFE"),"actual gesture tap -> backspaceStep -> EditorActions deletes only e+combining at DOM10");
   a=new Connection("A👩🏽‍💻e\u0301Z",10);h=new WangshuIme(a);check(h.fullSnapshot(),"production snapshotFrom accepts full Chromium sentinel");
@@ -59,6 +78,39 @@ public final class ChromeChecks {
   a=new Connection("A",1);b=new Connection("B_SAFE",6);h=new WangshuIme(a);h.type("h");final WangshuIme reconcileSwitch=h;final Connection reconcileB=b;a.extractHook=()->{reconcileSwitch.onFinishInput();reconcileSwitch.connection=reconcileB;reconcileSwitch.onStartInput(new EditorInfo(),false);reconcileSwitch.type("x");};h.onUpdateSelection(0,0,1,1,-1,-1);check(h.buffer.toString().equals("x")&&a.commits==0&&b.commits==0,"reconciliation readback lifecycle reentry cannot clear newer B preedit");
   a=new Connection("A",1);h=new WangshuIme(a);h.type("ni");tap(h);h.onUpdateSelection(0,0,1,1,-1,-1);check(h.buffer.toString().equals("n")&&a.commits==0&&a.compositions==0,"local backspace preserves the original context for delayed-notification reconciliation");
   a=new Connection("A",1);h=new WangshuIme(a);h.type("h");a.text="B";final WangshuIme sameScope=h;final Connection changedText=a;a.extractHook=()->sameScope.connectionHook=()->sameScope.preeditSnapshot=new SplitSelection.Snapshot(changedText.text,changedText.start,changedText.end);h.onUpdateSelection(0,0,1,1,-1,-1);check(h.buffer.toString().equals("h")&&h.preeditSnapshot!=null&&h.preeditSnapshot.text.equals("B")&&a.commits==0,"final owner lookup replacing same-scope same-raw pending snapshot cannot clear newer state");
+  preservesPendingTarget("candidate refuses same-offset replacement", (ime,editor)->editor.text="AnewBfooC",
+        WangshuIme::confirmCandidate);
+  preservesPendingTarget("Space refuses silently moved selection", (ime,editor)->{editor.start=5;editor.end=8;},
+        WangshuIme::confirmSpace);
+  preservesPendingTarget("Enter refuses lost snapshot after selected preedit", (ime,editor)->editor.omit=true,
+        WangshuIme::confirmEnter);
+  preservesPendingTarget("raw confirmation refuses same-offset replacement", (ime,editor)->editor.text="AnewBfooC",
+        WangshuIme::confirmRaw);
+  a=new Connection("AfooBfooC",4);a.start=1;h=new WangshuIme(a);h.type("ni");
+  final Connection lateText=a;h.voiceWork=true;h.voiceCancelHook=()->lateText.text="AnewBfooC";
+  h.confirmSpace();
+  System.out.println("OBS cleanup writes="+a.commits+" selection="+a.start+","+a.end);
+  check(a.text.equals("AnewBfooC")&&a.start==1&&a.end==4&&a.commits==0&&h.buffer.toString().equals("ni"),
+        "cleanup callback cannot replace newly changed selected text");
+  a=new Connection("AfooBfooC",4);a.start=1;h=new WangshuIme(a);h.type("ni");
+  final WangshuIme composingOwner=h;final Connection composingEditor=a;
+  a.extractHook=()->{
+    composingEditor.composingStart=5;composingEditor.composingEnd=8;
+    composingOwner.onUpdateSelection(1,4,1,4,5,8);
+  };
+  confirmPendingTarget("final read must refuse an announced host composing range",h,a,WangshuIme::confirmCandidate);
+  a=new Connection("AfooBfooC",4);a.start=1;b=new Connection("B_SAFE",6);h=new WangshuIme(a);h.type("ni");
+  final WangshuIme readSwitch=h;final Connection readB=b;
+  a.extractHook=()->{readSwitch.onFinishInput();readSwitch.connection=readB;readSwitch.onStartInput(new EditorInfo(),false);
+    readSwitch.appendPending("x");};
+  h.confirmSpace();
+  System.out.println("OBS target read switch old writes="+a.commits+" new writes="+b.commits);
+  check(a.text.equals("AfooBfooC")&&a.start==1&&a.end==4&&a.commits==0&&b.commits==0
+        &&b.text.equals("B_SAFE")&&h.buffer.toString().equals("x"),
+        "final target read cannot write either field or clear replacement preedit");
+  a=new Connection("AfooBfooC",4);a.start=1;a.omit=true;h=new WangshuIme(a);h.type("ni");h.confirmSpace();
+  check(a.text.equals("A你BfooC")&&a.commits==1&&h.buffer.length()==0,
+        "editor without initial snapshot retains ordinary confirmation");
   System.out.println("TOTAL "+checks+" checks; failures="+failures+"; Android and Chrome NOT_RUN");if(failures>0)System.exit(1);
  }
 }

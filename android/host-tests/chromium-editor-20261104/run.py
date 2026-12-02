@@ -10,7 +10,9 @@ sigs=['int editorSession()', 'private void createBackspace()', 'private void can
 sigs += ['private void key(String key)', 'private void space()', 'private void punctuation(char c)', 'private void enter(boolean forceNewline)', 'private boolean candidatesReady()', 'private boolean chooseEntry(', 'private boolean finishEntry(', 'private void commitEntry(', 'private boolean prepareTextWrite(', 'private PendingTextCommit.Result writeBound(', 'private boolean commitText(', 'private boolean commit(', 'private boolean commitPending(', 'private boolean finishRaw()', 'private boolean commitCandidate(', 'private boolean choose(int index)', 'private boolean candidateContinuationCurrent(', 'static boolean verifiedCandidateInsertion(', 'private static final class CandidateClick', 'private boolean candidateClickFields(', 'private boolean candidateClickCurrent(', 'private boolean candidateAfterCommitCurrent(']
 sigs += ['private void startLocalCommand()',
          'static SplitSelection.Snapshot connectionSnapshot(InputConnection editor){',
-         'private static SplitSelection.Snapshot connectionSnapshot(']
+         'private static SplitSelection.Snapshot connectionSnapshot(',
+         'private boolean pendingTargetMatches(', 'private SplitSelection.Snapshot writableSnapshot(',
+         'private boolean hostReportsComposing()']
 fragments={sig:take(service,sig) for sig in sigs}
 
 # Reuse explicit Android stubs, never production replacements for the editing classes.
