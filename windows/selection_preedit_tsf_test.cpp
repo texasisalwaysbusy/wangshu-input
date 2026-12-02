@@ -99,6 +99,27 @@ int main(){
         f.field->doc.onRead=[&]{f.service->OnSetFocus(FALSE);};
         return f.type({VK_RETURN})&&f.unchanged();
     });
+    test("same-range text change during the late input-scope query is preserved",[]{
+        Fixture f;
+        f.field->doc.value=L"AfooBfooC";
+        f.field->doc.selectionEnd=4;
+        if(!f.type({'N','I'}))return false;
+        bool changed=false;
+        f.field->doc.onRead=[&]{
+            f.field->onInputScope=[&]{
+                if(changed)return;
+                changed=true;
+                f.field->doc.value.replace(1,3,L"new");
+            };
+        };
+        const bool consumed=f.type({VK_RETURN});
+        f.field->onInputScope={};
+        std::cout<<"OBS late scope changed="<<changed<<" consumed="<<consumed
+                 <<" document="<<narrow(f.field->doc.value)<<" writes="<<f.field->doc.textWrites
+                 <<" cursor="<<f.field->doc.cursor<<" end="<<f.field->doc.selectionEnd<<std::endl;
+        return consumed&&changed&&f.field->doc.value==L"AnewBfooC"&&
+            f.field->doc.textWrites==0&&f.field->doc.cursor==1&&f.field->doc.selectionEnd==4;
+    });
     test("unreadable selection is preserved and never replaced by a failed confirmation or Space",[]{
         Fixture f;
         f.field->doc.noRead=true;

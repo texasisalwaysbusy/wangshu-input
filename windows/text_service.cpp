@@ -587,18 +587,26 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     bool selectedPreeditMatches(ITfContext* context,TfEditCookie cookie,ITfRange* target,
                                 const std::shared_ptr<SelectedPreedit>& selected){
         const auto stamp=revision,epoch=focusEpoch;
-        if(!selected->original||composingContext!=context||
+        const auto current=[&]{
+            return revision==stamp&&focusEpoch==epoch&&selectedPreedit==selected&&
+                composingContext==context;
+        };
+        if(!selected->original||!current()||
                 !sameSelectionBounds(cookie,target,selected->range.get())||
-                FAILED(inputScopeAllows(context,cookie,target,true)))return false;
+                FAILED(inputScopeAllows(context,cookie,target,true))||!current())return false;
         std::wstring actual;
         if(FAILED(wangshu::voice_position::read(cookie,target,actual))||actual!=*selected->original||
                 FAILED(inputScopeAllows(context,cookie,target,true))||
                 !currentSelectionMatches(context,cookie,target))return false;
         auto* top=focused();
-        const bool current=top==context;
+        const bool stillFocused=top==context;
         drop(top);
-        return current&&revision==stamp&&focusEpoch==epoch&&selectedPreedit==selected&&
-            composingContext==context;
+        // Scope, selection and focus queries can reenter the host after the
+        // first text read. Verify the same range again before using it.
+        if(!stillFocused||!current()||FAILED(inputScopeAllows(context,cookie,target,true))||
+                !currentSelectionMatches(context,cookie,target)||!current())return false;
+        return SUCCEEDED(wangshu::voice_position::read(cookie,target,actual))&&
+            actual==*selected->original&&currentSelectionMatches(context,cookie,target)&&current();
     }
     void clearSelectedPreedit(){
         if(!selectedPreedit)return;
