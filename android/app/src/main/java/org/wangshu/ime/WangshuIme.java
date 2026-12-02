@@ -50,10 +50,17 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     private String[] candidateLearned;
     private boolean learningWriteWarned,learningOwnerDestroyed;
     private void learningDone(LearningStore.Outcome outcome,int session,boolean manual){
-        if(outcome==LearningStore.Outcome.CANCELLED)return;
+        if(outcome==LearningStore.Outcome.CANCELLED&&!manual)return;
         java.lang.ref.WeakReference<WangshuIme> owner=new java.lang.ref.WeakReference<>(this);
         keyHandler.post(()->{WangshuIme live=owner.get();if(live==null||live.learningOwnerDestroyed)return;
-            if(session==live.inputSession){if(outcome==LearningStore.Outcome.FAILED||outcome==LearningStore.Outcome.REJECTED||outcome==LearningStore.Outcome.CAPACITY_BLOCKED)live.showLearningNotice();if(manual&&outcome==LearningStore.Outcome.CHANGED)live.toast("个人排序已确认保存");else if(manual&&outcome==LearningStore.Outcome.UNCHANGED)live.toast("个人排序已是所选状态");live.clearCandidatePages();live.refresh();}
+            if(session!=live.inputSession)return;
+            if(outcome==LearningStore.Outcome.FAILED||outcome==LearningStore.Outcome.REJECTED||
+                    outcome==LearningStore.Outcome.CAPACITY_BLOCKED)live.showLearningNotice();
+            if(manual&&outcome==LearningStore.Outcome.CHANGED)live.toast("个人排序已确认保存");
+            else if(manual&&outcome==LearningStore.Outcome.UNCHANGED)live.toast("个人排序已是所选状态");
+            else if(manual&&outcome==LearningStore.Outcome.CANCELLED)live.toast("个人排序已变化，请重新选择");
+            live.clearCandidatePages();
+            live.refresh();
         });
     }
     private void showLearningNotice(){LearningStore.Outcome notice=LearningStore.takeNotice();if(notice==null)return;learningWriteWarned=true;toast(notice==LearningStore.Outcome.REJECTED?"个人排序任务已满，文字不会重试":notice==LearningStore.Outcome.CAPACITY_BLOCKED?"固定候选已达容量上限，请先取消固定部分词":"个人排序未确认，文字不会重试；可在设置查看");}
@@ -909,12 +916,63 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         try{return generation==shownGeneration&&shownSession==inputSession&&shownPage==page&&shownModes==candidateModes()&&raw.equals(shownInput)&&shownInput.equals(buffer.toString())&&shownRevision>=0&&shownLearningRevision>=0&&shownRevision==personalRevision()&&shownLearningRevision==learningRevision()&&shownRules!=null&&shownRules.equals(FuzzySettingsActivity.enabledPairs(this));}
         catch(RuntimeException unavailable){return false;}
     }
+    private boolean candidateOptionsOwner(InputConnection owner,int session){
+        try{
+            if(owner==null||owner!=preeditOwner||session!=inputSession||privateInput())return false;
+            InputConnection active=getCurrentInputConnection();
+            return active==owner&&!privateInput()&&owner==preeditOwner&&session==inputSession;
+        }catch(RuntimeException unavailable){return false;}
+    }
     private void showCandidateOptions(View anchor,int index,long generation){
-        if(privateInput()||buffer.length()==0||MixedComposition.present(buffer.toString())||buffer.charAt(0)=='\\'||index<0||index*2>=current.length)return;
-        if(!candidateOptionsCurrent(generation,shownInput)){try{refresh();}catch(RuntimeException unavailable){/* No mutation is allowed on an unreadable snapshot. */}toast("候选已更新或暂不可核对，请重新选择");return;}
-        final String raw=shownInput,word=current[index*2];final long session=inputSession;boolean pinned;try{pinned=LearningStore.get(this).pinned(raw,word);}catch(java.io.IOException|RuntimeException unavailable){toast("个人排序暂不可核对，未打开候选菜单");return;}if(session!=inputSession||privateInput()||!candidateOptionsCurrent(generation,raw)){toast("候选已更新或暂不可核对，请重新选择");return;}PopupMenu menu=new PopupMenu(this,anchor);final boolean wasPinned=pinned;
-        menu.getMenu().add(0,1,0,pinned?"取消固定此候选":"固定到此拼音前面");menu.getMenu().add(0,2,1,"忘记此词的个人权重");menu.getMenu().add(0,3,2,"记入个人词库");menu.getMenu().add(0,4,3,LearningStore.paused()?"结束临时不学习":"临时不学习");
-        menu.setOnMenuItemClickListener(item->{if(session!=inputSession||privateInput()){toast("输入位置已改变，未保存");return true;}if(item.getItemId()!=4&&!candidateOptionsCurrent(generation,raw)){try{refresh();}catch(RuntimeException unavailable){/* Keep the mutation blocked even if the view cannot refresh. */}toast("候选已更新或暂不可核对，请重新选择");return true;}try{if(item.getItemId()==4)LearningStore.pause(!LearningStore.paused());else if(item.getItemId()==3)PersonalStore.get(this).putWord(-1,raw,word);else{LearningStore.Action action=item.getItemId()==2?LearningStore.Action.FORGET:wasPinned?LearningStore.Action.UNPIN:LearningStore.Action.PIN;if(LearningStore.get(this).enqueueManual(action,raw,word,System.currentTimeMillis(),learningCompletion((int)session,true)))toast("正在保存个人排序…");}clearCandidatePages();refresh();}catch(java.io.IOException|IllegalArgumentException unsupported){toast("此候选未保存；自动排序词最多64字，手动词条最多200字");}return true;});menu.show();
+        final InputConnection owner=preeditOwner;
+        final int session=inputSession;
+        if(!candidateOptionsOwner(owner,session)||generation!=shownGeneration||buffer.length()==0||
+                MixedComposition.present(buffer.toString())||buffer.charAt(0)=='\\'||index<0||index*2>=current.length)return;
+        final String raw=shownInput,word=current[index*2];
+        final long personalVersion=shownRevision,learningVersion=shownLearningRevision;
+        if(!candidateOptionsCurrent(generation,raw)||!candidateOptionsOwner(owner,session)||
+                generation!=shownGeneration){toast("候选已更新或暂不可核对，请重新选择");return;}
+        final boolean pinned;
+        try{pinned=LearningStore.get(this).pinned(raw,word);}
+        catch(java.io.IOException|RuntimeException unavailable){toast("个人排序暂不可核对，未打开候选菜单");return;}
+        if(!candidateOptionsCurrent(generation,raw)||!candidateOptionsOwner(owner,session)||
+                generation!=shownGeneration){toast("候选已更新或暂不可核对，请重新选择");return;}
+        PopupMenu menu=new PopupMenu(this,anchor);
+        menu.getMenu().add(0,1,0,pinned?"取消固定此候选":"固定到此拼音前面");
+        menu.getMenu().add(0,2,1,"忘记此词的个人权重");
+        menu.getMenu().add(0,3,2,"记入个人词库");
+        menu.getMenu().add(0,4,3,LearningStore.paused()?"结束临时不学习":"临时不学习");
+        menu.setOnMenuItemClickListener(item->{
+            if(!candidateOptionsOwner(owner,session)){toast("输入位置已改变，未保存");return true;}
+            int command=item.getItemId();
+            if(command!=4&&!candidateOptionsCurrent(generation,raw)){
+                toast("候选已更新或暂不可核对，请重新选择");
+                return true;
+            }
+            try{
+                if(command==4)LearningStore.pause(!LearningStore.paused());
+                else if(command==3){
+                    PersonalStore store=PersonalStore.get(this);
+                    if(!candidateOptionsOwner(owner,session)||generation!=shownGeneration)return true;
+                    store.putWordAtRevision(personalVersion,raw,word);
+                }else{
+                    LearningStore store=LearningStore.get(this);
+                    if(!candidateOptionsOwner(owner,session)||generation!=shownGeneration)return true;
+                    LearningStore.Action action=command==2?LearningStore.Action.FORGET:
+                            pinned?LearningStore.Action.UNPIN:LearningStore.Action.PIN;
+                    if(store.enqueueManualAtRevision(action,learningVersion,raw,word,System.currentTimeMillis(),
+                            learningCompletion(session,true)))toast("正在保存个人排序…");
+                }
+                clearCandidatePages();
+                refresh();
+            }catch(PersonalStore.StaleDataException changed){
+                toast("个人词库已变化，请重新选择");
+            }catch(java.io.IOException|IllegalArgumentException unsupported){
+                toast("此候选未保存；自动排序词最多64字，手动词条最多200字");
+            }
+            return true;
+        });
+        menu.show();
     }
     private boolean inputEntryInFlight;
     private TextWrite inputEntry;

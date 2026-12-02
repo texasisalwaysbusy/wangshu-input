@@ -121,23 +121,33 @@ final class LearningStore {
             Object ticket=automaticEpoch;
             return submit(()->{
                 synchronized(epochGate){if(ticket!=automaticEpoch||paused||!enabledValue){complete(completion,Outcome.CANCELLED);return;}}
-                execute(Action.RECORD,key,word,now,completion);
+                execute(Action.RECORD,key,word,now,-1,completion);
             },completion);
         }
     }
-    boolean enqueueManual(Action action,String key,String word,long now,Completion completion){
+    boolean enqueueManualAtRevision(Action action,long expectedRevision,String key,String word,long now,Completion completion){
         if(action==null||action==Action.RECORD)throw new IllegalArgumentException("Expected explicit candidate operation");
         if(!boundedIdentity(key,word)||now<0){complete(completion,Outcome.FAILED);return false;}
+        if(expectedRevision<0||model.revision()!=expectedRevision){complete(completion,Outcome.CANCELLED);return false;}
         // No queued older automatic operation may resurrect a forgotten/pinned identity.
-        synchronized(epochGate){automaticEpoch=new Object();return submit(()->execute(action,key,word,now,completion),completion);}
+        synchronized(epochGate){
+            automaticEpoch=new Object();
+            return submit(()->execute(action,key,word,now,expectedRevision,completion),completion);
+        }
     }
     private boolean submit(Runnable action,Completion completion){
         try{writer.execute(action);return true;}catch(RejectedExecutionException full){complete(completion,Outcome.REJECTED);return false;}
     }
     private static void complete(Completion completion,Outcome result){if(result==Outcome.FAILED||result==Outcome.REJECTED||result==Outcome.CAPACITY_BLOCKED)pendingNotice.accumulateAndGet(result,(previous,next)->previous==Outcome.FAILED?previous:next);if(completion!=null)try{completion.completed(result);}catch(RuntimeException ignored){/* Never replay input or corrupt the worker. */}}
-    private void execute(Action action,String key,String word,long now,Completion completion){
-        try{CandidateLearning.Update result=mutate(action,key,word,now);complete(completion,Outcome.valueOf(result.name()));}
-        catch(IOException|IllegalArgumentException|IllegalStateException failure){complete(completion,Outcome.FAILED);}
+    private void execute(Action action,String key,String word,long now,long expectedRevision,Completion completion){
+        Outcome outcome;
+        try{
+            synchronized(diskGate){
+                outcome=expectedRevision>=0&&model.revision()!=expectedRevision?Outcome.CANCELLED:
+                        Outcome.valueOf(mutate(action,key,word,now).name());
+            }
+        }catch(IOException|IllegalArgumentException|IllegalStateException failure){outcome=Outcome.FAILED;}
+        complete(completion,outcome);
     }
     private CandidateLearning.Update mutate(Action action,String key,String word,long now)throws IOException {
         synchronized(diskGate){

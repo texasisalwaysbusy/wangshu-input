@@ -242,6 +242,12 @@ final class PersonalStore {
             if(!pendingMarker.delete())throw new UnconfirmedSaveException();reserved=false;data=checked;revision++;
         }catch(IOException|RuntimeException e){if(out!=null&&!finishInvoked)file.failWrite(out);if(reserved||started||e instanceof UnconfirmedSaveException)throw new UnconfirmedSaveException(e);if(e instanceof IOException)throw (IOException)e;throw e;}
     }
+    synchronized void putWordAtRevision(long expectedRevision,String pinyin,String word)throws IOException {
+        ensureReadable();
+        if(revision!=expectedRevision)throw new StaleDataException();
+        putWord(-1,pinyin,word);
+    }
+
     synchronized void putWord(int index,String pinyin,String word)throws IOException {
         try{JSONObject next=snapshot();JSONArray list=next.getJSONArray("words");JSONObject w=new JSONObject().put("pinyin",key(pinyin)).put("text",wordText(word));
             if(index>=0){if(index>=list.length())throw new IOException("条目已改变，请重新打开");list.put(index,w);}else list.put(w);save(next);
