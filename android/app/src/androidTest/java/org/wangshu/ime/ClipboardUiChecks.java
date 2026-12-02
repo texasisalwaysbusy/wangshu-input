@@ -42,6 +42,12 @@ final class ClipboardUiChecks {
         ClipboardManager[] manager={null};ClipData[] oldClip={null};boolean[] touched={false};
         try{
             Activity settings=test.startActivitySync(new Intent(c,ClipboardSettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));readySettings(test,settings);test.runOnMainSync(()->{manager[0]=(ClipboardManager)c.getSystemService(Context.CLIPBOARD_SERVICE);oldClip[0]=manager[0].getPrimaryClip();});
+            click("30 天",false);
+            check(prefs.getInt("days",0)==30&&LayoutChecks.await("30 天",false).isChecked(),
+                    "native retention option displays confirmed 30-day setting");
+            click("7 天",false);
+            check(prefs.getInt("days",0)==7&&LayoutChecks.await("7 天",false).isChecked(),
+                    "changing retention displays and persists the new preset");
             setClip(test,manager[0],ClipData.newPlainText(label,plain));touched[0]=true;check(find(store,plain)==null,"disabled app does not record an actual OS clipboard change");
             click("记录剪贴板历史",true);LayoutChecks.await("开启本机剪贴板历史？",false);check(!prefs.getBoolean("enabled",false),"enable toggle waits for explicit confirmation");click("取消",false);check(!prefs.getBoolean("enabled",false),"cancel opt-in leaves recording disabled");click("记录剪贴板历史",true);click("开启",false);check(prefs.getBoolean("enabled",false),"native confirmation enables local history");
             Activity activity=test.startActivitySync(new Intent(c,SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));EditText editor=activity.findViewById(R.id.test_editor);InputMethodManager imm=(InputMethodManager)c.getSystemService(Context.INPUT_METHOD_SERVICE);serve(test,activity,editor,imm);
