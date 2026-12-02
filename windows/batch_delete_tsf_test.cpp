@@ -208,6 +208,33 @@ int main() {
             f.context->doc.onRead = [&]{ f.service->OnSetFocus(FALSE); };
             check(f.release() && !f.context->doc.textWrites && !f.press('Z'), "read invalidated before mutation");
         });
+        test("late scope queries cannot authorize deletion or undo against changed text", []{
+            Fixture deleting;
+            check(deleting.press(), "arm batch deletion");
+            int deleteScopes = 0;
+            deleting.context->onInputScope = [&]{
+                if (++deleteScopes == 2) deleting.context->doc.value = L"BEFOREafter";
+            };
+            check(deleting.release() && deleteScopes >= 2, "late deletion callback reached");
+            deleting.context->onInputScope = {};
+
+            Fixture restoring;
+            check(restoring.press() && restoring.release(), "confirm batch deletion before undo");
+            int undoScopes = 0;
+            restoring.context->onInputScope = [&]{
+                if (++undoScopes == 2) restoring.context->doc.value = L"AFTER";
+            };
+            check(restoring.press('Z') && undoScopes >= 2, "late undo callback reached");
+            restoring.context->onInputScope = {};
+            std::cout << "OBSERVED late deletion writes=" << deleting.context->doc.textWrites
+                      << " late undo writes=" << restoring.context->doc.textWrites - 1 << "\n";
+            check(deleting.context->doc.value == L"BEFOREafter" && deleting.context->doc.cursor == 6 &&
+                  deleting.context->doc.textWrites == 0 && deleting.context->selections == 0 &&
+                  !deleting.press('Z'), "same-offset replacement during deletion is preserved without undo");
+            check(restoring.context->doc.value == L"AFTER" && restoring.context->doc.cursor == 0 &&
+                  restoring.context->doc.textWrites == 1 && restoring.context->selections == 1,
+                  "same-offset replacement during undo is preserved without a new write");
+        });
         std::cout << passed << " scoped batch deletion checks passed\n";
         return 0;
     } catch (const std::exception& error) {

@@ -1298,17 +1298,17 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     }
     static bool ctrl(){return (GetKeyState(VK_CONTROL)&0x8000)!=0;}
     static bool shift(){return (GetKeyState(VK_SHIFT)&0x8000)!=0;}
+    bool ownsBackspace(unsigned long long stamp, unsigned long long epoch) const {
+        return manager && loaded && revision == stamp && focusEpoch == epoch && !composition &&
+            buffer.empty() && !listening && voiceReview.empty() && !privateInput &&
+            !(activationFlags & (TF_TMAE_SECUREMODE | TF_TMAE_COMLESS | TF_TMAE_CONSOLE));
+    }
     bool backspaceCurrent(ITfContext* context,unsigned long long stamp,unsigned long long epoch) {
-        auto current=[&]{
-            return manager&&loaded&&revision==stamp&&focusEpoch==epoch&&!composition&&buffer.empty()&&
-                !listening&&voiceReview.empty()&&!privateInput&&
-                !(activationFlags&(TF_TMAE_SECUREMODE|TF_TMAE_COMLESS|TF_TMAE_CONSOLE));
-        };
-        if(!context||!current()||disabled(context))return false;
+        if(!context||!ownsBackspace(stamp,epoch)||disabled(context))return false;
         auto* target=focused();
         const bool focusedContext=target==context;
         drop(target);
-        return focusedContext&&current();
+        return focusedContext&&ownsBackspace(stamp,epoch);
     }
     static bool plainBackspace(){
         return !ctrl()&&!shift()&&!(GetKeyState(VK_MENU)&0x8000);
@@ -1356,12 +1356,16 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 if(!current()||FAILED(guard.DoEditSession(cookie))||!current())return E_ABORT;
                 auto caret=wangshu::grapheme_backspace::collapsedCaret(context,cookie);
                 if(!caret||plan.insideCluster)return E_ABORT;
-                auto range=wangshu::grapheme_backspace::deletionRange(cookie,caret.get(),plan);
-                if(!range)return E_ABORT;
                 wangshu::voice_position::Snapshot before;
                 if(FAILED(wangshu::voice_position::capture(context,cookie,before))||!(before==plan.before)||
-                    !current()||FAILED(guard.DoEditSession(cookie))||
-                    !wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get())||!current())return E_ABORT;
+                    !current()||FAILED(guard.DoEditSession(cookie))||!current()||
+                    !wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get()))return E_ABORT;
+                // A scope or focus query can replace text without moving the caret.
+                wangshu::voice_position::Snapshot fresh;
+                if(!ownsBackspace(claim.revision,claim.epoch)||
+                    FAILED(wangshu::voice_position::capture(context,cookie,fresh))||!(fresh==before))return E_ABORT;
+                auto range=wangshu::grapheme_backspace::deletionRange(cookie,caret.get(),plan);
+                if(!range||!ownsBackspace(claim.revision,claim.epoch))return E_ABORT;
                 auto expected=before.text;
                 expected.erase(plan.begin,before.caret-plan.begin);
                 const auto result=range->SetText(cookie,0,L"",0);

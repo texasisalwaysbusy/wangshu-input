@@ -2,10 +2,12 @@
         return ctrl() && shift() && !(GetKeyState(VK_MENU) & 0x8000);
     }
 
+    bool batchVisible() const {
+        return !clipboardPanel && hostShowsOwnUI && !(activationFlags & TF_TMAE_UIELEMENTENABLEDONLY);
+    }
+
     bool batchCurrent(ITfContext* context, unsigned long long stamp, unsigned long long epoch) {
-        auto visible = [&]{ return !clipboardPanel && hostShowsOwnUI &&
-                                  !(activationFlags & TF_TMAE_UIELEMENTENABLEDONLY); };
-        return visible() && backspaceCurrent(context, stamp, epoch) && visible();
+        return batchVisible() && backspaceCurrent(context, stamp, epoch) && batchVisible();
     }
 
     void clearBatchDelete() {
@@ -142,9 +144,10 @@
             if (!operation || operation->owner.get() != context || undo != operation->undo.has_value() ||
                 GetTickCount64() >= operation->expires) { update(); return; }
             if (!batchCurrent(context, operation->stamp, operation->epoch)) { update(); return; }
-            auto current = [&]{
-                return batchCurrent(context, operation->stamp, operation->epoch) &&
-                    generation == batchGeneration && GetTickCount64() < operation->expires;
+            auto unexpired = [&]{ return generation == batchGeneration && GetTickCount64() < operation->expires; };
+            auto current = [&]{ return batchCurrent(context, operation->stamp, operation->epoch) && unexpired(); };
+            auto owned = [&]{
+                return batchVisible() && ownsBackspace(operation->stamp, operation->epoch) && unexpired();
             };
             using wangshu::clipboard_edit::Edit;
             using wangshu::voice_position::Snapshot;
@@ -162,9 +165,14 @@
                 Snapshot before;
                 if (!caret || FAILED(wangshu::voice_position::capture(context, cookie, before)) ||
                     !(before == expected) || !current()) return E_ABORT;
-                auto range = wangshu::clipboard_edit::editRange(caret.get(), cookie, before, edit);
-                if (!range || FAILED(guard.DoEditSession(cookie)) ||
-                    !wangshu::grapheme_backspace::sameCaret(context, cookie, caret.get()) || !current()) return E_ABORT;
+                if (FAILED(guard.DoEditSession(cookie)) || !current() ||
+                    !wangshu::grapheme_backspace::sameCaret(context, cookie, caret.get())) return E_ABORT;
+                // Verify the original edit after the late scope and focus queries.
+                Snapshot fresh;
+                if (!owned() || FAILED(wangshu::voice_position::capture(context, cookie, fresh)) ||
+                    !(fresh == before)) return E_ABORT;
+                auto range = wangshu::clipboard_edit::editRange(caret.get(), cookie, fresh, edit);
+                if (!range || !owned()) return E_ABORT;
                 attempted = true;
                 if (FAILED(range->SetText(cookie, 0, edit.replacement.c_str(), static_cast<LONG>(edit.replacement.size()))) ||
                     !current() || FAILED(guard.DoEditSession(cookie)) || !current()) return E_FAIL;

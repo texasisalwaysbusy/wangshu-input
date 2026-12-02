@@ -136,6 +136,20 @@ int main() {
         focus(first);
 
         complex();
+        check(preflight(first), "claim before edit session scope queries");
+        int scopeQueries = 0;
+        const std::wstring replacement = L"Ao\u0301Z";
+        first->onInputScope = [&] {
+            if (++scopeQueries == 2) first->doc.value = replacement;
+        };
+        check(dispatch(first) && scopeQueries >= 2, "late grapheme scope query reached");
+        first->onInputScope = {};
+        std::cout << "OBSERVED late grapheme writes=" << first->doc.textWrites << "\n";
+        check(first->doc.value == replacement && first->doc.cursor == 3 &&
+              first->doc.textWrites == 0 && first->selections == 0,
+              "late replacement at the same offset remains intact");
+
+        complex();
         first->doc.denyText=true;
         check(preflight(first)&&dispatch(first)&&first->doc.value==accent&&first->doc.textWrites==0,
               "host write refusal consumes the claim without a fallback write");
