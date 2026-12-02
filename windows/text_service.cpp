@@ -1568,10 +1568,13 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             clearVoiceUndo();
             if(!undo||context!=undo->owner.get()||GetTickCount64()>undo->expires)return;
             const auto stamp=revision,epoch=focusEpoch;
+            auto owned=[&]{
+                return epoch==focusEpoch&&stamp==revision&&loaded&&!listening&&!composition&&buffer.empty();
+            };
             auto current=[&]{
-                if(epoch!=focusEpoch||stamp!=revision||!loaded||listening||composition||!buffer.empty())return false;
+                if(!owned())return false;
                 auto* top=focused();const bool same=top==context;drop(top);
-                return same&&!disabled(context)&&epoch==focusEpoch&&stamp==revision;
+                return same&&owned()&&!disabled(context)&&owned();
             };
             if(!current())return;
             bool attempted=false;
@@ -1585,6 +1588,16 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 auto range=wangshu::clipboard_edit::editRange(caret.get(),cookie,before,undo->reverse);
                 if(!range||FAILED(guard.DoEditSession(cookie))||
                    !wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get())||!current())return E_ABORT;
+                // The last scope/focus callbacks can replace the inserted text
+                // without moving the caret. Verify the write range again.
+                wangshu::voice_position::Snapshot fresh;
+                if(FAILED(wangshu::voice_position::capture(context,cookie,fresh))||!(fresh==before)||!owned())
+                    return E_ABORT;
+                auto checked=wangshu::clipboard_edit::editRange(caret.get(),cookie,fresh,undo->reverse);
+                LONG start=1,end=1;
+                if(!checked||FAILED(range->CompareStart(cookie,checked.get(),TF_ANCHOR_START,&start))||start||
+                   FAILED(range->CompareEnd(cookie,checked.get(),TF_ANCHOR_END,&end))||end||
+                   !wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get())||!owned())return E_ABORT;
                 attempted=true;
                 if(FAILED(range->SetText(cookie,0,L"",0))||!current()||FAILED(guard.DoEditSession(cookie))||!current())return E_FAIL;
                 auto placed=wangshu::clipboard_edit::expectedCaret(context,cookie,undo->reverse.after);
@@ -1613,10 +1626,35 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         current=focused();focusedHere=current==c;drop(current);if(!focusedHere||token!=voiceGeneration||requestRevision!=revision||!manager||!loaded)return E_ABORT;
         voicePosition=std::move(snapshot);drop(voiceTarget);voiceTarget=c;c->AddRef();++voiceGeneration;return S_OK;
     }
-    HRESULT checkVoicePosition(ITfContext* c,TfEditCookie cookie,unsigned long long generation){
-        if(!voicePosition||c!=voiceTarget||generation!=voiceGeneration)return E_ABORT;
-        ITfContext* current=focused();bool same=current==c;drop(current);if(!same)return E_ABORT;
-        auto bound=voicePosition;wangshu::voice_position::Snapshot fresh;HRESULT h=wangshu::voice_position::capture(c,cookie,fresh);return FAILED(h)?h:generation==voiceGeneration&&bound==voicePosition&&c==voiceTarget&&fresh==*bound?S_OK:E_ABORT;
+    HRESULT checkVoiceWrite(ITfContext* c,TfEditCookie cookie,unsigned long long generation,
+                            ITfRange* writeRange){
+        const auto bound=voicePosition;
+        const auto stamp=revision,epoch=focusEpoch;
+        auto current=[&]{
+            return generation==voiceGeneration&&bound==voicePosition&&c==voiceTarget&&
+                stamp==revision&&epoch==focusEpoch;
+        };
+        if(!bound||!current())return E_ABORT;
+        ITfContext* top=focused();
+        const bool same=top==c;
+        drop(top);
+        if(!same||!current())return E_ABORT;
+        VoiceGuard guard(c);
+        auto verify=[&]{
+            const HRESULT allowed=guard.DoEditSession(cookie);
+            if(!current())return E_ABORT;
+            if(FAILED(allowed))return allowed;
+            if(!wangshu::grapheme_backspace::sameCaret(c,cookie,writeRange)||!current())return E_ABORT;
+            wangshu::voice_position::Snapshot fresh;
+            const auto captured=wangshu::voice_position::capture(c,cookie,fresh);
+            if(FAILED(captured))return captured;
+            return current()&&fresh==*bound&&
+                wangshu::grapheme_backspace::sameCaret(c,cookie,writeRange)&&current()?S_OK:E_ABORT;
+        };
+        // Both scope lookup and the snapshot can invoke the host. Recheck
+        // scope, text and the actual write range under the same edit cookie.
+        const HRESULT first=verify();
+        return SUCCEEDED(first)?verify():first;
     }
     HRESULT checkVoiceRead(){
         if(!voiceTarget||!voicePosition)return E_ABORT;
@@ -1937,7 +1975,8 @@ public:
         auto* editContext=composingContext;
         auto sameEdit=[&]{
             return revision==stamp&&focusEpoch==epoch&&selectedPreedit==local&&
-                composingContext==editContext&&composition==editComposition;
+                composingContext==editContext&&composition==editComposition&&
+                (!expectedVoice||(*expectedVoice==voiceGeneration&&c==voiceTarget&&voicePosition));
         };
         if(local&&finish&&text.empty()){clearSelectedPreedit();return S_OK;}
         auto currentUppercase=[&]{
@@ -2042,7 +2081,15 @@ public:
             c->AddRef();
             started=true;
         }
-        if(expectedVoice&&(*expectedVoice!=voiceGeneration||c!=voiceTarget||!voicePosition))return E_ABORT;
+        if(expectedVoice){
+            const HRESULT position=checkVoiceWrite(c,cookie,*expectedVoice,range);
+            if(!sameEdit())return E_ABORT;
+            if(FAILED(position)){
+                if(position==E_ACCESSDENIED)updateInputPrivacy(true);
+                else retainVoice();
+                return position;
+            }
+        }
         h=range->SetText(cookie,0,text.c_str(),static_cast<LONG>(text.size()));
         if(!sameEdit()||!currentUppercase()||!sameEdit())return E_ABORT;
         if(SUCCEEDED(h)){
@@ -2386,19 +2433,34 @@ EditSession::~EditSession(){context->Release();service->Release();}
 HRESULT EditSession::DoEditSession(TfEditCookie cookie){
     if(executed)return E_ABORT;executed=true;
     if(expectedRevision!=service->revision||(notify&&!service->acceptsAsync(expectedRevision)))return E_ABORT;
+    auto currentVoice=[&]{
+        return voiceGeneration==service->voiceGeneration&&context==service->voiceTarget&&
+            service->voicePosition&&expectedRevision==service->revision;
+    };
     HRESULT result=E_FAIL;bool confirmed=false;
     try{
-        HRESULT voiceAllowed=S_OK;if(speech){VoiceGuard guard(context);voiceAllowed=guard.DoEditSession(cookie);}
+        HRESULT voiceAllowed=S_OK;
+        if(speech&&currentVoice()){
+            VoiceGuard guard(context);
+            voiceAllowed=guard.DoEditSession(cookie);
+        }
         bool personalScope=speech||!guarded||!proof.ranking||service->personalizationAllowed(context,cookie);
-        if(speech&&FAILED(voiceAllowed)){if(voiceAllowed==E_ACCESSDENIED){service->updateInputPrivacy(true);service->stopVoice();service->voiceRecovery.clear();}else service->retainVoice();result=voiceAllowed;}
+        if(speech&&!currentVoice())result=E_ABORT;
+        else if(speech&&FAILED(voiceAllowed)){
+            if(voiceAllowed==E_ACCESSDENIED)service->updateInputPrivacy(true);
+            else service->retainVoice();
+            result=voiceAllowed;
+        }
         else if(!personalScope)result=E_ABORT;
-        else if(speech&&FAILED(service->checkVoicePosition(context,cookie,voiceGeneration))){if(voiceGeneration==service->voiceGeneration)service->retainVoice();result=E_ABORT;}
         else if(guarded&&(!service->validCandidate(context,proof)||
                 !service->sameCandidateComposition(context,cookie,proof)))result=E_ABORT;
         else if(expectedRevision!=service->revision)result=E_ABORT;
         else result=service->edit(context,cookie,text,finish,guarded&&proof.autoLearn?&confirmed:nullptr,
                                   speech?&voiceGeneration:nullptr);
-        if(speech&&result==E_ACCESSDENIED&&service->privateInput){service->stopVoice();service->voiceRecovery.clear();}
+        if(speech&&result==E_ACCESSDENIED&&service->privateInput&&currentVoice()){
+            service->voiceRecovery.clear();
+            service->stopVoice();
+        }
         if(SUCCEEDED(result)&&speech)service->rememberVoiceWrite(context,cookie,text,voiceGeneration,expectedRevision);
         if(SUCCEEDED(result)&&confirmed)service->recordConfirmedSelection(context,proof,expectedRevision);
     }catch(const std::bad_alloc&){result=E_OUTOFMEMORY;}catch(...){result=E_FAIL;}

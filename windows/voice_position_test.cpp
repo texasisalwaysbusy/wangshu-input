@@ -259,6 +259,61 @@ int main(int argc,char** argv){
  test("caret splitting surrogate pair refuses capture",[]{Fixture f;f.c->doc.value=L"𝕏suffix";f.c->doc.cursor=1;expect(!TextServiceTestAccess::beginVoice(f.s,f.c));});
  test("embedded rich object refuses plain text position assumption",[]{Fixture f;f.c->doc.value=L"ab\ufffccd";f.c->doc.cursor=2;expect(!TextServiceTestAccess::beginVoice(f.s,f.c));});
  test("mismatch retains result but repeated Enter cannot submit it",[]{Fixture f;f.stage();f.c->doc.cursor=2;f.unchanged();expect(TextServiceTestAccess::recovery(f.s)&&!TextServiceTestAccess::hasVoice(f.s));f.unchanged();});
+ test("voice confirmation refuses a host-proposed range at a different caret", []{
+  Fixture f;
+  f.stage();
+  f.c->proposedInsertionCaret=2;
+  expect(f.enter());
+  expect(f.c->doc.textWrites==0&&f.c->doc.value==L"beforeafter"&&f.c->doc.cursor==6);
+  expect(!TextServiceTestAccess::hasVoice(f.s)&&TextServiceTestAccess::recovery(f.s));
+ });
+ test("voice confirmation refuses same-offset text replaced during insertion query", []{
+  Fixture f;
+  f.stage();
+  f.c->beforeInsertionQuery=[&]{f.c->doc.value=L"BEFOREafter";};
+  expect(f.enter());
+  expect(f.c->doc.textWrites==0&&f.c->doc.value==L"BEFOREafter"&&f.c->doc.cursor==6);
+  expect(!TextServiceTestAccess::hasVoice(f.s)&&TextServiceTestAccess::recovery(f.s));
+ });
+ test("voice undo preserves text replaced during the last scope query", []{
+  Fixture f;
+  f.stage();
+  expect(f.enter()&&TextServiceTestAccess::canUndoSpeech(f.s)&&claimUndo(f));
+  const int previousReads=f.c->fullReads;
+  bool replaced=false;
+  f.c->onInputScope=[&]{
+   if(!replaced&&f.c->fullReads>previousReads){
+    f.c->doc.value.replace(6,6,L"OTHER!");
+    replaced=true;
+   }
+  };
+  expect(dispatchUndo(f,f.c));
+  expect(replaced&&f.c->doc.textWrites==1&&f.c->doc.value==L"beforeOTHER!after"&&f.c->doc.cursor==12);
+ });
+ test("an old privacy callback cannot clear speech in a newly focused editor", []{
+  Fixture f;
+  f.stage();
+  f.c->deferred=true;
+  expect(TextServiceTestAccess::click(f.s,f.c,"speech"));
+  f.c->scope=IS_PRIVATE;
+  auto other=std::unique_ptr<Context,void(*)(Context*)>(new Context,[](Context* c){c->Release();});
+  bool reentered=false;
+  f.c->onInputScope=[&]{
+   if(reentered)return;
+   reentered=true;
+   f.s->OnSetFocus(FALSE);
+   drop(f.m->document);
+   f.m->document=new DocumentManager(other.get());
+   other->documentManager=f.m->document;
+   expect(TextServiceTestAccess::stageVoice(f.s,other.get(),"new"));
+  };
+  const auto results=f.c->flush();
+  expect(reentered&&results.size()==1&&FAILED(results[0]));
+  expect(TextServiceTestAccess::hasVoice(f.s)&&f.c->doc.textWrites==0&&other->doc.textWrites==0);
+  BOOL eat=FALSE;
+  f.s->OnKeyDown(other.get(),VK_RETURN,0,&eat);
+  expect(eat&&other->doc.value==L"beforenewafter");
+ });
  test("explicit rebind does not insert; separate confirm inserts at new position",[]{Fixture f;f.stage();f.c->doc.cursor=2;f.unchanged();auto before=f.c->doc.value;expect(TextServiceTestAccess::rebind(f.s,f.c)&&f.c->doc.value==before);expect(f.enter()&&f.c->doc.value==L"bespeechforeafter");});
  test("unreadable rebind preserves result and refuses insertion",[]{Fixture f;f.stage();f.c->doc.cursor=2;f.unchanged();f.c->doc.noFull=true;expect(!TextServiceTestAccess::rebind(f.s,f.c)&&TextServiceTestAccess::recovery(f.s));f.unchanged();});
  test("private rebind clears result without reading host text",[]{Fixture f;f.stage();f.c->doc.cursor=2;f.unchanged();f.c->scope=IS_PRIVATE;f.c->doc.noRead=true;expect(!TextServiceTestAccess::rebind(f.s,f.c)&&!TextServiceTestAccess::recovery(f.s));f.unchanged();});
