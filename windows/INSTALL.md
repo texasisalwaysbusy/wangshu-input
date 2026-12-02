@@ -22,6 +22,8 @@ Installation scripts change the project's COM/TSF registration state. Source ava
 
 ## 文件预检与回退准备
 
+个人数据管理程序直接使用 Windows 10 的 DPI API，最低为 Windows 10 1703，Windows 11 也在候选范围；不承诺更早系统。此下界来自既有 [SetProcessDpiAwarenessContext](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setprocessdpiawarenesscontext) 导入。x86/x64 的实际注册和宿主兼容仍按具体候选验收。
+
 保留交付 ZIP 和随附的 `artifact.json`。用相同源码版本的 `tools/verify_windows_package.py` 读取交接给出的 SHA-256，先核 ZIP，再用 `--extracted` 核新的解压目录。确认所有成员及 PE 架构匹配后，在该目录运行 `install.cmd --preflight` 或 `uninstall.cmd --preflight`。x64 主机会检查两种架构的注册工具和文件。候选签名按交接单另行核对。
 
 在获准注册或更新前，记下当前默认输入法、旧版本和两个架构各自的注册文件路径及哈希。分别保留旧包、旧版本目录和本地个人数据备份，并按原版本支持的格式另存兼容备份。将新版放在独立目录。若出现中途失败，先暂停并保存两步结果。核实各架构生效的路径后，用已确认的原版匹配文件恢复，再核对默认输入法和个人数据读回。签名异常、文件不一致或状态无法确认时暂停注册及回退。

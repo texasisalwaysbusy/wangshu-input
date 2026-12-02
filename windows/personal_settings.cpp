@@ -9,6 +9,14 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+// The manager already imports Windows 10 DPI APIs; declare that SDK target
+// explicitly instead of depending on the compiler's default Windows version.
+#ifndef WINVER
+#define WINVER 0x0A00
+#endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
 #include <windows.h>
 #include <commdlg.h>
 #include <shellapi.h>
