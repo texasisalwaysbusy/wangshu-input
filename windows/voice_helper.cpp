@@ -174,10 +174,24 @@ struct Microphone {
   const bool stopped=waveInStop(handle)==MMSYSERR_NOERROR;
   resetConfirmed=waveInReset(handle)==MMSYSERR_NOERROR;
   if(!stopped||!resetConfirmed)throw std::runtime_error("microphone stop or buffer return not confirmed");
-  // Reset returns queued buffers; drain any nonempty data in queue order.
+  // Save lengths while the returned headers are still prepared. The sample
+  // arrays belong to this object and outlive successful device closure.
+  std::array<size_t,4> tailBytes{};
   if(!cancelled)for(size_t i=0;i<headers.size();++i){
-   auto& h=headers[(next+i)%headers.size()];
-   if((h.dwFlags&WHDR_DONE)&&h.dwBytesRecorded){std::vector<float> samples(h.dwBytesRecorded/2);auto* pcm=reinterpret_cast<short*>(h.lpData);for(size_t j=0;j<samples.size();++j)samples[j]=pcm[j]/32768.f;asr.accept(samples.data(),samples.size());h.dwBytesRecorded=0;}
+   const auto& header=headers[i];
+   if(header.dwFlags&WHDR_DONE)tailBytes[i]=header.dwBytesRecorded;
+  }
+  closeConfirmed();
+  for(size_t i=0;i<headers.size()&&!cancelled;++i){
+   const size_t index=(next+i)%headers.size();
+   const size_t bytes=tailBytes[index];
+   if(!bytes)continue;
+   const auto& pcm=data[index];
+   if(bytes%sizeof(short)||bytes>pcm.size()*sizeof(short))
+    throw std::runtime_error("invalid returned microphone buffer length");
+   std::vector<float> samples(bytes/sizeof(short));
+   for(size_t j=0;j<samples.size();++j)samples[j]=pcm[j]/32768.f;
+   asr.accept(samples.data(),static_cast<int>(samples.size()));
   }
  }
 };
@@ -216,7 +230,6 @@ int wmain(int argc,wchar_t** argv){
    mic.start();
    std::cout<<"READY\n"<<std::flush;
    mic.record(asr,preview);
-   mic.closeConfirmed();
   }
   if(!cancelled){auto text=asr.result(sampleRate);if(text.size()>16384)throw std::runtime_error("result too large");for(char& c:text)if(c=='\r'||c=='\n')c=' ';std::cout<<"RESULT "<<text<<"\n"<<std::flush;}return cancelled?3:0;
  }catch(const std::exception& e){std::cout<<"ERROR "<<e.what()<<"\n"<<std::flush;return 1;}catch(...){std::cout<<"ERROR local recognition failed\n"<<std::flush;return 1;}

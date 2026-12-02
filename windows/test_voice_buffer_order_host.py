@@ -29,9 +29,10 @@ static unsigned waveInAddBuffer(HWAVEIN,WAVEHDR*,unsigned);static unsigned waveI
 struct Asr{std::vector<int> seen;void accept(const float* sample,int n){if(n!=1)throw std::runtime_error("fixture sample size");seen.push_back(int(std::lround(sample[0]*32768)));if(((scenario==0||scenario==5)&&seen.size()==5)||((scenario==1||scenario==2||scenario==3)&&seen.size()==3))finishRecording=true;if(scenario==3&&seen.size()==3)cancelled=true;}};
 struct PreviewReporter{void afterAudio(const Asr&,int,int){}};
 struct Microphone{
- HWAVEIN handle=1;std::array<WAVEHDR,4> headers{};std::array<short,4> samples{};bool resetConfirmed=false;
- void set(size_t i,int sample){samples[i]=sample;headers[i].lpData=reinterpret_cast<char*>(&samples[i]);headers[i].dwBufferLength=2;headers[i].dwBytesRecorded=2;headers[i].dwFlags=WHDR_DONE;}
- void start(){mic=this;set(0,1);set(1,2);set(2,3);headers[3].lpData=reinterpret_cast<char*>(&samples[3]);headers[3].dwBufferLength=2;}
+ HWAVEIN handle=1;std::array<WAVEHDR,4> headers{};std::array<std::array<short,1>,4> data{};bool resetConfirmed=false;
+ void set(size_t i,int sample){data[i][0]=sample;headers[i].lpData=reinterpret_cast<char*>(data[i].data());headers[i].dwBufferLength=2;headers[i].dwBytesRecorded=2;headers[i].dwFlags=WHDR_DONE;}
+ void start(){mic=this;set(0,1);set(1,2);set(2,3);headers[3].lpData=reinterpret_cast<char*>(data[3].data());headers[3].dwBufferLength=2;}
+ void closeConfirmed(){handle=0;headers={};}
 ''' + record + r'''
 };
 static ULONGLONG GetTickCount64(){++ticks;if(scenario==0&&ticks==3){mic->set(3,4);mic->set(0,5);}if(scenario==5&&ticks==3)mic->set(0,5);if(scenario==5&&ticks==4)mic->set(3,4);return ticks>25?40000:ticks;}
