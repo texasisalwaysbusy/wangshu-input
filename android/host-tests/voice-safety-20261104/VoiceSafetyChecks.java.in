@@ -5,9 +5,10 @@ import java.util.*;
 public final class WangshuIme extends VoiceContext {
     static int passed,failed;
     static void check(boolean ok,String label){if(ok)passed++;else failed++;System.out.println((ok?"PASS ":"FAIL ")+label);}
-    static class ExtractedTextRequest {int hintMaxChars,hintMaxLines;}
+    static class ExtractedTextRequest {int hintMaxChars,hintMaxLines,flags;}
     static class ExtractedText {CharSequence text;int startOffset,partialStartOffset=-1,partialEndOffset=-1,selectionStart,selectionEnd;}
-    interface InputConnection {ExtractedText getExtractedText(ExtractedTextRequest q,int flags);boolean finishComposingText();boolean commitText(String text,int cursor);}
+    interface InputConnection {int GET_TEXT_WITH_STYLES=1;ExtractedText getExtractedText(ExtractedTextRequest q,int flags);boolean finishComposingText();boolean commitText(String text,int cursor);}
+    static final class EditorActions { /* UTF16 */ }
     static final class Editor implements InputConnection {
         String text="old|";int start=4,end=4,startOffset,partialStart=-1,partialEnd=-1,reads,finishes,writes;boolean nullSnapshot,throwRead,accept=true,apply=true,finishOk=true,throwFinish,throwWrite;
         Runnable onRead,onFinish,onWrite;int callbackRead;
@@ -33,15 +34,20 @@ public final class WangshuIme extends VoiceContext {
     static class VoiceModels {static boolean available(Object c){return true;}}
     enum VoiceResultPolicy {RAW}
     static class OfflineVoice {
-        interface Listener {void state(String text);void result(String text);void failure(String text);}
+        interface Listener {void state(String text);default void partial(String text){}void result(String text);void failure(String text);}
         static class Task {final Listener listener;int starts,finishes,cancels;Runnable onCancel;Task(Object c,Listener l){listener=l;}void start(){starts++;}void finish(){finishes++;}void cancel(){cancels++;if(onCancel!=null){Runnable r=onCancel;onCancel=null;r.run();}}}
     }
     static class SpeechRecognizer {int cancels,destroys;void cancel(){cancels++;}void destroy(){destroys++;}}
     private final StringBuilder buffer=new StringBuilder();private final Handler keyHandler=new Handler();
     private int inputSession=1,reviewSession=-1;private boolean password,math,reviewCanInsert=true;private long voiceEditEpoch;
+    private int composingSession;
+    private boolean hostComposing,voiceCommitInFlight;
+    private long voiceReviewRevision,emojiSelectionRevision;
+    private VoiceCommitUndo voiceUndo;
     private InputConnection connection=new Editor(),reviewConnection;private Runnable onConnection;
     private View root=new View(),voiceOverlay,voiceReviewPanel;private ImageButton voiceButton=new ImageButton();
     private VoiceHoldController voiceHold;private HeldVoice heldVoice;private OfflineVoice.Task offlineTask;private SpeechRecognizer recognizer;
+    private ToolbarVoice toolbarVoice;
     private String voiceReview,voiceReviewReason="",voiceState="",lastToast="";private int rebuilds,statusRefreshes;
     InputConnection getCurrentInputConnection(){InputConnection old=connection;if(onConnection!=null){Runnable r=onConnection;onConnection=null;r.run();}return old;}
     private void loadVoiceHoldSettings(){}private int checkSelfPermission(String p){return 0;}private void space(){}private void toast(String s){lastToast=s;}
@@ -69,7 +75,7 @@ public final class WangshuIme extends VoiceContext {
         h=subject();a=(Editor)h.connection;t=hold(h,VoiceHoldController.RightAction.NEWLINE);h.voiceHold.up(t,1,20,20,700);h.voiceHold.result(t,"discarded");check(a.writes==0&&a.text.equals("old|"),"left discard never deletes earlier host text");
     }
     static void additionalRaces(){
-        WangshuIme h=subject();Editor e=(Editor)h.connection;h.voiceReview="synthetic";h.reviewConnection=e;h.reviewSession=h.inputSession;e.onRead=h::cancelVoice;h.insertVoiceReview();check(e.writes==0&&h.voiceReview==null,"review insertion cannot outlive snapshot cancellation");
+        WangshuIme h=subject();Editor e=(Editor)h.connection;h.voiceReview="synthetic";h.reviewConnection=e;h.reviewSession=h.inputSession;e.onRead=h::cancelVoice;h.insertVoiceReview(h.voiceReviewRevision);check(e.writes==0&&h.voiceReview==null,"review insertion cannot outlive snapshot cancellation");
         h=subject();e=(Editor)h.connection;h.onConnection=h::cancelVoice;h.showVoiceReview("synthetic","reason",e,h.inputSession,true);check(h.voiceReview==null,"review display cannot outlive identity-read cancellation");
         for(boolean changeSession:new boolean[]{false,true}){WangshuIme begin=subject();Editor a=(Editor)begin.connection;a.onRead=()->{if(changeSession){begin.inputSession++;begin.connection=new Editor();}else begin.cancelVoice();};hold(begin,VoiceHoldController.RightAction.KEEP_TEXT);check(begin.heldVoice==null,"begin snapshot reentry cannot attach/start an obsolete capture: "+changeSession);}
         h=subject();e=(Editor)h.connection;h.password=true;check(h.voiceSnapshot(e)==null,"password snapshot remains unavailable");
@@ -77,7 +83,7 @@ public final class WangshuIme extends VoiceContext {
         h=subject();e=(Editor)h.connection;before=connectionSnapshot(e);e.callbackRead=e.reads+3;e.onRead=h::cancelVoice;h.attemptVoiceCommit("synthetic",e,before,h.inputSession);check(e.writes==1&&h.voiceReview==null,"post-write cancellation does not resurrect a review");
     }
     static void commitFaults(){
-        for(String fault:new String[]{"false-apply","false-noapply","true-noapply","throw-apply","finish-false","finish-throw"}){WangshuIme h=subject();Editor e=(Editor)h.connection;SplitSelection.Snapshot before=connectionSnapshot(e);e.accept=!fault.startsWith("false");e.apply=!fault.endsWith("noapply");e.throwWrite=fault.equals("throw-apply");e.finishOk=!fault.equals("finish-false");e.throwFinish=fault.equals("finish-throw");h.attemptVoiceCommit("synthetic",e,before,h.inputSession);int writes=e.writes;if(writes>0)h.insertVoiceReview();check(e.writes==writes&&(writes==0||!h.reviewCanInsert),"uncertain dispatch is copy-only and never retried: "+fault);}
+        for(String fault:new String[]{"false-apply","false-noapply","true-noapply","throw-apply","finish-false","finish-throw"}){WangshuIme h=subject();Editor e=(Editor)h.connection;SplitSelection.Snapshot before=connectionSnapshot(e);e.accept=!fault.startsWith("false");e.apply=!fault.endsWith("noapply");e.throwWrite=fault.equals("throw-apply");e.finishOk=!fault.equals("finish-false");e.throwFinish=fault.equals("finish-throw");h.attemptVoiceCommit("synthetic",e,before,h.inputSession);int writes=e.writes;if(writes>0)h.insertVoiceReview(h.voiceReviewRevision);check(e.writes==writes&&(writes==0||!h.reviewCanInsert),"uncertain dispatch is copy-only and never retried: "+fault);}
         for(String point:new String[]{"scope","initial-snapshot","finish","last-snapshot","cancel-last-snapshot","write"}){WangshuIme h=subject();Editor e=(Editor)h.connection,b=new Editor();SplitSelection.Snapshot before=connectionSnapshot(e);Runnable change=()->{h.inputSession++;h.connection=b;};switch(point){case "scope":h.onConnection=change;break;case "initial-snapshot":e.onRead=change;break;case "finish":e.onFinish=change;break;case "last-snapshot":e.callbackRead=e.reads+2;e.onRead=change;break;case "cancel-last-snapshot":e.callbackRead=e.reads+2;e.onRead=h::cancelVoice;break;case "write":e.onWrite=change;break;}
             h.attemptVoiceCommit("synthetic",e,before,h.inputSession);check(e.writes==(point.equals("write")?1:0)&&b.writes==0&&h.voiceReview==null,"reentry cannot continue or leak review: "+point);}
         WangshuIme h=subject();Editor e=(Editor)h.connection;VoiceHoldController.Token t=hold(h,VoiceHoldController.RightAction.KEEP_TEXT);h.heldVoice.task.onCancel=h::cancelVoice;release(h,t,"synthetic");check(e.writes==0&&h.voiceReview==null,"reentrant cancellation while releasing capture prevents commit");

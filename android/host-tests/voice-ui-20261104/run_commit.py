@@ -21,6 +21,7 @@ signatures = [
     "static boolean sameVoiceSnapshot(", "static boolean voiceCommitVisible(",
     "private boolean voiceScope(", "private void showVoiceReview(", "private void attemptVoiceCommit(",
     "private void insertVoiceReview(", "private SplitSelection.Snapshot voiceSnapshot(",
+    "private void clearVoiceUndo(", "private void undoVoiceInsertion(",
     "static SplitSelection.Snapshot connectionSnapshot(InputConnection editor){",
     "private static SplitSelection.Snapshot connectionSnapshot(",
 ]

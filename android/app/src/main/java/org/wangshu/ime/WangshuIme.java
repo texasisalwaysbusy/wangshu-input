@@ -1233,14 +1233,18 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         return true;
     }
     private void undoVoiceInsertion(VoiceCommitUndo undo,int session,InputConnection owner){
-        if(undo!=voiceUndo)return;
-        clearVoiceUndo();
+        if(undo==null||undo!=voiceUndo)return;
         long selection=emojiSelectionRevision;
+        long epoch=voiceEditEpoch,revision=voiceReviewRevision;
+        clearVoiceUndo();
+        BooleanSupplier current=()->voiceResultCurrent(owner,session,revision,epoch)
+                &&voiceUndo==null&&buffer.length()==0&&!hostReportsComposing();
         VoiceCommitUndo.Result result=undo.restore(
-                ()->voiceScope(session,owner)&&buffer.length()==0,
-                ()->connectionSnapshot(owner,true),
+                current,
+                ()->writableSnapshot(owner),
                 units->{
-                    if(selection!=emojiSelectionRevision||!voiceScope(session,owner))return false;
+                    // An ownership lookup can itself deliver a selection update.
+                    if(!current.getAsBoolean()||selection!=emojiSelectionRevision)return false;
                     return owner.deleteSurroundingText(units,0);
                 });
         if(result!=VoiceCommitUndo.Result.RESTORED)toast("未确认撤销结果，请核对原文");
@@ -1440,12 +1444,16 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             // A host can acknowledge asynchronously or return a misleading bool.
             // Retain an explicit copy path unless the actual resulting text and
             // caret match. Never offer a blind second insertion after dispatch.
+            long postWriteSelection=emojiSelectionRevision;
             SplitSelection.Snapshot after=accepted?voiceSnapshot(editor):null;
             if(!voiceResultCurrent(editor,session,revision,epoch))return;
             if(!voiceCommitVisible(expected,text,after)){showVoiceReview(text,"插入请求已发出，结果暂无法核实；请核对原文，可复制本次结果",editor,session,false);return;}
             android.icu.text.BreakIterator boundary=android.icu.text.BreakIterator.getCharacterInstance(Locale.ROOT);
             boundary.setText(after.text);
-            if(!text.isEmpty()&&boundary.isBoundary(expected.start))voiceUndo=new VoiceCommitUndo(expected,after);
+            if(postWriteSelection==emojiSelectionRevision&&!hostReportsComposing()
+                    &&!text.isEmpty()&&boundary.isBoundary(expected.start)){
+                voiceUndo=new VoiceCommitUndo(expected,after);
+            }
             voiceReviewRevision++;
             voiceReview=null;voiceReviewReason="";reviewConnection=null;reviewSession=-1;rebuild();
         }catch(RuntimeException refused){
