@@ -139,7 +139,9 @@ std::vector<Candidate> Engine::lookup(const std::string& raw,size_t limit,size_t
         std::vector<mixed::Segment> segments;if(!mixed::parse(raw,segments))return {};
         std::vector<Candidate> beam{{"","中英分段",0}};
         for(const auto& segment:segments){
-            std::vector<Candidate> part=segment.literal?std::vector<Candidate>{{segment.text,"原文英段",0}}:lookup(segment.text,3,0);
+            std::vector<Candidate> part;
+            if (segment.literal) part.push_back({segment.text, "原文英段", 0});
+            else part = lookup(segment.text, 3, 0);
             if(part.empty())return {};
             std::vector<Candidate> next;for(const auto& prefix:beam)for(const auto& suffix:part){
                 if(prefix.text.size()+suffix.text.size()>512)continue;
@@ -150,7 +152,7 @@ std::vector<Candidate> Engine::lookup(const std::string& raw,size_t limit,size_t
         size_t begin=page*limit;if(begin>=beam.size())return {};size_t end=std::min(beam.size(),begin+limit);
         return {beam.begin()+static_cast<std::ptrdiff_t>(begin),beam.begin()+static_cast<std::ptrdiff_t>(end)};
     }
-    std::vector<Candidate> out;size_t needed=(page+1)*limit;
+    std::vector<Candidate> out, mixedWords;size_t needed=(page+1)*limit;
     if(raw[0]=='\\'){
         std::string alias=raw.substr(1);
         for(const auto& s:symbols_)if(s.alias==alias)out.push_back({s.text,"\\"+s.alias,2000000});else if(s.alias.compare(0,alias.size(),alias)==0)out.push_back({s.text,"\\"+s.alias,1000000-static_cast<int>(s.alias.size())});
@@ -199,6 +201,31 @@ std::vector<Candidate> Engine::lookup(const std::string& raw,size_t limit,size_t
                     }
                     trim(dp[i+len],pinyin::kBeamWidth);
                 }
+                // Literal completions keep their original positions. Only fill a sparse
+                // list when full spelling cannot already explain the entire input.
+                if (dp.back().empty() && !out.empty() && key.size() >= 4 &&
+                    key.size() <= pinyin::kMaxAbbreviatedLetters) {
+                    std::set<std::string_view> literal;
+                    for (const auto& word : out) {
+                        literal.insert(word.text);
+                        if (literal.size() >= 9) break;
+                    }
+                    if (literal.size() < 9) {
+                        std::vector<std::vector<pinyin::Spelling>> choices(key.size());
+                        for (size_t i = 0; i < key.size(); ++i)
+                            choices[i] = pinyin::spellings(key, i, pinyinSyllables_);
+                        size_t budget = pinyin::kMaxExpandedStates;
+                        auto matches = pinyin::abbreviatedWords(key, 0, words_, choices, budget, true);
+                        for (const auto& match : matches) {
+                            if (match.end != key.size() || match.initialCount < 3 || !match.omitted) continue;
+                            for (const auto& word : *match.words) {
+                                if (!literal.count(word.text) && pinyin::hasHanCount(utf16(word.text), match.initialCount))
+                                    mixedWords.push_back({word.text, key + " · 简拼", word.score});
+                            }
+                        }
+                        trim(mixedWords, pinyin::kBeamWidth);
+                    }
+                }
                 // Only fall back to initial/full-spelling composition if the full
                 // spelling has neither prefix completions nor a complete segmentation.
                 // Preserve existing prefix ordering and avoid extra search while the
@@ -223,7 +250,7 @@ std::vector<Candidate> Engine::lookup(const std::string& raw,size_t limit,size_t
                                     const auto text=utf16(word.text);
                                     // One Han character per initial supports the complete word.
                                     // Its ranking uses lexical frequency without an omitted-final penalty.
-                                    if(text.size()==match.initialCount&&std::all_of(text.begin(),text.end(),local_prediction::han))
+                                    if(pinyin::hasHanCount(text, match.initialCount))
                                         score=word.score/100;
                                 }
                                 parts[match.end].push_back({word.text,"",score});
@@ -240,7 +267,18 @@ std::vector<Candidate> Engine::lookup(const std::string& raw,size_t limit,size_t
             }
         }
     }
-    trim(out,needed);size_t begin=page*limit;if(begin>=out.size())return {};return {out.begin()+static_cast<std::ptrdiff_t>(begin),out.end()};
+    trim(out,needed);
+    // Separate tiers preserve literal order even when scores saturate at INT_MIN.
+    if (!mixedWords.empty() && out.size() < needed) {
+        int score = out.back().score;
+        for (auto& word : mixedWords) {
+            score = clampScore(static_cast<int64_t>(score) - 1);
+            word.score = score;
+            out.push_back(std::move(word));
+            if (out.size() == needed) break;
+        }
+    }
+    size_t begin=page*limit;if(begin>=out.size())return {};return {out.begin()+static_cast<std::ptrdiff_t>(begin),out.end()};
 }
 std::vector<Candidate> Engine::predict(const std::string& before,const std::string& after,bool english,
                                        size_t limit,bool numericPanel) const{

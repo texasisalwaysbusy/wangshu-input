@@ -100,6 +100,20 @@ int main(int argc,char**argv) {
     wangshu::Engine simple;check(simple.load(fixture.string()),"independent synthetic dictionary loads");
     check(simple.lookup("ceshy").front().text=="测试页"&&simple.lookup("ceshiye").front().text=="测试页","same generic parser works with independent fixture frequencies");
     check(simple.lookup("shrf").front().text=="输入法","synthetic fixture exercises unrelated mixed shorthand");
+    std::ofstream extra(fixture/"pinyin.tsv", std::ios::app);
+    // Nine literal rows collapse to three values. Scores saturate after the
+    // prefix penalty; new words must still follow all three original positions.
+    for (const auto& tail : {"a", "b", "c"})
+        for (const auto& word : {"甲", "甲乙", "甲丙"})
+            extra << "shurf" << tail << "\t" << word << "\t-2147483648\n";
+    extra << "shurufa\t𠀀入法\t2147483647\nshurufa\t😀入法\t2147483647\n";
+    extra.close();
+    check(simple.load(fixture.string()), "sparse synthetic dictionary loads");
+    const auto sparse = collect(simple, "shurf");
+    const std::vector<std::string> expectedSparse = {"甲", "甲丙", "甲乙", "𠀀入法", "输入法"};
+    check(sparse == expectedSparse, "distinct literal tier preserves saturated order and admits only three Han scalars");
+    check(collect(simple, "shurf", 1) == sparse && collect(simple, "shurf", 2) == sparse &&
+          collect(simple, "shurf", 50) == sparse, "sparse literal and mixed-word tiers agree across page boundaries");
     const auto longFixture=fixture/"long-candidates";
     std::filesystem::create_directories(longFixture);
     std::filesystem::copy_file(fixture/"pinyin.tsv",longFixture/"pinyin.tsv");

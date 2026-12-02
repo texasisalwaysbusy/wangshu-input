@@ -36,6 +36,28 @@ inline bool syllableShape(const std::string& key) {
     else if(!key.empty()&&std::string("bpmfdtnlgkhjqxrzcswy").find(key[0])!=std::string::npos)initial=1;
     return finals.count(key.substr(initial))!=0;
 }
+// Count Unicode scalar values. A supplementary ideograph occupies two UTF-16 units.
+inline bool hasHanCount(const std::u16string& text, size_t expected) {
+    size_t count = 0;
+    for (size_t i = 0; i < text.size(); ++i) {
+        uint32_t c = text[i];
+        if (c >= 0xd800 && c <= 0xdbff && i + 1 < text.size() &&
+            text[i + 1] >= 0xdc00 && text[i + 1] <= 0xdfff) {
+            c = 0x10000 + ((c - 0xd800) << 10) + (text[++i] - 0xdc00);
+        }
+        // Unicode 17 unified ideographs and assigned CJK compatibility ideographs.
+        const bool han = (c >= 0x3400 && c <= 0x4dbf) || (c >= 0x4e00 && c <= 0x9fff) ||
+            (c >= 0xf900 && c <= 0xfa6d) || (c >= 0xfa70 && c <= 0xfad9) ||
+            (c >= 0x20000 && c <= 0x2a6df) ||
+            (c >= 0x2a700 && c <= 0x2b81d) || (c >= 0x2b820 && c <= 0x2cead) ||
+            (c >= 0x2ceb0 && c <= 0x2ebe0) || (c >= 0x2ebf0 && c <= 0x2ee5d) ||
+            (c >= 0x2f800 && c <= 0x2fa1d) || (c >= 0x30000 && c <= 0x3134a) ||
+            (c >= 0x31350 && c <= 0x33479);
+        if (!han || ++count > expected) return false;
+    }
+    return count == expected;
+}
+
 inline Syllables syllables(const std::map<std::string,std::vector<Candidate>>& words) {
     Syllables result;
     // Derive readings from this dictionary, not a test phrase or external corpus.
@@ -47,7 +69,7 @@ inline Syllables syllables(const std::map<std::string,std::vector<Candidate>>& w
         bool singleHan=false;
         for(const auto& word:item.second) {
             auto text=utf16(word.text);
-            if(text.size()==1&&((text[0]>=0x3400&&text[0]<=0x9fff)||(text[0]>=0xf900&&text[0]<=0xfaff))) {singleHan=true;break;}
+            if(hasHanCount(text, 1)) {singleHan=true;break;}
         }
         if(singleHan)result[static_cast<size_t>(key[0]-'a')].push_back(key);
     }
