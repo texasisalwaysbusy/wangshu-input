@@ -324,7 +324,66 @@ int main(int argc,char** argv){
  test("Escape explicitly discards recognized and recoverable text",[]{Fixture f;f.stage();BOOL eat=FALSE;f.s->OnKeyDown(f.c,VK_ESCAPE,0,&eat);expect(eat&&!TextServiceTestAccess::hasVoice(f.s)&&!TextServiceTestAccess::recovery(f.s));});
  test("rejected confirmation stays consumed instead of forwarding Enter",[]{Fixture f;f.stage();f.c->doc.cursor=2;expect(f.enter());});
  test("write refusal confirmation does not forward Space or Enter",[]{Fixture f;f.stage();f.c->doc.denyText=true;expect(f.enter()&&TextServiceTestAccess::hasVoice(f.s));});
- test("write applied but error returned is never blindly duplicated",[]{Fixture f;f.stage();f.c->doc.writeThenFail=true;f.enter();auto after=f.c->doc.value;f.c->doc.writeThenFail=false;f.enter();expect(f.c->doc.value==after&&after==L"beforespeechafter"&&TextServiceTestAccess::recovery(f.s));});
+ test("write applied but error returned is never blindly duplicated",[]{
+  Fixture f;f.stage();f.c->doc.writeThenFail=true;f.enter();const auto after=f.c->doc.value;
+  f.c->doc.writeThenFail=false;f.enter();
+  expect(f.c->doc.value==after&&after==L"beforespeechafter"&&f.c->doc.textWrites==1&&
+         TextServiceTestAccess::hasVoice(f.s)&&!TextServiceTestAccess::recovery(f.s));
+ });
+ test("write error with old text still visible allows only one dispatch",[]{
+  Fixture f;f.stage();
+  std::wstring queued;
+  f.c->doc.afterWrite=[&]{queued=f.c->doc.value;f.c->doc.value=L"beforeafter";};
+  f.c->doc.writeThenFail=true;
+  expect(f.enter()&&queued==L"beforespeechafter"&&f.c->doc.textWrites==1);
+  f.c->doc.writeThenFail=false;
+  expect(f.enter()&&f.c->doc.textWrites==1&&f.c->doc.value==L"beforeafter");
+ });
+ test("reentrant confirmation during SetText does not dispatch twice",[]{
+  Fixture f;f.stage();
+  bool consumed=false;
+  f.c->doc.afterWrite=[&]{
+   const auto accepted=f.c->doc.value;
+   f.c->doc.value=L"beforeafter";
+   consumed=f.enter();
+   f.c->doc.value=accepted;
+  };
+  expect(f.enter()&&consumed&&f.c->doc.textWrites==1&&f.c->doc.value==L"beforespeechafter");
+ });
+ test("successful write reply with old text visible keeps read-only speech",[]{
+  Fixture f;f.stage();
+  f.c->doc.afterWrite=[&]{f.c->doc.value=L"beforeafter";};
+  expect(f.enter()&&TextServiceTestAccess::hasVoice(f.s)&&!TextServiceTestAccess::recovery(f.s));
+  expect(f.enter()&&f.c->doc.textWrites==1);
+ });
+ test("focus loss during dispatched write cannot make speech rebindable",[]{
+  Fixture f;f.stage();
+  f.c->doc.afterWrite=[&]{f.s->OnSetFocus(FALSE);};
+  expect(f.enter()&&f.c->doc.value==L"beforespeechafter"&&f.c->doc.textWrites==1);
+  expect(!TextServiceTestAccess::hasVoice(f.s)&&!TextServiceTestAccess::recovery(f.s));
+ });
+ test("failed async confirmation cannot be clicked again and Escape releases the next review",[]{
+  Fixture f;f.stage();f.c->deferred=true;
+  f.c->doc.afterWrite=[&]{f.c->doc.value=L"beforeafter";};
+  f.c->doc.writeThenFail=true;
+  expect(TextServiceTestAccess::click(f.s,f.c,"speech"));
+  const auto replies=f.c->flush();
+  expect(replies.size()==1&&FAILED(replies.front())&&TextServiceTestAccess::hasVoice(f.s));
+  expect(!TextServiceTestAccess::click(f.s,f.c,"speech")&&f.c->flush().empty()&&f.c->doc.textWrites==1);
+  BOOL eat=FALSE;
+  expect(SUCCEEDED(f.s->OnKeyDown(f.c,VK_ESCAPE,0,&eat))&&eat&&!TextServiceTestAccess::hasVoice(f.s));
+  f.c->doc.writeThenFail=false;
+  expect(TextServiceTestAccess::stageVoice(f.s,f.c,"new")&&f.enter());
+  expect(f.c->doc.value==L"beforenewafter"&&f.c->doc.textWrites==2);
+ });
+ test("private scope after dispatch clears the review before checking text",[]{
+  for(bool reject:{false,true}){
+   Fixture f;f.stage();f.c->doc.writeThenFail=reject;
+   f.c->doc.afterWrite=[&]{f.c->scope=IS_PASSWORD;f.c->doc.noRead=true;};
+   expect(f.enter()&&f.c->doc.value==L"beforespeechafter"&&f.c->doc.textWrites==1);
+   expect(!TextServiceTestAccess::hasVoice(f.s)&&!TextServiceTestAccess::recovery(f.s));
+  }
+ });
  test("focus callback during capture invalidates new binding",[]{Fixture f;bool fired=false;f.c->afterRead=[&]{fired=true;f.s->OnSetFocus(FALSE);};expect(!TextServiceTestAccess::beginVoice(f.s,f.c)&&fired);});
  test("focus reentry during completion read retains result without dereference",[]{Fixture f;expect(TextServiceTestAccess::beginVoice(f.s,f.c));bool fired=false;f.c->doc.onRead=[&]{fired=true;f.s->OnSetFocus(FALSE);};TextServiceTestAccess::resultVoice(f.s,"heard");expect(fired&&!TextServiceTestAccess::hasVoice(f.s)&&TextServiceTestAccess::recovery(f.s)&&f.c->doc.value==L"beforeafter");});
  test("focus reentry during write-cookie snapshot refuses old speech",[]{Fixture f;f.stage();bool fired=false;f.c->doc.onRead=[&]{fired=true;f.s->OnSetFocus(FALSE);};f.unchanged();expect(fired&&!TextServiceTestAccess::hasVoice(f.s)&&TextServiceTestAccess::recovery(f.s));});
