@@ -60,6 +60,9 @@ public void decode(OnlineStream stream){stream.pending--;}public Result getResul
 public void release(){}public static class Result {public String getText(){return "synthetic hypothesis";}}}''',
     'org/wangshu/ime/VoiceModels.java': '''package org.wangshu.ime; import android.content.Context; import java.io.File;
 class VoiceModels {static final Object MODEL_FILES_LOCK=new Object();static boolean available(Context c){return true;}
+static void verifyForLoad(Context c)throws java.io.IOException{
+ if(!Thread.holdsLock(MODEL_FILES_LOCK))throw new AssertionError("Model verification requires the import lock");
+}
 static File folder(Context c){return new File("unused-model-double");}}''',
     'org/wangshu/ime/VoiceStreamChecks.java': '''package org.wangshu.ime;
 import android.content.Context;import android.os.Handler;import android.os.SystemClock;

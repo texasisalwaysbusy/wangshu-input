@@ -19,6 +19,15 @@ final class OfflineVoice {
     private static volatile boolean captureReleaseUnconfirmed;
     private static final java.util.concurrent.atomic.AtomicBoolean trimQueued=new java.util.concurrent.atomic.AtomicBoolean();
     static void trimMemory(){if(!trimQueued.compareAndSet(false,true))return;new Thread(()->{try{synchronized(OfflineVoice.class){if(shared!=null){shared.release();shared=null;}}}finally{trimQueued.set(false);}},"ime-voice-release").start();}
+    private static final class ModelLoadFailure extends IllegalStateException {
+        ModelLoadFailure(java.io.IOException cause) { super(cause); }
+    }
+
+    static String failureMessage(Throwable failure) {
+        if (failure instanceof ModelLoadFailure) return "离线语音模型无法读取或校验，请重新导入语音包";
+        return "本地语音未完成（"+failure.getClass().getSimpleName()+"），未转云";
+    }
+
     private static synchronized OnlineRecognizer recognizer(Context c){
         if(shared==null){
             File folder=VoiceModels.folder(c);
@@ -35,7 +44,11 @@ final class OfflineVoice {
             config.setDecodingMethod("modified_beam_search");
             config.setMaxActivePaths(4);
             synchronized(VoiceModels.MODEL_FILES_LOCK){
-                if(!VoiceModels.available(c))throw new IllegalStateException("verified model not ready");
+                try {
+                    VoiceModels.verifyForLoad(c);
+                } catch (java.io.IOException failure) {
+                    throw new ModelLoadFailure(failure);
+                }
                 shared=new OnlineRecognizer(null,config);
             }
         }
@@ -136,7 +149,7 @@ final class OfflineVoice {
             try{
                 transcript=recognize();
             }catch(Exception|LinkageError|OutOfMemoryError e){
-                failure="本地语音未完成（"+e.getClass().getSimpleName()+"），未转云";
+                failure=failureMessage(e);
             }finally{
                 preview.close();
             }

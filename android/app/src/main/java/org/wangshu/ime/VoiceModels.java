@@ -15,6 +15,29 @@ final class VoiceModels {
     static final String[] HASHES={"8fa764187a261844f859d7143ebaa563af5d10adfece4c18a8f414c88cba2a9b","2e3b5ec371f8899ee6acd829fd753ba45772df57a91bdf37cde3136354e7db7d","1ed689c5ed19dbaa725d9d191bb4822b5f4855a39e1ffd28cbc1f340d25b2ee0","a8e0e4ec53810e433789b54a5c0134a7eaa2ffca595a6334d54c00da858841d3"};
     static File folder(Context c){return new File(c.getFilesDir(),"voice/"+VERSION);}
     static boolean available(Context c){if(BuildConfig.BASIC_TYPING_PREVIEW)return false;File f=folder(c);if(!new File(f,"verified").isFile())return false;for(int i=0;i<NAMES.length;i++)if(new File(f,NAMES[i]).length()!=SIZES[i])return false;return true;}
+    // Called while MODEL_FILES_LOCK is held, immediately before constructing a recognizer.
+    static void verifyForLoad(Context context) throws IOException {
+        if (!available(context)) throw new IOException("离线语音模型未就绪，请重新导入语音包");
+        File directory = folder(context);
+        byte[] buffer = new byte[65536];
+        for (int i = 0; i < NAMES.length; i++) {
+            MessageDigest digest;
+            try {
+                digest = MessageDigest.getInstance("SHA-256");
+            } catch (java.security.NoSuchAlgorithmException e) {
+                throw new IOException("无法校验离线语音模型", e);
+            }
+            try (InputStream stream = new FileInputStream(new File(directory, NAMES[i]))) {
+                int count;
+                while ((count = stream.read(buffer)) != -1) {
+                    if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+                    digest.update(buffer, 0, count);
+                }
+            }
+            if (!HASHES[i].equals(hex(digest.digest())))
+                throw new IOException("离线语音模型校验失败，请重新导入语音包");
+        }
+    }
     static synchronized void install(Context c,InputStream input)throws Exception{
         if(BuildConfig.BASIC_TYPING_PREVIEW)throw new UnsupportedOperationException(PreviewFeatures.VOICE_UNAVAILABLE);
         File target=folder(c);
