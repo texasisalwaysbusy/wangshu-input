@@ -31,7 +31,7 @@ static void test(const char* name,const std::function<void()>& run){try{run();++
 struct Fixture {
  TextService* s=new TextService;Manager* m=new Manager;Context* c=new Context;
  std::unique_ptr<wangshu::WindowsPersonalStore> store;
- explicit Fixture(bool observe=false){moduleHandle=GetModuleHandleW(nullptr);GUID id{};CoCreateGuid(&id);wchar_t name[40];StringFromGUID2(id,name,40);auto folder=std::filesystem::path(modulePath()).parent_path()/L"phrase-association-fixtures"/name;store=std::make_unique<wangshu::WindowsPersonalStore>((folder/L"personal.json").wstring());wangshu::PersonalData data;data.phrases={{"",u8"你好世界"},{"","hello wonderful world"}};store->merge(data);m->supportsUI=true;m->document=new DocumentManager(c);c->documentManager=m->document;c->supportsEditSink=observe;expect(SUCCEEDED(s->ActivateEx(m,409,TF_TMAE_UIELEMENTENABLEDONLY)));WindowsPersonalTestAccess::store(s,store->path());text(L"he");}
+ explicit Fixture(bool observe=false,bool usePopup=false){moduleHandle=GetModuleHandleW(nullptr);GUID id{};CoCreateGuid(&id);wchar_t name[40];StringFromGUID2(id,name,40);auto folder=std::filesystem::path(modulePath()).parent_path()/L"phrase-association-fixtures"/name;store=std::make_unique<wangshu::WindowsPersonalStore>((folder/L"personal.json").wstring());wangshu::PersonalData data;data.phrases={{"",u8"你好世界"},{"","hello wonderful world"}};store->merge(data);m->supportsUI=true;m->document=new DocumentManager(c);c->documentManager=m->document;c->supportsEditSink=observe;expect(SUCCEEDED(s->ActivateEx(m,409,usePopup?0:TF_TMAE_UIELEMENTENABLEDONLY)));WindowsPersonalTestAccess::store(s,store->path());text(L"he");}
  ~Fixture(){c->flush();s->Deactivate();s->Release();c->Release();m->Release();}
  void text(const std::wstring& value){c->doc.value=value;c->doc.cursor=static_cast<LONG>(value.size());c->doc.selectionEnd=-1;}
  void enabled(bool value=true){auto old=store->readLearningFresh();store->modifyLearning(old.revision,[&](wangshu::LearningData& x){x.phraseAssociations=value;});}
@@ -149,6 +149,78 @@ static void notifySelection(Context* context,bool changed=true,bool updated=fals
 static void dispatchHostChanges(){
     MSG message{};
     while(PeekMessageW(&message,nullptr,WM_APP,0xBFFF,PM_REMOVE))DispatchMessageW(&message);
+}
+
+static bool confirmVoice(Fixture& fixture) {
+    BOOL eaten = FALSE;
+    expect(SUCCEEDED(scriptedKeyDown(fixture.s, fixture.c, VK_RETURN, &eaten)));
+    return eaten != FALSE;
+}
+
+static void voiceEditNotificationChecks() {
+    test("returning to a previous caret does not revive a reviewed voice result", [] {
+        Fixture f(true, true);
+        expect(TextServiceTestAccess::stageVoice(f.s, f.c, "speech"));
+        f.c->doc.cursor = 0;
+        notifySelection(f.c);
+        f.c->doc.cursor = 2;
+        notifySelection(f.c);
+        expect(confirmVoice(f));
+        expect(f.c->doc.textWrites == 0 && f.c->doc.value == L"he");
+        expect(TextServiceTestAccess::recovery(f.s));
+        expect(TextServiceTestAccess::rebind(f.s, f.c) && confirmVoice(f));
+        expect(f.c->doc.textWrites == 1 && f.c->doc.value == L"hespeech");
+    });
+    test("a restored document during capture requires explicit repositioning", [] {
+        Fixture f(true, true);
+        expect(TextServiceTestAccess::beginVoice(f.s, f.c));
+        f.c->doc.value = L"XY";
+        notifySelection(f.c, false, true);
+        f.c->doc.value = L"he";
+        notifySelection(f.c, false, true);
+        TextServiceTestAccess::resultVoice(f.s, "speech");
+        expect(!TextServiceTestAccess::hasVoice(f.s) && TextServiceTestAccess::recovery(f.s));
+        expect(f.c->doc.textWrites == 0 && f.c->doc.value == L"he");
+    });
+    test("a returned selection cannot revive a voice undo", [] {
+        Fixture f(true, true);
+        expect(TextServiceTestAccess::stageVoice(f.s, f.c, "speech") && confirmVoice(f));
+        expect(TextServiceTestAccess::canUndoSpeech(f.s));
+        const LONG after = f.c->doc.cursor;
+        f.c->doc.cursor = 2;
+        notifySelection(f.c);
+        f.c->doc.cursor = after;
+        notifySelection(f.c);
+        expect(!TextServiceTestAccess::canUndoSpeech(f.s));
+        expect(f.c->doc.value == L"hespeech" && f.c->doc.textWrites == 1);
+    });
+    test("a claimed voice undo cannot delete after an external edit and restore", [] {
+        Fixture f(true, true);
+        expect(TextServiceTestAccess::stageVoice(f.s, f.c, "speech") && confirmVoice(f));
+        ScriptedKeyboardState modifiers(true, true);
+        BOOL eaten = FALSE;
+        expect(SUCCEEDED(f.s->OnTestKeyDown(f.c, 'Z', 0, &eaten)) && eaten);
+        f.c->doc.value = L"heOTHER!";
+        notifySelection(f.c, false, true);
+        f.c->doc.value = L"hespeech";
+        notifySelection(f.c, false, true);
+        expect(SUCCEEDED(f.s->OnKeyDown(f.c, 'Z', 0, &eaten)) && eaten);
+        expect(f.c->doc.value == L"hespeech" && f.c->doc.textWrites == 1);
+    });
+    test("own edits and empty notifications preserve a confirmed voice undo", [] {
+        Fixture f(true, true);
+        expect(TextServiceTestAccess::stageVoice(f.s, f.c, "speech") && confirmVoice(f));
+        f.c->ownWriteSession = true;
+        notifySelection(f.c, true, true);
+        f.c->ownWriteSession = false;
+        notifySelection(f.c, false, false);
+        expect(TextServiceTestAccess::canUndoSpeech(f.s));
+        ScriptedKeyboardState modifiers(true, true);
+        BOOL eaten = FALSE;
+        expect(SUCCEEDED(f.s->OnTestKeyDown(f.c, 'Z', 0, &eaten)) && eaten);
+        expect(SUCCEEDED(f.s->OnKeyDown(f.c, 'Z', 0, &eaten)) && eaten);
+        expect(f.c->doc.value == L"he" && f.c->doc.textWrites == 2);
+    });
 }
 
 static void selectionNotificationChecks(){
@@ -550,6 +622,7 @@ int main(int argc,char** argv){
  test("focus loss rejects queued choice",[]{Fixture f;f.enabled();f.release();f.c->deferred=true;expect(SUCCEEDED(f.choose()));f.s->OnSetFocus(FALSE);auto result=f.c->flush();expect(result.size()==1&&FAILED(result[0])&&f.c->doc.value==L"he");});
  test("Space and Enter do not select association",[]{Fixture f;f.enabled();f.release();BOOL eaten=TRUE;scriptedTestKeyDown(f.s,f.c,VK_SPACE,&eaten);expect(!eaten&&f.c->doc.value==L"he");f.release();scriptedTestKeyDown(f.s,f.c,VK_RETURN,&eaten);expect(!eaten&&f.c->doc.value==L"he");});
  selectionNotificationChecks();
+ voiceEditNotificationChecks();
  test("fixture releases COM objects",[]{expect(objectCount==0);});
  std::cout<<"RESULT "<<passed<<" passed, "<<failed<<" failed; production Windows PE/mock TSF, no real device"<<std::endl;return failed?1:0;
 }

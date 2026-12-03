@@ -59,7 +59,7 @@ if action=='mutate-data':
 totals={'windows-personal-store-test.exe':'TOTAL 40 PASS; synthetic',
 'tsf-edit-test.exe':'TOTAL 99 PASS; synthetic',
 'windows-personal-tsf-test.exe':'TOTAL 99 PASS; synthetic\\nTOTAL 17 additional PASS; synthetic',
-'phrase-association-tsf-test.exe':'RESULT 23 passed, 0 failed; production Windows PE/mock TSF, no real device',
+'phrase-association-tsf-test.exe':'RESULT 28 passed, 0 failed; production Windows PE/mock TSF, no real device',
 'dll-smoke.exe':'TOTAL 17 PASS; synthetic'}
 line=totals[name]
 if action=='wrong-total':line=line.replace('40','400')
@@ -171,9 +171,9 @@ check('portable separate v2 receipts pass read-only preflight', result.returncod
       not (good['root'] / 'read-only-plan').exists() and not calls(good), result.stderr)
 result = invoke(good)
 runtime = json.loads(good['runtime'].read_text())
-check('all five synthetic suites including 16 associations are required', result.returncode == 0 and
+check('all five synthetic suites including the 28 host cases are required', result.returncode == 0 and
       runtime['state'] == 'PASS' and [x['suite'] for x in runtime['runs']] ==
-      ['store', 'tsf-edit', 'tsf', 'association', 'dll'] and runtime['checks']['association'] == 16, result.stderr)
+      ['store', 'tsf-edit', 'tsf', 'association', 'dll'] and runtime['checks']['association'] == 28, result.stderr)
 check('executables/data staged away from immutable build roots', len(calls(good)) == 5 and
       all(Path(x['argv'][0]).is_relative_to(good['root'] / 'runtime/work') for x in calls(good)) and
       all(Path(x['localappdata']).is_relative_to(good['root'] / 'runtime/work') for x in calls(good)))
