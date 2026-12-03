@@ -30,6 +30,12 @@ Installation scripts change the project's COM/TSF registration state. Source ava
 
 卸载前核对该架构当前登记的 DLL 路径与候选目录。新版 DLL 只清理自己登记的路径，读取失败、路径不符或中途发生变化立即停止。使用登记路径的原拼写运行，旧目录只作为回退材料保留。旧包的卸载脚本可能没有路径保护。升级、卸载与回退应串行执行。
 
+## 本地语音文件预检
+
+先核对原 ZIP 和解包文件。使用配套语音清单，将 `sherpa-onnx-c-api.dll` 和 `onnxruntime.dll` 放在 `wangshu-voice-helper.exe` 同层，把 `encoder.onnx`、`decoder.onnx`、`joiner.onnx` 和 `tokens.txt` 放入同层的 `models` 子目录。在该目录运行 `wangshu-voice-helper.exe --check-model`，成功时输出 `MODEL READY`。该命令按正常启动规则加载模型和 CPU 运行库，无需麦克风或输入法注册。可再用 `wangshu-voice-helper.exe --wav-preview <合成或公开 WAV 的路径>` 验证文件识别。
+
+当前语音助手及配套运行库为 x64，适用于 x64 Windows。x86 DLL 可在该系统上的 32 位应用中使用，语音仍由独立的 x64 助手处理。32 位 Windows 的项目语音助手和运行库需另行配套。预检通过后保留整套原 ZIP、配套语音清单和上一版本目录供升级回退。
+
 ## File preflight and recovery preparation
 
 Keep the development ZIP and its `artifact.json`. Use `tools/verify_windows_package.py` from the matching source version with the SHA-256 from the handoff. Verify the ZIP first, then run the verifier with `--extracted` on a fresh directory. After checking the files and PE architectures, use `install.cmd --preflight` or `uninstall.cmd --preflight` in that directory to check the presence of files and registrars. An x64 host checks both architectures. Verify signing separately against the candidate handoff.
@@ -37,6 +43,12 @@ Keep the development ZIP and its `artifact.json`. Use `tools/verify_windows_pack
 Before approved registration or upgrade, record the default input method and the previous version's registered paths and hashes for both architectures. Keep the old package and version directory, a local personal-data backup, and a compatibility export if the old version requires one. Use a separate directory for the upgrade. If an operation fails partway, preserve the two results and confirm the registered path for each architecture. Follow the approved recovery procedure with the matching prior files, then check the default input method and personal-data readback.
 
 Before uninstalling, confirm the registered DLL path for each architecture. The new DLL checks its registered path and stops on an unresolved or changed owner. Use the registered path as written. Retain previous packages for recovery, and run installation, removal and recovery one at a time. Older uninstallers may lack this check.
+
+## Local speech file preflight
+
+Verify the original ZIP and its extracted files first. Follow the matching speech manifest to place `sherpa-onnx-c-api.dll` and `onnxruntime.dll` beside `wangshu-voice-helper.exe`. Put `encoder.onnx`, `decoder.onnx`, `joiner.onnx`, and `tokens.txt` in the `models` subdirectory. Run `wangshu-voice-helper.exe --check-model` and look for `MODEL READY`. This loads the production model and CPU runtime without microphone access or IME registration. To test file recognition, use `wangshu-voice-helper.exe --wav-preview <path to a synthetic or public WAV>`.
+
+The current speech helper and its runtime are x64 and require x64 Windows. The x86 IME DLL can run in 32-bit applications on that system and use the separate x64 speech helper. Project speech on 32-bit Windows requires a matching helper and runtime. Keep the original ZIP, speech manifest, and previous release directory for recovery.
 
 项目代码沿用仓库 Apache-2.0 许可。词典及依赖保留自己的许可。
 

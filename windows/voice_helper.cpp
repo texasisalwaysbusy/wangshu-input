@@ -47,8 +47,19 @@ struct Asr {
  ~Asr(){if(stream)pSherpaOnnxDestroyOnlineStream(stream);if(recognizer)pSherpaOnnxDestroyOnlineRecognizer(recognizer);if(module)FreeLibrary(module);}
  void load(const std::filesystem::path& base,const std::filesystem::path& models){
   const char* names[]={"encoder.onnx","decoder.onnx","joiner.onnx","tokens.txt"};const char* hashes[]={"8fa764187a261844f859d7143ebaa563af5d10adfece4c18a8f414c88cba2a9b","2e3b5ec371f8899ee6acd829fd753ba45772df57a91bdf37cde3136354e7db7d","1ed689c5ed19dbaa725d9d191bb4822b5f4855a39e1ffd28cbc1f340d25b2ee0","a8e0e4ec53810e433789b54a5c0134a7eaa2ffca595a6334d54c00da858841d3"};
-  std::string paths[4];for(int i=0;i<4;i++){auto path=models/names[i];if(!verify(path,hashes[i]))throw std::runtime_error("voice model SHA-256 mismatch or absent");paths[i]=utf8(path.wstring());}
-  auto dll=base/L"sherpa-onnx-c-api.dll";module=LoadLibraryExW(dll.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);if(!module)throw std::runtime_error("CPU runtime load failed");
+  std::string paths[4];
+  for(int i=0;i<4;i++){
+   auto path=models/names[i];
+   if(!verify(path,hashes[i]))
+       throw std::runtime_error(std::string("voice model SHA-256 mismatch or absent: ")+names[i]);
+   paths[i]=utf8(path.wstring());
+  }
+  auto dll=base/L"sherpa-onnx-c-api.dll";
+  module=LoadLibraryExW(dll.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+  if(!module){
+   const auto error=GetLastError();
+   throw std::runtime_error("CPU runtime load failed (Windows "+std::to_string(error)+")");
+  }
 #define GET(name) do{FARPROC symbol=GetProcAddress(module,#name);static_assert(sizeof(symbol)==sizeof(p##name));std::memcpy(&p##name,&symbol,sizeof(symbol));}while(false);if(!p##name)throw std::runtime_error("runtime API mismatch")
  GET(SherpaOnnxCreateOnlineRecognizer);GET(SherpaOnnxDestroyOnlineRecognizer);GET(SherpaOnnxCreateOnlineStream);GET(SherpaOnnxDestroyOnlineStream);GET(SherpaOnnxOnlineStreamAcceptWaveform);GET(SherpaOnnxIsOnlineStreamReady);GET(SherpaOnnxDecodeOnlineStream);GET(SherpaOnnxGetOnlineStreamResult);GET(SherpaOnnxDestroyOnlineRecognizerResult);GET(SherpaOnnxOnlineStreamInputFinished);GET(SherpaOnnxReadWave);GET(SherpaOnnxFreeWave);
 #undef GET
@@ -210,12 +221,23 @@ struct Microphone {
 int wmain(int argc,wchar_t** argv){
  try{
   auto base=std::filesystem::path(executableDirectory());
-  const bool previewFixture=argc==5&&std::wstring(argv[1])==L"--wav-preview";
-  const bool fixture=previewFixture||(argc==5&&std::wstring(argv[1])==L"--wav");
-  if(argc!=1&&!fixture){std::cerr<<"usage: voice-helper [--wav|--wav-preview public.wav --models folder]\n";return 2;}
-  if(fixture&&std::wstring(argv[3])!=L"--models")return 2;
-  if(!fixture){std::thread([]{char c=0;DWORD n=0;HANDLE input=GetStdHandle(STD_INPUT_HANDLE);while(ReadFile(input,&c,1,&n,nullptr)&&n){if(c=='F'){finishRecording=true;return;}if(c=='C'){cancelled=true;return;}}cancelled=true;}).detach();}
-  Asr asr;asr.load(base,fixture?std::filesystem::path(argv[4]):base/L"models");
+  const std::wstring option=argc>1?argv[1]:L"";
+  const bool recording=argc==1;
+  const bool checkModel=option==L"--check-model"&&argc==2;
+  const bool previewFixture=option==L"--wav-preview";
+  const bool explicitModel=argc==5&&std::wstring(argv[3])==L"--models";
+  const bool fixture=(previewFixture||option==L"--wav")&&(argc==3||explicitModel);
+  if(!recording&&!checkModel&&!fixture){
+   std::cerr<<"usage: voice-helper [--check-model | (--wav|--wav-preview) public.wav [--models folder]]\n";
+   return 2;
+  }
+  if(recording){std::thread([]{char c=0;DWORD n=0;HANDLE input=GetStdHandle(STD_INPUT_HANDLE);while(ReadFile(input,&c,1,&n,nullptr)&&n){if(c=='F'){finishRecording=true;return;}if(c=='C'){cancelled=true;return;}}cancelled=true;}).detach();}
+  Asr asr;
+  asr.load(base,explicitModel?std::filesystem::path(argv[4]):base/L"models");
+  if(checkModel){
+   std::cout<<"MODEL READY\n"<<std::flush;
+   return 0;
+  }
   int sampleRate=16000;
   if(fixture){
    auto path=utf8(argv[2]);
