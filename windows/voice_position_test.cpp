@@ -202,6 +202,8 @@ static void formatSuite(const std::filesystem::path& folder){
    {L"规格是百分之三点五公斤，编号X_二〇二六年二月九日。",
     L"规格是百分之三点五公斤，编号X_二〇二六年二月九日。"},
    {L"编号 A_三米；旧值-负三摄氏度。",L"编号 A_三米；旧值-负三摄氏度。"},
+   {L"比分为二十一比二十，球队连胜十五场的纪录。",L"比分为21比20，球队连胜15场的纪录。"},
+   {L"比例为三比二，比分零三比二。提到连胜十五场地。",L"比例为三比二，比分零三比二。提到连胜十五场地。"},
    {ambiguous,ambiguous},{prose,prose}};
   for(const auto& entry:examples)expect(wangshu::voice_format::numbers(entry.first)==entry.second);
  });
@@ -217,14 +219,14 @@ static void formatSuite(const std::filesystem::path& folder){
   TextServiceTestAccess::mathPanel(numeric.s,true);
   TextServiceTestAccess::loadSpeechFormat(numeric.s,path);
   auto math=reopened.modifyLearning(numbers.revision,[](wangshu::LearningData& data){data.speechFormat=Mode::Math;});
-  const std::string datedRatio=u8"两千克，根号。二〇二六年零二月零九日，增长百分之三点五。";
+  const std::string datedRatio=u8"两千克，根号。二〇二六年零二月零九日，增长百分之三点五。比分三比二，连胜五场。";
   TextServiceTestAccess::recognizeSpeech(numeric.s,datedRatio);
-  expect(numeric.enter()&&numeric.c->doc.value==L"before2千克，根号。2026年2月9日，增长3.5%。after");
+  expect(numeric.enter()&&numeric.c->doc.value==L"before2千克，根号。2026年2月9日，增长3.5%。比分3比2，连胜5场。after");
   Fixture maths;expect(TextServiceTestAccess::beginVoice(maths.s,maths.c));
   TextServiceTestAccess::loadSpeechFormat(maths.s,path);
-  const std::string spoken=u8"根号";
+  const std::string spoken=u8"根号。比分三比二。";
   TextServiceTestAccess::recognizeSpeech(maths.s,spoken);
-  expect(maths.enter()&&maths.c->doc.value==L"before√after");
+  expect(maths.enter()&&maths.c->doc.value==L"before√。比分三比二。after");
   auto raw=reopened.modifyLearning(math.revision,[](wangshu::LearningData& data){data.speechFormat=Mode::Raw;});
   expect(raw.revision!=base.revision&&
          wangshu::WindowsPersonalStore::readExternal(reopened.learningPath())==base.data.serialize());
@@ -232,7 +234,7 @@ static void formatSuite(const std::filesystem::path& folder){
   TextServiceTestAccess::mathPanel(original.s,true);
   TextServiceTestAccess::loadSpeechFormat(original.s,path);
   TextServiceTestAccess::recognizeSpeech(original.s,datedRatio);
-  expect(original.enter()&&original.c->doc.value==L"before两千克，根号。二〇二六年零二月零九日，增长百分之三点五。after");
+  expect(original.enter()&&original.c->doc.value==L"before两千克，根号。二〇二六年零二月零九日，增长百分之三点五。比分三比二，连胜五场。after");
  });
 }
 int main(int argc,char** argv){

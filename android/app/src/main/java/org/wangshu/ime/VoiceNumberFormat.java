@@ -26,6 +26,18 @@ final class VoiceNumberFormat {
             + INTEGER + "]{1,20})(?:[点.]([" + DIGITS + "]{1,12}))?"
             + "(?![" + NUMBER + ".%％]|" + UNIT + "|[到至](?!负?" + PERCENT_PREFIX + ")[" + NUMBER + "])");
 
+    private static final String SPORT_NUMBER = "[" + DIGITS + "两兩十百]{1,5}";
+    private static final String SPORT_BOUNDARY = "[。！？!?，,；;：:、）)]|\\.(?=[ \\t]|$)|$";
+    private static final Pattern SCORE = Pattern.compile(
+            "(比分[ \\t]*(?:将会是|將會是|将是|將是|会是|會是|是|为|為|[：:])?[ \\t]*)"
+            + "(" + SPORT_NUMBER + ")([ \\t]*比[ \\t]*)(" + SPORT_NUMBER + ")"
+            + "(?=[ \\t]*(?:" + SPORT_BOUNDARY + "|[结結]束|告[终終]|[领領]先|落[后後]|"
+            + "[获獲][胜勝]|取[胜勝]|[险險][胜勝]|[战戰][胜勝平]|打平|[击擊][败敗]|不[敌敵]|淘汰))");
+    private static final Pattern STREAK = Pattern.compile(
+            "((?:连[胜败输]|連[勝敗輸])[ \\t]*)(" + SPORT_NUMBER + ")([ \\t]*[场場局])"
+            + "(?=[ \\t]*(?:" + SPORT_BOUNDARY + "|比[赛賽]|[后後]|以[来來]|"
+            + "的(?:局面|[记記纪紀][录錄]|[战戰][绩績]|球[队隊])))");
+
     private VoiceNumberFormat() { }
 
     static String apply(String raw) {
@@ -33,7 +45,33 @@ final class VoiceNumberFormat {
         String dates = rewrite(DATE, raw, match -> formatDate(match, raw));
         String identifiers = rewrite(IDENTIFIER, dates, match -> match.group(1) + digits(match.group(2)));
         String percentages = rewrite(PERCENT, identifiers, match -> formatPercent(match, identifiers));
-        return rewrite(QUANTITY, percentages, match -> formatQuantity(match, percentages));
+        String quantities = rewrite(QUANTITY, percentages, match -> formatQuantity(match, percentages));
+        String scores = rewrite(SCORE, quantities, match -> {
+            if (!sportCue(quantities, match.start())) return match.group();
+            long first = sportNumber(match.group(2));
+            long second = sportNumber(match.group(4));
+            return first < 0 || second < 0 ? match.group()
+                    : match.group(1) + first + match.group(3) + second;
+        });
+        return rewrite(STREAK, scores, match -> {
+            if (!sportCue(scores, match.start())) return match.group();
+            long count = sportNumber(match.group(2));
+            return count <= 0 ? match.group() : match.group(1) + count + match.group(3);
+        });
+    }
+
+    private static boolean sportCue(String text, int start) {
+        return !structuredNumberStart(text, start)
+                && (start == 0 || "对對占".indexOf(text.charAt(start - 1)) < 0);
+    }
+
+    private static long sportNumber(String text) {
+        String number = text.replace('兩', '两');
+        boolean hasArabic = number.chars().anyMatch(c -> c >= '0' && c <= '9');
+        if (hasArabic && !number.matches("[0-9]+")) return -1;
+        if (number.length() > 1 && digit(number.charAt(0)) == 0) return -1;
+        long value = integer(number);
+        return value <= 999 ? value : -1;
     }
 
     private static String rewrite(Pattern pattern, String text, Function<MatchResult, String> format) {

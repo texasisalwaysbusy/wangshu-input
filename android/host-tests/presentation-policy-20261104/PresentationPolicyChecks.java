@@ -52,6 +52,13 @@ public final class PresentationPolicyChecks {
         eq(calls[0],1,"numeric mode does not call the math converter");
         eq(VoiceNumberFormat.apply("二〇二四年二月二十九日，称了两千零六克。"),
                 "2024年2月29日，称了2006克。","valid leap day and unit positions");
+        String sport="比分为二十一比二十，球队连胜十五场的纪录。";
+        eq(VoiceResultPolicy.NUMBERS.apply(sport,false,converter),"比分为21比20，球队连胜15场的纪录。",
+                "format explicit score and consecutive match count");
+        eq(VoiceResultPolicy.RAW.apply(sport,true,converter),sport,"raw score stays literal");
+        eq(VoiceResultPolicy.MATH_SYMBOLS.apply(sport,true,text->text),sport,"math bypasses score formatting");
+        String ambiguousSport="比例为三比二，比分零三比二。提到连胜十五场地。";
+        eq(VoiceNumberFormat.apply(ambiguousSport),ambiguousSport,"protect ratio, leading zero and venue");
         String datedRatio="二〇二六年零二月零九日，增长百分之三点五。";
         eq(VoiceResultPolicy.fromSetting(2).apply(datedRatio,false,converter),
                 "2026年2月9日，增长3.5%。","explicit ratio and spoken zeros keep punctuated sentence");

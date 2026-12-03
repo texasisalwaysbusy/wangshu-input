@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <regex>
@@ -122,6 +123,19 @@ inline std::int64_t dateField(std::wstring_view value) {
     return integer(value);
 }
 
+inline bool sportCue(wchar_t previous) {
+    return !structuredNumberStart(previous) && std::wstring_view(L"对對占").find(previous)==std::wstring_view::npos;
+}
+
+inline std::int64_t sportNumber(std::wstring text) {
+    std::replace(text.begin(),text.end(),L'兩',L'两');
+    const bool hasArabic=text.find_first_of(L"0123456789")!=std::wstring::npos;
+    if (hasArabic&&!asciiDigits(text)) return -1;
+    if (text.size()>1&&digit(text.front())==0) return -1;
+    const auto value=integer(text);
+    return value<=999?value:-1;
+}
+
 // Same explicit contexts as Android VoiceNumberFormat. Uncertain forms and
 // existing punctuation are preserved.
 inline std::wstring numbers(const std::wstring& text) {
@@ -164,7 +178,7 @@ inline std::wstring numbers(const std::wstring& text) {
         return (leadingMinus||internalMinus?L"-":L"")+std::to_wstring(value)+
             (match[4].matched?L"."+digits(match[4].str()):L"")+L"%";
     });
-    return rewrite(percentages,quantity,[&percentages](const std::wsmatch& match,wchar_t previous) {
+    auto quantities=rewrite(percentages,quantity,[&percentages](const std::wsmatch& match,wchar_t previous) {
         if (numberCharacter(previous)||previous==L'.'||(previous>=L'A'&&previous<=L'Z')||
             (previous>=L'a'&&previous<=L'z')) return match.str();
         const auto start=static_cast<size_t>(match.position());
@@ -179,6 +193,27 @@ inline std::wstring numbers(const std::wstring& text) {
         if (value<0||(!value&&!match[2].matched&&!negative)) return match.str();
         return (negative?L"-":L"")+std::to_wstring(value)+
                (match[2].matched?L"."+digits(match[2].str()):L"");
+    });
+    static const std::wstring sportNumberPattern=L"["+digitClass+L"两兩十百]{1,5}";
+    static const std::wstring sportBoundary=L"[。！？!?，,；;：:、）)]|\\.(?=[ \\t]|$)|$";
+    static const std::wregex score(
+        L"(比分[ \\t]*(?:将会是|將會是|将是|將是|会是|會是|是|为|為|[：:])?[ \\t]*)"
+        L"("+sportNumberPattern+L")([ \\t]*比[ \\t]*)("+sportNumberPattern+L")"
+        L"(?=[ \\t]*(?:"+sportBoundary+L"|[结結]束|告[终終]|[领領]先|落[后後]|"
+        L"[获獲][胜勝]|取[胜勝]|[险險][胜勝]|[战戰][胜勝平]|打平|[击擊][败敗]|不[敌敵]|淘汰))");
+    static const std::wregex streak(
+        L"((?:连[胜败输]|連[勝敗輸])[ \\t]*)("+sportNumberPattern+L")([ \\t]*[场場局])"
+        L"(?=[ \\t]*(?:"+sportBoundary+L"|比[赛賽]|[后後]|以[来來]|"
+        L"的(?:局面|[记記纪紀][录錄]|[战戰][绩績]|球[队隊])))");
+    auto scores=rewrite(quantities,score,[](const std::wsmatch& match,wchar_t previous) {
+        if (!sportCue(previous)) return match.str();
+        const auto first=sportNumber(match[2].str()),second=sportNumber(match[4].str());
+        return first<0||second<0?match.str():match[1].str()+std::to_wstring(first)+match[3].str()+std::to_wstring(second);
+    });
+    return rewrite(scores,streak,[](const std::wsmatch& match,wchar_t previous) {
+        if (!sportCue(previous)) return match.str();
+        const auto count=sportNumber(match[2].str());
+        return count<=0?match.str():match[1].str()+std::to_wstring(count)+match[3].str();
     });
 }
 
