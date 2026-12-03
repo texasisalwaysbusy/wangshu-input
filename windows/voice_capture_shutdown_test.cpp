@@ -10,12 +10,14 @@
 
 enum class Scenario {
     Normal, StopError, ResetError, UnprepareError, CloseError, PrepareError,
-    Cancel, CancelDuringClose, InvalidTailLength
+    Cancel, CancelDuringClose, InvalidTailLength, FinishDuringDecode, CancelDuringDecode,
+    InvalidLiveLength, EmptyLiveBuffer
 };
 static Scenario scenario;
 static std::vector<LPWAVEHDR> queued;
 static std::vector<int> decoded;
 static int prepares=0,stops=0,resets=0,unprepares=0,closes=0;
+static int addCalls=0,liveCompleted=0,liveDecodes=0;
 static bool captureClosed=false, decodedBeforeClose=false;
 static void cancelDuringClose();
 static HWAVEIN syntheticHandle=reinterpret_cast<HWAVEIN>(1);
@@ -28,6 +30,8 @@ static MMRESULT WINAPI syntheticPrepare(HWAVEIN,LPWAVEHDR header,UINT){
     header->dwFlags|=WHDR_PREPARED;return MMSYSERR_NOERROR;
 }
 static MMRESULT WINAPI syntheticAdd(HWAVEIN,LPWAVEHDR header,UINT){
+    ++addCalls;
+    if(scenario==Scenario::FinishDuringDecode&&addCalls>4)return MMSYSERR_ERROR;
     header->dwFlags=(header->dwFlags&~WHDR_DONE)|WHDR_INQUEUE;
     queued.push_back(header);return MMSYSERR_NOERROR;
 }
@@ -38,7 +42,7 @@ static MMRESULT WINAPI syntheticStop(HWAVEIN){
 static MMRESULT WINAPI syntheticReset(HWAVEIN){
     ++resets;
     if(scenario==Scenario::ResetError)return MMSYSERR_ERROR;
-    int value=0;
+    int value=liveCompleted;
     for(auto header:queued){
         auto samples=reinterpret_cast<short*>(header->lpData);
         samples[0]=static_cast<short>(++value);
@@ -86,14 +90,31 @@ static void acceptSynthetic(const SherpaOnnxOnlineStream*,int32_t rate,const flo
     if(rate!=16000||n!=1)throw std::runtime_error("unexpected fixture format");
     decodedBeforeClose|=!captureClosed;
     decoded.push_back(static_cast<int>(samples[0]*32768.f));
+    if(captureClosed)return;
+    ++liveDecodes;
+    if(scenario==Scenario::CancelDuringDecode)cancelled=true;
+    if(scenario==Scenario::FinishDuringDecode||scenario==Scenario::EmptyLiveBuffer||
+       scenario==Scenario::InvalidLiveLength)finishRecording=true;
 }
 static int32_t notReady(const SherpaOnnxOnlineRecognizer*,const SherpaOnnxOnlineStream*){return 0;}
 static void reset(Scenario value){
     scenario=value;queued.clear();decoded.clear();prepares=stops=resets=unprepares=closes=0;
+    addCalls=liveCompleted=liveDecodes=0;
     captureClosed=decodedBeforeClose=false;
     finishRecording=false;cancelled=false;
 }
-static bool successfulCapture(){
+static void completeLiveBuffers(){
+    for(int index=0;index<2;++index){
+        auto* header=queued.front();
+        queued.erase(queued.begin());
+        reinterpret_cast<short*>(header->lpData)[0]=static_cast<short>(++liveCompleted);
+        header->dwBytesRecorded=sizeof(short);
+        header->dwFlags=(header->dwFlags&~WHDR_INQUEUE)|WHDR_DONE;
+        if(index==0&&scenario==Scenario::InvalidLiveLength)header->dwBytesRecorded=3;
+        if(index==0&&scenario==Scenario::EmptyLiveBuffer)header->dwBytesRecorded=0;
+    }
+}
+static bool successfulCapture(bool finishBeforePoll=true){
     try{
         Asr decoder;
         decoder.pSherpaOnnxOnlineStreamAcceptWaveform=acceptSynthetic;
@@ -102,8 +123,10 @@ static bool successfulCapture(){
         {
             Microphone mic;
             mic.start();
-            // Synthetic finish before the first poll; reset returns queued PCM.
-            finishRecording=true;
+            if(finishBeforePoll){
+                // Synthetic finish before the first poll; reset returns queued PCM.
+                finishRecording=true;
+            }else completeLiveBuffers();
             if(scenario==Scenario::Cancel)cancelled=true;
             mic.record(decoder,preview);
         }
@@ -111,10 +134,12 @@ static bool successfulCapture(){
     }catch(const std::runtime_error&){return false;}
 }
 int main(){
+    std::cout<<std::unitbuf;
     int passed=0,failed=0;
     auto check=[&](bool ok,const char* label){
         std::cout<<(ok?"PASS ":"FAIL ")<<label<<" stop="<<stops<<" reset="<<resets
-                 <<" unprepare="<<unprepares<<" close="<<closes<<" decoded="<<decoded.size()<<"\n";
+                 <<" unprepare="<<unprepares<<" close="<<closes<<" decoded="<<decoded.size()
+                 <<" live_decodes="<<liveDecodes<<" add_buffer_calls="<<addCalls<<"\n";
         (ok?passed:failed)++;
     };
     reset(Scenario::Normal);
@@ -141,6 +166,21 @@ int main(){
     reset(Scenario::InvalidTailLength);
     check(!successfulCapture()&&decoded.empty()&&captureClosed,
           "invalid recorded length is rejected after device close and before decoding");
+    reset(Scenario::FinishDuringDecode);
+    check(successfulCapture(false)&&liveDecodes==1&&addCalls==4&&stops==1&&closes==1&&
+          decoded==std::vector<int>({1,2,3,4}),
+          "finish during decoding stops before requeue and drains remaining PCM after close in order");
+    reset(Scenario::CancelDuringDecode);
+    check(successfulCapture(false)&&liveDecodes==1&&addCalls==4&&stops==1&&closes==1&&
+          decoded==std::vector<int>({1}),
+          "cancel during decoding stops before requeue and discards remaining PCM");
+    reset(Scenario::InvalidLiveLength);
+    check(!successfulCapture(false)&&decoded.empty()&&addCalls==4&&closes==1,
+          "misaligned live length is rejected before decoder or requeue");
+    reset(Scenario::EmptyLiveBuffer);
+    check(successfulCapture(false)&&liveDecodes==1&&addCalls==5&&stops==1&&closes==1&&
+          decoded==std::vector<int>({2,3,4,5}),
+          "empty live buffer returns to the queue without sending a zero frame to the decoder");
     reset(Scenario::CloseError);
     {
         Microphone mic;mic.start();

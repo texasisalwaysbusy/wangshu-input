@@ -161,12 +161,24 @@ struct Microphone {
   while(!finishRecording&&!cancelled&&GetTickCount64()<deadline){
    bool available=false;
    // Consume in the order queued, including after the circular queue wraps.
-   for(size_t i=0;i<headers.size();++i){
-    auto& h=headers[next];if(!(h.dwFlags&WHDR_DONE))break;available=true;
-    std::vector<float> samples(h.dwBytesRecorded/2);auto* pcm=reinterpret_cast<short*>(h.lpData);for(size_t j=0;j<samples.size();++j)samples[j]=pcm[j]/32768.f;
-    asr.accept(samples.data(),samples.size());h.dwBytesRecorded=0;
-    if(waveInAddBuffer(handle,&h,sizeof(h))!=MMSYSERR_NOERROR)throw std::runtime_error("microphone requeue failed");
+   for(size_t i=0;i<headers.size()&&!finishRecording&&!cancelled;++i){
+    auto& h=headers[next];
+    if(!(h.dwFlags&WHDR_DONE))break;
+    available=true;
+    const auto& pcm=data[next];
+    const size_t bytes=h.dwBytesRecorded;
+    if(bytes%sizeof(short)||bytes>pcm.size()*sizeof(short))
+     throw std::runtime_error("invalid live microphone buffer length");
+    std::vector<float> samples(bytes/sizeof(short));
+    for(size_t j=0;j<samples.size();++j)samples[j]=pcm[j]/32768.f;
+    if(finishRecording||cancelled)break;
+    // Advance past consumed audio even if decoding triggers the final drain.
+    h.dwBytesRecorded=0;
     next=(next+1)%headers.size();
+    if(!samples.empty())asr.accept(samples.data(),static_cast<int>(samples.size()));
+    if(finishRecording||cancelled)break;
+    if(waveInAddBuffer(handle,&h,sizeof(h))!=MMSYSERR_NOERROR)
+     throw std::runtime_error("microphone requeue failed");
     preview.afterAudio(asr,static_cast<int>(samples.size()),16000);
    }
    if(!available)Sleep(10);
