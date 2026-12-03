@@ -1,0 +1,44 @@
+--- a/windows/text_service.cpp
++++ b/windows/text_service.cpp
+@@ -866,6 +866,12 @@
+         return textEditAllowed()&&!composition&&buffer.empty()&&!editorPanel&&!clipboardPanel&&
+             !listening&&!voiceSapiStarting&&voiceReview.empty();
+     }
++    void queueHostRefresh(bool cursorMovement){
++        const bool alreadyPosted=pendingHostEdit.has_value();
++        pendingHostEdit=HostEdit{revision,focusEpoch,calculationGeneration,cursorMovement};
++        if(!alreadyPosted&&(!ensurePredictionWindow()||!PostMessageW(predictionWindow,HostEditMessage,0,0)))
++            pendingHostEdit.reset();
++    }
+     void refreshHostEdit() noexcept{
+         const auto pending=std::exchange(pendingHostEdit,{});
+         if(!pending||!canRefreshHostEdit()||!textEditContext)return;
+@@ -1420,7 +1426,12 @@
+         if(SUCCEEDED(h)){
+             bool placed=false;wangshu::voice_position::Range end;if(SUCCEEDED(wangshu::voice_position::clone(range.get(),end))&&SUCCEEDED(end->Collapse(cookie,TF_ANCHOR_END))&&current()){TF_SELECTION position{end.get(),{TF_AE_NONE,FALSE}};placed=SUCCEEDED(c->SetSelection(cookie,1,&position));}
+             if(!current())return h;
+-            clearCalculation();status=placed?(proof.builtin?L"已追加本地联想":proof.association?L"已追加本地常用语候选":proof.calculationKind==wangshu::context_math::Kind::Substitution?L"已追加代入表达式；未知变量保持原样":L"已追加精确计算结果"):L"候选已写入；编辑器未确认光标，请检查原文";update();
++            const auto epoch=focusEpoch;
++            clearCalculation();
++            if(placed&&proof.builtin&&revision==token&&focusEpoch==epoch&&
++                    calculationGeneration==proof.calculationGeneration+1&&c==textEditContext&&canRefreshHostEdit())
++                queueHostRefresh(false);
++            status=placed?(proof.builtin?L"已追加本地联想":proof.association?L"已追加本地常用语候选":proof.calculationKind==wangshu::context_math::Kind::Substitution?L"已追加代入表达式；未知变量保持原样":L"已追加精确计算结果"):L"候选已写入；编辑器未确认光标，请检查原文";update();
+         }else{status=L"编辑器未确认候选写入；请核对原文，未自动重试";update();}
+         return h;
+     }
+@@ -2641,12 +2652,9 @@
+         const auto previousGeneration=calculationGeneration;
+         ++calculationGeneration;
+         calculationPosition.reset();
+-        const bool alreadyPosted=pendingHostEdit.has_value();
+-        const bool priorText=alreadyPosted&&pendingHostEdit->generation==previousGeneration&&
++        const bool priorText=pendingHostEdit&&pendingHostEdit->generation==previousGeneration&&
+             pendingHostEdit->revision==revision&&!pendingHostEdit->cursorMovement;
+-        pendingHostEdit=HostEdit{revision,focusEpoch,calculationGeneration,!text&&!priorText};
+-        if(!alreadyPosted&&(!ensurePredictionWindow()||!PostMessageW(predictionWindow,HostEditMessage,0,0)))
+-            pendingHostEdit.reset();
++        queueHostRefresh(!text&&!priorText);
+         return S_OK;
+     }
+     HRESULT STDMETHODCALLTYPE OnCompositionTerminated(TfEditCookie,ITfComposition* c) override{if(c==composition){clearUppercase();invalidatePending();drop(composition);drop(composingContext);compositionText.clear();buffer.clear();page=0;update();}return S_OK;}
