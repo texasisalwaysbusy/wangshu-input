@@ -17,6 +17,7 @@ public final class CandidateLearning {
     public static final int MAX_ENTRIES=256,MAX_CANDIDATES=24,MAX_COUNT=255;
     public static final int MAX_PINYIN_LENGTH=64,MAX_WORD_CODE_POINTS=64,MAX_WORD_UTF8_BYTES=256,MAX_BYTES=128*1024;
     public static final long DECAY_MILLIS=30L*24*60*60*1000;
+    private static final String SEGMENTED_HEADER="wangshu-candidate-learning\t2";
     private static final String HEADER="wangshu-candidate-learning\t1";
     private static final int MAX_BASE64_LENGTH=((MAX_WORD_UTF8_BYTES+2)/3)*4;
     public enum Update {CHANGED,UNCHANGED,CAPACITY_BLOCKED}
@@ -32,6 +33,38 @@ public final class CandidateLearning {
         int effective(long now){long periods=now<=updatedMillis?0:(now-updatedMillis)/DECAY_MILLIS;return periods>=8?0:count>>((int)periods);}
     }
     private final LinkedHashMap<Identity,Entry> entries=new LinkedHashMap<>();
+    // All inputs must be independently decoded snapshots. The caller commits the returned model.
+    static CandidateLearning mergeAfterRollback(CandidateLearning base, CandidateLearning legacy,
+                                               CandidateLearning current) throws IOException {
+        CandidateLearning result = current.copy();
+        Set<Identity> keys = new LinkedHashSet<>(base.entries.keySet());
+        keys.addAll(legacy.entries.keySet());
+        for (Identity key : keys) {
+            Entry before = base.entries.get(key);
+            Entry after = legacy.entries.get(key);
+            if (sameEntry(before, after)) continue;
+            Entry newer = current.entries.get(key);
+            if (sameEntry(newer, after)) continue;
+            if (!sameEntry(newer, before)) throw new IOException("Conflicting learning entry after rollback");
+            if (after == null) result.entries.remove(key);
+            else result.entries.put(key, after);
+        }
+        if (result.size() > MAX_ENTRIES) throw new IOException("Merged learning entries exceed capacity");
+        return result;
+    }
+
+    private static boolean sameEntry(Entry left, Entry right) {
+        return left == right || (left != null && right != null && left.count == right.count
+                && left.pinned == right.pinned && left.updatedMillis == right.updatedMillis);
+    }
+    CandidateLearning legacyProjection() {
+        CandidateLearning result = new CandidateLearning();
+        for (Entry entry : entries.values()) {
+            if (entry.identity.pinyin.indexOf(39) < 0) result.entries.put(entry.identity, entry);
+        }
+        return result;
+    }
+
     private long revision;
     public synchronized long revision(){return revision;}
     public synchronized int size(){return entries.size();}
@@ -83,13 +116,13 @@ public final class CandidateLearning {
     private static Identity identity(String pinyin,String value){return new Identity(key(pinyin),word(value));}
     private static String key(String raw){
         if(raw==null||raw.isEmpty()||raw.length()>MAX_PINYIN_LENGTH*2)throw new IllegalArgumentException("Invalid Pinyin key");
-        StringBuilder key=new StringBuilder();boolean apostrophe=false;
+        StringBuilder key=new StringBuilder();boolean apostrophe=false; int letters=0;
         for(int i=0;i<raw.length();i++){char c=raw.charAt(i);
-            if(c=='\''){if(i==0||i==raw.length()-1||apostrophe)throw new IllegalArgumentException("Invalid Pinyin separator");apostrophe=true;continue;}
+            if(c=='\''){if(i==0||i==raw.length()-1||apostrophe)throw new IllegalArgumentException("Invalid Pinyin separator");key.append(c);apostrophe=true;continue;}
             if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')))throw new IllegalArgumentException("Pinyin must use ASCII letters");
-            key.append(c>='A'&&c<='Z'?(char)(c+('a'-'A')):c);apostrophe=false;
+            letters++;key.append(c>='A'&&c<='Z'?(char)(c+('a'-'A')):c);apostrophe=false;
         }
-        if(key.length()==0||key.length()>MAX_PINYIN_LENGTH)throw new IllegalArgumentException("Invalid Pinyin key length");return key.toString();
+        if(key.length()==0||letters>MAX_PINYIN_LENGTH)throw new IllegalArgumentException("Invalid Pinyin key length");return key.toString();
     }
     private static String word(String raw){
         if(raw==null||raw.isEmpty()||raw.length()>MAX_WORD_CODE_POINTS*4)throw new IllegalArgumentException("Invalid candidate word length");
@@ -103,7 +136,8 @@ public final class CandidateLearning {
 
     /** Canonical v1: header LF, then e, ASCII key, Base64 UTF8 NFC word, count, 0/1 pin, timestamp. */
     public synchronized byte[] encode(){
-        StringBuilder text=new StringBuilder(HEADER).append('\n');
+        boolean segmented=entries.values().stream().anyMatch(entry -> entry.identity.pinyin.indexOf(39)>=0);
+        StringBuilder text=new StringBuilder(segmented ? SEGMENTED_HEADER : HEADER).append('\n');
         for(Entry entry:entries.values())text.append("e\t").append(entry.identity.pinyin).append('\t').append(Base64.getEncoder().encodeToString(entry.identity.word.getBytes(StandardCharsets.UTF_8))).append('\t').append(entry.count).append('\t').append(entry.pinned?'1':'0').append('\t').append(entry.updatedMillis).append('\n');
         byte[] encoded=text.toString().getBytes(StandardCharsets.UTF_8);if(encoded.length>MAX_BYTES)throw new IllegalStateException("Personal overlay exceeds byte bound");return encoded;
     }
@@ -112,11 +146,11 @@ public final class CandidateLearning {
         if(bytes==null||bytes.length==0||bytes.length>MAX_BYTES)throw new IOException("Invalid personal overlay byte size");String value=utf8(bytes);
         if(!value.endsWith("\n"))throw new IOException("Personal overlay must end with a newline");
         int lineCount=0;for(int i=0;i<value.length();i++)if(value.charAt(i)=='\n'&&++lineCount>MAX_ENTRIES+1)throw new IOException("Personal overlay exceeds entry bound");
-        String[] lines=value.split("\n",-1);if(!line(lines[0]).equals(HEADER))throw new IOException("Unsupported personal overlay kind or version");CandidateLearning result=new CandidateLearning();
+        String[] lines=value.split("\n",-1);boolean segmented=line(lines[0]).equals(SEGMENTED_HEADER);if(!segmented && !line(lines[0]).equals(HEADER))throw new IOException("Unsupported personal overlay kind or version");CandidateLearning result=new CandidateLearning();
         for(int i=1;i<lines.length-1;i++){
             String[] fields=line(lines[i]).split("\t",-1);if(fields.length!=6||!fields[0].equals("e"))throw invalid(i+1,"Unknown or missing fields");
             try{
-                String k=key(fields[1]);if(!k.equals(fields[1]))throw new IllegalArgumentException();
+                String k=key(fields[1]);if(!k.equals(fields[1]) || (!segmented && k.indexOf(39)>=0))throw new IllegalArgumentException();
                 if(fields[2].isEmpty()||fields[2].length()>MAX_BASE64_LENGTH)throw new IllegalArgumentException();
                 byte[] encodedWord=Base64.getDecoder().decode(fields[2]);if(!Base64.getEncoder().encodeToString(encodedWord).equals(fields[2]))throw new IllegalArgumentException();
                 String decoded=utf8(encodedWord),w=word(decoded);if(!decoded.equals(w))throw new IllegalArgumentException();

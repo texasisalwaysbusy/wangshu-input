@@ -326,7 +326,24 @@ size_t learningSlot(LearningData& data,const std::string& key,const std::string&
     data.entries.push_back({key,text,0,false,now});return data.entries.size()-1;
 }
 }
-std::string LearningData::candidateKey(const std::string& input){if(input.empty()||input.size()>128)throw std::runtime_error("Invalid learning key");auto key=PersonalData::key(input);if(key.size()>64)throw std::runtime_error("Learning key exceeds bound");return key;}
+std::string LearningData::candidateKey(const std::string& input) {
+    if (input.empty() || input.size() > 128) throw std::runtime_error("Invalid learning key");
+    // Keep the existing letter validation, lowercase mapping and 64-letter limit.
+    auto letters = PersonalData::key(input);
+    if (input.find('\'') == std::string::npos) return letters;
+    std::string key;
+    size_t consumed = 0;
+    for (unsigned char c : input) {
+        if (c == '\'') {
+            if (key.empty() || key.back() == '\'') throw std::runtime_error("Invalid learning separator");
+            key.push_back('\'');
+        } else if (c > 32) {
+            key.push_back(letters.at(consumed++));
+        }
+    }
+    if (key.back() == '\'') throw std::runtime_error("Invalid trailing learning separator");
+    return key;
+}
 std::string LearningData::candidateText(const std::string& text){return checkedLearningText(text);}
 unsigned LearningData::effective(const LearnedCandidate& value,unsigned long long now){validLearningTime(now);auto periods=now<=value.updated?0:(now-value.updated)/DecayMillis;return periods>=8?0:value.count>>static_cast<unsigned>(periods);}
 bool LearningData::record(const std::string& input,const std::string& text,unsigned long long now){validLearningTime(now);auto key=candidateKey(input),word=candidateText(text);auto index=learningSlot(*this,key,word,now);auto& value=entries[index];auto count=std::min(MaxCount,effective(value,now)+1);auto time=std::max(now,value.updated);if(value.count==count&&value.updated==time)return false;value.count=count;value.updated=time;return true;}
@@ -336,8 +353,8 @@ bool LearningData::pinned(const std::string& input,const std::string& text)const
 LearningData LearningData::parse(const std::string& bytes){
     if(bytes.empty()||bytes.size()>MaxBytes)throw std::runtime_error("Learning file size is invalid");LearningJson root;
     try{root=LearningJson::parse(bytes,[](int depth,LearningJson::parse_event_t,LearningJson&){if(depth>8)throw std::runtime_error("Learning JSON depth exceeds schema");return true;});}catch(const LearningJson::exception&){throw std::runtime_error("Malformed learning JSON");}
-    auto version=root.contains("version")?learningNumber(root["version"],7):0;
-    if(version==7)learningFields(root,{"kind","version","enabled","entries","phraseAssociations","builtinPredictions","cursorPredictions","speechFormat","fuzzyMask","numericPredictions"});
+    auto version=root.contains("version")?learningNumber(root["version"],8):0;
+    if(version>=7)learningFields(root,{"kind","version","enabled","entries","phraseAssociations","builtinPredictions","cursorPredictions","speechFormat","fuzzyMask","numericPredictions"});
     else if(version==6)learningFields(root,{"kind","version","enabled","entries","phraseAssociations","builtinPredictions","cursorPredictions","speechFormat","fuzzyMask"});
     else if(version==5)learningFields(root,{"kind","version","enabled","entries","phraseAssociations","builtinPredictions","cursorPredictions","speechFormat"});
     else if(version==4)learningFields(root,{"kind","version","enabled","entries","phraseAssociations","builtinPredictions","cursorPredictions"});
@@ -363,12 +380,12 @@ LearningData LearningData::parse(const std::string& bytes){
     if(version>=6)out.fuzzyMask=static_cast<unsigned>(learningNumber(root["fuzzyMask"],fuzzy_pinyin::AllRules));
     // Older Windows profiles applied the ordinary opt-in in math mode too.
     out.numericPredictions=out.builtinPredictions;
-    if(version==7){
+    if(version>=7){
         if(!root["numericPredictions"].is_boolean())throw std::runtime_error("Invalid numeric prediction setting");
         out.numericPredictions=root["numericPredictions"].get<bool>();
     }
     std::set<std::pair<std::string,std::string>> seen;
-    for(const auto& item:root["entries"]){learningFields(item,{"key","text","count","pinned","updated"});auto key=learningString(item["key"]),text=learningString(item["text"]);if(key!=candidateKey(key)||text!=candidateText(text)||!item["pinned"].is_boolean()||!seen.emplace(key,text).second)throw std::runtime_error("Noncanonical or duplicate learning entry");auto count=static_cast<unsigned>(learningNumber(item["count"],MaxCount));bool pin=item["pinned"].get<bool>();if(!count&&!pin)throw std::runtime_error("Learning entry has neither weight nor pin");out.entries.push_back({key,text,count,pin,learningNumber(item["updated"],static_cast<unsigned long long>(std::numeric_limits<long long>::max()))});}
+    for(const auto& item:root["entries"]){learningFields(item,{"key","text","count","pinned","updated"});auto key=learningString(item["key"]),text=learningString(item["text"]);if((version<8 && key.find('\'')!=std::string::npos)||key!=candidateKey(key)||text!=candidateText(text)||!item["pinned"].is_boolean()||!seen.emplace(key,text).second)throw std::runtime_error("Noncanonical or duplicate learning entry");auto count=static_cast<unsigned>(learningNumber(item["count"],MaxCount));bool pin=item["pinned"].get<bool>();if(!count&&!pin)throw std::runtime_error("Learning entry has neither weight nor pin");out.entries.push_back({key,text,count,pin,learningNumber(item["updated"],static_cast<unsigned long long>(std::numeric_limits<long long>::max()))});}
     return out;
 }
 std::string LearningData::serialize()const{
@@ -386,19 +403,22 @@ std::string LearningData::serialize()const{
         root["cursorPredictions"]=false;
     }
     const bool separateNumeric=numericPredictions!=builtinPredictions;
-    if(speechFormat!=voice_format::Mode::Raw||fuzzyMask||separateNumeric){
+    const bool segmented = std::any_of(entries.begin(), entries.end(), [](const auto& entry) {
+        return entry.key.find('\'') != std::string::npos;
+    });
+    if(speechFormat!=voice_format::Mode::Raw||fuzzyMask||separateNumeric||segmented){
         root["version"]=5;
         root["phraseAssociations"]=phraseAssociations;
         root["builtinPredictions"]=builtinPredictions;
         root["cursorPredictions"]=cursorPredictions;
         root["speechFormat"]=static_cast<unsigned>(speechFormat);
     }
-    if(fuzzyMask||separateNumeric){
+    if(fuzzyMask||separateNumeric||segmented){
         root["version"]=6;
         root["fuzzyMask"]=fuzzyMask;
     }
-    if(separateNumeric){
-        root["version"]=7;
+    if(separateNumeric||segmented){
+        root["version"]=segmented ? 8 : 7;
         root["numericPredictions"]=numericPredictions;
     }
     std::string bytes;try{bytes=root.dump();}catch(const LearningJson::exception&){throw std::runtime_error("Invalid learning Unicode");}parse(bytes);return bytes;
