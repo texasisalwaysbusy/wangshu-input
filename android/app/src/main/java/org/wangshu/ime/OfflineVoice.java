@@ -218,6 +218,7 @@ final class OfflineVoice {
             private final long guard;
             private OnlineStream stream;
             private int frames;
+            private int decodedThrough;
             private int start;
             private boolean blocked;
             private boolean previewBlocked;
@@ -236,38 +237,35 @@ final class OfflineVoice {
 
             void accept(short[] samples,int count){
                 if(count>audio.length-frames)throw new IllegalStateException("capture sample limit exceeded");
-                int from=frames;
-                System.arraycopy(samples,0,audio,from,count);
+                System.arraycopy(samples,0,audio,frames,count);
                 frames+=count;
                 int decision=NativeBridge.observeTone(guard,samples,count);
                 blocked=decision==-1;
                 previewBlocked=decision<0;
                 if(decision>0){
                     start=decision;
-                    restart(frames);
-                }else{
-                    decode(from,frames);
+                    restart();
+                }
+                decodeThrough(NativeBridge.decodableToneEnd(guard));
+            }
+
+            private void decodeThrough(int end){
+                while(decodedThrough<end&&!cancelled){
+                    int count=Math.min(1600,end-decodedThrough);
+                    float[] samples=new float[count];
+                    for(int i=0;i<count;i++)samples[i]=audio[decodedThrough+i]/32768f;
+                    stream.acceptWaveform(samples,16000);
+                    decodedThrough+=count;
+                    while(!cancelled&&recognizer.isReady(stream))recognizer.decode(stream);
                 }
             }
 
-            private void decode(int from,int end){
-                if(cancelled||from>=end)return;
-                float[] samples=new float[end-from];
-                for(int i=0;i<samples.length;i++)samples[i]=audio[from+i]/32768f;
-                stream.acceptWaveform(samples,16000);
-                while(!cancelled&&recognizer.isReady(stream))recognizer.decode(stream);
-            }
-
-            private void restart(int end){
+            private void restart(){
                 if(cancelled)return;
                 OnlineStream previous=stream;
                 stream=recognizer.createStream("");
+                decodedThrough=start;
                 previous.release();
-                for(int from=start;from<end&&!cancelled;){
-                    int next=Math.min(from+1600,end);
-                    decode(from,next);
-                    from=next;
-                }
             }
 
             String previewText(){
@@ -275,7 +273,8 @@ final class OfflineVoice {
             }
 
             String finish(int end){
-                if(end<frames)restart(end);
+                if(end<decodedThrough)restart();
+                decodeThrough(end);
                 if(cancelled)return "";
                 stream.acceptWaveform(new float[8000],16000);
                 stream.inputFinished();

@@ -45,6 +45,7 @@ static bool verify(const std::filesystem::path& path,const char* expected){
 struct CapturedSpeech {
  wangshu::voice::ToneGuard tone;
  std::vector<float> samples;
+ int decodedThrough=0;
 };
 
 #define API(name) decltype(&name) p##name=nullptr
@@ -77,14 +78,17 @@ struct Asr {
   recognizer=pSherpaOnnxCreateOnlineRecognizer(&c);if(!recognizer)throw std::runtime_error("recognizer creation failed");stream=pSherpaOnnxCreateOnlineStream(recognizer);if(!stream)throw std::runtime_error("stream creation failed");
  }
  void accept(const float* samples,int n,int rate=16000){pSherpaOnnxOnlineStreamAcceptWaveform(stream,rate,samples,n);while(!cancelled&&pSherpaOnnxIsOnlineStreamReady(recognizer,stream))pSherpaOnnxDecodeOnlineStream(recognizer,stream);}
- void restartCapture(int start,int end){
+ void restartCapture(int start){
   if(cancelled)return;
   const auto* next=pSherpaOnnxCreateOnlineStream(recognizer);
   if(!next)throw std::runtime_error("stream creation failed");
   pSherpaOnnxDestroyOnlineStream(stream);
   stream=next;
-  // Use the same bounded chunks as live capture and respond to cancellation.
-  for(int offset=start;offset<end&&!cancelled;){
+  capture->decodedThrough=start;
+ }
+ void decodeCaptureThrough(int end){
+  auto& offset=capture->decodedThrough;
+  while(offset<end&&!cancelled){
    const int count=(std::min)(1600,end-offset);
    accept(capture->samples.data()+offset,count);
    offset+=count;
@@ -99,10 +103,8 @@ struct Asr {
   const int previousStart=current.tone.speechStart();
   current.samples.insert(current.samples.end(),samples,samples+count);
   current.tone.accept(samples,count);
-  if(current.tone.speechStart()!=previousStart)
-   restartCapture(current.tone.speechStart(),before+count);
-  else if(!cancelled)
-   accept(samples,count);
+  if(current.tone.speechStart()!=previousStart)restartCapture(current.tone.speechStart());
+  decodeCaptureThrough(current.tone.decodableEnd());
  }
  std::string capturedPreview()const{
   return capture&&capture->tone.blocked()?std::string{}:snapshot();
@@ -112,7 +114,8 @@ struct Asr {
    const int start=capture->tone.speechStart();
    const int end=capture->tone.speechEnd();
    if(capture->tone.blocked()||end<=start)return {};
-   if(end<static_cast<int>(capture->samples.size()))restartCapture(start,end);
+   if(end<capture->decodedThrough)restartCapture(start);
+   decodeCaptureThrough(end);
   }
   return cancelled?std::string{}:result(sampleRate);
  }

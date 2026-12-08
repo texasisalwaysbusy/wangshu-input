@@ -34,6 +34,11 @@ Java_org_wangshu_ime_NativeBridge_observeTone(JNIEnv* env,jclass,jlong handle,js
 }
 
 extern "C" JNIEXPORT jint JNICALL
+Java_org_wangshu_ime_NativeBridge_decodableToneEnd(JNIEnv*,jclass,jlong handle) {
+    return guardFrom(handle).decodableEnd();
+}
+
+extern "C" JNIEXPORT jint JNICALL
 Java_org_wangshu_ime_NativeBridge_endTone(JNIEnv*,jclass,jlong handle) {
     return guardFrom(handle).speechEnd();
 }

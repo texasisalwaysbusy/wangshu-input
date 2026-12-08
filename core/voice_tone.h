@@ -175,6 +175,32 @@ public:
     bool previewBlocked() const { return initialCount_ > 0 && !released_; }
     int speechStart() const { return speechStart_; }
 
+    // Give the first previews the original PCM cadence. Then hold incomplete
+    // blocks and the suffix that still could fit one future terminal peak set.
+    int decodableEnd() const {
+        constexpr int previewWarmup = 4 * SampleRate;
+        if (!released_ || frames_ < previewWarmup) return frames_;
+        const int complete = frames_ - frames_ % detail::Block;
+        if (!remainingTailBlocks_) return complete;
+
+        auto minimum = tail_[remainingTailBlocks_ - 1];
+        auto maximum = minimum;
+        int first = remainingTailBlocks_ - 1;
+        while (first > 0) {
+            const auto& earlier = tail_[first - 1];
+            if ((earlier[1] == 0) != (minimum[1] == 0)) break;
+            for (std::size_t i = 0; i < earlier.size(); ++i) {
+                minimum[i] = (std::min)(minimum[i], earlier[i]);
+                maximum[i] = (std::max)(maximum[i], earlier[i]);
+            }
+            // Two peaks more than 14 bins apart cannot both be within
+            // seven bins of the final peak for the same band.
+            if (maximum[0] - minimum[0] > 14 || maximum[1] - minimum[1] > 14) break;
+            --first;
+        }
+        return complete - (remainingTailBlocks_ - first) * detail::Block;
+    }
+
     int speechEnd() const {
         if (remainingTailBlocks_ < 8) return frames_;
         const auto& finalPeaks = tail_[remainingTailBlocks_ - 1];

@@ -238,12 +238,13 @@ public class VoiceStreamChecks {
       "Failed start still runs bounded cleanup");
  }
  static class ToneSource extends Source {
-  final int toneFrom,toneTo;
+  final int toneFrom,toneTo,total;
   final CountDownLatch firstReadFed=new CountDownLatch(1);
   final CountDownLatch allowReads=new CountDownLatch(1);
   final CountDownLatch fed=new CountDownLatch(1);
   final java.util.Random noise=new java.util.Random(902);
-  ToneSource(int toneFrom,int toneTo){this.toneFrom=toneFrom;this.toneTo=toneTo;}
+  ToneSource(int toneFrom,int toneTo){this(toneFrom,toneTo,8);}
+  ToneSource(int toneFrom,int toneTo,int total){this.toneFrom=toneFrom;this.toneTo=toneTo;this.total=total;}
   @Override public int read(short[] samples){
    int index=reads++;
    if(index==1){
@@ -251,7 +252,7 @@ public class VoiceStreamChecks {
     try{require(allowReads.await(3,TimeUnit.SECONDS),"Timed out waiting for first preview check");}
     catch(InterruptedException e){throw new AssertionError(e);}
    }
-   if(index>=8){fed.countDown();SystemClock.sleep(2);return 0;}
+   if(index>=total){fed.countDown();SystemClock.sleep(2);return 0;}
    int amplitude=toneFrom==0?700:7500;
    for(int i=0;i<samples.length;i++){
     int frame=index*samples.length+i;
@@ -302,6 +303,37 @@ public class VoiceStreamChecks {
    OnlineRecognizer.beforeCreateStream=null;
   }
  }
+ static void bufferedTail(Context context,boolean endsInTone,boolean cancel)throws Exception {
+  int toneStart=42,total=51;
+  ToneSource source=new ToneSource(toneStart,endsInTone?total:46,total);
+  Events events=new Events();events.source=source;
+  OfflineVoice.Task task=new OfflineVoice.Task(context,events,()->source);
+  int[] streams={0};
+  OnlineRecognizer.beforeCreateStream=()->streams[0]++;
+  OnlineStream.lastFinishedFrames=0;
+  OnlineStream.beforeInputFinished=()->{
+   require(source.closed,"Buffered finalization follows recorder closure");
+   if(cancel)task.cancel();
+  };
+  try{
+   task.start();
+   source.allowReads.countDown();
+   require(source.fed.await(3,TimeUnit.SECONDS),"All buffered PCM delivered");
+   task.finish();
+   require(task.awaitStopped(3000),"Buffered task completes");
+   Handler.drain();
+   int expectedFrames=(endsInTone?toneStart:total)*1600+8000;
+   require(source.closes==1&&events.failures==0,"One cleanup and no failure");
+   require(streams[0]==1&&OnlineStream.lastFinishedFrames==expectedFrames,
+       "One decoder with exact PCM count: "+streams[0]+" streams, "+OnlineStream.lastFinishedFrames+" frames");
+   require(events.results==(cancel?0:1),"Cancellation after recorder closure suppresses text delivery");
+  }finally{
+   task.cancel();
+   task.awaitStopped(3000);
+   OnlineRecognizer.beforeCreateStream=null;
+   OnlineStream.beforeInputFinished=null;
+  }
+ }
  static int checkCleanup(String name,Checked action){
   try{action.run();System.out.println("PASS "+name);return 0;}
   catch(Exception|AssertionError error){System.out.println("FAIL "+name+": "+error);return 1;}
@@ -333,6 +365,9 @@ public class VoiceStreamChecks {
    failures+=checkCleanup("bounded leading-tone restart",()->toneCapture(context,0,4,false));
    failures+=checkCleanup("tail is excluded after microphone close",()->toneCapture(context,4,8,false));
    failures+=checkCleanup("cancel during tail replay",()->toneCapture(context,4,8,true));
+   failures+=checkCleanup("buffered terminal tone keeps one decoder",()->bufferedTail(context,true,false));
+   failures+=checkCleanup("interrupted tone drains pending PCM",()->bufferedTail(context,false,false));
+   failures+=checkCleanup("cancel suppresses buffered final text",()->bufferedTail(context,true,true));
   }
   failures+=checkCleanup("no restart after unconfirmed release",()->unconfirmedReleaseRefusesNextCapture(context));
   require(failures==0,"Capture cleanup boundary failures: "+failures);
@@ -346,6 +381,7 @@ final class NativeBridge {
     private static int frames;
     static long createToneGuard(){frames=0;return 1;}
     static int observeTone(long guard,short[] audio,int count){frames+=count;return 0;}
+    static int decodableToneEnd(long guard){return frames;}
     static int endTone(long guard){return frames;}
     static void destroyToneGuard(long guard){}
 }"""

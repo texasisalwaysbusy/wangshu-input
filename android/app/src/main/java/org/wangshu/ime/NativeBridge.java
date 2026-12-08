@@ -12,6 +12,7 @@ final class NativeBridge {
     static native long createToneGuard();
     // -1 blocks preview and final text, -2 only preview. Positive values restart at that frame.
     static native int observeTone(long guard,short[] samples,int count);
+    static native int decodableToneEnd(long guard);
     static native int endTone(long guard);
     static native void destroyToneGuard(long guard);
     static native String voiceMath(String text);
