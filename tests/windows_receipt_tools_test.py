@@ -59,7 +59,8 @@ if action=='mutate-data':
 totals={'windows-personal-store-test.exe':'TOTAL 40 PASS; synthetic',
 'tsf-edit-test.exe':'TOTAL 99 PASS; synthetic',
 'windows-personal-tsf-test.exe':'TOTAL 99 PASS; synthetic\\nTOTAL 17 additional PASS; synthetic',
-'phrase-association-tsf-test.exe':'RESULT 28 passed, 0 failed; production Windows PE/mock TSF, no real device',
+'phrase-association-tsf-test.exe':'RESULT 34 passed, 0 failed; production Windows PE/mock TSF, no real device',
+'windows-authored-manager-test.exe':'TOTAL 32 PASS; production manager with synthetic storage and controls; GUI NOT_RUN',
 'dll-smoke.exe':'TOTAL 17 PASS; synthetic'}
 line=totals[name]
 if action=='wrong-total':line=line.replace('40','400')
@@ -95,6 +96,7 @@ def make_case(label, architectures=('x64', 'x86')):
     shutil.copyfile(args.builder, project / 'tools/build_windows_personal.py')
     for name in ('tools/build_windows.sh', 'windows/dll_smoke.cpp', 'tests/tsf_edit_test.cpp',
                  'tests/windows_personal_store_test.cpp', 'tests/windows_personal_tsf_test.cpp',
+                 'tests/windows_authored_manager_test.cpp',
                  'windows/phrase_association_tsf_test.cpp', 'windows/personal_store.cpp',
                  'staging/personal-native/personal_data.cpp', 'core/engine.cpp',
                  'core/local_predictions.h', 'core/local_prediction_data.inc', 'tests/synthetic_fixture.inc',
@@ -171,9 +173,10 @@ check('portable separate v2 receipts pass read-only preflight', result.returncod
       not (good['root'] / 'read-only-plan').exists() and not calls(good), result.stderr)
 result = invoke(good)
 runtime = json.loads(good['runtime'].read_text())
-check('all five synthetic suites including the 28 host cases are required', result.returncode == 0 and
+check('all six synthetic suites including the manager are required', result.returncode == 0 and
       runtime['state'] == 'PASS' and [x['suite'] for x in runtime['runs']] ==
-      ['store', 'tsf-edit', 'tsf', 'association', 'dll'] and runtime['checks']['association'] == 28, result.stderr)
+      ['store', 'tsf-edit', 'tsf', 'association', 'dll', 'manager']
+      and runtime['checks']['association'] == 34 and runtime['checks']['manager'] == 32, result.stderr)
 check('executables/data staged away from immutable build roots', len(calls(good)) == 5 and
       all(Path(x['argv'][0]).is_relative_to(good['root'] / 'runtime/work') for x in calls(good)) and
       all(Path(x['localappdata']).is_relative_to(good['root'] / 'runtime/work') for x in calls(good)))
@@ -198,10 +201,12 @@ check('synthetic runtime cannot qualify for ordinary binary packaging', result.r
       not (good['root'] / 'ordinary-package-refused').exists())
 with zipfile.ZipFile(archive) as output:
     names = output.namelist()
-    check('archive contains helper, both architectures and association evidence',
+    check('archive contains helper, both architectures and manager evidence',
           all(name in names for name in ['wangshu-voice-helper.exe', 'wangshu-ime-x64.dll',
-              'wangshu-ime-x86.dll', 'evidence/logs/association.txt', 'evidence/runs/association.json']) and
-          not any('store-test-evidence' in name or name.startswith('work/') for name in names))
+              'wangshu-ime-x86.dll', 'evidence/logs/association.txt', 'evidence/runs/association.json',
+              'evidence/logs/manager.txt', 'evidence/runs/manager.json']) and
+          not any('store-test-evidence' in name or 'manager-test-evidence' in name
+                  or name.startswith('work/') for name in names))
     check('archive all member hashes and CRC match manifest', output.testzip() is None and
           all(hashlib.sha256(output.read(name)).hexdigest() == value for name, value in artifact['members_sha256'].items()))
 old = digest(archive)
@@ -235,6 +240,7 @@ before_run('different output root', lambda c: edit_receipt(c, 'tests', lambda x:
 before_run('failed build', lambda c: edit_receipt(c, 'production', lambda x: x.update(exit_code=1)))
 before_run('unstable compiler', lambda c: edit_receipt(c, 'production', lambda x: x.update(compilers_stable=False)))
 before_run('missing association binary', lambda c: edit_receipt(c, 'tests', lambda x: x['outputs'].pop('phrase-association-tsf-test.exe')))
+before_run('missing manager binary', lambda c: edit_receipt(c, 'tests', lambda x: x['outputs'].pop('windows-authored-manager-test.exe')))
 before_run('missing output hash', lambda c: edit_receipt(c, 'tests', lambda x: x['outputs'].update({'dll-smoke.exe': '0' * 64})))
 before_run('changed source bytes', lambda c: (c['project'] / 'core/engine.cpp').write_text('SYNTHETIC changed source'))
 before_run('changed compiled include bytes', lambda c: (c['project'] / 'core/local_prediction_data.inc').write_text(

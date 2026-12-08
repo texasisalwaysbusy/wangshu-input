@@ -17,12 +17,14 @@ TEST_OUTPUTS = {
     'tsf': 'windows-personal-tsf-test.exe',
     'association': 'phrase-association-tsf-test.exe',
     'dll': 'dll-smoke.exe',
+    'manager': 'windows-authored-manager-test.exe',
 }
 TSF_EDIT_CHECKS = 99
 PERSONAL_TSF_CHECKS = 17
 ASSOCIATION_CHECKS = 34
+MANAGER_CHECKS = 32
 CHECKS = {'store': 40, 'tsf-edit': TSF_EDIT_CHECKS, 'tsf': TSF_EDIT_CHECKS + PERSONAL_TSF_CHECKS,
-          'association': ASSOCIATION_CHECKS, 'dll': 17}
+          'association': ASSOCIATION_CHECKS, 'dll': 17, 'manager': MANAGER_CHECKS}
 TSF_EDIT_SUMMARY = rf'TOTAL {TSF_EDIT_CHECKS} PASS(?:;[^\r\n]*)?'
 TOTAL_PATTERNS = {
     'store': [r'TOTAL 40 PASS(?:;[^\r\n]*)?'],
@@ -30,6 +32,7 @@ TOTAL_PATTERNS = {
     'tsf': [TSF_EDIT_SUMMARY, rf'TOTAL {PERSONAL_TSF_CHECKS} additional PASS(?:;[^\r\n]*)?'],
     'association': [rf'RESULT {ASSOCIATION_CHECKS} passed, 0 failed; production Windows PE/mock TSF, no real device'],
     'dll': [r'TOTAL 17 PASS(?:;[^\r\n]*)?'],
+    'manager': [rf'TOTAL {MANAGER_CHECKS} PASS; production manager with synthetic storage and controls; GUI NOT_RUN'],
 }
 
 
@@ -169,7 +172,7 @@ def load_build(receipt_path, scope, project=PROJECT):
     outputs = record.get('outputs')
     verify_map(root, outputs)
     if scope == 'tests':
-        require(set(outputs) == set(TEST_OUTPUTS.values()), 'Test receipt must contain exactly all five test binaries')
+        require(set(outputs) == set(TEST_OUTPUTS.values()), 'Test receipt must contain all required test binaries')
     else:
         allowed = {'wangshu-voice-helper.exe'}
         for architecture in ('x64', 'x86'):

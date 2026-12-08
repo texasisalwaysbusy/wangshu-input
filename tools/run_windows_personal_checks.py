@@ -127,6 +127,8 @@ def main():
                              runtime_path(destination / 'work' / 'android-fixture.json')]
             elif suite == 'dll':
                 arguments = [runtime_path(destination / 'work' / 'wangshu-ime-x64.dll')]
+            elif suite == 'manager':
+                arguments = [runtime_path(destination / 'work' / 'manager-test-evidence')]
             command = ([str(runner)] if runner else []) + [str(executable)] + arguments
             run = {'suite': suite, 'command': command, 'started_utc': now(),
                    'executable': 'work/' + name, 'executable_sha256': staged['work/' + name],

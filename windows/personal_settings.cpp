@@ -47,6 +47,7 @@ struct App {
     wangshu::LearningSnapshot learningSnapshot;bool learningReadError=false;
     std::unique_ptr<wangshu::ClipboardStore> clipboard;
     wangshu::ClipboardHistory clipboardHistory;
+    std::uint64_t viewGeneration=0;
     std::vector<HWND> children;
     int px(int n)const{return MulDiv(n,dpi,96);}
     HWND item(int id)const{return GetDlgItem(window,id);}
@@ -176,20 +177,30 @@ struct App {
         SetWindowTextW(item(Save),entry->pinned?L"取消置顶":L"置顶");
     }
     void configureClipboard(bool settingRecording){
-        if(loading||!clipboard)return;
-        const auto selectedDays=SendMessageW(item(ClipboardRetention),CB_GETCURSEL,0,0);
-        if(selectedDays<0||static_cast<size_t>(selectedDays)>=std::size(RetentionDays))return;
-        const auto days=RetentionDays[selectedDays];
-        const bool enabled=SendMessageW(item(ClipboardEnabled),BM_GETCHECK,0,0)==BST_CHECKED;
-        if((settingRecording&&enabled&&!clipboardHistory.recording&&
-            MessageBoxW(window,L"启用后可主动保存当前文本，历史由 Windows 为本用户加密。带隐私标记的内容会跳过。请勿保存密码等敏感文本。是否启用？",L"启用剪贴板记录",MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)!=IDYES)||
-           (!settingRecording&&days<clipboardHistory.retentionDays&&
-            MessageBoxW(window,L"缩短期限会移除超期的未置顶历史。是否应用？",L"剪贴板保留期限",MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)!=IDYES)){
-            reloadClipboard();
-            return;
+        const auto view=viewGeneration;
+        if(!clipboardMode()||viewGeneration!=view||loading||!clipboard)return;
+        const auto revision=clipboardHistory.revision;
+        bool enabled=clipboardHistory.recording;
+        unsigned days=clipboardHistory.retentionDays;
+        bool approved=true;
+        if(settingRecording){
+            enabled=SendMessageW(item(ClipboardEnabled),BM_GETCHECK,0,0)==BST_CHECKED;
+            if(enabled&&!clipboardHistory.recording)
+                approved=MessageBoxW(window,L"启用后可主动保存当前文本，历史由 Windows 为本用户加密。带隐私标记的内容会跳过。请勿保存密码等敏感文本。是否启用？",
+                                     L"启用剪贴板记录",MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)==IDYES;
+        }else{
+            const auto choice=SendMessageW(item(ClipboardRetention),CB_GETCURSEL,0,0);
+            if(choice<0||static_cast<size_t>(choice)>=std::size(RetentionDays))return;
+            days=RetentionDays[choice];
+            if(days<clipboardHistory.retentionDays)
+                approved=MessageBoxW(window,L"缩短期限会移除超期的未置顶历史。是否应用？",
+                                     L"剪贴板保留期限",MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)==IDYES;
         }
-        try{clipboard->configure(clipboardHistory.revision,enabled,days,now());}
-        catch(...){reloadClipboard();throw;}
+        if(!clipboardMode()||viewGeneration!=view||loading)return;
+        if(approved){
+            try{clipboard->configure(revision,enabled,days,now());}
+            catch(...){reloadClipboard();throw;}
+        }
         reloadClipboard();
     }
     void saveClipboard(){
@@ -404,6 +415,7 @@ struct App {
     }
     void select(){if(loading)return;LRESULT index=SendMessageW(item(List),LB_GETCURSEL,0,0);if(index==LB_ERR)return;selected=static_cast<int>(index);if(favoritesMode()){selectFavorite();return;}if(clipboardMode()){selectClipboard();return;}if(ranking()){if(static_cast<size_t>(selected)>=learningSnapshot.data.entries.size())return;const auto& value=learningSnapshot.data.entries[selected];SetWindowTextW(item(Key),wide(value.key).c_str());SetWindowTextW(item(Text),wide(value.text).c_str());SendMessageW(item(Key),EM_SETREADONLY,TRUE,0);SendMessageW(item(Text),EM_SETREADONLY,TRUE,0);SetWindowTextW(item(Save),value.pinned?L"取消固定":L"固定候选");return;}if(phrases()){if(static_cast<size_t>(selected)>=snapshot.data.phrases.size())return;const auto& p=snapshot.data.phrases[selected];SetWindowTextW(item(Key),wide(p.shortcut).c_str());SetWindowTextW(item(Text),wide(p.text).c_str());}else{if(static_cast<size_t>(selected)>=snapshot.data.words.size())return;const auto& w=snapshot.data.words[selected];SetWindowTextW(item(Key),wide(w.pinyin).c_str());SetWindowTextW(item(Text),wide(w.text).c_str());}}
     void reload(){
+        ++viewGeneration;
         configureMode();
         if(favoritesMode()){reloadFavorites();return;}
         if(clipboardMode()){reloadClipboard();return;}
@@ -419,19 +431,27 @@ struct App {
         EnableWindow(item(Export),TRUE);
         loading=true;
         SendMessageW(item(List),LB_RESETCONTENT,0,0);
+        selected=-1;
+        LRESULT expectedIndex=0;
+        auto append=[&](const std::wstring& line){
+            if(SendMessageW(item(List),LB_ADDSTRING,0,reinterpret_cast<LPARAM>(line.c_str()))!=expectedIndex){
+                clearPersonalList();
+                throw std::runtime_error("Cannot display the complete list of words or phrases");
+            }
+            ++expectedIndex;
+        };
         if(phrases()){
             for(const auto& p:snapshot.data.phrases){
                 auto line=(p.shortcut.empty()?L"":wide(p.shortcut)+L" · ")+preview(p.text);
-                SendMessageW(item(List),LB_ADDSTRING,0,reinterpret_cast<LPARAM>(line.c_str()));
+                append(line);
             }
         }else{
             for(const auto& w:snapshot.data.words){
                 auto line=wide(w.pinyin)+L" · "+preview(w.text);
-                SendMessageW(item(List),LB_ADDSTRING,0,reinterpret_cast<LPARAM>(line.c_str()));
+                append(line);
             }
         }
         loading=false;
-        selected=-1;
         SetWindowTextW(item(KeyLabel),phrases()?L"可选英文简称（1–32个字母）":L"完整拼音（ü 使用 v）");
         SetWindowTextW(item(TextLabel),phrases()?L"常用语内容（支持多行）":L"词条文字（仅词条使用 NFC 规范化）");
         SetWindowTextW(item(Key),L"");
@@ -443,9 +463,70 @@ struct App {
             L" · 不记录按键、剪贴板或录音";
         SetWindowTextW(item(Status),status.c_str());
     }
-    void loadSafely(){try{reload();}catch(const std::exception&){readError=true;loading=true;SendMessageW(item(List),LB_RESETCONTENT,0,0);SetWindowTextW(item(Key),L"");SetWindowTextW(item(Text),L"");loading=false;EnableWindow(item(List),FALSE);EnableWindow(item(Save),FALSE);EnableWindow(item(Delete),FALSE);EnableWindow(item(Export),FALSE);EnableWindow(item(Recover),FALSE);SetWindowTextW(item(Status),L"个人文件不可读，未重置。可刷新重试，或导入有效备份并确认修复；损坏原文件会另存保留。");}}
-    void save(){if(favoritesMode()){saveFavorite();return;}if(clipboardMode()){pinClipboard();return;}if(ranking()){saveLearning();return;}std::string key=narrow(controlText(item(Key))),text=narrow(controlText(item(Text)));int index=selected;bool phrase=phrases();snapshot=store->modify(snapshot.revision,[&](wangshu::PersonalData& data){if(phrase){wangshu::PersonalPhrase p{key,text};if(index<0)data.phrases.push_back(std::move(p));else{if(static_cast<size_t>(index)>=data.phrases.size())throw std::runtime_error("Phrase changed; refresh first");data.phrases[index]=std::move(p);}}else{wangshu::PersonalWord w{wangshu::PersonalData::key(key),text};if(index<0)data.words.push_back(std::move(w));else{if(static_cast<size_t>(index)>=data.words.size())throw std::runtime_error("Word changed; refresh first");data.words[index]=std::move(w);}}});reload();}
-    void remove(){if(clipboardMode()){removeClipboard();return;}if(ranking()){removeLearning();return;}if(selected<0){MessageBoxW(window,L"先选择要删除的个人条目。",L"选择条目",MB_OK);return;}if(MessageBoxW(window,L"只删除这条个人数据，不影响内置词库。是否继续？",L"删除条目",MB_YESNO|MB_ICONQUESTION)!=IDYES)return;int index=selected;bool phrase=phrases();snapshot=store->modify(snapshot.revision,[&](wangshu::PersonalData& data){if(phrase){if(static_cast<size_t>(index)>=data.phrases.size())throw std::runtime_error("Phrase changed");data.phrases.erase(data.phrases.begin()+index);}else{if(static_cast<size_t>(index)>=data.words.size())throw std::runtime_error("Word changed");data.words.erase(data.words.begin()+index);}});reload();}
+    void clearPersonalList(){
+        readError=true;loading=true;selected=-1;
+        SendMessageW(item(List),LB_RESETCONTENT,0,0);
+        SetWindowTextW(item(Key),L"");SetWindowTextW(item(Text),L"");
+        for(int id:{List,New,Save,Delete,Export,Recover})EnableWindow(item(id),FALSE);
+        loading=false;
+    }
+    void loadSafely(){try{reload();}catch(const std::exception&){
+        clearPersonalList();
+        SetWindowTextW(item(Status),L"个人数据暂不可管理。可刷新重试；文件损坏时可预览有效备份。");
+    }}
+    void save(){
+        if(favoritesMode()){saveFavorite();return;}
+        if(clipboardMode()){pinClipboard();return;}
+        if(ranking()){saveLearning();return;}
+        if(readError||loading||snapshot.fromBackup)throw std::runtime_error("Refresh personal data before editing");
+        const auto view=viewGeneration;
+        const int index=selected;
+        const bool phrase=phrases();
+        const auto revision=snapshot.revision;
+        const auto key=narrow(controlText(item(Key)));
+        const auto text=narrow(controlText(item(Text)));
+        if(SendMessageW(item(Tab),CB_GETCURSEL,0,0)!=(phrase?1:0)||viewGeneration!=view||
+           selected!=index||readError||loading||snapshot.revision!=revision)
+            throw std::runtime_error("Personal entry changed while reading the edit; select it again");
+        snapshot=store->modify(revision,[&](wangshu::PersonalData& data){
+            if(phrase){
+                wangshu::PersonalPhrase entry{key,text};
+                if(index<0)data.phrases.push_back(std::move(entry));
+                else data.phrases.at(static_cast<size_t>(index))=std::move(entry);
+            }else{
+                wangshu::PersonalWord entry{wangshu::PersonalData::key(key),text};
+                if(index<0)data.words.push_back(std::move(entry));
+                else data.words.at(static_cast<size_t>(index))=std::move(entry);
+            }
+        });
+        reload();
+    }
+    void remove(){
+        if(favoritesMode())return;
+        if(clipboardMode()){removeClipboard();return;}
+        if(ranking()){removeLearning();return;}
+        if(readError||loading||snapshot.fromBackup)throw std::runtime_error("Refresh personal data before editing");
+        const auto view=viewGeneration;
+        const bool phrase=phrases();
+        if(selected<0||static_cast<size_t>(selected)>=(phrase?snapshot.data.phrases.size():snapshot.data.words.size())){
+            MessageBoxW(window,L"先选择要删除的个人条目。",L"选择条目",MB_OK);
+            return;
+        }
+        const size_t index=static_cast<size_t>(selected);
+        const auto revision=snapshot.revision;
+        const std::string& key=phrase?snapshot.data.phrases[index].shortcut:snapshot.data.words[index].pinyin;
+        const std::string& text=phrase?snapshot.data.phrases[index].text:snapshot.data.words[index].text;
+        const auto message=(key.empty()?L"":wide(key)+L" · ")+preview(text)+L"\n\n只删除这条个人数据，是否继续？";
+        if(MessageBoxW(window,message.c_str(),phrase?L"删除常用语":L"删除个人词条",
+                       MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES)return;
+        if(SendMessageW(item(Tab),CB_GETCURSEL,0,0)!=(phrase?1:0)||viewGeneration!=view||readError||loading)return;
+        // modify checks this exact revision under the store lock before using the reviewed index.
+        snapshot=store->modify(revision,[index,phrase](wangshu::PersonalData& data){
+            if(phrase)data.phrases.erase(data.phrases.begin()+index);
+            else data.words.erase(data.words.begin()+index);
+        });
+        reload();
+    }
     std::wstring choose(bool output,FileKind kind=FileKind::Personal){
         std::vector<wchar_t> path(32768);
         const bool clip=kind==FileKind::Clipboard,settings=kind==FileKind::Settings;

@@ -81,6 +81,8 @@ def load_runtime(path, production, tests, synthetic=False):
             expected += [runtime_path(root / 'work/store-test-evidence'), runtime_path(root / 'work/android-fixture.json')]
         elif suite == 'dll':
             expected += [runtime_path(root / 'work/wangshu-ime-x64.dll')]
+        elif suite == 'manager':
+            expected += [runtime_path(root / 'work/manager-test-evidence')]
         require(command == expected, 'Runtime command does not match required suite: ' + suite)
     return {'path': path, 'root': root, 'record': record, 'sha256': sha(path)}
 

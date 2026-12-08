@@ -6,7 +6,7 @@ base=PROJECT/'windows/build-portability-fixtures';base.mkdir(parents=True,exist_
 root=Path(tempfile.mkdtemp(prefix='retained-',dir=base));project=root/'arbitrary-project-name';project.mkdir()
 for folder in ['tools','windows','core','staging/personal-native','third_party/nlohmann','third_party/sherpa','tests','data']:(project/folder).mkdir(parents=True)
 (project/'tools/build_windows_personal.py').write_bytes((PROJECT/'tools/build_windows_personal.py').read_bytes())
-for name in ['tools/build_windows.sh','windows/dll_smoke.cpp','tests/tsf_edit_test.cpp','tests/windows_personal_store_test.cpp','tests/windows_personal_tsf_test.cpp','windows/phrase_association_tsf_test.cpp','windows/personal_store.cpp','staging/personal-native/personal_data.cpp','core/engine.cpp','windows/text_service.cpp','windows/personal_settings.cpp','windows/clipboard_store.cpp','windows/voice_helper.cpp','third_party/sherpa/c-api.h','third_party/nlohmann/json.hpp','data/synthetic.tsv']:(project/name).write_text('// synthetic owned fixture\n')
+for name in ['tools/build_windows.sh','windows/dll_smoke.cpp','tests/tsf_edit_test.cpp','tests/windows_personal_store_test.cpp','tests/windows_personal_tsf_test.cpp','tests/windows_authored_manager_test.cpp','windows/phrase_association_tsf_test.cpp','windows/personal_store.cpp','staging/personal-native/personal_data.cpp','core/engine.cpp','windows/text_service.cpp','windows/personal_settings.cpp','windows/clipboard_store.cpp','windows/voice_helper.cpp','third_party/sherpa/c-api.h','third_party/nlohmann/json.hpp','data/synthetic.tsv']:(project/name).write_text('// synthetic owned fixture\n')
 compiler=root/'fake-compiler.py';compiler.write_text('''#!/usr/bin/env python3
 import os,sys
 from pathlib import Path
@@ -31,12 +31,12 @@ r=run('--describe-inputs');d=json.loads(r.stdout)
 check('arbitrary project directory resolves from script',r.returncode==0 and 'windows/phrase_association_tsf_test.cpp' in d)
 check('describe inputs writes no output and executes no compiler',not (project/'windows/build').exists() and invocations()==0)
 r=run(*opts('plan'),'--describe-commands');plan=json.loads(r.stdout)
-check('plan has all five Windows targets including association TSF',r.returncode==0 and len(plan['commands'])==5 and any('phrase-association-tsf-test.exe' in c[c.index('-o')+1] for c in plan['commands']))
+check('plan has six Windows targets including the personal manager',r.returncode==0 and len(plan['commands'])==6 and any('windows-authored-manager-test.exe' in c[c.index('-o')+1] for c in plan['commands']))
 assoc=next(c for c in plan['commands'] if 'phrase-association-tsf-test.exe' in c[c.index('-o')+1])
 check('association target links real TSF dependency sources',all(str(project/p) in assoc for p in ['windows/phrase_association_tsf_test.cpp','windows/personal_store.cpp','staging/personal-native/personal_data.cpp','core/engine.cpp']))
 check('plan executes nothing and creates no output directory',invocations()==0 and not (root/'plan').exists())
 r=run(*opts('success'));receipt=json.loads((root/'success/tests-source-attestation.json').read_text())
-check('mock tests build produces all five distinct outputs',r.returncode==0 and len(receipt['outputs'])==5 and invocations()==5)
+check('mock tests build produces six distinct outputs',r.returncode==0 and len(receipt['outputs'])==6 and invocations()==6)
 check('receipt records portable roots, source and compiler hashes',receipt['schema_version']==2 and receipt['project_root']==str(project) and receipt['source_stable'] and receipt['compilers_stable'] and receipt['compilers']['x64']['sha256']==hashlib.sha256(compiler.read_bytes()).hexdigest())
 count=invocations();before=(root/'success/tests-source-attestation.json').read_bytes();r=run(*opts('success'))
 check('existing output rejected before compiler invocation',r.returncode!=0 and invocations()==count and (root/'success/tests-source-attestation.json').read_bytes()==before)

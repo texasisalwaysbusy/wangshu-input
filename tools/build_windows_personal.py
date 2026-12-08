@@ -55,6 +55,9 @@ if options.tests:
         ('tests/windows_personal_tsf_test.cpp','windows-personal-tsf-test.exe',False),
         ('windows/phrase_association_tsf_test.cpp','phrase-association-tsf-test.exe',False)]:
         add('x64',name,['-static']+(['-municode'] if unicode else []),[PROJECT/source]+([] if name=='dll-smoke.exe' else native),libs)
+    add('x64','windows-authored-manager-test.exe',
+        ['-static','-municode','-I'+str(PROJECT/'windows')],
+        [PROJECT/'tests/windows_authored_manager_test.cpp']+native,libs+['-lcomdlg32','-lshell32'])
 else:
     if not options.voice_helper_only:
         for arch in dict.fromkeys(options.architectures):

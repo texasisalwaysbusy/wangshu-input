@@ -1,0 +1,229 @@
+// Exercises the production manager and file store with a synchronous list/confirmation adapter.
+#define WINVER 0x0A00
+#define _WIN32_WINNT 0x0A00
+#include <windows.h>
+#include <filesystem>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace fixture {
+int tab=0, cursor=-1, failAt=-1, answer=IDYES;
+std::vector<std::wstring> rows;
+std::map<HWND,std::wstring> labels;
+std::map<HWND,int> choices,checks;
+std::function<void()> onConfirm;
+std::function<void()> onRead;
+HWND widget(HWND,int id){return reinterpret_cast<HWND>(static_cast<INT_PTR>(id));}
+LRESULT send(HWND control,UINT message,WPARAM option,LPARAM value){
+    if(control==widget(nullptr,101)&&message==CB_GETCURSEL)return tab;
+    if(message==CB_SETCURSEL){choices[control]=static_cast<int>(option);return option;}
+    if(message==CB_GETCURSEL)return choices[control];
+    if(message==BM_SETCHECK){checks[control]=static_cast<int>(option);return 0;}
+    if(message==BM_GETCHECK)return checks[control];
+    if(control==widget(nullptr,102)){
+        if(message==LB_RESETCONTENT){rows.clear();cursor=-1;}
+        if(message==LB_GETCURSEL)return cursor;
+        if(message==LB_ADDSTRING){
+            if(static_cast<int>(rows.size())==failAt){failAt=-1;return LB_ERRSPACE;}
+            rows.emplace_back(reinterpret_cast<const wchar_t*>(value));
+            return static_cast<LRESULT>(rows.size()-1);
+        }
+    }
+    return 0;
+}
+BOOL label(HWND handle,const wchar_t* text){labels[handle]=text;return TRUE;}
+int length(HWND control){return static_cast<int>(labels[control].size());}
+int get(HWND control,wchar_t* text,int cap){
+    if(onRead){auto action=std::move(onRead);onRead={};action();}
+    if(cap<=0)return 0;
+    const auto count=labels[control].copy(text,static_cast<size_t>(cap-1));
+    text[count]=L'\0';return static_cast<int>(count);
+}
+int message(HWND,LPCWSTR,LPCWSTR,UINT){if(onConfirm)onConfirm();return answer;}
+}
+#define GetDlgItem fixture::widget
+#define SendMessageW fixture::send
+#define MessageBoxW fixture::message
+#define SetWindowTextW fixture::label
+#define GetWindowTextLengthW fixture::length
+#define GetWindowTextW fixture::get
+#define EnableWindow(...) TRUE
+#define SetFocus(...) nullptr
+#define ShowWindow(...) TRUE
+#define MoveWindow(...) TRUE
+#include "personal_settings.cpp"
+
+namespace {
+std::string fixtureProtection(const std::string& bytes){return bytes;}
+
+void clipboardSetting(const std::filesystem::path& directory,const std::string& scenario){
+    std::filesystem::create_directory(directory);
+    fixture::tab=3;fixture::onConfirm={};fixture::answer=IDYES;fixture::rows.clear();
+    fixture::labels.clear();fixture::choices.clear();fixture::checks.clear();
+    App app;
+    const auto path=(directory/L"clipboard-test.dat").wstring();
+    const wangshu::ClipboardStore::Protection protection{fixtureProtection,fixtureProtection};
+    app.clipboard=std::make_unique<wangshu::ClipboardStore>(path,protection);
+    auto independent=wangshu::ClipboardStore(path,protection);
+    const auto now=app.now();
+    const bool enable=scenario=="enable"||scenario=="enable-other-days";
+    const auto day=24ULL*60*60*1000;
+    independent.configure(independent.read(now).revision,true,30,now);
+    independent.record([](){return "old synthetic item";},now-2*day);
+    independent.record([](){return "old pinned synthetic item";},now-2*day);
+    auto history=independent.read(now);
+    for(const auto& entry:history.items)if(entry.text=="old pinned synthetic item")
+        independent.pin(history.revision,entry.id,true,now);
+    if(enable)independent.configure(independent.read(now).revision,false,30,now);
+    app.reloadClipboard();
+    auto expected=independent.read(now);
+    if(enable)fixture::checks[app.item(ClipboardEnabled)]=BST_CHECKED;
+    else fixture::choices[app.item(ClipboardRetention)]=0; // one day
+    if(scenario=="cancel")fixture::answer=IDNO;
+    if(scenario=="view-switch")fixture::onConfirm=[](){fixture::tab=0;};
+    if(scenario=="view-roundtrip"){
+        app.store=std::make_unique<wangshu::WindowsPersonalStore>((directory/L"personal-test.json").wstring());
+        fixture::onConfirm=[&](){
+            fixture::tab=0;app.loadSafely();
+            fixture::tab=3;app.loadSafely();
+        };
+    }
+    if(scenario=="enable-other-days"||scenario=="shorten-other-off"){
+        fixture::onConfirm=[&](){
+            const unsigned days=enable?7:30;
+            independent.configure(independent.read(now).revision,false,days,now);
+            expected=independent.read(now);
+            app.reloadClipboard();
+        };
+    }
+    if(scenario=="retention-only")fixture::checks[app.item(ClipboardEnabled)]=BST_UNCHECKED;
+    if(scenario=="enable")fixture::choices[app.item(ClipboardRetention)]=0; // unrelated uncommitted control
+    const bool shorten=scenario=="shorten"||scenario=="retention-only";
+    try{app.configureClipboard(enable);}catch(const std::exception&){
+        if(scenario!="enable-other-days"&&scenario!="shorten-other-off")throw;
+    }
+    if(shorten){
+        expected.retentionDays=1;
+        expected.items.erase(std::remove_if(expected.items.begin(),expected.items.end(),
+            [](const auto& item){return !item.pinned;}),expected.items.end());
+    }
+    if(scenario=="enable")expected.recording=true;
+    const auto got=wangshu::ClipboardStore(path,protection).read(now);
+    if(got.recording!=expected.recording||got.retentionDays!=expected.retentionDays||
+       got.items.size()!=expected.items.size())throw std::runtime_error("reopened permission, retention or item count differs");
+    for(size_t i=0;i<got.items.size();++i){
+        const auto& a=got.items[i];const auto& b=expected.items[i];
+        if(a.id!=b.id||a.text!=b.text||a.pinned!=b.pinned||a.copiedAt!=b.copiedAt)
+            throw std::runtime_error("protected synthetic entry changed");
+    }
+    fixture::onConfirm={};
+}
+}
+
+
+int wmain(int argc,wchar_t** argv){
+    if(argc!=2)return 2;
+    const auto root=std::filesystem::absolute(argv[1]);
+    if(!std::filesystem::create_directory(root))return 2;
+    unsigned failures=0,cases=0;
+    for(int tab=0;tab<=1;++tab){
+        for(const std::string name:{"confirm","cancel","reselect","switch","view-roundtrip","replace","list-failure",
+                                   "direct-reload","save","save-reselect","save-roundtrip","add"}){
+            ++cases;
+            const auto dir=root/(std::to_string(tab)+"-"+name);
+            std::filesystem::create_directory(dir);
+            fixture::tab=tab;fixture::cursor=-1;fixture::failAt=-1;fixture::answer=IDYES;
+            fixture::onConfirm={};fixture::onRead={};fixture::labels.clear();fixture::rows.clear();
+            try{
+                App app;
+                const auto file=(dir/L"authored.json").wstring();
+                app.store=std::make_unique<wangshu::WindowsPersonalStore>(file);
+                app.store->modify(app.store->readFresh().revision,[](auto& d){
+                    d.words={{"tong","first"},{"tong","second"},{"bei","first"}};
+                    d.phrases={{"one","line A\nα"},{"two","line B\nβ"},{"three","line C"}};
+                });
+                app.loadSafely();
+                auto choose=[&](int index){fixture::cursor=index;app.select();};
+                choose(0);
+                auto expected=app.store->readFresh().data;
+                auto eraseOriginal=[&](){
+                    if(tab==0)expected.words.erase(expected.words.begin());
+                    else expected.phrases.erase(expected.phrases.begin());
+                };
+                if(name=="list-failure"||name=="direct-reload"){
+                    fixture::failAt=1;
+                    if(name=="list-failure")app.loadSafely();
+                    else try{app.reload();}catch(const std::exception&){}
+                    if(!app.readError||app.selected!=-1||!fixture::rows.empty())
+                        throw std::runtime_error("incomplete rows still addressable");
+                    try{app.save();}catch(const std::exception&){}
+                    try{app.remove();}catch(const std::exception&){}
+                    app.loadSafely();
+                    if(app.readError||fixture::rows.size()!=3)throw std::runtime_error("refresh did not recover");
+                }else if(name=="save-reselect"||name=="save-roundtrip"){
+                    fixture::labels[app.item(Key)]=L"edited";
+                    fixture::labels[app.item(Text)]=L"edited text";
+                    fixture::onRead=[&](){
+                        if(name=="save-roundtrip"){
+                            fixture::tab=1-tab;app.loadSafely();
+                            fixture::tab=tab;app.loadSafely();choose(0);
+                        }else choose(1);
+                        fixture::labels[app.item(Text)]=L"unconfirmed";
+                    };
+                    try{app.save();}catch(const std::exception&){}
+                }else if(name=="save"||name=="add"){
+                    if(name=="add")app.newEntry();
+                    fixture::labels[app.item(Key)]=L"test";fixture::labels[app.item(Text)]=L"changed";
+                    if(tab==0){
+                        if(name=="add")expected.words.push_back({"test","changed"});else expected.words[0]={"test","changed"};
+                    }else{
+                        if(name=="add")expected.phrases.push_back({"test","changed"});else expected.phrases[0]={"test","changed"};
+                    }
+                    app.save();
+                }else{
+                    if(name=="confirm")eraseOriginal();
+                    if(name=="cancel")fixture::answer=IDNO;
+                    if(name=="reselect"){fixture::onConfirm=[&](){choose(1);};eraseOriginal();}
+                    if(name=="switch")fixture::onConfirm=[&](){fixture::tab=1-tab;app.loadSafely();choose(0);};
+                    if(name=="view-roundtrip"){
+                        fixture::onConfirm=[&](){
+                            fixture::tab=1-tab;app.loadSafely();
+                            fixture::tab=tab;app.loadSafely();choose(0);
+                        };
+                    }
+                    if(name=="replace"){
+                        fixture::onConfirm=[&](){
+                            app.store->modify(app.snapshot.revision,[&](auto& d){
+                                if(tab==0)d.words[0].text="replacement";else d.phrases[0].text="replacement";
+                            });
+                            app.loadSafely();choose(0);
+                        };
+                        if(tab==0)expected.words[0].text="replacement";else expected.phrases[0].text="replacement";
+                    }
+                    try{app.remove();}catch(const std::exception&){if(name!="replace"&&name!="switch")throw;}
+                }
+                fixture::onConfirm={};
+                if(wangshu::WindowsPersonalStore(file).readFresh().data.serialize()!=expected.serialize())
+                    throw std::runtime_error("wrong persisted word or phrase after reopen");
+                std::cout<<"PASS ";
+            }catch(const std::exception& e){++failures;std::cout<<"FAIL "<<e.what()<<" ";}
+            std::cout<<(tab?"phrase ":"word ")<<name<<"\n";
+        }
+    }
+    for(const std::string scenario:{"enable","shorten","retention-only","cancel","view-switch","view-roundtrip",
+                                   "enable-other-days","shorten-other-off"}){
+        ++cases;
+        try{clipboardSetting(root/("clipboard-"+scenario),scenario);std::cout<<"PASS ";}
+        catch(const std::exception& e){++failures;std::cout<<"FAIL "<<e.what()<<" ";}
+        std::cout<<"clipboard "<<scenario<<"\n";
+    }
+    if(failures){
+        std::cout<<"failures "<<failures<<"\n";
+        return 1;
+    }
+    std::cout<<"TOTAL "<<cases<<" PASS; production manager with synthetic storage and controls; GUI NOT_RUN\n";
+    return 0;
+}
