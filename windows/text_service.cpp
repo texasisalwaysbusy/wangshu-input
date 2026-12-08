@@ -20,6 +20,7 @@
 #include <functional>
 #include "../core/engine.h"
 #include "voice_process.h"
+#include "voice_capture_lease.h"
 #include "voice_position.h"
 #include "grapheme_backspace.h"
 #include "editor_selection.h"
@@ -271,6 +272,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     ITfContext* composingContext=nullptr;ITfComposition* composition=nullptr;RECT caretBounds{};bool caretValid=false;
     HWND popup=nullptr;HFONT font=nullptr;std::shared_ptr<const wangshu::Engine> sharedEngine;bool loaded=false,chinese=true,math=false,listening=false,noLearn=false,learningWriteFailed=false,learningTimerActive=false,privateInput=false;
     VoiceProcess localVoice;std::string voiceReview,voiceRecovery;
+    wangshu::VoiceCaptureLease sapiCaptureLease;
     wangshu::voice_format::Mode voiceFormat=wangshu::voice_format::Mode::Raw;
     struct VoiceUndo {
         std::shared_ptr<ITfContext> owner;
@@ -1919,6 +1921,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         } inProgress(voiceStopInProgress);
         // COM calls can reenter focus and shutdown handlers. Detach the whole
         // session before the first call; the local references own its teardown.
+        auto oldCaptureLease=std::move(sapiCaptureLease);
         auto* oldGrammar=std::exchange(grammar,nullptr);
         auto* oldContext=std::exchange(recoContext,nullptr);
         auto* oldRecognizer=std::exchange(recognizer,nullptr);
@@ -1976,7 +1979,8 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             }
         };
         HRESULT h=S_OK;
-        bool timerArmed=false;
+        bool timerArmed=false, captureBusy=false;
+        wangshu::VoiceCaptureLease captureLease;
         {
             Setup setup;
             // Run one external call at a time. Setup owns the references even
@@ -2007,6 +2011,11 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             step([&]{return setup.engine->SetRecognizer(setup.language);});
             step([&]{return checkVoiceRead();});
             step([&]{
+                const auto reserved=captureLease.tryAcquire();
+                captureBusy=reserved==wangshu::VoiceCaptureLease::Result::Busy;
+                return reserved==wangshu::VoiceCaptureLease::Result::Acquired?S_OK:E_FAIL;
+            });
+            step([&]{
                 setup.inputAttempted=true;
                 return setup.engine->SetInput(setup.audio,TRUE);
             });
@@ -2027,6 +2036,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             step([&]{return checkVoiceRead();});
             if(SUCCEEDED(h)&&current()){
                 status=L"Ctrl+Shift+V 停止；切换输入框自动停止";
+                sapiCaptureLease=std::move(captureLease);
                 recognizer=std::exchange(setup.engine,nullptr);
                 recoContext=std::exchange(setup.context,nullptr);
                 grammar=std::exchange(setup.rules,nullptr);
@@ -2043,8 +2053,9 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         stopVoice();
         if(h==E_ACCESSDENIED)voiceRecovery.clear();
         if(editorChanged)return;
-        status=h==E_ACCESSDENIED?L"隐私输入框已取消语音":
-            L"无法在当前输入位置启动本地语音；请检查本地模型和麦克风";
+        if(h==E_ACCESSDENIED)status=L"隐私输入框已取消语音";
+        else if(captureBusy)status=wangshu::VoiceCaptureBusyHint;
+        else status=L"无法在当前输入位置启动本地语音；请检查本地模型和麦克风";
         update();
     }
     void startVoice(ITfContext* c){
@@ -2100,7 +2111,14 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         }
         else if(localVoice.state==VoiceProcess::WaitingForExit&&previousState!=VoiceProcess::WaitingForExit){status=L"正在确认本地语音进程退出";update();}
         else if(localVoice.state==VoiceProcess::Complete)recognizeVoice(localVoice.text);
-        else if(localVoice.state==VoiceProcess::Failed){const bool stopped=stopVoice();status=stopped?L"本地语音未完成，请检查语音包和麦克风；未转云":VoiceStopPendingHint;update();}
+        else if(localVoice.state==VoiceProcess::Failed){
+            const bool captureBusy=localVoice.error==wangshu::VoiceCaptureBusyMessage;
+            const bool stopped=stopVoice();
+            if(!stopped)status=VoiceStopPendingHint;
+            else if(captureBusy)status=wangshu::VoiceCaptureBusyHint;
+            else status=L"本地语音未完成，请检查语音包和麦克风；未转云";
+            update();
+        }
     }catch(...){if(generation==voiceGeneration){const bool stopped=stopVoice();status=stopped?L"本地语音未完成；键盘仍可用":VoiceStopPendingHint;update();}}}
     void voiceEvents(){
         if(!recoContext||!listening)return;

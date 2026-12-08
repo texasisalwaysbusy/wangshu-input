@@ -25,6 +25,7 @@
 #include <optional>
 #include "../third_party/sherpa/c-api.h"
 #include "../core/voice_tone.h"
+#include "voice_capture_lease.h"
 
 static std::atomic<bool> finishRecording{false},cancelled{false};
 static bool recordingEnded(){return finishRecording||cancelled;}
@@ -352,7 +353,16 @@ int wmain(int argc,wchar_t** argv){
      offset+=count;
     }
    }else asr.accept(wave->samples,wave->num_samples,sampleRate);
-  }else if(!recordingEnded())hasAudio=recordMicrophone(asr);
+  }else if(!recordingEnded()){
+   wangshu::VoiceCaptureLease capture;
+   const auto reserved=capture.tryAcquire();
+   if(reserved==wangshu::VoiceCaptureLease::Result::Busy)
+    throw std::runtime_error(wangshu::VoiceCaptureBusyMessage);
+   if(reserved!=wangshu::VoiceCaptureLease::Result::Acquired)
+    throw std::runtime_error("Unable to reserve the microphone for Wangshu");
+   capture.holdUntilProcessExit();
+   if(!recordingEnded())hasAudio=recordMicrophone(asr);
+  }
   if(!cancelled){
    auto text=hasAudio?asr.capturedResult(sampleRate):std::string{};
    if(text.size()>16384)throw std::runtime_error("result too large");
