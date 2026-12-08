@@ -699,13 +699,13 @@ static int builtinSuite(){
 }
 
 int main(int argc,char** argv){
- checkScopeNotifications();
  if(argc==2&&std::string(argv[1])=="--builtin")return builtinSuite();
  if(argc==2&&std::string(argv[1])=="--enhancement")return enhancementSuite();
 #ifdef WANGSHU_NEXT_WORD_DEV
  if(argc==2&&std::string(argv[1])=="--bundled-model")return bundledModelSuite();
 #endif
  if(argc!=1)return 2;
+ checkScopeNotifications();
  test("default off creates no candidate",[]{Fixture f;f.release();expect(!f.m->element&&f.c->doc.value==L"he");});
  test("explicit setting enables English suffix",[]{Fixture f;f.enabled();f.release();expect(f.first()==L"llo"&&f.c->doc.value==L"he");});
  test("explicit TSF choice appends",[]{Fixture f;f.enabled();f.release();expect(SUCCEEDED(f.choose())&&f.c->doc.value==L"hello");});
