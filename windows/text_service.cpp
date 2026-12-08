@@ -182,6 +182,7 @@ public:
 };
 class TextService;
 struct CandidateProof {
+    std::string afterSelectionSettings;
     std::string input,voice,calculation,personalRevision,learningRevision,learningWord;size_t page=0;unsigned modes=0;
     wangshu::context_math::Kind calculationKind=wangshu::context_math::Kind::Value;
     bool association=false,builtin=false,personal=false,readable=false,ranking=false,rankingReadable=false,autoLearn=false,fuzzy=false,fuzzyShortcut=false;ITfContext* context=nullptr;unsigned long long epoch=0,voiceGeneration=0,calculationGeneration=0;
@@ -313,6 +314,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         bool english, numericPanel;
         std::string before, after;
         bool enhancing=false;
+        std::shared_ptr<const wangshu::voice_position::Snapshot> committedPosition;
     };
     std::shared_ptr<PredictionRequest> predictionRequest;
     std::shared_ptr<wangshu::PredictionTask> predictionWork;
@@ -659,6 +661,15 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         }
         if(expected.autoLearn&&candidate.annotation!="常用语")try{wangshu::LearningData::candidateKey(expected.input);wangshu::LearningData::candidateText(candidate.text);expected.learningWord=candidate.text;}catch(...){expected.autoLearn=false;}
         else expected.autoLearn=false;
+        if(async && suffix.empty() && !noLearn && !privateInput && !math &&
+           !expected.input.empty() && expected.input.front()!='\\' && expected.voice.empty() && personalStore){
+            try{
+                auto settings=personalStore->readLearningFresh();
+                if(!settings.fromBackup && settings.data.predictionsEnabled(false))
+                    expected.afterSelectionSettings=settings.revision;
+            }catch(...){/* Optional prediction cannot prevent the selected insertion. */}
+            if(stamp!=revision || batch!=candidateBatch)return false;
+        }
         return commit(context,candidate.text+suffix,async,&expected);
     }
     void updateInputPrivacy(bool value){if(value&&!privateInput){cancelLearning();clearClipboard();clearVoiceUndo();clearUppercase();}privateInput=value;}
@@ -1238,6 +1249,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             auto fresh=predictionPosition(request->target.get());
             if(!fresh||!predictionCurrent(*request)){stop();return;}
             if(!request->position){
+                if(request->committedPosition && !(*fresh==*request->committedPosition)){stop();return;}
                 auto before=std::wstring_view(fresh->text).substr(0,fresh->caret);
                 auto lastLine=before.find_last_of(L"\r\n");
                 if(lastLine!=std::wstring_view::npos)before.remove_prefix(lastLine+1);
@@ -2673,6 +2685,7 @@ HRESULT EditSession::DoEditSession(TfEditCookie cookie){
             service->voicePosition&&expectedRevision==service->revision;
     };
     HRESULT result=E_FAIL;bool confirmed=false;
+    std::shared_ptr<const wangshu::voice_position::Snapshot> committedPosition;
     try{
         HRESULT voiceAllowed=S_OK;
         if(speech&&currentVoice()&&!service->voiceWriteStarted){
@@ -2690,7 +2703,7 @@ HRESULT EditSession::DoEditSession(TfEditCookie cookie){
         else if(guarded&&(!service->validCandidate(context,proof)||
                 !service->sameCandidateComposition(context,cookie,proof)))result=E_ABORT;
         else if(expectedRevision!=service->revision)result=E_ABORT;
-        else result=service->edit(context,cookie,text,finish,guarded&&proof.autoLearn?&confirmed:nullptr,
+        else result=service->edit(context,cookie,text,finish,guarded&&(proof.autoLearn||!proof.afterSelectionSettings.empty())?&confirmed:nullptr,
                                   speech?&voiceGeneration:nullptr);
         if(speech&&result==E_ACCESSDENIED&&service->privateInput&&currentVoice()){
             service->voiceRecovery.clear();
@@ -2702,8 +2715,25 @@ HRESULT EditSession::DoEditSession(TfEditCookie cookie){
             if(accepted&&!verified)result=E_FAIL;
         }
         if(SUCCEEDED(result)&&confirmed)service->recordConfirmedSelection(context,proof,expectedRevision);
+        if(confirmed && notify && !proof.afterSelectionSettings.empty() && service->acceptsAsync(expectedRevision)){
+            try{
+                VoicePositionSession capture(context,true);
+                if(SUCCEEDED(capture.DoEditSession(cookie)))committedPosition=capture.snapshot;
+            }catch(...){/* Keep the original edit outcome. */}
+        }
     }catch(const std::bad_alloc&){result=E_OUTOFMEMORY;}catch(...){result=E_FAIL;}
-    if(notify)try{service->completeAsync(expectedRevision,result);}catch(...){/* Do not propagate exceptions across COM. */}return result;
+    if(notify)try{
+        const bool current=service->acceptsAsync(expectedRevision);
+        service->completeAsync(expectedRevision,result);
+        if(current && committedPosition && expectedRevision==service->revision &&
+           proof.epoch==service->focusEpoch && !service->pendingRevision && service->buffer.empty() &&
+           !service->predictionRequest){
+            service->requestPrediction(context,proof.afterSelectionSettings,service->calculationGeneration,expectedRevision);
+            auto request=service->predictionRequest;
+            if(request && request->revision==expectedRevision && request->target.get()==context)
+                request->committedPosition=std::move(committedPosition);
+        }
+    }catch(...){/* Do not propagate exceptions across COM. */}return result;
 }
 CalculationSession::CalculationSession(TextService* owner,ITfContext* target,CandidateProof captured,std::string selected,unsigned long long token):service(owner),context(target),proof(std::move(captured)),value(std::move(selected)),revision(token){service->AddRef();context->AddRef();}
 CalculationSession::~CalculationSession(){context->Release();service->Release();}

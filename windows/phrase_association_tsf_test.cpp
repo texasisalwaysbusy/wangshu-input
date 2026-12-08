@@ -408,6 +408,42 @@ static int bundledModelSuite(){
 #endif
 
 static int builtinSuite(){
+ enum class AfterSelection { Refused, Moved, Blurred, Committed };
+ auto checkSelection=[](AfterSelection outcome){
+     Fixture f;
+     f.builtin();
+     f.text(L"，之后");
+     f.c->doc.cursor=0;
+     for(char key:std::string("NIHAO")){
+         BOOL eaten=FALSE;
+         expect(SUCCEEDED(scriptedKeyDown(f.s,f.c,key,&eaten))&&eaten);
+         f.release(key);
+     }
+     const auto selected=f.first(), composed=f.c->doc.value;
+     f.c->deferred=true;
+     expect(SUCCEEDED(f.choose()));
+     expect(!WindowsPersonalTestAccess::pending(f.s)&&f.c->doc.value==composed);
+     f.c->doc.denyText=outcome==AfterSelection::Refused;
+     const auto completed=f.c->flush();
+     expect(completed.size()==1);
+     f.c->deferred=false;
+     f.c->doc.denyText=false;
+     if(outcome==AfterSelection::Refused){
+         expect(FAILED(completed.front())&&f.c->doc.value==composed);
+         expect(TextServiceTestAccess::pendingText(f.s)=="nihao"&&!WindowsPersonalTestAccess::pending(f.s));
+         return;
+     }
+     expect(SUCCEEDED(completed.front())&&WindowsPersonalTestAccess::pending(f.s));
+     if(outcome==AfterSelection::Moved)f.c->doc.cursor=0;
+     if(outcome==AfterSelection::Blurred)f.s->OnSetFocus(FALSE);
+     f.waitPrediction();
+     expect(f.c->doc.value==selected+L"，之后");
+     expect(WindowsPersonalTestAccess::displayedPredictions(f.s).empty()==(outcome!=AfterSelection::Committed));
+ };
+ test("refused candidate keeps preedit without starting prediction",[&]{checkSelection(AfterSelection::Refused);});
+ test("silent caret movement drops post-selection prediction",[&]{checkSelection(AfterSelection::Moved);});
+ test("focus loss drops post-selection prediction",[&]{checkSelection(AfterSelection::Blurred);});
+ test("deferred UI selection refreshes only after verified commit",[&]{checkSelection(AfterSelection::Committed);});
  test("built-in flag persists independently and can return to legacy format",[]{
      Fixture f;f.enabled();auto old=f.store->readLearningFresh();
      expect(old.data.phraseAssociations&&!old.data.builtinPredictions);
