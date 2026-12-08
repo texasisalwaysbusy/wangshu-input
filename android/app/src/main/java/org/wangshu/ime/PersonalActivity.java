@@ -219,8 +219,18 @@ public final class PersonalActivity extends Activity {
                 PersonalStore.ImportPreview plan=store.prepareImport(parsed.data);
                 runOnUiThread(()->{if(isFinishing()||isDestroyed()){busy=false;return;}importPreview(parsed.format,plan);});
             }
-            else {byte[] bytes=request==EXPORT_LEGACY?store.exportLegacy():store.export();try(OutputStream out=getContentResolver().openOutputStream(uri,"w")){if(out==null)throw new IOException("无法打开目标文件");out.write(bytes);out.flush();}runOnUiThread(()->{busy=false;if(!isFinishing()&&!isDestroyed()){status("备份已写入所选文件。");Toast.makeText(this,"备份已写入所选文件",Toast.LENGTH_LONG).show();}});}
-        }catch(Exception e){runOnUiThread(()->{busy=false;status("文件操作未完成，个人数据未替换。");error(request==IMPORT&&e instanceof IOException?"导入未写入。\n"+e.getMessage():"文件操作未完成，个人词库未替换。请检查所选文件权限或本机存储空间。");});}});
+            else {
+                byte[] bytes=request==EXPORT_LEGACY?store.exportLegacy():store.export();
+                VerifiedBackup.write(getContentResolver(),uri,bytes);
+                runOnUiThread(()->{busy=false;if(!isFinishing()&&!isDestroyed()){status("备份已写入并读回核对。");Toast.makeText(this,"备份文件已核对",Toast.LENGTH_LONG).show();}});
+            }
+        }catch(Exception e){runOnUiThread(()->{
+            busy=false;
+            status("文件操作未完成，个人数据未替换。");
+            if(request!=IMPORT) error("导出结果未确认，请保留原备份并核对所选文件。");
+            else if(e instanceof IOException) error("导入未写入。\n"+e.getMessage());
+            else error("文件操作未完成，个人词库未替换。请检查所选文件权限或本机存储空间。");
+        });}});
     }
     @Override protected void onDestroy(){io.shutdown();super.onDestroy();}
 }

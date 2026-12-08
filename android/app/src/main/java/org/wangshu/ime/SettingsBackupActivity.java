@@ -57,8 +57,11 @@ public final class SettingsBackupActivity extends Activity {
         boolean output=request==31||request==33;
         status.setText(output?"正在写入所选设置文件…":"正在验证，尚未修改设置…");
         io.execute(()->{try{
-            if(output){byte[] current=AppPreferences.snapshot(this);byte[] bytes=request==33?SettingsBackup.encodePortable(current):current;try(OutputStream stream=getContentResolver().openOutputStream(uri,"w")){if(stream==null)throw new IOException("无法打开所选目标");stream.write(bytes);stream.flush();}
-                runOnUiThread(()->{if(operation==generation&&live()){busy=false;status.setText(request==33?"已导出语音格式、补全与下一词和光标联想。":"设置备份已写入所选文件；词库与常用语需另行备份。");}});
+            if(output){
+                byte[] current=AppPreferences.snapshot(this);
+                byte[] bytes=request==33?SettingsBackup.encodePortable(current):current;
+                VerifiedBackup.write(getContentResolver(),uri,bytes);
+                runOnUiThread(()->{if(operation==generation&&live()){busy=false;status.setText(request==33?"已导出并核对共用设置，包括语音格式、补全与下一词、光标和数字面板联想。":"设置备份已写入并读回核对；词库与常用语需另行备份。");}});
             }else{
                 byte[] bytes;try(InputStream stream=getContentResolver().openInputStream(uri)){bytes=SettingsBackup.read(stream);}
                 preparePreview(bytes,operation);

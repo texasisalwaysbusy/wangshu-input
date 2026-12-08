@@ -40,6 +40,17 @@ def main():
     files = [src / name for name in ('SettingsBackup.java', 'AppPreferences.java', 'SettingsRecoveryFiles.java', 'MathSidebar.java')]
     files += [here / name for name in ('SettingsBackupChecks.java', 'AppPreferencesChecks.java', 'SettingsRecoveryChecks.java', 'SettingsHostFilesystemProbe.java', 'SettingsDirectorySyncFailureChecks.java')]
     files.append(here / 'SettingsPublicationChecks.java')
+    uri = out / 'stubs/android/net/Uri.java'
+    uri.parent.mkdir()
+    uri.write_text('package android.net; public final class Uri { public static Uri parse(String s){ return new Uri(); } }', encoding='utf-8')
+    (stub / 'ContentResolver.java').write_text('''package android.content;
+import android.net.Uri;
+import java.io.*;
+public abstract class ContentResolver {
+    public abstract OutputStream openOutputStream(Uri uri, String mode) throws FileNotFoundException;
+    public abstract InputStream openInputStream(Uri uri) throws FileNotFoundException;
+}''', encoding='utf-8')
+    files += [uri, src / 'VerifiedBackup.java', here / 'VerifiedBackupChecks.java']
     files += sorted(stub.glob('*.java'))
     tracked = files + [here / 'HostDirectorySyncModel.java']
     result = {'scope': 'Host-only production codec, adapter and recovery files with synthetic SharedPreferences. Separate labelled directory-sync model when needed. No Android acceptance.',
@@ -81,6 +92,7 @@ def main():
         result['java_version'] = run('java-version', ['java', '-Dfile.encoding=UTF-8', '--version'])
         classes = compile_lane('classes', files)
         java('checks', classes, 'SettingsBackupChecks')
+        java('backup-export', classes, 'VerifiedBackupChecks')
         probe = java('filesystem-probe', classes, 'SettingsHostFilesystemProbe', out / 'filesystem-probe-fixtures')
         if 'HOST_DIRECTORY_SYNC=AVAILABLE\n' in probe:
             result['host_directory_sync'] = 'AVAILABLE_API_CALL_RETURNED'
