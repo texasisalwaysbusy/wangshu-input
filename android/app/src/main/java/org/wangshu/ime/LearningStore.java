@@ -57,7 +57,7 @@ final class LearningStore {
                 prefs=AppPreferences.open(owner,PREFERENCES);prefs.registerOnSharedPreferenceChangeListener(preferenceListener);
                 synchronized(epochGate){preferenceTicket=preferenceEpoch;}
                 try{value=prefs.getBoolean(ENABLED,false);}catch(ClassCastException invalid){value=false;}
-                loaded=new LearningStore(new File(owner.getFilesDir(),"candidate-learning-v1.tsv"));
+                loaded=openVersioned(owner.getFilesDir());
             }catch(IOException|RuntimeException error){failure=new IOException("本机个人排序文件无法读取，原文件保留",error);}
             ArrayList<Runnable> notify;
             synchronized(LearningStore.class){
@@ -93,10 +93,48 @@ final class LearningStore {
     static void preferenceSaveFailed(){synchronized(epochGate){preferenceFailureSuspends=true;preferenceEpoch=new Object();enabledValue=false;automaticEpoch=new Object();}}
     boolean writeUncertain(){return writeUncertain;}
 
-    LearningStore(File target)throws IOException {
+    private LearningStore legacyMirror, migrationBase;
+
+    static LearningStore openVersioned(File directory) throws IOException {
+        File target = new File(directory, "candidate-learning-v2.tsv");
+        File legacy = new File(directory, "candidate-learning-v1.tsv");
+        File baseline = new File(directory, "candidate-learning-migration-base.tsv");
+        boolean hasBase = hasFile(baseline);
+        boolean hasTarget = hasFile(target);
+        if (hasTarget && !hasBase) throw new IOException("Missing learning migration baseline");
+        LearningStore previous = new LearningStore(legacy);
+        LearningStore snapshot = new LearningStore(baseline);
+        if (!hasBase) snapshot.save(previous.model.copy(), CandidateLearning.Update.CHANGED);
+        LearningStore active = new LearningStore(target);
+        if (!hasTarget) active.save(snapshot.model.copy(), CandidateLearning.Update.CHANGED);
+        if (!Arrays.equals(snapshot.model.encode(), previous.model.encode())) {
+            CandidateLearning merged = CandidateLearning.mergeAfterRollback(snapshot.model, previous.model, active.model);
+            // Commit and verify the result before advancing the legacy snapshot.
+            active.save(merged, CandidateLearning.Update.CHANGED);
+            snapshot.save(previous.model.copy(), CandidateLearning.Update.CHANGED);
+        }
+        CandidateLearning projected = active.model.legacyProjection();
+        previous.saveIfDifferent(projected);
+        snapshot.saveIfDifferent(projected);
+        active.legacyMirror = previous;
+        active.migrationBase = snapshot;
+        return active;
+    }
+
+    private static boolean hasFile(File path) {
+        return path.exists() || new File(path + ".bak").exists();
+    }
+
+    LearningStore(File target) throws IOException {
+        this(target, null);
+    }
+
+    private LearningStore(File target, File legacy) throws IOException {
         file=new AtomicFile(target);
-        if(target.exists()||new File(target+".bak").exists()){
-            try(InputStream input=file.openRead();ByteArrayOutputStream bytes=new ByteArrayOutputStream()){
+        File source = target;
+        if (!target.exists() && !new File(target + ".bak").exists() && legacy != null) source = legacy;
+        if(source.exists()||new File(source+".bak").exists()){
+            try(InputStream input=new AtomicFile(source).openRead();ByteArrayOutputStream bytes=new ByteArrayOutputStream()){
                 byte[] block=new byte[4096];int length;
                 while((length=input.read(block))!=-1){if(bytes.size()+length>CandidateLearning.MAX_BYTES)throw new IOException("个人排序文件超过格式限制，未覆盖");bytes.write(block,0,length);}
                 model=CandidateLearning.decode(bytes.toByteArray());
@@ -154,8 +192,25 @@ final class LearningStore {
             if(writeUncertain)throw new IOException("上次保存结果不明；请重启后检查个人排序");
             CandidateLearning next=model.copy();CandidateLearning.Update update;
             switch(action){case RECORD:update=next.recordSelection(key,word,now);break;case PIN:update=next.pin(key,word,now);break;case UNPIN:update=next.unpin(key,word,now);break;case FORGET:update=next.forget(key,word);break;default:throw new IllegalArgumentException("Unknown operation");}
-            return save(next,update);
+            return saveVersioned(next,update);
         }
+    }
+    private CandidateLearning.Update saveVersioned(CandidateLearning next, CandidateLearning.Update update) throws IOException {
+        if (legacyMirror == null || update != CandidateLearning.Update.CHANGED) return save(next, update);
+        CandidateLearning projected = next.legacyProjection();
+        try {
+            legacyMirror.saveIfDifferent(projected);
+            save(next, update);
+            migrationBase.saveIfDifferent(projected);
+        } catch (IOException | RuntimeException failure) {
+            writeUncertain = true;
+            throw failure;
+        }
+        return update;
+    }
+
+    private void saveIfDifferent(CandidateLearning next) throws IOException {
+        if (!Arrays.equals(model.encode(), next.encode())) save(next, CandidateLearning.Update.CHANGED);
     }
     private CandidateLearning.Update save(CandidateLearning next,CandidateLearning.Update update)throws IOException {
         if(update!=CandidateLearning.Update.CHANGED)return update;
