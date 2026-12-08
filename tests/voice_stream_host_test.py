@@ -74,10 +74,10 @@ public class VoiceStreamChecks {
  static void require(boolean value,String message){if(!value)throw new AssertionError(message);}
  static class Source implements OfflineVoice.Capture {
   volatile boolean closed,stopped;int starts,reads,stops,closes;boolean fail,failStart,failStop,failClose;
-  final CountDownLatch started=new CountDownLatch(1);
+  final CountDownLatch started=new CountDownLatch(1), reading=new CountDownLatch(1);
   CountDownLatch closeEntered, allowClose;
   public void start(){starts++;started.countDown();if(failStart)throw new IllegalStateException("synthetic start failure");}
-  public int read(short[] samples){reads++;if(fail)return -3;if(reads==1)return samples.length;SystemClock.sleep(2);return 0;}
+  public int read(short[] samples){reads++;reading.countDown();if(fail)return -3;if(reads==1)return samples.length;SystemClock.sleep(2);return 0;}
   public void stop(){stops++;if(failStop){failStop=false;throw new IllegalStateException("synthetic stop failure");}stopped=true;}
   public void close(){
    closes++;
@@ -92,7 +92,9 @@ public class VoiceStreamChecks {
  }
  static class Events implements OfflineVoice.Listener {
   Source source;int partials,results,failures;
-  public void state(String s){}public void partial(String text){partials++;require(!source.closed,"Preview before cleanup");}
+  final java.util.List<String> states=new java.util.ArrayList<>();
+  public void state(String s){states.add(s);}
+  public void partial(String text){partials++;require(!source.closed,"Preview before cleanup");}
   public void result(String text){results++;require(source.closed&&(source.stopped||source.starts==0),"Final result follows recorder cleanup");
    if(source.starts==0)require(text.isEmpty(),"Early finish returns no text");}
   public void failure(String text){failures++;require(source.closed,"Failure follows recorder cleanup");}
@@ -101,6 +103,7 @@ public class VoiceStreamChecks {
   long deadline=SystemClock.elapsedRealtime()+3000;
   while(events.partials==0&&SystemClock.elapsedRealtime()<deadline){Handler.drain();Thread.sleep(5);}
   require(events.partials==1,"Actual Task publishes a partial while capture is active");
+  require(events.states.stream().anyMatch(s->s.contains("聆听")),"Active capture still announces listening");
  }
  static void endDuringStreamCreation(Context context,boolean cancel)throws Exception {
   Source source=new Source();Events events=new Events();events.source=source;
@@ -124,6 +127,48 @@ public class VoiceStreamChecks {
   require(leaked==null,"Capture stop error escaped onto the UI caller");
   require(source.closed&&source.closes==1&&source.stops==1,"One close attempt after the stop error");
   require(events.results==0&&events.failures==(cancel?0:1),"Stop error must suppress final transcript");
+ }
+ static void finishedSilencesQueuedRecordingStates(Context context,boolean failRead)throws Exception {
+  Source source=new Source();source.fail=failRead;
+  Events events=new Events();events.source=source;
+  OfflineVoice.Task task=new OfflineVoice.Task(context,events,()->source);
+  task.start();
+  try{
+   require(source.reading.await(2,TimeUnit.SECONDS),"Capture entered its first read");
+  }finally{
+   if(!failRead)task.finish();
+  }
+  require(task.awaitStopped(3000),"Capture worker ended before UI delivery");
+  Handler.drain();
+  require(events.states.stream().noneMatch(s->s.contains("准备")||s.contains("聆听")),
+      "Closed capture delivered expired recording states: "+events.states);
+  require(events.results==(failRead?0:1)&&events.failures==(failRead?1:0),
+      "Exactly one terminal callback survives the stale statuses");
+ }
+ static void finalizingStateStillAppears(Context context)throws Exception {
+  Source source=new Source();
+  Events events=new Events();events.source=source;
+  OfflineVoice.Task task=new OfflineVoice.Task(context,events,()->source);
+  CountDownLatch finalizing=new CountDownLatch(1), allowResult=new CountDownLatch(1);
+  OnlineStream.beforeInputFinished=()->{
+   finalizing.countDown();
+   try{require(allowResult.await(3,TimeUnit.SECONDS),"Timed out waiting for finalizer");}
+   catch(InterruptedException e){throw new AssertionError(e);}
+  };
+  try{
+   task.start();preview(events);
+   task.finish();
+   require(finalizing.await(2,TimeUnit.SECONDS),"Closed recording is finalizing");
+   Handler.drain();
+   require(events.states.get(events.states.size()-1).equals("本地识别中…")&&events.results==0,
+       "The live finalization message is still shown after finish");
+  }finally{
+   allowResult.countDown();
+   OnlineStream.beforeInputFinished=null;
+  }
+  require(task.awaitStopped(3000),"Finalization completed");
+  Handler.drain();
+  require(events.results==1&&events.failures==0,"Finalization emits one result");
  }
  static void releaseOrdersTheNextCapture(Context context)throws Exception {
   Source first=new Source(),second=new Source();
@@ -204,6 +249,9 @@ public class VoiceStreamChecks {
   failures+=checkCleanup("stop error during cancel",()->stopFailure(context,true));
   failures+=checkCleanup("capture release before decoder finalization",()->releaseBeforeFinalDecode(context));
   failures+=checkCleanup("failed start still stops and closes",()->startsWithError(context));
+  failures+=checkCleanup("queued states after finish",()->finishedSilencesQueuedRecordingStates(context,false));
+  failures+=checkCleanup("queued states after capture failure",()->finishedSilencesQueuedRecordingStates(context,true));
+  failures+=checkCleanup("active finalization remains visible",()->finalizingStateStillAppears(context));
   failures+=checkCleanup("no restart after unconfirmed release",()->unconfirmedReleaseRefusesNextCapture(context));
   require(failures==0,"Capture cleanup boundary failures: "+failures);
   System.out.println("VoiceStreamChecks PASS: streaming, finish, cancellation, early end during stream setup, read failure; synthetic decoder/capture only");

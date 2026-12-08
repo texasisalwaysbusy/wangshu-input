@@ -78,6 +78,7 @@ final class OfflineVoice {
     static final class Task {
         private final Context context;private final Listener listener;private final CaptureFactory factory;private final Handler ui=new Handler(Looper.getMainLooper());
         private volatile boolean cancelled=false,finish=false;private Thread thread;
+        private volatile String currentStatus;
         private final Object captureLock = new Object();
         private Capture recording;
         private boolean captureStarted;
@@ -141,7 +142,13 @@ final class OfflineVoice {
         private String captureFailure(){
             synchronized(captureLock){return captureFailure;}
         }
-        private void state(String s){ui.post(()->{if(!cancelled)listener.state(s);});}
+        private void state(String text, boolean whileRecording){
+            currentStatus=text;
+            ui.post(()->{
+                if(!cancelled&&text.equals(currentStatus)&&(!whileRecording||!finish))
+                    listener.state(text);
+            });
+        }
         private void result(String text){ui.post(()->{if(!cancelled)listener.result(text);});}
         private void run(){
             String transcript=null;
@@ -151,6 +158,7 @@ final class OfflineVoice {
             }catch(Exception|LinkageError|OutOfMemoryError e){
                 failure=failureMessage(e);
             }finally{
+                currentStatus=null;
                 preview.close();
             }
             String unconfirmed=captureFailure();
@@ -162,7 +170,7 @@ final class OfflineVoice {
 
         private String recognize() throws Exception {
             if(cancelled||finish)return "";
-            state("正在准备本地语音…");
+            state("正在准备本地语音…",true);
             synchronized(OfflineVoice.class){
                 if(cancelled||finish)return "";
                 if(captureReleaseUnconfirmed){
@@ -192,11 +200,13 @@ final class OfflineVoice {
                 try{
                     count=readCapture(audio,recognizer,stream);
                 }finally{
+                    // A queued recording prompt must expire before we stop and release.
+                    currentStatus=null;
                     preview.close();
                     releaseCapture();
                 }
                 if(cancelled||captureFailure()!=null||count<1600)return "";
-                state("本地识别中…");
+                state("本地识别中…",false);
                 stream.acceptWaveform(new float[8000],16000);
                 stream.inputFinished();
                 while(!cancelled&&recognizer.isReady(stream))recognizer.decode(stream);
@@ -208,7 +218,7 @@ final class OfflineVoice {
 
         private int readCapture(Capture audio,OnlineRecognizer recognizer,OnlineStream stream){
             if(!startCapture()||cancelled||finish)return 0;
-            state("本地聆听 · 点击“完成”后核对文字");
+            state("本地聆听 · 点击“完成”后核对文字",true);
             short[] pcm=new short[1600];
             int count=0;
             long deadline=SystemClock.elapsedRealtime()+30000;

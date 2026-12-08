@@ -45,7 +45,7 @@ public final class VoiceHoldOverlay extends LinearLayout {
     public void coordinateSpace(ViewGroup stableSurface,RegionsListener listener){coordinates=stableSurface;regions=listener;post(this::publishRegions);}
     public void waitingCancel(CancelListener action){cancel.setOnClickListener(v->{if(action!=null&&state!=null&&state.token!=null&&state.phase==VoiceHoldController.Phase.WAITING_RESULT)action.cancel(state.token);});}
     public void setState(VoiceHoldController.State value){state=value;boolean waiting=value.phase==VoiceHoldController.Phase.WAITING_RESULT;status.setText(value.finalResult?"识别已完成，松手确认":waiting?"本地识别中，完成后按松手位置处理":value.status);preview.setText(value.preview);left.setText("撤回");right.setText(value.rightLabel);left.setContentDescription("拖入后高亮，松手仅丢弃本次语音预览");right.setContentDescription("拖入后高亮，松手结束并"+value.rightLabel);card(left,value.highlighted==VoiceHoldController.Target.LEFT_DISCARD,true);card(right,value.highlighted==VoiceHoldController.Target.RIGHT_ACTION,false);targets.setVisibility(waiting?GONE:VISIBLE);cancel.setVisibility(waiting?VISIBLE:GONE);
-        footer.setText(value.highlighted==VoiceHoldController.Target.LEFT_DISCARD?"松手撤回本次语音":value.highlighted==VoiceHoldController.Target.RIGHT_ACTION?"松手结束并"+value.rightLabel:value.finalResult?"松手确认；左侧仅撤回本次语音":"按住说话 · 松手结束");
+        footer.setText(value.highlighted==VoiceHoldController.Target.LEFT_DISCARD?"松手撤回本次语音":value.highlighted==VoiceHoldController.Target.RIGHT_ACTION?"松手结束并"+value.rightLabel:value.finalResult?"松手确认；左侧仅撤回本次语音":"松手结束");
         requestLayout();
         post(this::publishRegions);
     }
