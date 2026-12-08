@@ -1,6 +1,15 @@
 // Focus loss must remove only composition ownership, never rewrite old/raw text.
+#ifndef UNICODE
+#define UNICODE
+#endif
+#include <windows.h>
+
+// This fixture dispatches unmodified synthetic letters, independent of the desktop keyboard.
+static SHORT WINAPI unmodifiedFocusKeyState(int) { return 0; }
+#define GetKeyState unmodifiedFocusKeyState
 #define WANGSHU_SELECTION_FIXTURES_ONLY
 #include "selection_scope_test.cpp"
+#undef GetKeyState
 struct FocusFixture:SelectionFixture {~FocusFixture(){context->flush();}};
 static int good=0,bad=0;
 static void scenario(const char* name,const std::function<void()>& run){try{run();++good;std::cout<<"PASS "<<name<<std::endl;}catch(const std::exception& error){++bad;std::cout<<"FAIL "<<name<<" :: "<<error.what()<<std::endl;}}
