@@ -109,8 +109,10 @@ class SelectionEditRecord final : public ITfEditRecord {
     ULONG references=1;
     BOOL changed;
     Document* updated;
+    Document* changedScope;
 public:
-    SelectionEditRecord(bool selected,Document* edited):changed(selected),updated(edited){}
+    SelectionEditRecord(bool selected,Document* edited,Document* scope)
+        :changed(selected),updated(edited),changedScope(scope){}
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** out) override{
         if(!out)return E_POINTER;
         *out=nullptr;
@@ -130,17 +132,21 @@ public:
         *out=changed;
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE GetTextAndPropertyUpdates(DWORD flags,const GUID**,ULONG properties,IEnumTfRanges** out) override{
+    HRESULT STDMETHODCALLTYPE GetTextAndPropertyUpdates(DWORD flags,const GUID** kinds,ULONG properties,IEnumTfRanges** out) override{
+        if(out&&flags==0&&properties==1&&kinds&&kinds[0]&&*kinds[0]==GUID_PROP_INPUTSCOPE){
+            *out=changedScope?new TextUpdates(*changedScope):nullptr;
+            return S_OK;
+        }
         if(!out||flags!=TF_GTP_INCL_TEXT||properties)return E_INVALIDARG;
         *out=updated?new TextUpdates(*updated):nullptr;
         return S_OK;
     }
 };
 
-static void notifySelection(Context* context,bool changed=true,bool updated=false){
+static void notifySelection(Context* context,bool changed=true,bool updated=false,bool scope=false){
     expect(context->editSink!=nullptr);
     const auto sink=retain(context->editSink);
-    auto record=new SelectionEditRecord(changed,updated?&context->doc:nullptr);
+    auto record=new SelectionEditRecord(changed,updated?&context->doc:nullptr,scope?&context->doc:nullptr);
     const auto result=sink->OnEndEdit(context,99,record);
     record->Release();
     expect(SUCCEEDED(result));
@@ -149,6 +155,81 @@ static void notifySelection(Context* context,bool changed=true,bool updated=fals
 static void dispatchHostChanges(){
     MSG message{};
     while(PeekMessageW(&message,nullptr,WM_APP,0xBFFF,PM_REMOVE))DispatchMessageW(&message);
+}
+
+static void checkScopeNotifications(){
+    test("property-only PRIVATE edit revokes speech review immediately",[]{
+        Fixture f(true);
+        expect(TextServiceTestAccess::stageVoice(f.s,f.c,"speech"));
+        const auto before=f.c->doc.value;
+        const int reads=f.c->fullReads;
+        f.c->scope=IS_PRIVATE;
+        notifySelection(f.c,false,false,true);
+        expect(!TextServiceTestAccess::hasVoice(f.s)&&f.c->doc.value==before&&f.c->fullReads==reads);
+    });
+    test("property-only PIN edit retires displayed personal suggestions",[]{
+        Fixture f(true);
+        f.enabled();
+        f.release();
+        expect(f.m->element&&f.first()==L"llo");
+        auto* opened=f.ui();
+        const auto old=retain(opened);
+        opened->Release();
+        const auto before=f.c->doc.value;
+        f.c->scope=IS_NUMERIC_PIN;
+        notifySelection(f.c,false,false,true);
+        dispatchHostChanges();
+        expect(!f.m->element&&FAILED(old->Finalize())&&f.c->doc.value==before);
+    });
+    test("pending speech does not survive PRIVATE to DEFAULT with the same caret",[]{
+        Fixture f(true);
+        expect(TextServiceTestAccess::stageVoice(f.s,f.c,"speech"));
+        const auto before=f.c->doc.value;
+        f.c->scope=IS_PRIVATE;
+        notifySelection(f.c,false,false,true);
+        f.c->scope=IS_DEFAULT;
+        notifySelection(f.c,false,false,true);
+        dispatchHostChanges();
+        expect(!TextServiceTestAccess::hasVoice(f.s)&&f.c->doc.value==before);
+        expect(TextServiceTestAccess::stageVoice(f.s,f.c,"new speech"));
+    });
+    test("unreadable selection during scope notification discards speech",[]{
+        Fixture f(true);
+        expect(TextServiceTestAccess::stageVoice(f.s,f.c,"speech"));
+        const auto before=f.c->doc.value;
+        f.c->doc.noSelection=true;
+        notifySelection(f.c,false,false,true);
+        expect(!TextServiceTestAccess::hasVoice(f.s)&&f.c->doc.value==before);
+    });
+    test("scope query from old editor cannot revoke replacement speech",[]{
+        Fixture f(true);
+        auto next=std::shared_ptr<Context>(new Context,[](Context* value){value->Release();});
+        next->supportsEditSink=true;
+        next->documentManager=f.m->document;
+        next->doc.value=L"replacement";
+        next->doc.cursor=11;
+        expect(TextServiceTestAccess::stageVoice(f.s,f.c,"old speech"));
+        f.c->scope=IS_PRIVATE;
+        bool switched=false;
+        f.c->onInputScope=[&]{
+            if(std::exchange(switched,true))return;
+            static_cast<DocumentManager*>(f.m->document)->setTop(next.get());
+            f.s->OnSetFocus(f.m->document,f.m->document);
+            expect(TextServiceTestAccess::stageVoice(f.s,next.get(),"new speech"));
+        };
+        notifySelection(f.c,false,false,true);
+        f.c->onInputScope={};
+        dispatchHostChanges();
+        expect(switched&&TextServiceTestAccess::hasVoice(f.s)&&next->doc.value==L"replacement");
+    });
+    test("unchanged ordinary scope preserves active speech review",[]{
+        Fixture f(true);
+        expect(TextServiceTestAccess::stageVoice(f.s,f.c,"speech"));
+        auto before=f.c->doc.value;
+        notifySelection(f.c,false,false,true);
+        dispatchHostChanges();
+        expect(TextServiceTestAccess::hasVoice(f.s)&&f.c->doc.value==before);
+    });
 }
 
 static bool confirmVoice(Fixture& fixture) {
@@ -618,6 +699,7 @@ static int builtinSuite(){
 }
 
 int main(int argc,char** argv){
+ checkScopeNotifications();
  if(argc==2&&std::string(argv[1])=="--builtin")return builtinSuite();
  if(argc==2&&std::string(argv[1])=="--enhancement")return enhancementSuite();
 #ifdef WANGSHU_NEXT_WORD_DEV

@@ -58,6 +58,7 @@ const GUID PROFILE_Wangshu={0x297331cb,0x1972,0x4d66,{0xb7,0x3b,0xa7,0x64,0x4f,0
 static constexpr LANGID Chinese=MAKELANGID(LANG_CHINESE,SUBLANG_CHINESE_SIMPLIFIED);
 static constexpr UINT VoiceMessage=WM_APP+31;
 static constexpr UINT HostEditMessage=WM_APP+32;
+static constexpr UINT ScopeRefreshMessage=WM_APP+33;
 static constexpr UINT VoiceTimer=32;
 static constexpr wchar_t VoiceStopPendingHint[]=L"本地录音停止请求已发出，尚未确认进程退出";
 static constexpr UINT LearningTimer=33;
@@ -661,7 +662,11 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         else expected.autoLearn=false;
         return commit(context,candidate.text+suffix,async,&expected);
     }
-    void updateInputPrivacy(bool value){if(value&&!privateInput){cancelLearning();clearClipboard();clearVoiceUndo();clearUppercase();}privateInput=value;}
+    void updateInputPrivacy(bool value){
+        const bool enteredPrivate=value&&!privateInput;
+        privateInput=value;
+        if(enteredPrivate){cancelLearning();clearClipboard();clearVoiceUndo();clearUppercase();}
+    }
     bool personalizationAllowed(ITfContext* context,TfEditCookie cookie){
         TF_SELECTION selection{};ULONG count=0;HRESULT h=context->GetSelection(cookie,TF_DEFAULT_SELECTION,1,&selection,&count);
         auto release=[](ITfRange* value){if(value)value->Release();};std::unique_ptr<ITfRange,decltype(release)> range(selection.range,release);
@@ -736,6 +741,11 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         if(m==WM_NCCREATE){self=static_cast<TextService*>(reinterpret_cast<CREATESTRUCTW*>(b)->lpCreateParams);SetWindowLongPtrW(w,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(self));}
         if(!self)return DefWindowProcW(w,m,a,b);
         if(w==self->predictionWindow){
+            if(m==ScopeRefreshMessage){
+                const auto service=retain(self);
+                service->update();
+                return 0;
+            }
             if(m==HostEditMessage){
                 const auto service=retain(self);
                 service->refreshHostEdit();
@@ -1147,14 +1157,14 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         else status=L"编辑器暂时不接受输入；请重新聚焦后重试";
         update();return false;
     }
-    void clearCalculation(){
+    void clearCalculation(bool endUI=true){
         bool had=!calculation.empty();
         calculation.clear();builtinCandidates.clear();calculationAssociation=false;
         associationPersonalRevision.clear();associationLearningRevision.clear();
         calculationKind=wangshu::context_math::Kind::Value;
         calculationPosition.reset();drop(calculationTarget);++calculationGeneration;
         stopPrediction();
-        if(had)endCandidateUI();
+        if(had&&endUI)endCandidateUI();
     }
     void stopPrediction(){
         predictionRequest.reset();
@@ -2594,25 +2604,81 @@ public:
         if(uiCandidates&&uiCandidates->target==c)endCandidateUI();
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE OnEndEdit(ITfContext* context,TfEditCookie,ITfEditRecord* record) override{
+    static bool editHasUpdates(ITfEditRecord* record,DWORD flags,const GUID** properties,ULONG size){
+        IEnumTfRanges* updates=nullptr;
+        ITfRange* range=nullptr;
+        ULONG count=0;
+        const bool any=SUCCEEDED(record->GetTextAndPropertyUpdates(flags,properties,size,&updates))&&
+            updates&&updates->Next(1,&range,&count)==S_OK&&count==1&&range;
+        drop(range);
+        drop(updates);
+        return any;
+    }
+
+    void observeScopeEdit(ITfContext* context,TfEditCookie cookie,unsigned long long binding){
+        const auto stamp=revision, epoch=focusEpoch, observedEdit=hostEditRevision;
+        auto current=[&]{
+            return textEditBinding==binding&&textEditContext==context&&textEditAllowed()&&focusEpoch==epoch;
+        };
+        const bool restricted=[&]{
+            auto selection=currentSelection(context,cookie);
+            return !selection||FAILED(inputScopeAllows(context,cookie,selection.get(),true));
+        }();
+        auto* foreground=focused();
+        const bool same=foreground==context;
+        drop(foreground);
+        if(!same||!current()||revision!=stamp||hostEditRevision!=observedEdit)return;
+
+        const auto affectedVoice=voiceGeneration;
+        const bool speech=voiceTarget||listening||voiceSapiStarting||!voiceReview.empty();
+        if(privateInput==restricted&&!(restricted&&(speech||!voiceRecovery.empty())))return;
+        pendingHostEdit.reset();
+        expireBackspace();
+        pendingRevision=0;
+        const auto transition=++revision;
+        auto stillChanging=[&]{return current()&&revision==transition;};
+        updateInputPrivacy(restricted);
+        if(!stillChanging())return;
+        // Retire the old proofs now. Publish the refreshed candidate UI after
+        // TSF releases the notification lock.
+        clearCalculation(false);
+        if(!stillChanging())return;
+        if(restricted){
+            clearEditorPanel();
+            clearBatchDelete();
+            voiceRecovery.clear();
+            const auto generation=voiceGeneration;
+            if(speech&&generation==affectedVoice){
+                const bool stopped=stopVoice();
+                if(!stillChanging()||voiceGeneration!=generation+1)return;
+                status=stopped?L"隐私输入框已取消语音":VoiceStopPendingHint;
+            }
+        }
+        if(!popup||!PostMessageW(popup,HostEditMessage,0,0)){
+            if(ensurePredictionWindow())PostMessageW(predictionWindow,ScopeRefreshMessage,0,0);
+        }
+    }
+
+    HRESULT STDMETHODCALLTYPE OnEndEdit(ITfContext* context,TfEditCookie cookie,ITfEditRecord* record) override{
         if(!context||!record||context!=textEditContext||!textEditAllowed())return S_OK;
         const auto binding=textEditBinding;
         const auto voice=voiceGeneration,undo=voiceUndoGeneration;
         BOOL own=FALSE,selectionChanged=FALSE;
         if(FAILED(context->InWriteSession(client,&own))||own)return S_OK;
         const bool selection=SUCCEEDED(record->GetSelectionStatus(&selectionChanged))&&selectionChanged;
-        IEnumTfRanges* updates=nullptr;
-        ITfRange* changedRange=nullptr;
-        ULONG count=0;
-        const bool text=SUCCEEDED(record->GetTextAndPropertyUpdates(TF_GTP_INCL_TEXT,nullptr,0,&updates))&&
-            updates&&updates->Next(1,&changedRange,&count)==S_OK&&count==1&&changedRange;
-        drop(changedRange);
-        drop(updates);
-        if(!selection&&!text)return S_OK;
+        const bool text=editHasUpdates(record,TF_GTP_INCL_TEXT,nullptr,0);
+        const GUID* scopeProperties[]={&GUID_PROP_INPUTSCOPE};
+        const bool scope=editHasUpdates(record,0,scopeProperties,1);
+        if(!selection&&!text&&!scope)return S_OK;
         auto* foreground=focused();
         const bool focusedHere=foreground==context;
         drop(foreground);
         if(!focusedHere||textEditBinding!=binding||!textEditAllowed())return S_OK;
+        if(scope){
+            try{observeScopeEdit(context,cookie,binding);}catch(...){return S_OK;}
+            if(textEditBinding!=binding||textEditContext!=context||!textEditAllowed())return S_OK;
+        }
+        if(!selection&&!text)return S_OK;
 
         // A later snapshot may be identical after a caret or document round trip.
         // Remember the notification without asking the edit sink to write to the host.
