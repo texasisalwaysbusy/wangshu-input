@@ -21,7 +21,8 @@ stubs['android/view/inputmethod/InputConnection.java']=stubs['android/view/input
 stubs['android/view/inputmethod/EditorInfo.java']='package android.view.inputmethod;public class EditorInfo {public int inputType=1,imeOptions,initialSelStart=-1,initialSelEnd=-1;public static final int IME_MASK_ACTION=255,IME_ACTION_GO=2,IME_ACTION_SEARCH=3,IME_ACTION_SEND=4,IME_ACTION_NEXT=5,IME_ACTION_DONE=6,IME_ACTION_PREVIOUS=7,IME_FLAG_NO_ENTER_ACTION=1073741824;}'
 stubs['android/text/InputType.java']='package android.text;public class InputType {public static final int TYPE_TEXT_FLAG_MULTI_LINE=131072,TYPE_MASK_CLASS=15,TYPE_MASK_VARIATION=4080,TYPE_CLASS_TEXT=1,TYPE_CLASS_NUMBER=2,TYPE_CLASS_PHONE=3,TYPE_TEXT_VARIATION_PASSWORD=128,TYPE_TEXT_VARIATION_VISIBLE_PASSWORD=144,TYPE_TEXT_VARIATION_WEB_PASSWORD=224,TYPE_NUMBER_VARIATION_PASSWORD=16;}'
 stubs['android/view/ViewConfiguration.java']='package android.view;public class ViewConfiguration {public static int getLongPressTimeout(){return 500;}public static ViewConfiguration get(Object o){return new ViewConfiguration();}public int getScaledTouchSlop(){return 8;}}'
-stubs['org/wangshu/ime/WangshuIme.java']=(here/'Service.java.in').read_text().replace('PRODUCTION_METHODS','\n'.join(fragments.values()))
+panel_selection=take((src/'PersonalPanel.java').read_text(),'boolean splitSelectionChanged()')
+stubs['org/wangshu/ime/WangshuIme.java']=(here/'Service.java.in').read_text().replace('PANEL_SELECTION',panel_selection).replace('PRODUCTION_METHODS','\n'.join(fragments.values()))
 files=[]
 for name,text in stubs.items():
  p=out/'stubs'/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(text);files.append(p)

@@ -12,7 +12,7 @@ final class EditorActions {
     private static final int MAX_SNAPSHOT=100000;
     private final WangshuIme ime;
     boolean selecting;
-    private int anchor=-1,generation,stateSession;
+    private int generation,stateSession;
     private InputConnection stateConnection;
     private boolean busy;
     private long selectionRevision;private int notifiedStart=-1,notifiedEnd=-1;
@@ -21,9 +21,9 @@ final class EditorActions {
         Owner(InputConnection c,int s,int g,long r){connection=c;session=s;generation=g;selection=r;}
     }
     EditorActions(WangshuIme service){ime=service;}
-    private void clearSelection(){selecting=false;anchor=-1;}
+    private void clearSelection(){selecting=false;}
     void reset(){generation++;clearSelection();stateConnection=null;}
-    void selection(int start,int end){selectionRevision++;notifiedStart=start;notifiedEnd=end;if(!selecting)anchor=start;}
+    void selection(int start,int end){selectionRevision++;notifiedStart=start;notifiedEnd=end;}
     private boolean sameOwner(Owner owner){
         return owner!=null&&owner.connection!=null&&owner.generation==generation
             &&owner.session==ime.editorSession()&&owner.connection==ime.getCurrentInputConnection()
@@ -85,22 +85,42 @@ final class EditorActions {
         Owner owner=begin();if(owner==null)return false;
         try{
             ExtractedText value=snapshot(owner);if(value==null)return false;
-            if(selecting){int end=value.selectionEnd;if(!setSelection(owner,value,end,end))return false;selecting=false;anchor=end;return true;}
-            if(!current(owner))return false;anchor=value.selectionStart;selecting=true;return true;
+            BreakIterator boundary=characterBoundaries(value);
+            if(selecting){
+                int end=value.selectionEnd;
+                if(!boundary.isBoundary(end)||!setSelection(owner,value,end,end))return false;
+                selecting=false;
+                return true;
+            }
+            if(!atSelectionBoundaries(value,boundary)||!current(owner))return false;
+            selecting=true;return true;
         }catch(RuntimeException uncertain){return false;}finally{busy=false;}
+    }
+    private static BreakIterator characterBoundaries(ExtractedText value){
+        BreakIterator boundary=BreakIterator.getCharacterInstance(Locale.ROOT);
+        boundary.setText(value.text.toString());
+        return boundary;
+    }
+    private static boolean atSelectionBoundaries(ExtractedText value,BreakIterator boundary){
+        return boundary.isBoundary(value.selectionStart)&&boundary.isBoundary(value.selectionEnd);
     }
     boolean move(int direction,boolean edge){
         Owner owner=begin();if(owner==null)return false;
         try{
             ExtractedText value=snapshot(owner);if(value==null)return false;
-            // Selection notifications are asynchronous; use the current bounded host endpoint.
+            // A touch or an application edit may replace either endpoint before its notification arrives.
+            BreakIterator boundary=selecting||!edge
+                    ?characterBoundaries(value):null;
+            if(selecting&&!atSelectionBoundaries(value,boundary))return false;
             int current=value.selectionEnd,next;
             if(edge)next=direction<0?0:value.text.length();
-            else if(!selecting&&value.selectionStart!=value.selectionEnd)next=direction<0?Math.min(value.selectionStart,value.selectionEnd):Math.max(value.selectionStart,value.selectionEnd);
-            else{BreakIterator boundary=BreakIterator.getCharacterInstance(Locale.ROOT);boundary.setText(value.text.toString());next=direction<0?boundary.preceding(current):boundary.following(current);if(next==BreakIterator.DONE)next=current;}
-            int from=selecting?(anchor<0?value.selectionStart:anchor):next;
-            if(from<0||from>value.text.length()||!setSelection(owner,value,from,next))return false;
-            anchor=selecting?from:next;return true;
+            else if(!selecting&&value.selectionStart!=value.selectionEnd){
+                next=direction<0?Math.min(value.selectionStart,value.selectionEnd):Math.max(value.selectionStart,value.selectionEnd);
+                if(!boundary.isBoundary(next))return false;
+            }
+            else{next=direction<0?boundary.preceding(current):boundary.following(current);if(next==BreakIterator.DONE)next=current;}
+            int from=selecting?value.selectionStart:next;
+            return setSelection(owner,value,from,next);
         }catch(RuntimeException uncertain){return false;}finally{busy=false;}
     }
     boolean vertical(int code){

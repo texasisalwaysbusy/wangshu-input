@@ -34,6 +34,31 @@ public final class ChromeChecks {
         &&service.buffer.toString().equals("ni"),label);
  }
  public static void main(String[] args){
+  for(boolean delayed:new boolean[]{false,true}){
+   Connection field=new Connection("ROOT",4);
+   WangshuIme ime=new WangshuIme(field);
+   SplitSelection split=new SplitSelection(new SplitSelection.Editor(){
+    public SplitSelection.Snapshot read(){return new SplitSelection.Snapshot(field.text,field.start,field.end);}
+    public boolean replace(SplitSelection.Snapshot before,int start,int end,String value,int after){
+     field.setSelection(start,end);field.commitText(value,1);field.setSelection(after,after);return true;
+    }
+   });
+   ime.personalPanel=new WangshuIme.Panel();
+   ime.personalPanel.split=split;
+   check(split.toggle(0,"x"),"setup confirmed split insertion");
+   if(!delayed){field.start=4;field.end=5;}
+   ime.onUpdateSelection(5,5,4,5,-1,-1);
+   if(!delayed){
+    // Host replaces our selected x with its own identical text.
+    field.commitText("x",1);
+    ime.onUpdateSelection(4,5,5,5,-1,-1);
+   }
+   boolean withdrawn=split.toggle(0,"x");
+   check(delayed?withdrawn&&field.text.equals("ROOT"):
+         !withdrawn&&field.text.equals("ROOTx")&&field.commits==2,
+         delayed?"late selection notification with unchanged readback permits own undo":
+                 "old split undo never removes an identical host replacement after an observed selection");
+  }
   Connection a=new Connection("A👩🏽‍💻e\u0301Z",10),b=new Connection("B_SAFE",6);WangshuIme h=new WangshuIme(a);tap(h);check(a.text.equals("A👩🏽‍💻Z")&&a.start==8&&a.deletes==1&&b.text.equals("B_SAFE"),"actual gesture tap -> backspaceStep -> EditorActions deletes only e+combining at DOM10");
   a=new Connection("A👩🏽‍💻e\u0301Z",10);h=new WangshuIme(a);check(h.fullSnapshot(),"production snapshotFrom accepts full Chromium sentinel");
   a=new Connection("A👩🏽‍💻e\u0301Z",10);b=new Connection("B_SAFE",6);h=new WangshuIme(a);long t=h.backspaceGesture.down(0,10,10);h.onFinishInput();h.connection=b;h.onStartInput(new EditorInfo(),false);h.backspaceGesture.up(t,0,10,10);h.keyHandler.tick();check(a.deletes==0&&b.deletes==0&&b.commits==0,"finish/start invalidates old gesture and timer before B");

@@ -15,6 +15,10 @@ final class PersonalPanel {
     private long viewGeneration;private Object splitEditorOwner;
     PersonalPanel(Host value){host=value;c=host.context();}
     void open(){phrases=false;resetSplit();}
+    boolean splitSelectionChanged(){
+        SplitSelection active=split;
+        return active!=null&&active.invalidateIfChanged()&&active==split;
+    }
     void resetSplit(){viewGeneration++;splitText=null;split=null;tokens=null;tokenPage=0;splitEditorOwner=null;clearPreview=null;}
     private boolean current(long generation,Object owner){try{return generation==viewGeneration&&host.splitCurrent(owner)&&generation==viewGeneration;}catch(RuntimeException unavailable){return false;}}
     private boolean historyHidden(){try{return host.privateInput();}catch(RuntimeException unavailable){return true;}}

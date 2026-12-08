@@ -8,7 +8,7 @@ final class WangshuIme extends BaseService {
  final EditorActions editorActions=new EditorActions(this);BeforeCaretEditor beforeCaret;BeforeCaretEditor.Preview prefixPreview;BackspaceGesture backspaceGesture;
  static final class Handler {final List<Runnable> pending=new ArrayList<>();void postDelayed(Runnable r,long d){pending.add(r);}void removeCallbacks(Runnable r){pending.remove(r);}void removeCallbacksAndMessages(Object o){pending.clear();}void tick(){if(!pending.isEmpty())pending.remove(0).run();}}
  final Handler keyHandler=new Handler();static class Association {void clear(){}void request(){}void textEdited(){}void selectionChanged(int a,int b,boolean composing,boolean moved){}}Association mathAssociation,phraseAssociation;
- static class Panel{void resetSplit(){}}Panel personalPanel;static class Memory{void reset(int n){}}final Memory emojiScrollMemory=new Memory();static class Voice{void bindInputSession(int n){}void clearInputSession(){}}Voice voiceHold;
+ static class Panel{SplitSelection split;PANEL_SELECTION void resetSplit(){}}Panel personalPanel;static class Memory{void reset(int n){}}final Memory emojiScrollMemory=new Memory();static class Voice{void bindInputSession(int n){}void clearInputSession(){}}Voice voiceHold;
  static class HeldVoice{SplitSelection.Snapshot before;boolean contextChanged;}HeldVoice heldVoice;static class LearningStore{static void cancelPendingAutomatic(){}}
  static class VoiceUndo{boolean atCaret(int a,int b){return false;}}VoiceUndo voiceUndo;void clearVoiceUndo(){voiceUndo=null;}
  void clearEmojiSearch(){} // Out of scope: the editor scenarios never enter the emoji panel.

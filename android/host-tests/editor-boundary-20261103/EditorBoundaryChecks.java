@@ -24,6 +24,21 @@ public final class EditorBoundaryChecks {
  interface Operation {boolean run(Fixture f);}
  static void attempt(String name,Operation op){try{check(op.run(new Fixture()),name);}catch(RuntimeException e){check(false,name+" (threw "+e.getClass().getSimpleName()+")");}}
  public static void main(String[] args){
+  attempt("cancel selection refuses a relocated active end inside a combining character",f->{
+      f.first.text="Ae\u0301Z";f.first.start=f.first.end=1;
+      if(!f.actions.toggle())return false;
+      f.first.start=3;f.first.end=2;
+      return !f.actions.toggle()&&f.actions.selecting&&f.first.selections==0
+              &&f.first.start==3&&f.first.end==2;
+  });
+  attempt("left arrow never collapses a reversed range inside a surrogate pair",f->{
+      f.first.text="A👩🏽‍💻Z";f.first.start=8;f.first.end=2;
+      return !f.actions.move(-1,false)&&f.first.selections==0&&f.first.start==8&&f.first.end==2;
+  });
+  attempt("right arrow can still collapse to the intact end of that range",f->{
+      f.first.text="A👩🏽‍💻Z";f.first.start=8;f.first.end=2;
+      return f.actions.move(1,false)&&f.first.start==8&&f.first.end==8;
+  });
   attempt("move never writes a replacement connection after extraction",f->{f.first.extractHook=f::swap;return !f.actions.move(1,false)&&f.first.selections==0&&f.second.selections==0;});
   attempt("same connection new session rejects stale snapshot",f->{f.first.extractHook=()->f.ime.inputSession++;return !f.actions.move(1,false)&&f.first.selections==0;});
   attempt("connection lookup reentry cannot recapture new owner",f->{f.ime.onConnection=f::swap;return !f.actions.move(1,false)&&f.first.extracts==0&&f.second.selections==0;});
@@ -57,6 +72,38 @@ public final class EditorBoundaryChecks {
   attempt("whole emoji and combining grapheme movement",f->{f.first.text="A👩🏽‍💻e\u0301Z";f.first.start=f.first.end=1;return f.actions.move(1,false)&&f.first.end==8&&f.actions.move(1,false)&&f.first.end==10;});
   attempt("navigation leaves an interior grapheme caret safely",f->{f.first.text="A👩🏽‍💻B";f.first.start=f.first.end=2;return f.actions.move(1,false)&&f.first.end==8;});
   attempt("toggle selection extends anchor then collapses",f->{return f.actions.toggle()&&f.actions.move(1,false)&&f.first.start==3&&f.first.end==4&&f.actions.toggle()&&f.first.start==4&&f.first.end==4&&!f.actions.selecting;});
+  attempt("host caret relocation resets the anchor before extending and deleting",f->{
+      if(!f.actions.toggle()||!f.actions.move(-1,false))return false;
+      f.first.start=f.first.end=5;
+      f.actions.selection(5,5);
+      if(!f.actions.move(1,false))return false;
+      int start=f.first.start,end=f.first.end;
+      boolean removed=f.actions.delete(false);
+      System.out.println("synthetic caret relocation: range="+start+".."+end+", after backspace="+f.first.text);
+      return removed&&start==5&&end==6&&f.first.text.equals("abcXY");
+  });
+  attempt("host reverse selection with no notification can extend then collapse at its active end",f->{
+      if(!f.actions.toggle())return false;
+      f.first.start=5;f.first.end=2;
+      return f.actions.move(-1,false)&&f.first.start==5&&f.first.end==1
+              &&f.actions.toggle()&&f.first.start==1&&f.first.end==1;
+  });
+  attempt("late notification cannot revive an old anchor",f->{
+      if(!f.actions.toggle()||!f.actions.move(1,false))return false;
+      f.first.start=f.first.end=1;
+      f.actions.selection(3,4);
+      return f.actions.move(1,true)&&f.first.start==1&&f.first.end==6;
+  });
+  attempt("interior emoji anchor cannot start a partial character selection",f->{
+      f.first.text="A👩🏽‍💻Z";f.first.start=f.first.end=2;
+      return !f.actions.toggle()&&!f.actions.selecting&&f.first.selections==0;
+  });
+  attempt("host anchor inside a combining character prevents extension",f->{
+      f.first.text="Ae\u0301Z";f.first.start=f.first.end=0;
+      if(!f.actions.toggle())return false;
+      f.first.start=2;f.first.end=3;
+      return !f.actions.move(1,true)&&f.first.selections==0&&f.first.start==2&&f.first.end==3;
+  });
   attempt("edge navigation preserves entire UTF16 range",f->{return f.actions.move(-1,true)&&f.first.end==0&&f.actions.move(1,true)&&f.first.end==6;});
   attempt("normal backspace removes one grapheme",f->{f.first.text="A👩🏽‍💻Z";f.first.start=f.first.end=8;EditorActions.Deletion d=f.actions.deleteDetails(false);return d.accepted&&d.changed&&!d.newline&&f.first.text.equals("AZ")&&f.first.deletes==1;});
   attempt("selected newline deletion reports slowdown",f->{f.first.text="A\r\nZ";f.first.start=1;f.first.end=3;EditorActions.Deletion d=f.actions.deleteDetails(false);return d.accepted&&d.changed&&d.newline&&f.first.text.equals("AZ");});

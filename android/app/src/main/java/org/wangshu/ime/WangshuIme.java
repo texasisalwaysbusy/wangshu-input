@@ -1252,7 +1252,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         if(moved&&backspaceGesture!=null&&backspaceGesture.phase()==BackspaceGesture.Phase.BULK_PREVIEW)cancelBackspace();
         if(heldVoice!=null&&heldVoice.before!=null&&(newStart!=heldVoice.before.start||newEnd!=heldVoice.before.end))heldVoice.contextChanged=true;
         if(cleared)refresh();
-        if(moved&&emojiPanelActive())rebuild();
+        if(moved&&((personalPanel!=null&&personalPanel.splitSelectionChanged())||emojiPanelActive()))rebuild();
     }
     private final EnterSequenceTracker hardwareEnterSequences=new EnterSequenceTracker();
     private static boolean isHardwareEnter(int code){return code==KeyEvent.KEYCODE_ENTER||code==KeyEvent.KEYCODE_NUMPAD_ENTER;}

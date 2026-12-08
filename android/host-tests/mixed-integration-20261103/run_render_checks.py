@@ -31,7 +31,7 @@ if 'private boolean insertEditorText(' in s:signatures['commit']='private boolea
 signatures['reconcile']='private boolean reconcilePreeditSelection('
 fragments={n:take(s,sig) for n,sig in signatures.items()}
 code='''package org.wangshu.ime;
-class Base {public void onUpdateSelection(int a,int b,int c,int d,int e,int f){}}
+class Base {static class Panel{boolean splitSelectionChanged(){return false;}} Panel personalPanel;public void onUpdateSelection(int a,int b,int c,int d,int e,int f){}}
 public class RenderChecks extends Base {
  static final class Connection {String document="ORIGINAL";boolean accept=true;int writes,finishes,commits;boolean setComposingText(String value,int p){writes++;if(accept)document=value;return accept;}boolean finishComposingText(){finishes++;return true;}boolean commitText(String value,int p){commits++;return accept;}}
  final Connection owner=new Connection();Connection preeditOwner; SplitSelection.Snapshot preeditSnapshot, hostSnapshot;

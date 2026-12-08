@@ -50,6 +50,16 @@ final class SplitSelection {
         return true;
     }
     boolean ready(){return !toggleInFlight.get()&&valid;}
+    // A delivered selection callback may describe an earlier edit. Check the
+    // live snapshot before discarding provenance; toggle verifies its own writes.
+    boolean invalidateIfChanged(){
+        if(!valid||!toggleInFlight.compareAndSet(false,true))return false;
+        try{
+            if(Snapshot.matches(readSafely(),expected,caret,caret))return false;
+            invalidate();
+            return true;
+        }finally{toggleInFlight.set(false);}
+    }
     boolean selected(int id){synchronized(selected){return ready()&&selected.containsKey(id);}}
     String selectedText(){synchronized(selected){if(!ready())return "";StringBuilder text=new StringBuilder();for(Span span:selected.values())text.append(span.text);return text.toString();}}
     boolean toggle(int id,String text){
