@@ -19,6 +19,7 @@ public final class PersonalActivity extends Activity {
     private final java.util.concurrent.ExecutorService io=java.util.concurrent.Executors.newSingleThreadExecutor();
     private boolean busy;
     private TextView operationStatus;
+    private AlertDialog activeDataPreview;
     private String operationMessage="导入只在预览确认后写入；备份不包含剪贴板或录音。";
     @Override public void onCreate(Bundle saved){super.onCreate(saved);tab=saved!=null?saved.getString("tab","words"):getIntent().getBooleanExtra("favorites",false)?"favorites":getIntent().getBooleanExtra("phrases",false)?"phrases":"words";openStore();}
     private int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
@@ -29,6 +30,7 @@ public final class PersonalActivity extends Activity {
         catch(IOException unavailable){showRecovery();}
     }
     private void createPanel(){
+        closeDataPreview();
         ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);if(android.os.Build.VERSION.SDK_INT>=30)scroll.setOnApplyWindowInsetsListener((v,insets)->{android.graphics.Insets bars=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());android.graphics.Insets ime=insets.getInsets(WindowInsets.Type.ime());v.setPadding(bars.left,bars.top,bars.right,Math.max(bars.bottom,ime.bottom));return insets;});panel=new LinearLayout(this);panel.setOrientation(LinearLayout.VERTICAL);panel.setFocusableInTouchMode(true);panel.setPadding(dp(18),dp(16),dp(18),dp(24));panel.setBackgroundColor(getColor(R.color.paper));scroll.addView(panel);setContentView(scroll);panel.requestFocus();
         operationStatus=null;
         ThemeBars.navigation(this,getWindow());
@@ -60,7 +62,10 @@ public final class PersonalActivity extends Activity {
             for(int i=0;i<entries.length();i++){final int index=i;JSONObject item=entries.getJSONObject(i);String text=item.getString("text"),prefix=tab.equals("words")?item.getString("pinyin"):item.optString("shortcut","");Button b=new Button(this);b.setAllCaps(false);b.setText(prefix.isEmpty()?text:getString(R.string.personal_entry_label,prefix,text));b.setMaxLines(3);b.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);b.setPadding(dp(12),dp(10),dp(12),dp(10));b.setMinHeight(dp(56));b.setContentDescription("编辑个人条目 "+(i+1));KeyboardSkin.key(this,b,false);b.setOnClickListener(v->edit(index,item));list.addView(b,new LinearLayout.LayoutParams(-1,-2));}
         }catch(Exception e){error(e instanceof PersonalStore.UnconfirmedSaveException?e.getMessage():"读取失败，文件保留");}
         }
-        button(panel,"从 JSON / TSV 文件合并导入",()->{if(!busy)startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").putExtra(Intent.EXTRA_MIME_TYPES,new String[]{"application/json","text/tab-separated-values","text/plain","application/octet-stream"}),IMPORT);});
+        button(panel,"从 JSON / TSV 文件合并导入",()->{if(!busy){
+            closeDataPreview();
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").putExtra(Intent.EXTRA_MIME_TYPES,new String[]{"application/json","text/tab-separated-values","text/plain","application/octet-stream"}),IMPORT);
+        }});
         button(panel,"备份个人数据",()->exportFile(false));
         button(panel,"导出词库与常用语（旧版兼容）",()->exportFile(true));
         panel.addView(label("备份上限为 1 MiB，含至多 2000 个词条、1000 条常用语和 64 项收藏。旧版兼容导出只含词库与常用语。TSV 接受拼音和词条两列。",12));button(panel,"返回",this::finish);
@@ -124,7 +129,9 @@ public final class PersonalActivity extends Activity {
         operationStatus=label("",12);panel.addView(operationStatus);
         button(panel,"预览本机副本",()->prepareRecovery(null));
         button(panel,"选择 JSON 备份",()->{
-            if(!busy)startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+            if(busy)return;
+            closeDataPreview();
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
                     .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
                     .putExtra(Intent.EXTRA_MIME_TYPES,new String[]{"application/json","text/plain","application/octet-stream"}),RECOVER);
         });
@@ -133,6 +140,7 @@ public final class PersonalActivity extends Activity {
     }
     private void prepareRecovery(android.net.Uri uri){
         if(busy||isFinishing()||isDestroyed())return;
+        closeDataPreview();
         busy=true;status("正在核对可恢复的副本…");
         io.execute(()->{
             try{
@@ -146,17 +154,37 @@ public final class PersonalActivity extends Activity {
             }
         });
     }
+    private void closeDataPreview() {
+        AlertDialog previous = activeDataPreview;
+        activeDataPreview = null;
+        if (previous != null) previous.dismiss();
+    }
+    private boolean takeDataPreview(DialogInterface dialog) {
+        if (dialog != activeDataPreview) return false;
+        activeDataPreview = null;
+        return true;
+    }
+    private void showDataPreview(AlertDialog preview, String cancelMessage) {
+        closeDataPreview();
+        activeDataPreview = preview;
+        preview.setOnCancelListener(dialog -> {
+            if (takeDataPreview(dialog)) status(cancelMessage);
+        });
+        preview.setOnDismissListener(this::takeDataPreview);
+        preview.show();
+    }
     private void showRecoveryPreview(PersonalRecoveryFiles.Plan plan){
         busy=false;
         if(isFinishing()||isDestroyed())return;
         status("等待确认，原文件未修改。");
+        String canceled = "已取消恢复，原文件未修改。";
         AlertDialog preview=new AlertDialog.Builder(this).setTitle("故障恢复预览")
                 .setMessage(plan.source+"含 "+plan.words+" 个词条、"+plan.phrases+
                         " 条常用语、"+plan.favorites+" 项收藏。确认后以这份副本恢复使用，故障原件另存于应用的私有目录。")
-                .setNegativeButton("取消",(d,w)->status("已取消恢复，原文件未修改。"))
-                .setPositiveButton("确认恢复",(d,w)->confirmRecovery(plan)).create();
-        preview.setOnCancelListener(d->status("已取消恢复，原文件未修改。"));
-        preview.show();
+                .setNegativeButton("取消",(dialog,which)->{if(takeDataPreview(dialog))status(canceled);})
+                .setPositiveButton("确认恢复",(dialog,which)->{if(takeDataPreview(dialog))confirmRecovery(plan);})
+                .create();
+        showDataPreview(preview,canceled);
     }
     private void confirmRecovery(PersonalRecoveryFiles.Plan plan){
         if(busy||isFinishing()||isDestroyed())return;
@@ -199,12 +227,14 @@ public final class PersonalActivity extends Activity {
     private void importPreview(String format,PersonalStore.ImportPreview plan){
         busy=false;
         status("已验证 "+format+" 文件，等待确认；尚未写入。");
+        String canceled = "已取消导入，本机数据未修改。";
         AlertDialog preview=new AlertDialog.Builder(this).setTitle("合并导入预览")
                 .setMessage("已验证 "+format+" 格式。合并后将有 "+plan.wordCount+" 个词条、"+plan.phraseCount+
                         " 条常用语、"+plan.favoriteCount+" 项收藏。已有顺序和同音的不同词条保留，相同记录去重。本机个人数据变化后，请重新预览。")
-                .setNegativeButton("取消",(d,w)->status("已取消导入，本机数据未修改。"))
-                .setPositiveButton("确认合并",(d,w)->confirmMerge(plan)).create();
-        preview.setOnCancelListener(d->status("已取消导入，本机数据未修改。"));preview.show();
+                .setNegativeButton("取消",(dialog,which)->{if(takeDataPreview(dialog))status(canceled);})
+                .setPositiveButton("确认合并",(dialog,which)->{if(takeDataPreview(dialog))confirmMerge(plan);})
+                .create();
+        showDataPreview(preview,canceled);
     }
     private void confirmMerge(PersonalStore.ImportPreview plan){
         if(busy||isFinishing()||isDestroyed())return;busy=true;status("正在合并保存，请稍候…");
@@ -232,5 +262,5 @@ public final class PersonalActivity extends Activity {
             else error("文件操作未完成，个人词库未替换。请检查所选文件权限或本机存储空间。");
         });}});
     }
-    @Override protected void onDestroy(){io.shutdown();super.onDestroy();}
+    @Override protected void onDestroy(){closeDataPreview();io.shutdown();super.onDestroy();}
 }
