@@ -2082,7 +2082,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         if(!voiceRecovery.empty()){voiceReview=std::move(voiceRecovery);voiceRecovery.clear();status=L"已重新定位；请核对文字，再按 Enter/空格插入，Esc取消";SetTimer(popup,VoiceTimer,250,nullptr);update();return;}
         loadVoiceFormat();
         auto base=std::filesystem::path(modulePath()).parent_path()/L"voice";
-        if(std::filesystem::is_regular_file(base/L"models"/L"tokens.txt")){
+        if(VoiceProcess::hasModel(base)){
             if(!popup||!SetTimer(popup,VoiceTimer,100,nullptr)||!localVoice.start(base)){
                 const bool stopped=stopVoice();status=stopped?L"本地语音进程未启动；键盘仍可用":VoiceStopPendingHint;update();return;
             }

@@ -83,12 +83,16 @@ int wmain(int argc, wchar_t** argv) {
 
     simulateArchitecture = true;
     simulatedArchitecture = PROCESSOR_ARCHITECTURE_INTEL;
+    check(VoiceProcess::hasModel(root / L"x86-only"), "native x86 preflight discovers its model without a root model");
+    check(!VoiceProcess::hasModel(root / L"x64-only"), "native x86 preflight ignores the root x64 model");
     check(selected(root / L"both", "x86"), "native x86 selects x86 beside both helpers");
     check(selected(root / L"x86-only", "x86"), "native x86 selects optional x86 helper");
     check(missing(root / L"x64-only"), "native x86 cannot start the root x64 helper");
     check(missing(root / L"x86-directory"), "native x86 refuses a directory in place of the helper");
 
     simulatedArchitecture = PROCESSOR_ARCHITECTURE_AMD64;
+    check(VoiceProcess::hasModel(root / L"x64-only"), "native x64 preflight discovers its existing root model");
+    check(!VoiceProcess::hasModel(root / L"x86-only"), "native x64 preflight ignores the optional x86 model");
     check(selected(root / L"both", "x64"), "native x64 selects the existing root helper");
     check(selected(root / L"x64-only", "x64"), "native x64 works without an optional companion");
     check(missing(root / L"x86-only"), "native x64 does not substitute the optional x86 helper");

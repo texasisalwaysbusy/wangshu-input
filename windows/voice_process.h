@@ -15,6 +15,13 @@ class VoiceProcess {
     bool stopping=false;
     std::wstring partial;
     static void close(HANDLE& h){if(h&&h!=INVALID_HANDLE_VALUE)CloseHandle(h);h=nullptr;}
+    static std::filesystem::path helperDirectory(const std::filesystem::path& base) {
+        // A 32-bit TSF host on x64 Windows must still start the root x64 helper.
+        SYSTEM_INFO native{};
+        GetNativeSystemInfo(&native);
+        return native.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_INTEL
+            ? base / L"voice-x86" : base;
+    }
     void readPreview(const std::string& line){
         constexpr size_t prefixSize=8;
         partial.clear();
@@ -44,6 +51,10 @@ public:
     std::string text,error;
     ~VoiceProcess(){cancel();close(process);}
     VoiceProcess()=default;VoiceProcess(const VoiceProcess&)=delete;VoiceProcess& operator=(const VoiceProcess&)=delete;
+    static bool hasModel(const std::filesystem::path& base) {
+        std::error_code fileError;
+        return std::filesystem::is_regular_file(helperDirectory(base) / L"models" / L"tokens.txt", fileError);
+    }
     DWORD processId()const{return process?GetProcessId(process):0;}
     bool active()const{return state==Starting||state==Recording||state==Finishing||state==WaitingForExit;}
     const std::wstring& preview()const{return partial;}
@@ -74,11 +85,7 @@ public:
         }
         HANDLE childInput=nullptr,childOutput=nullptr,nullError=nullptr;LPPROC_THREAD_ATTRIBUTE_LIST attrs=nullptr;PROCESS_INFORMATION info{};bool ok=false;
         SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES),nullptr,TRUE};
-        // A 32-bit TSF host on x64 Windows must still start the root x64 helper.
-        SYSTEM_INFO native{};
-        GetNativeSystemInfo(&native);
-        const auto helperFolder = native.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_INTEL
-            ? folder / L"voice-x86" : folder;
+        const auto helperFolder = helperDirectory(folder);
         const auto exe = helperFolder / L"wangshu-voice-helper.exe";
         std::error_code fileError;
         if(!std::filesystem::is_regular_file(exe,fileError)){error="Local voice helper absent";state=Failed;return false;}

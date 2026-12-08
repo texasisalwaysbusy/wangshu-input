@@ -34,7 +34,7 @@ Installation scripts change the project's COM/TSF registration state. Source ava
 
 先核对原 ZIP 和解包文件。使用配套语音清单，将 `sherpa-onnx-c-api.dll` 和 `onnxruntime.dll` 放在 `wangshu-voice-helper.exe` 同层，把 `encoder.onnx`、`decoder.onnx`、`joiner.onnx` 和 `tokens.txt` 放入同层的 `models` 子目录。在该目录运行 `wangshu-voice-helper.exe --check-model`，成功时输出 `MODEL READY`。该命令按正常启动规则加载模型和 CPU 运行库，无需麦克风或输入法注册。可再用 `wangshu-voice-helper.exe --wav-preview <合成或公开 WAV 的路径>` 验证文件识别。
 
-基础包根目录的语音助手及配套运行库为 x64。在 x64 Windows 上，两种位数的应用均使用该助手。原生 32 位 Windows 的可选语音配套应置于基础包下的 `voice-x86`，把 32 位 `wangshu-voice-helper.exe`、匹配的运行库和 `models` 按同样的相对位置放置。可用 `python tools/build_windows_personal.py --voice-helper-only --voice-helper-architecture x86 --cxx-x86 <已有编译器> --output <新目录>` 单独构建助手。该目录须单独核对配套哈希并运行 `--check-model`。当前基础包仍独立交付，原生 32 位系统和宿主待验。预检通过后保留整套原 ZIP、配套语音清单和上一版本目录供升级回退。
+基础包中的语音助手为 x64。在 x64 Windows 上，两种位数的应用均从 TSF DLL 旁的 `voice` 目录使用 x64 助手。原生 32 位 Windows 的可选语音配套应置于 `voice\voice-x86`，把 32 位 `wangshu-voice-helper.exe`、匹配的运行库和 `models` 按同样的相对位置放置。可用 `python tools/build_windows_personal.py --voice-helper-only --voice-helper-architecture x86 --cxx-x86 <已有编译器> --output <新目录>` 单独构建助手。该目录须单独核对配套哈希并运行 `--check-model`。当前基础包仍独立交付，原生 32 位系统和宿主待验。预检通过后保留整套原 ZIP、配套语音清单和上一版本目录供升级回退。
 
 ## File preflight and recovery preparation
 
@@ -48,7 +48,7 @@ Before uninstalling, confirm the registered DLL path for each architecture. The 
 
 Verify the original ZIP and its extracted files first. Follow the matching speech manifest to place `sherpa-onnx-c-api.dll` and `onnxruntime.dll` beside `wangshu-voice-helper.exe`. Put `encoder.onnx`, `decoder.onnx`, `joiner.onnx`, and `tokens.txt` in the `models` subdirectory. Run `wangshu-voice-helper.exe --check-model` and look for `MODEL READY`. This loads the production model and CPU runtime without microphone access or IME registration. To test file recognition, use `wangshu-voice-helper.exe --wav-preview <path to a synthetic or public WAV>`.
 
-Both host bitnesses on x64 Windows use the x64 speech helper at the package root. On native 32-bit Windows, the optional speech companion uses the package's `voice-x86` directory. Place the 32-bit `wangshu-voice-helper.exe`, its matching runtime, and its `models` directory there with the same relative layout. Build the helper independently with `python tools/build_windows_personal.py --voice-helper-only --voice-helper-architecture x86 --cxx-x86 <existing-compiler> --output <new-directory>`. Verify the companion hashes and run `--check-model` from that layout. Native 32-bit Windows and host acceptance remain open. Keep the original ZIP, speech manifest, and previous release directory for recovery.
+On x64 Windows, both host bitnesses use the x64 speech helper in the `voice` directory beside the TSF DLL. On native 32-bit Windows, the optional speech companion uses `voice\voice-x86`. Place the 32-bit `wangshu-voice-helper.exe`, its matching runtime, and its `models` directory there with the same relative layout. Build the helper independently with `python tools/build_windows_personal.py --voice-helper-only --voice-helper-architecture x86 --cxx-x86 <existing-compiler> --output <new-directory>`. Verify the companion hashes and run `--check-model` from that layout. Native 32-bit Windows and host acceptance remain open. Keep the original ZIP, speech manifest, and previous release directory for recovery.
 
 项目代码沿用仓库 Apache-2.0 许可。词典及依赖保留自己的许可。
 
