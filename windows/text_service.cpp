@@ -412,18 +412,20 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         std::optional<std::wstring> original;
     };
     std::shared_ptr<SelectedPreedit> selectedPreedit;
-    struct PreeditRequest {
-        PreeditRequest*& active;
-        PreeditRequest* const previous;
-        ITfContext* const context;
-        const unsigned long long epoch;
-        PreeditRequest(PreeditRequest*& slot,ITfContext* target,unsigned long long generation):
-            active(slot),previous(slot),context(target),epoch(generation){active=this;}
-        ~PreeditRequest(){active=previous;}
-        PreeditRequest(const PreeditRequest&)=delete;
-        PreeditRequest& operator=(const PreeditRequest&)=delete;
+    struct PreeditOwner {
+        ITfContext* context = nullptr;
+        unsigned long long epoch = 0;
     };
-    PreeditRequest* preeditRequest=nullptr;
+    PreeditOwner preeditRequest;
+    struct PreeditRequest {
+        PreeditOwner& active;
+        const PreeditOwner previous;
+        PreeditRequest(PreeditOwner& slot, ITfContext* target, unsigned long long generation)
+            : active(slot), previous(slot) { active = {target, generation}; }
+        ~PreeditRequest() { active = previous; }
+        PreeditRequest(const PreeditRequest&) = delete;
+        PreeditRequest& operator=(const PreeditRequest&) = delete;
+    };
     std::wstring compositionText; // Last accepted preedit, scoped to composingContext.
     std::string buffer;size_t page=0;std::vector<wangshu::Candidate> candidates;std::wstring status;
     ISpRecognizer* recognizer=nullptr;ISpRecoContext* recoContext=nullptr;ISpRecoGrammar* grammar=nullptr;ITfContext* voiceTarget=nullptr;
@@ -1072,7 +1074,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     }
     ITfContext* preeditOwner()const{
         if(composingContext)return composingContext;
-        return preeditRequest&&preeditRequest->epoch==focusEpoch?preeditRequest->context:nullptr;
+        return preeditRequest.epoch == focusEpoch ? preeditRequest.context : nullptr;
     }
     bool leaveCompositionFor(ITfContext* next){
         auto* previous=preeditOwner();
