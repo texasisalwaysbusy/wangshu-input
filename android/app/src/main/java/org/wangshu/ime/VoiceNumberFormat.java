@@ -14,6 +14,10 @@ final class VoiceNumberFormat {
     private static final String NUMBER = INTEGER + "点负";
     private static final String UNIT = "摄氏度|度|公斤|千克|克|公里|英里|厘米|毫米|米|毫升|升|小时|个|件|元";
     private static final String PERCENT_PREFIX = "百分之";
+    // Only convert the lower endpoint after a measurement cue and a normalized upper endpoint.
+    private static final Pattern MEASURE_RANGE = Pattern.compile(
+            "(步行|走了|行驶|距离为|距离是|气温在|温度在)(负?)([" + INTEGER + "]{1,20})"
+            + "(?:点([" + DIGITS + "]{1,12}))?(?=[到至]-?[0-9]+(?:[.][0-9]+)?(?:" + UNIT + "))");
     private static final Pattern DATE = Pattern.compile("(?<![" + NUMBER + "])([" + DIGITS
             + "]{4})年([" + INTEGER + "]{1,3})月([" + INTEGER + "]{1,3})([日号])");
     // Keep the cue in the match so it survives formatting. Bare years need a clause boundary and comma.
@@ -53,7 +57,13 @@ final class VoiceNumberFormat {
         String years = rewrite(CALENDAR_YEAR, dates, match -> formatYear(match, dates));
         String identifiers = rewrite(IDENTIFIER, years, match -> match.group(1) + digits(match.group(2)));
         String percentages = rewrite(PERCENT, identifiers, match -> formatPercent(match, identifiers));
-        String quantities = rewrite(QUANTITY, percentages, match -> formatQuantity(match, percentages));
+        String singles = rewrite(QUANTITY, percentages, match -> formatQuantity(match, percentages));
+        String quantities = rewrite(MEASURE_RANGE, singles, match -> {
+            long lower = integer(match.group(3));
+            if (lower < 0 || structuredNumberStart(singles, match.start())) return match.group();
+            return match.group(1) + (match.group(2).isEmpty() ? "" : "-") + lower
+                    + (match.group(4) == null ? "" : "." + digits(match.group(4)));
+        });
         String scores = rewrite(SCORE, quantities, match -> {
             if (!sportCue(quantities, match.start())) return match.group();
             long first = sportNumber(match.group(2));

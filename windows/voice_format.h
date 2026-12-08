@@ -221,7 +221,16 @@ inline std::wstring numbers(const std::wstring& text) {
         L"((?:连[胜败输]|連[勝敗輸])[ \\t]*)("+sportNumberPattern+L")([ \\t]*[场場局])"
         L"(?=[ \\t]*(?:"+sportBoundary+L"|比[赛賽]|[后後]|以[来來]|"
         L"的(?:局面|[记記纪紀][录錄]|[战戰][绩績]|球[队隊])))");
-    auto scores=rewrite(quantities,score,[](const std::wsmatch& match,wchar_t previous) {
+    // Match the lower endpoint only when the upper endpoint has a normalized unit.
+    static const std::wregex measureRange(L"(步行|走了|行驶|距离为|距离是|气温在|温度在)(负?)(["+
+        integerClass+L"]{1,20})(?:点(["+digitClass+L"]{1,12}))?(?=[到至]-?[0-9]+(?:[.][0-9]+)?(?:"+units+L"))");
+    auto ranges=rewrite(quantities,measureRange,[](const std::wsmatch& match,wchar_t previous) {
+        const auto lower=integer(match[3].str());
+        if (lower<0||structuredNumberStart(previous)) return match.str();
+        return match[1].str()+(match[2].length()?L"-":L"")+std::to_wstring(lower)+
+               (match[4].matched?L"."+digits(match[4].str()):L"");
+    });
+    auto scores=rewrite(ranges,score,[](const std::wsmatch& match,wchar_t previous) {
         if (!sportCue(previous)) return match.str();
         const auto first=sportNumber(match[2].str()),second=sportNumber(match[4].str());
         return first<0||second<0?match.str():match[1].str()+std::to_wstring(first)+match[3].str()+std::to_wstring(second);
