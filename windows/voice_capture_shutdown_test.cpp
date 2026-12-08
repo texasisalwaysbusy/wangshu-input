@@ -11,31 +11,40 @@
 enum class Scenario {
     Normal, StopError, ResetError, UnprepareError, CloseError, PrepareError,
     Cancel, CancelDuringClose, InvalidTailLength, FinishDuringDecode, CancelDuringDecode,
-    InvalidLiveLength, EmptyLiveBuffer
+    InvalidLiveLength, EmptyLiveBuffer, CancelDuringOpen, FinishDuringPrepare,
+    CancelDuringQueue, CancelDuringStart, FinishWithoutAudio
 };
 static Scenario scenario;
 static std::vector<LPWAVEHDR> queued;
 static std::vector<int> decoded;
-static int prepares=0,stops=0,resets=0,unprepares=0,closes=0;
+static int prepares=0,starts=0,stops=0,resets=0,unprepares=0,closes=0;
 static int addCalls=0,liveCompleted=0,liveDecodes=0;
 static bool captureClosed=false, decodedBeforeClose=false;
 static void cancelDuringClose();
+static void requestEnd(bool cancel);
 static HWAVEIN syntheticHandle=reinterpret_cast<HWAVEIN>(1);
 static MMRESULT WINAPI syntheticOpen(LPHWAVEIN handle,UINT,LPCWAVEFORMATEX,DWORD_PTR,DWORD_PTR,DWORD){
+    if(scenario==Scenario::CancelDuringOpen)requestEnd(true);
     *handle=syntheticHandle;return MMSYSERR_NOERROR;
 }
 static MMRESULT WINAPI syntheticPrepare(HWAVEIN,LPWAVEHDR header,UINT){
     ++prepares;
     if(scenario==Scenario::PrepareError&&prepares==2)return MMSYSERR_ERROR;
+    if(scenario==Scenario::FinishDuringPrepare&&prepares==2)requestEnd(false);
     header->dwFlags|=WHDR_PREPARED;return MMSYSERR_NOERROR;
 }
 static MMRESULT WINAPI syntheticAdd(HWAVEIN,LPWAVEHDR header,UINT){
     ++addCalls;
     if(scenario==Scenario::FinishDuringDecode&&addCalls>4)return MMSYSERR_ERROR;
+    if(scenario==Scenario::CancelDuringQueue&&addCalls==4)requestEnd(true);
     header->dwFlags=(header->dwFlags&~WHDR_DONE)|WHDR_INQUEUE;
     queued.push_back(header);return MMSYSERR_NOERROR;
 }
-static MMRESULT WINAPI syntheticStart(HWAVEIN){return MMSYSERR_NOERROR;}
+static MMRESULT WINAPI syntheticStart(HWAVEIN){
+    ++starts;
+    if(scenario==Scenario::CancelDuringStart)requestEnd(true);
+    return MMSYSERR_NOERROR;
+}
 static MMRESULT WINAPI syntheticStop(HWAVEIN){
     ++stops;return scenario==Scenario::StopError?MMSYSERR_ERROR:MMSYSERR_NOERROR;
 }
@@ -46,7 +55,7 @@ static MMRESULT WINAPI syntheticReset(HWAVEIN){
     for(auto header:queued){
         auto samples=reinterpret_cast<short*>(header->lpData);
         samples[0]=static_cast<short>(++value);
-        header->dwBytesRecorded=2;
+        header->dwBytesRecorded=scenario==Scenario::FinishWithoutAudio?0:2;
         if(scenario==Scenario::InvalidTailLength)header->dwBytesRecorded=header->dwBufferLength+2;
         header->dwFlags=(header->dwFlags&~WHDR_INQUEUE)|WHDR_DONE;
     }
@@ -85,6 +94,10 @@ static MMRESULT WINAPI syntheticClose(HWAVEIN){
 #undef waveInClose
 
 static void cancelDuringClose(){cancelled=true;}
+static void requestEnd(bool cancel){
+    if(cancel)cancelled=true;
+    else finishRecording=true;
+}
 
 static void acceptSynthetic(const SherpaOnnxOnlineStream*,int32_t rate,const float* samples,int32_t n){
     if(rate!=16000||n!=1)throw std::runtime_error("unexpected fixture format");
@@ -98,7 +111,7 @@ static void acceptSynthetic(const SherpaOnnxOnlineStream*,int32_t rate,const flo
 }
 static int32_t notReady(const SherpaOnnxOnlineRecognizer*,const SherpaOnnxOnlineStream*){return 0;}
 static void reset(Scenario value){
-    scenario=value;queued.clear();decoded.clear();prepares=stops=resets=unprepares=closes=0;
+    scenario=value;queued.clear();decoded.clear();prepares=starts=stops=resets=unprepares=closes=0;
     addCalls=liveCompleted=liveDecodes=0;
     captureClosed=decodedBeforeClose=false;
     finishRecording=false;cancelled=false;
@@ -133,11 +146,39 @@ static bool successfulCapture(bool finishBeforePoll=true){
         return true;
     }catch(const std::runtime_error&){return false;}
 }
+static bool interruptedStartup(int expectedStarts,int expectedPrepares,int expectedQueues){
+    try{
+        Asr decoder;
+        decoder.pSherpaOnnxOnlineStreamAcceptWaveform=acceptSynthetic;
+        decoder.pSherpaOnnxIsOnlineStreamReady=notReady;
+        std::ostringstream output;
+        const bool hasAudio=recordMicrophone(decoder,output);
+        return !hasAudio&&starts==expectedStarts&&prepares==expectedPrepares&&addCalls==expectedQueues&&
+            closes==1&&unprepares==prepares&&queued.empty()&&decoded.empty()&&output.str().empty();
+    }catch(const std::runtime_error&){return false;}
+}
+static bool finishWithoutAudio(){
+    class FinishOnReady : public std::stringbuf {
+        int sync() override {
+            if(str()=="READY\n")requestEnd(false);
+            return std::stringbuf::sync();
+        }
+    } buffer;
+    try{
+        Asr decoder;
+        decoder.pSherpaOnnxOnlineStreamAcceptWaveform=acceptSynthetic;
+        decoder.pSherpaOnnxIsOnlineStreamReady=notReady;
+        std::ostream output(&buffer);
+        const bool hasAudio=recordMicrophone(decoder,output);
+        return !hasAudio&&starts==1&&stops==1&&closes==1&&captureClosed&&
+            decoded.empty()&&buffer.str()=="READY\n";
+    }catch(const std::runtime_error&){return false;}
+}
 int main(){
     std::cout<<std::unitbuf;
     int passed=0,failed=0;
     auto check=[&](bool ok,const char* label){
-        std::cout<<(ok?"PASS ":"FAIL ")<<label<<" stop="<<stops<<" reset="<<resets
+        std::cout<<(ok?"PASS ":"FAIL ")<<label<<" start="<<starts<<" stop="<<stops<<" reset="<<resets
                  <<" unprepare="<<unprepares<<" close="<<closes<<" decoded="<<decoded.size()
                  <<" live_decodes="<<liveDecodes<<" add_buffer_calls="<<addCalls<<"\n";
         (ok?passed:failed)++;
@@ -181,6 +222,16 @@ int main(){
     check(successfulCapture(false)&&liveDecodes==1&&addCalls==5&&stops==1&&closes==1&&
           decoded==std::vector<int>({2,3,4,5}),
           "empty live buffer returns to the queue without sending a zero frame to the decoder");
+    reset(Scenario::CancelDuringOpen);
+    check(interruptedStartup(0,0,0),"cancel during open skips preparation and readiness");
+    reset(Scenario::FinishDuringPrepare);
+    check(interruptedStartup(0,2,1),"finish during preparation returns buffers without starting");
+    reset(Scenario::CancelDuringQueue);
+    check(interruptedStartup(0,4,4),"cancel after the last queue returns buffers before starting");
+    reset(Scenario::CancelDuringStart);
+    check(interruptedStartup(1,4,4),"cancel during a native start closes before publishing readiness");
+    reset(Scenario::FinishWithoutAudio);
+    check(finishWithoutAudio(),"finish after readiness without PCM suppresses decoder finalization");
     reset(Scenario::CloseError);
     {
         Microphone mic;mic.start();

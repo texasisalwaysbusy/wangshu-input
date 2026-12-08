@@ -26,6 +26,7 @@
 #include "../third_party/sherpa/c-api.h"
 
 static std::atomic<bool> finishRecording{false},cancelled{false};
+static bool recordingEnded(){return finishRecording||cancelled;}
 static std::string utf8(const std::wstring& w){int n=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,w.data(),static_cast<int>(w.size()),nullptr,0,nullptr,nullptr);if(!n)throw std::runtime_error("path encoding");std::string s(n,0);WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,w.data(),static_cast<int>(w.size()),s.data(),n,nullptr,nullptr);return s;}
 static std::wstring executableDirectory(){std::vector<wchar_t> b(32768);DWORD n=GetModuleFileNameW(nullptr,b.data(),static_cast<DWORD>(b.size()));if(!n||n>=b.size())throw std::runtime_error("module path");return std::filesystem::path(std::wstring(b.data(),n)).parent_path().wstring();}
 static bool verify(const std::filesystem::path& path,const char* expected){
@@ -166,8 +167,34 @@ struct Microphone {
  void closeConfirmed(){
   if(!closeInput())throw std::runtime_error("microphone release not confirmed");
  }
- void start(){WAVEFORMATEX f{};f.wFormatTag=WAVE_FORMAT_PCM;f.nChannels=1;f.nSamplesPerSec=16000;f.wBitsPerSample=16;f.nBlockAlign=2;f.nAvgBytesPerSec=32000;if(waveInOpen(&handle,WAVE_MAPPER,&f,0,0,CALLBACK_NULL)!=MMSYSERR_NOERROR)throw std::runtime_error("microphone unavailable; check Windows permission");for(size_t i=0;i<headers.size();i++){headers[i].lpData=reinterpret_cast<char*>(data[i].data());headers[i].dwBufferLength=data[i].size()*2;if(waveInPrepareHeader(handle,&headers[i],sizeof(WAVEHDR))!=MMSYSERR_NOERROR||waveInAddBuffer(handle,&headers[i],sizeof(WAVEHDR))!=MMSYSERR_NOERROR)throw std::runtime_error("microphone buffer failed");}if(waveInStart(handle)!=MMSYSERR_NOERROR)throw std::runtime_error("microphone start failed");}
- void record(Asr& asr,PreviewReporter& preview){
+ bool start(){
+  if(recordingEnded())return false;
+  WAVEFORMATEX format{};
+  format.wFormatTag=WAVE_FORMAT_PCM;
+  format.nChannels=1;
+  format.nSamplesPerSec=16000;
+  format.wBitsPerSample=16;
+  format.nBlockAlign=2;
+  format.nAvgBytesPerSec=32000;
+  if(waveInOpen(&handle,WAVE_MAPPER,&format,0,0,CALLBACK_NULL)!=MMSYSERR_NOERROR)
+   throw std::runtime_error("microphone unavailable; check Windows permission");
+  for(size_t i=0;i<headers.size();++i){
+   if(recordingEnded())return false;
+   auto& header=headers[i];
+   header.lpData=reinterpret_cast<char*>(data[i].data());
+   header.dwBufferLength=data[i].size()*sizeof(short);
+   if(waveInPrepareHeader(handle,&header,sizeof(header))!=MMSYSERR_NOERROR)
+    throw std::runtime_error("microphone buffer failed");
+   if(recordingEnded())return false;
+   if(waveInAddBuffer(handle,&header,sizeof(header))!=MMSYSERR_NOERROR)
+    throw std::runtime_error("microphone buffer failed");
+  }
+  if(recordingEnded())return false;
+  if(waveInStart(handle)!=MMSYSERR_NOERROR)throw std::runtime_error("microphone start failed");
+  return !recordingEnded();
+ }
+ bool record(Asr& asr,PreviewReporter& preview){
+  bool hasAudio=false;
   size_t next=0;ULONGLONG deadline=GetTickCount64()+30000;
   while(!finishRecording&&!cancelled&&GetTickCount64()<deadline){
    bool available=false;
@@ -186,7 +213,10 @@ struct Microphone {
     // Advance past consumed audio even if decoding triggers the final drain.
     h.dwBytesRecorded=0;
     next=(next+1)%headers.size();
-    if(!samples.empty())asr.accept(samples.data(),static_cast<int>(samples.size()));
+    if(!samples.empty()){
+     asr.accept(samples.data(),static_cast<int>(samples.size()));
+     hasAudio=true;
+    }
     if(finishRecording||cancelled)break;
     if(waveInAddBuffer(handle,&h,sizeof(h))!=MMSYSERR_NOERROR)
      throw std::runtime_error("microphone requeue failed");
@@ -215,9 +245,22 @@ struct Microphone {
    std::vector<float> samples(bytes/sizeof(short));
    for(size_t j=0;j<samples.size();++j)samples[j]=pcm[j]/32768.f;
    asr.accept(samples.data(),static_cast<int>(samples.size()));
+   hasAudio=true;
   }
+  return hasAudio;
  }
 };
+static bool recordMicrophone(Asr& asr,std::ostream& output=std::cout){
+ // The pipe writer may wait for the IME. Release the capture device before joining it.
+ PreviewReporter preview(output);
+ Microphone mic;
+ if(!mic.start()||recordingEnded()){
+  mic.closeConfirmed();
+  return false;
+ }
+ output<<"READY\n"<<std::flush;
+ return mic.record(asr,preview);
+}
 int wmain(int argc,wchar_t** argv){
  try{
   auto base=std::filesystem::path(executableDirectory());
@@ -239,6 +282,7 @@ int wmain(int argc,wchar_t** argv){
    return 0;
   }
   int sampleRate=16000;
+  bool hasAudio=fixture;
   if(fixture){
    auto path=utf8(argv[2]);
    std::unique_ptr<const SherpaOnnxWave,decltype(asr.pSherpaOnnxFreeWave)>
@@ -257,14 +301,13 @@ int wmain(int argc,wchar_t** argv){
      offset+=count;
     }
    }else asr.accept(wave->samples,wave->num_samples,sampleRate);
-  }else if(!cancelled&&!finishRecording){
-   // The pipe writer may wait for the IME. Release the capture device before joining it.
-   PreviewReporter preview;
-   Microphone mic;
-   mic.start();
-   std::cout<<"READY\n"<<std::flush;
-   mic.record(asr,preview);
+  }else if(!recordingEnded())hasAudio=recordMicrophone(asr);
+  if(!cancelled){
+   auto text=hasAudio?asr.result(sampleRate):std::string{};
+   if(text.size()>16384)throw std::runtime_error("result too large");
+   for(char& c:text)if(c=='\r'||c=='\n')c=' ';
+   std::cout<<"RESULT "<<text<<"\n"<<std::flush;
   }
-  if(!cancelled){auto text=asr.result(sampleRate);if(text.size()>16384)throw std::runtime_error("result too large");for(char& c:text)if(c=='\r'||c=='\n')c=' ';std::cout<<"RESULT "<<text<<"\n"<<std::flush;}return cancelled?3:0;
+  return cancelled?3:0;
  }catch(const std::exception& e){std::cout<<"ERROR "<<e.what()<<"\n"<<std::flush;return 1;}catch(...){std::cout<<"ERROR local recognition failed\n"<<std::flush;return 1;}
 }

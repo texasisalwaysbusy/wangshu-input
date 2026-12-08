@@ -3,7 +3,7 @@
 from pathlib import Path
 import hashlib,os,subprocess,sys
 header=Path(__file__).resolve().parent/'voice_helper.cpp'
-source=header.read_text(encoding='utf-8');start=source.index(' void record(Asr& asr,PreviewReporter& preview){');brace=source.index('{',start);depth=0
+source=header.read_text(encoding='utf-8');start=source.index(' bool record(Asr& asr,PreviewReporter& preview){');brace=source.index('{',start);depth=0
 for end in range(brace,len(source)):
  if source[end]=='{':depth+=1
  elif source[end]=='}':
