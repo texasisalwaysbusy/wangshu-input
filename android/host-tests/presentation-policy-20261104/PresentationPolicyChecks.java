@@ -53,6 +53,10 @@ public final class PresentationPolicyChecks {
         eq(VoiceNumberFormat.apply("二〇二四年二月二十九日，称了两千零六克。"),
                 "2024年2月29日，称了2006克。","valid leap day and unit positions");
         String yearsAndMiles = "建于一九八四年，误差负两点五英里，编号 A_三英里。";
+        eq(VoiceNumberFormat.apply("步行一点五到两英里，气温在负三至两摄氏度。"),
+                "步行1.5到2英里，气温在-3至2摄氏度。","shared units on measured ranges");
+        eq(VoiceNumberFormat.apply("张三到五公里外接人，周二到三公里外集合。"),
+                "张三到5公里外接人，周二到3公里外集合。","preserve names and weekdays before 到");
         eq(VoiceResultPolicy.NUMBERS.apply(yearsAndMiles,false,converter),
                 "建于1984年，误差-2.5英里，编号 A_三英里。","calendar cue, mile quantity and protected identifier");
         eq(VoiceResultPolicy.RAW.apply(yearsAndMiles,true,converter),yearsAndMiles,"raw keeps years and miles");
