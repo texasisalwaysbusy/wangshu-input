@@ -48,6 +48,15 @@ r=run('--tests','--voice-helper-only','--cxx-x64',compiler,'--output',root/'conf
 check('conflicting scopes fail before output creation',r.returncode!=0 and not (root/'conflict').exists())
 r=run('--voice-helper-only','--cxx-x64',compiler,'--output',root/'helper')
 check('helper-only needs x64 only and compiles exactly once',r.returncode==0 and invocations()==count+1 and (root/'helper/voice-helper-source-attestation.json').is_file())
+r=run('--voice-helper-only','--voice-helper-architecture','x86','--cxx-x86',compiler,
+      '--output',root/'helper-x86-plan','--describe-commands')
+plan=json.loads(r.stdout)
+check('x86-only helper plan needs only the explicitly supplied x86 compiler',
+      r.returncode==0 and len(plan['commands'])==1 and set(plan['compilers'])=={'x86'}
+      and invocations()==count+1 and not (root/'helper-x86-plan').exists())
+r=run('--voice-helper-architecture','x86','--cxx-x86',compiler,'--output',root/'helper-wrong-scope')
+check('helper architecture override is rejected outside helper-only mode',
+      r.returncode!=0 and invocations()==count+1 and not (root/'helper-wrong-scope').exists())
 r=run('--architectures','x86','--cxx-x64',compiler,'--cxx-x86',compiler,'--output',root/'x86-plan','--describe-commands');plan=json.loads(r.stdout)
 check('selected x86 production still explicitly plans x64 voice helper',r.returncode==0 and len(plan['commands'])==3 and set(plan['compilers'])=={'x64','x86'} and not (root/'x86-plan').exists())
 settings=next(c for c in plan['commands'] if 'wangshu-personal-settings-x86.exe' in c[c.index('-o')+1])

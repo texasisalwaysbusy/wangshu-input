@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <filesystem>
 #include <string>
+#include <system_error>
 #include <vector>
 #include <stdexcept>
 #include <algorithm>
@@ -73,8 +74,14 @@ public:
         }
         HANDLE childInput=nullptr,childOutput=nullptr,nullError=nullptr;LPPROC_THREAD_ATTRIBUTE_LIST attrs=nullptr;PROCESS_INFORMATION info{};bool ok=false;
         SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES),nullptr,TRUE};
-        auto exe=folder/L"wangshu-voice-helper.exe";
-        if(!std::filesystem::is_regular_file(exe)){error="Local voice helper absent";state=Failed;return false;}
+        // A 32-bit TSF host on x64 Windows must still start the root x64 helper.
+        SYSTEM_INFO native{};
+        GetNativeSystemInfo(&native);
+        const auto helperFolder = native.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_INTEL
+            ? folder / L"voice-x86" : folder;
+        const auto exe = helperFolder / L"wangshu-voice-helper.exe";
+        std::error_code fileError;
+        if(!std::filesystem::is_regular_file(exe,fileError)){error="Local voice helper absent";state=Failed;return false;}
         do{
             if(!CreatePipe(&childInput,&input,&security,0)||!CreatePipe(&output,&childOutput,&security,0))break;
             if(!SetHandleInformation(input,HANDLE_FLAG_INHERIT,0)||!SetHandleInformation(output,HANDLE_FLAG_INHERIT,0))break;
@@ -85,7 +92,7 @@ public:
             if(!UpdateProcThreadAttribute(attrs,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,allowed,sizeof(allowed),nullptr,nullptr)){DeleteProcThreadAttributeList(attrs);attrs=nullptr;break;}
             STARTUPINFOEXW start{};start.StartupInfo.cb=sizeof(start);start.StartupInfo.dwFlags=STARTF_USESTDHANDLES;start.StartupInfo.hStdInput=childInput;start.StartupInfo.hStdOutput=childOutput;start.StartupInfo.hStdError=nullError;start.lpAttributeList=attrs;
             std::wstring command=L"\""+exe.wstring()+L"\""+(fixtureArgs.empty()?L"":L" "+fixtureArgs);
-            BOOL created=CreateProcessW(exe.c_str(),command.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_SUSPENDED|EXTENDED_STARTUPINFO_PRESENT,nullptr,folder.c_str(),&start.StartupInfo,&info);
+            BOOL created=CreateProcessW(exe.c_str(),command.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_SUSPENDED|EXTENDED_STARTUPINFO_PRESENT,nullptr,helperFolder.c_str(),&start.StartupInfo,&info);
             DeleteProcThreadAttributeList(attrs);attrs=nullptr;if(!created)break;process=info.hProcess;
             job=CreateJobObjectW(nullptr,nullptr);if(!job)break;JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             if(!SetInformationJobObject(job,JobObjectExtendedLimitInformation,&limits,sizeof(limits))||!AssignProcessToJobObject(job,process))break;

@@ -6,14 +6,18 @@ PROJECT=Path(__file__).resolve().parents[1]
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('--tests',action='store_true')
 p.add_argument('--voice-helper-only',action='store_true')
+p.add_argument('--voice-helper-architecture', choices=['x64', 'x86'],
+               help='Architecture for --voice-helper-only (default: x64)')
 p.add_argument('--describe-inputs',action='store_true',help='Read-only project-relative source hashes')
 p.add_argument('--describe-commands',action='store_true',help='Read-only build plan; no compiler execution or output creation')
 p.add_argument('--output',type=Path,help='Required new directory for a build (or WANGSHU_WINDOWS_OUTPUT)')
 p.add_argument('--cxx-x64',type=Path,help='Existing x64 MinGW C++ executable (or WANGSHU_CXX_X64)')
 p.add_argument('--cxx-x86',type=Path,help='Existing x86 MinGW C++ executable (or WANGSHU_CXX_X86)')
-p.add_argument('--architectures',nargs='+',choices=['x64','x86'],default=['x64','x86'],help='Production architectures; tests/helper are x64 only')
+p.add_argument('--architectures',nargs='+',choices=['x64','x86'],default=['x64','x86'],help='Production IME and settings architectures')
 options=p.parse_args()
 if options.tests and options.voice_helper_only:raise SystemExit('--tests and --voice-helper-only are separate build scopes')
+if options.voice_helper_architecture and not options.voice_helper_only:
+    p.error('--voice-helper-architecture requires --voice-helper-only')
 def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
 def inputs():
     selected=set()
@@ -63,7 +67,9 @@ else:
         for arch in dict.fromkeys(options.architectures):
             add(arch,'wangshu-ime-'+arch+'.dll',['-static-libgcc','-static-libstdc++','-shared','-Wl,--no-undefined','-Wl,--kill-at'],[PROJECT/'windows/text_service.cpp']+native,libs+['-static'])
             add(arch,'wangshu-personal-settings-'+arch+'.exe',['-municode','-mwindows','-static'],[PROJECT/'windows/personal_settings.cpp']+native,['-luser32','-lgdi32','-lcomdlg32','-lshell32','-lole32','-lnormaliz','-lcrypt32','-lwinpthread'])
-    add('x64','wangshu-voice-helper.exe',['-municode','-static'],[PROJECT/'windows/voice_helper.cpp'],['-lwinmm','-lbcrypt'])
+    helper_architecture = options.voice_helper_architecture or 'x64'
+    add(helper_architecture, 'wangshu-voice-helper.exe', ['-municode', '-static'],
+        [PROJECT / 'windows/voice_helper.cpp'], ['-lwinmm', '-lbcrypt'])
 before=inputs();compiler_before={arch:{'path':str(path),'sha256':sha(path)} for arch,path in toolchains.items()}
 if options.describe_commands:
     print(json.dumps({'schema_version':2,'project_root':str(PROJECT),'output_root':str(output),'commands':commands,'compilers':compiler_before,'execution':'NOT_RUN'},indent=2));raise SystemExit(0)
