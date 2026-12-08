@@ -162,6 +162,29 @@ void tests(const fs::path& folder) {
     check(!late&&!first.read(Now+Day+5).recording&&first.read(Now+Day+5).items.empty(),
           "reentrant opt-out during source capture prevents a stale write");
 
+    const auto fullPath=(folder/L"full.dat").wstring();
+    ClipboardStore full(fullPath,TestCodec);
+    full.configure("",true,7,Now);
+    for(unsigned index=0;index<100;++index){
+        if(!record(full,"capacity "+std::to_string(index),Now+index))
+            throw std::runtime_error("capacity fixture could not fill history");
+    }
+    for(const auto& item:full.read(Now+100).items){
+        full.pin(full.read(Now+100).revision,item.id,true,Now+100);
+    }
+    const auto fullBytes=readBytes(fullPath);
+    check(!record(full,"overflow",Now+101)&&readBytes(fullPath)==fullBytes,
+          "all pinned capacity refuses capture without changing stored bytes");
+    const auto pinned=full.read(Now+101);
+    const auto victim=pinned.items.front().id;
+    full.pin(pinned.revision,victim,false,Now+101);
+    const bool inserted=record(full,"overflow",Now+102);
+    const auto replaced=full.read(Now+102);
+    check(inserted&&replaced.items.size()==100&&
+          std::none_of(replaced.items.begin(),replaced.items.end(),[&](const auto& item){return item.id==victim;})&&
+          std::count_if(replaced.items.begin(),replaced.items.end(),[](const auto& item){return item.pinned;})==99&&
+          replaced.items.back().text=="overflow","capacity replaces only the single unpinned entry");
+
     const auto concurrent=(folder/L"multiprocess.dat").wstring();
     ClipboardStore concurrentStore(concurrent,TestCodec);
     concurrentStore.configure("",true,7,Now);
