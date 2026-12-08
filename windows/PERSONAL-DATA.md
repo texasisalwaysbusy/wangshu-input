@@ -28,7 +28,13 @@ JSON v1 保留词库与常用语。含收藏时完整备份写为 JSON v2，`fav
 
 共用设置 TSV v2 增加数字面板联想，v1 仍可导入并保留接收端的这项设置。在两端用预览确认后保存。回退前留存原版导出的共用设置 v1、完整个人数据和本机排序，保留新版备份供新版恢复。
 
+回退到能读取 v7 排序、尚不识别 v8 分词的版本前，先切换到其他输入法并关闭使用望舒的编辑器。保留完整个人数据和原包。若当前个人排序是 v8，在新版管理器的「个人排序」页选择「准备回退到旧版」并确认。管理器先核对并保留完整排序副本，再将主文件换成旧版可读的设置和普通拼音。确认准备完成后再运行旧版。
+
+再次打开新版时，在「个人排序」页检查旧版期间新增、删除的普通拼音和改动的设置，同时核对显式分词的固定项和权重。首次成功保存排序会写入完整的 v8 文件。若兼容文件丢失、两类词条合计超过容量，或保留的副本无法读取，先保留文件并核对备份。实际回退、再升级和管理界面仍需验收。
+
 JSON v1 contains words and phrases. Complete backups with favorites use JSON v2 and add an ordered list of up to 64 catalog glyphs. Both platforms read both versions. Before a downgrade to a v1-only build, keep a complete backup and create a separate legacy export in the newer version. Use the v1 file with the older build's recovery procedure. Keep the complete backup for restoring favorites in a v2-capable build.
+
+Before returning to a build that reads ranking v7 but does not understand segmented v8 keys, switch to another input method and close applications using Wangshu. Keep the original package and full data backup. In the newer manager, open Personal Ranking, choose the downgrade preparation action, and confirm. The manager preserves the full ranking before putting older-compatible settings and unsegmented keys in the active file. Open the older build once preparation is confirmed. When returning to the newer build, check older-build additions, deletions and settings alongside preserved segmented pins and weights. The first successful ranking save publishes the combined v8 file. If the compatible file is missing, the combined ranking exceeds capacity, or the preserved file cannot be read, keep the files and check the backups.
 
 Windows 与 Android 使用各自的平台存储实现。不要以 Android 的导入/导出、设置、隐私或生命周期结果推断 Windows 已完成。个人词条与常用语可能包含私人文字，JSON/TSV 不是加密格式；不要将真实备份附在公开 Issue 或开发包中。
 

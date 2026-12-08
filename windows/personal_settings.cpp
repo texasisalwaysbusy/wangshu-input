@@ -63,9 +63,9 @@ struct App {
         for(int id:{LearnEnabled,AssociationsEnabled,PredictionsEnabled,CursorPredictions,NumericPredictions,SpeechFormat,PortableExport,PortableImport,FuzzySettings})
             ShowWindow(item(id),clipboardMode()||favoritesMode()?SW_HIDE:SW_SHOW);
         for(int id:{New,Delete})ShowWindow(item(id),favoritesMode()?SW_HIDE:SW_SHOW);
-        ShowWindow(item(Import),ranking()?SW_HIDE:SW_SHOW);ShowWindow(item(Export),ranking()?SW_HIDE:SW_SHOW);
+        ShowWindow(item(Import),ranking()?SW_HIDE:SW_SHOW);
         SetWindowTextW(item(Import),clipboardMode()?L"预览恢复…":L"导入合并…");
-        SetWindowTextW(item(Export),clipboardMode()?L"备份历史…":L"备份到新文件…");
+        SetWindowTextW(item(Export),ranking()?L"准备回退到旧版…":clipboardMode()?L"备份历史…":L"备份到新文件…");
         SetWindowTextW(item(New),ranking()?L"新增固定项":L"新增");SetWindowTextW(item(Save),ranking()?L"固定候选":L"保存");SetWindowTextW(item(Delete),ranking()?L"忘记个人权重":L"删除");SetWindowTextW(item(Recover),ranking()?L"恢复排序备份":L"恢复有效备份");
         SendMessageW(item(Key),EM_SETREADONLY,FALSE,0);SendMessageW(item(Text),EM_SETREADONLY,FALSE,0);
     }
@@ -335,6 +335,7 @@ struct App {
         for(const auto& value:learningSnapshot.data.entries){auto line=wide(value.key)+L" · "+preview(value.text)+(value.pinned?L"  [固定]":L"")+L"  [权重 "+std::to_wstring(value.count)+L"]";SendMessageW(item(List),LB_ADDSTRING,0,reinterpret_cast<LPARAM>(line.c_str()));}
         loading=false;selected=-1;SetWindowTextW(item(KeyLabel),L"完整拼音（新增固定项）");SetWindowTextW(item(TextLabel),L"候选短词（最多64字符，不含换行）");SetWindowTextW(item(Key),L"");SetWindowTextW(item(Text),L"");
         EnableWindow(item(List),TRUE);EnableWindow(item(Save),!learningSnapshot.fromBackup);EnableWindow(item(Delete),!learningSnapshot.fromBackup);EnableWindow(item(New),!learningSnapshot.fromBackup);EnableWindow(item(Recover),learningSnapshot.fromBackup);
+        EnableWindow(item(Export),learningSnapshot.version8&&!learningSnapshot.fromBackup);
         auto status=learningSnapshot.fromBackup?L"排序正在使用备份；先确认恢复，损坏原文件保留":L"只保留选中词与权重 · 临时不学习：在本IME候选窗右键菜单开启";SetWindowTextW(item(Status),status);resize();
     }
     void toggleLearning(){
@@ -530,7 +531,19 @@ struct App {
     }
     void exportFile(){
         if(clipboardMode()){exportClipboard();return;}
-        if(ranking())return;
+        if(ranking()){
+            if(readError||loading||learningReadError||!learningSnapshot.version8||learningSnapshot.fromBackup)
+                throw std::runtime_error("请刷新个人排序后再准备回退");
+            const auto expected=learningSnapshot.revision;
+            if(MessageBoxW(window,L"先切换到其他输入法并关闭使用望舒的编辑器。确认后，将保留完整排序副本，并把当前排序转换为只支持 v1–v7 的旧版可读格式。"
+                                 L"旧版期间可继续修改普通拼音和设置。以后打开新版时会带回分词固定项及权重。现在准备回退？",
+                           L"准备回退到旧版",MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES)return;
+            if(!ranking()||readError||loading||learningReadError||learningSnapshot.revision!=expected)return;
+            store->prepareLearningRollback(expected);
+            reload();
+            SetWindowTextW(item(Status),L"旧版兼容排序已就绪，完整副本已保留。现在可按已确认的方案回退。");
+            return;
+        }
         auto current=store->read();
         if(!current.data.favorites.empty()){
             int mode=MessageBoxW(window,L"备份是否包含收藏？\n是：完整备份。\n否：导出旧版兼容词库和常用语。",
@@ -568,8 +581,12 @@ struct App {
         move(List,pad,top+px(listTop),leftWidth-pad,std::max(px(60),footerTop-px(12)-top-px(listTop)));
         move(KeyLabel,right,top,fieldWidth,px(24));move(Key,right,top+px(30),fieldWidth,px(34));move(TextLabel,right,top+px(80),fieldWidth,px(24));move(Text,right,top+px(110),fieldWidth,mainTop-px(16)-top-px(110));
         for(int i=0;i<3;i++){int unit=mainRows==1?(fieldWidth-2*gap)/3:fieldWidth;move(New+i,right+(mainRows==1?i*(unit+gap):0),mainTop+(mainRows==1?0:i*px(48)),unit,px(42));}
-        int columns=ranking()?2:footerRows==1?4:2,unit=(width-2*pad-(columns-1)*gap)/columns;
-        if(ranking()){move(Refresh,pad,footerTop,unit,px(38));move(Recover,pad+unit+gap,footerTop,unit,px(38));}
+        int columns=ranking()?3:footerRows==1?4:2,unit=(width-2*pad-(columns-1)*gap)/columns;
+        if(ranking()){
+            move(Refresh,pad,footerTop,unit,px(38));
+            move(Recover,pad+unit+gap,footerTop,unit,px(38));
+            move(Export,pad+2*(unit+gap),footerTop,unit,px(38));
+        }
         else for(int i=0;i<4;i++)move(Import+i,pad+(i%columns)*(unit+gap),footerTop+(i/columns)*px(44),unit,px(38));
         move(Status,pad,virtualHeight-px(34),width-2*pad,px(28));
     }

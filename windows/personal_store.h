@@ -56,8 +56,8 @@ struct LearningData {
     voice_format::Mode speechFormat=voice_format::Mode::Raw;
     unsigned fuzzyMask=0;
     std::vector<LearnedCandidate> entries;
-    static LearningData parse(const std::string& bytes);
-    std::string serialize()const;
+    static LearningData parse(const std::string& bytes,bool* version8=nullptr);
+    std::string serialize(bool forceVersion8=false)const;
     static std::string candidateKey(const std::string& key);
     static std::string candidateText(const std::string& text);
     static unsigned effective(const LearnedCandidate& value,unsigned long long now);
@@ -75,10 +75,12 @@ struct LearningWriteGate {
 struct LearningSnapshot {
     // Revision includes the opened file's identity and exact bytes. A replacement
     // with equal data still invalidates an older write intent.
-    static constexpr size_t MaxRevisionBytes=LearningData::MaxBytes+96;
+    static constexpr size_t MaxRevisionBytes=2*(LearningData::MaxBytes+96)+1;
     LearningData data;
     std::string revision;
     bool fromBackup=false;
+    bool version8=false;
+    bool usesRollback=false;
 };
 
 struct PortableSettings {
@@ -103,6 +105,7 @@ class WindowsPersonalStore {
     static std::optional<PersonalFileState> inspectFile(const std::wstring& path);
     static BackupRecoveryPreview inspectRecovery(const std::wstring& path);
     static void checkRecovery(const std::wstring& path,const BackupRecoveryPreview& preview);
+    std::wstring learningRollbackPath()const{return learningPath()+L".rollback-v8.json";}
     LearningSnapshot readLearningUncached()const;
     LearningSnapshot updateLearning(const std::string& expected,const std::function<void(LearningData&)>& action,
                                     const LearningWriteGate* gate,bool publishUnchanged);
@@ -117,6 +120,7 @@ public:
     PersonalSnapshot readFresh();
     std::wstring learningPath()const{return file_+L".learning-v1.json";}
     LearningSnapshot readLearningFresh()const;
+    void prepareLearningRollback(const std::string& expected);
     LearningSnapshot modifyLearning(const std::string& expected,const std::function<void(LearningData&)>& action,const LearningWriteGate* gate=nullptr);
     LearningSnapshot forgetLearning(const std::string& expected,const std::string& key,const std::string& word,
                                     const LearningWriteGate* gate=nullptr);

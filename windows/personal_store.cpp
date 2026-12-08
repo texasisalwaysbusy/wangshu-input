@@ -87,7 +87,7 @@ class PendingBackup {
     std::optional<Handle> existing_;
     std::optional<OwnedTemporary> staged_;
 public:
-    PendingBackup(const std::wstring& canonical,bool preserveInvalid):backup_(canonical+L".bak"){
+    PendingBackup(const std::wstring& canonical,bool preserveInvalid,const std::string* previous=nullptr):backup_(canonical+L".bak"){
         if(!metadata(canonical).exists)return;
         if(preserveInvalid){
             const auto archive=canonical+L"."+uniqueSuffix()+L".invalid";
@@ -102,9 +102,8 @@ public:
             if(existing_->value==INVALID_HANDLE_VALUE)
                 throw std::runtime_error("Cannot update previous backup; save cancelled");
         }
-        const auto bytes=readBytes(canonical);
         staged_.emplace(backup_+L"."+uniqueSuffix()+L".tmp");
-        staged_->write(bytes);
+        staged_->write(previous?*previous:readBytes(canonical));
     }
     void publish(){
         if(!staged_)return;
@@ -350,7 +349,7 @@ bool LearningData::record(const std::string& input,const std::string& text,unsig
 bool LearningData::pin(const std::string& input,const std::string& text,bool fixed,unsigned long long now){validLearningTime(now);auto key=candidateKey(input),word=candidateText(text);if(!fixed){for(auto it=entries.begin();it!=entries.end();++it)if(it->key==key&&it->text==word){if(!it->pinned)return false;it->pinned=false;if(effective(*it,now)==0)entries.erase(it);return true;}return false;}auto index=learningSlot(*this,key,word,now);auto& value=entries[index];if(value.pinned)return false;value.pinned=true;return true;}
 bool LearningData::forget(const std::string& input,const std::string& text){auto key=candidateKey(input),word=candidateText(text);for(auto it=entries.begin();it!=entries.end();++it)if(it->key==key&&it->text==word){entries.erase(it);return true;}return false;}
 bool LearningData::pinned(const std::string& input,const std::string& text)const{auto key=candidateKey(input),word=candidateText(text);for(const auto& value:entries)if(value.key==key&&value.text==word)return value.pinned;return false;}
-LearningData LearningData::parse(const std::string& bytes){
+LearningData LearningData::parse(const std::string& bytes,bool* version8){
     if(bytes.empty()||bytes.size()>MaxBytes)throw std::runtime_error("Learning file size is invalid");LearningJson root;
     try{root=LearningJson::parse(bytes,[](int depth,LearningJson::parse_event_t,LearningJson&){if(depth>8)throw std::runtime_error("Learning JSON depth exceeds schema");return true;});}catch(const LearningJson::exception&){throw std::runtime_error("Malformed learning JSON");}
     auto version=root.contains("version")?learningNumber(root["version"],8):0;
@@ -386,9 +385,10 @@ LearningData LearningData::parse(const std::string& bytes){
     }
     std::set<std::pair<std::string,std::string>> seen;
     for(const auto& item:root["entries"]){learningFields(item,{"key","text","count","pinned","updated"});auto key=learningString(item["key"]),text=learningString(item["text"]);if((version<8 && key.find('\'')!=std::string::npos)||key!=candidateKey(key)||text!=candidateText(text)||!item["pinned"].is_boolean()||!seen.emplace(key,text).second)throw std::runtime_error("Noncanonical or duplicate learning entry");auto count=static_cast<unsigned>(learningNumber(item["count"],MaxCount));bool pin=item["pinned"].get<bool>();if(!count&&!pin)throw std::runtime_error("Learning entry has neither weight nor pin");out.entries.push_back({key,text,count,pin,learningNumber(item["updated"],static_cast<unsigned long long>(std::numeric_limits<long long>::max()))});}
+    if(version8)*version8=version==8;
     return out;
 }
-std::string LearningData::serialize()const{
+std::string LearningData::serialize(bool forceVersion8)const{
     LearningJson root={{"kind","wangshu-windows-learning"},{"version",1},{"enabled",enabled},{"entries",LearningJson::array()}};for(const auto& value:entries)root["entries"].push_back({{"key",value.key},{"text",value.text},{"count",value.count},{"pinned",value.pinned},{"updated",value.updated}});
     if(phraseAssociations){root["version"]=2;root["phraseAssociations"]=true;}
     if(builtinPredictions){
@@ -403,22 +403,22 @@ std::string LearningData::serialize()const{
         root["cursorPredictions"]=false;
     }
     const bool separateNumeric=numericPredictions!=builtinPredictions;
-    const bool segmented = std::any_of(entries.begin(), entries.end(), [](const auto& entry) {
+    const bool version8 = forceVersion8 || std::any_of(entries.begin(), entries.end(), [](const auto& entry) {
         return entry.key.find('\'') != std::string::npos;
     });
-    if(speechFormat!=voice_format::Mode::Raw||fuzzyMask||separateNumeric||segmented){
+    if(speechFormat!=voice_format::Mode::Raw||fuzzyMask||separateNumeric||version8){
         root["version"]=5;
         root["phraseAssociations"]=phraseAssociations;
         root["builtinPredictions"]=builtinPredictions;
         root["cursorPredictions"]=cursorPredictions;
         root["speechFormat"]=static_cast<unsigned>(speechFormat);
     }
-    if(fuzzyMask||separateNumeric||segmented){
+    if(fuzzyMask||separateNumeric||version8){
         root["version"]=6;
         root["fuzzyMask"]=fuzzyMask;
     }
-    if(separateNumeric||segmented){
-        root["version"]=segmented ? 8 : 7;
+    if(separateNumeric||version8){
+        root["version"]=version8 ? 8 : 7;
         root["numericPredictions"]=numericPredictions;
     }
     std::string bytes;try{bytes=root.dump();}catch(const LearningJson::exception&){throw std::runtime_error("Invalid learning Unicode");}parse(bytes);return bytes;
@@ -434,7 +434,8 @@ std::vector<Candidate> LearningData::lookup(const Engine& base,const PersonalDat
 static LearningSnapshot readLearningFile(const std::wstring& path,bool fromBackup){
     BY_HANDLE_FILE_INFORMATION identity{};
     const auto bytes=readBytes(path,&identity);
-    auto data=LearningData::parse(bytes);
+    bool version8=false;
+    auto data=LearningData::parse(bytes,&version8);
     std::string revision=fromBackup?"backup:":"primary:";
     for(DWORD part:{identity.dwVolumeSerialNumber,identity.nFileIndexHigh,identity.nFileIndexLow,
                     identity.ftCreationTime.dwHighDateTime,identity.ftCreationTime.dwLowDateTime,
@@ -443,10 +444,9 @@ static LearningSnapshot readLearningFile(const std::wstring& path,bool fromBacku
         revision+=':';
     }
     revision+=bytes;
-    return {std::move(data),std::move(revision),fromBackup};
+    return {std::move(data),std::move(revision),fromBackup,version8};
 }
-LearningSnapshot WindowsPersonalStore::readLearningUncached()const{
-    auto path=learningPath();
+static LearningSnapshot readLearningGeneration(const std::wstring& path){
     const bool main=metadata(path).exists,backup=metadata(path+L".bak").exists;
     if(main){
         try{return readLearningFile(path,false);}
@@ -455,12 +455,68 @@ LearningSnapshot WindowsPersonalStore::readLearningUncached()const{
     if(backup)return readLearningFile(path+L".bak",true);
     return {LearningData{},"missing",false};
 }
+LearningSnapshot WindowsPersonalStore::readLearningUncached()const{
+    const auto path=learningPath();
+    auto current=readLearningGeneration(path);
+    if(current.version8||!metadata(learningRollbackPath()).exists)return current;
+
+    // Both generations must come from the same rollback window. A hot input
+    // path does not wait for a parallel writer; callers can keep basic typing.
+    WriteLock guard(path,0);
+    current=readLearningGeneration(path);
+    if(current.version8)return current;
+    if(current.revision=="missing")
+        throw std::runtime_error("兼容排序文件缺失，分词恢复副本保留");
+    auto preserved=readLearningFile(learningRollbackPath(),false);
+    if(!preserved.version8)throw std::runtime_error("分词恢复副本不是新版格式");
+    for(const auto& entry:preserved.data.entries){
+        if(entry.key.find('\'')==std::string::npos)continue;
+        if(current.data.entries.size()==LearningData::MaxEntries)
+            throw std::runtime_error("旧版排序加上分词项超过容量；两份文件保留");
+        current.data.entries.push_back(entry);
+    }
+    current.revision.push_back('\0');
+    current.revision+=preserved.revision;
+    current.usesRollback=true;
+    return current;
+}
 LearningSnapshot WindowsPersonalStore::readLearningFresh()const{return readLearningUncached();}
+void WindowsPersonalStore::prepareLearningRollback(const std::string& expected){
+    const auto path=learningPath();
+    WriteLock guard(path);
+    const auto current=readLearningUncached();
+    if(current.revision!=expected||current.fromBackup||!current.version8)
+        throw LearningDiscarded("排序已变化或不需要准备旧版，请刷新");
+
+    auto legacy=current.data;
+    legacy.entries.erase(std::remove_if(legacy.entries.begin(),legacy.entries.end(),[](const auto& entry){
+        return entry.key.find('\'')!=std::string::npos;
+    }),legacy.entries.end());
+    const auto legacyBytes=legacy.serialize();
+    const auto preservedBytes=readBytes(path);
+    OwnedTemporary projection(path+L"."+uniqueSuffix()+L".tmp");
+    OwnedTemporary preserved(learningRollbackPath()+L"."+uniqueSuffix()+L".tmp");
+    projection.write(legacyBytes);
+    preserved.write(preservedBytes);
+    PendingBackup priorRollback(learningRollbackPath(),false);
+    // A failure before publishing the projection leaves the original v8
+    // primary authoritative. An old build can write only after this step.
+    preserved.publish(learningRollbackPath());
+    if(readBytes(learningRollbackPath())!=preservedBytes)
+        throw std::runtime_error("分词恢复副本写入未确认；原排序保留");
+    priorRollback.publish();
+    projection.publish(path);
+    if(readBytes(path)!=legacyBytes)
+        throw std::runtime_error("旧版排序写入未确认；请刷新核对");
+}
 void WindowsPersonalStore::writeLearningAtomic(const LearningSnapshot& old,const LearningData& data,const LearningWriteGate* gate){
     if(gate&&gate->current&&!gate->current())throw LearningDiscarded("Learning preparation cancelled");
-    auto bytes=data.serialize();auto path=learningPath();auto parent=std::filesystem::path(path).parent_path();if(!parent.empty())std::filesystem::create_directories(parent);OwnedTemporary temporary(path+L"."+uniqueSuffix()+L".tmp");
+    const bool forceVersion8=old.usesRollback||(old.version8&&metadata(learningRollbackPath()).exists);
+    auto bytes=data.serialize(forceVersion8);auto path=learningPath();auto parent=std::filesystem::path(path).parent_path();if(!parent.empty())std::filesystem::create_directories(parent);OwnedTemporary temporary(path+L"."+uniqueSuffix()+L".tmp");
     try{temporary.write(bytes);
-    PendingBackup backup(path,old.fromBackup);
+    const auto previous=old.usesRollback&&!old.fromBackup
+        ? std::optional<std::string>(old.data.serialize(true)) : std::nullopt;
+    PendingBackup backup(path,old.fromBackup,previous?&*previous:nullptr);
     // A successful claim is the publication linearization point. Cancellation
     // after this point does not revoke this already-confirmed selection's save.
     if(gate&&gate->claim&&!gate->claim())throw LearningDiscarded("Learning publication cancelled");
