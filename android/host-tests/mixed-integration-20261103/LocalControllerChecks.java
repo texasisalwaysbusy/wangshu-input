@@ -69,6 +69,51 @@ public class LocalControllerChecks {
   while(Handler.pending()<2&&System.nanoTime()<deadline)Thread.sleep(1);
   check(Handler.pending()==2,"worker posted alongside its timeout");Handler.pump();
  }
+ static void nextAfterChoice()throws Exception{
+  try(F f=new F()){
+   f.saved=false;f.cursorEnabled=false;f.text="THE WEATH, later";f.caret=9;
+   f.localOverride=List.of(new PersonalPhraseAssociation.Choice("ER","语料补全",true));
+   f.request();var previous=f.visible;f.controller.accept(previous);
+   check(f.text.equals("THE WEATHER, later")&&f.caret==11&&f.controller.hasUndo(),
+         "confirmed builtin completion preserves suffix and retains undo");
+   check(Handler.pending()>0,"confirmed builtin completion queues a follow-up without cursor prediction");
+   f.localOverride=List.of(new PersonalPhraseAssociation.Choice(" today","语料下一词",true));
+   settleRequest();
+   check(f.visible!=null&&f.visible!=previous&&f.visible.suffix.equals(" today")&&!f.visible.fromMovement,
+         "follow-up publishes from accepted completion instead of the retired list");
+   f.controller.accept(previous);
+   check(f.inserts==1,"old accepted list remains inert after follow-up");
+   f.undo();
+   check(f.text.equals("THE WEATH, later")&&f.deletes==1&&f.visible==null,
+         "undo retracts only the accepted suffix and hides its follow-up");
+  }
+  try(F f=new F()){
+   f.saved=false;f.request();f.lying=true;
+   f.controller.accept(f.visible);int calls=f.providerCalls;Handler.advance(120);
+   check(f.inserts==1&&!f.controller.hasUndo()&&f.providerCalls==calls&&f.visible==null,
+         "unverified insert does not queue next-word work");
+  }
+  try(F f=new F()){
+   f.saved=false;f.request();f.controller.accept(f.visible);
+   int reads=f.readCalls,calls=f.providerCalls;
+   f.owner=new InputConnection(){};f.session++;
+   Handler.advance(120);
+   check(f.readCalls==reads&&f.providerCalls==calls&&f.visible==null,
+         "editor change before follow-up touches neither old nor new editor");
+  }
+  try(F f=new F()){
+   f.saved=false;f.request();f.controller.accept(f.visible);
+   int calls=f.providerCalls;f.text+="unreported";f.caret=f.text.length();
+   settleRequest();
+   check(f.providerCalls==calls&&f.visible==null,"unreported text change stops the queued follow-up before lookup");
+  }
+  try(F f=new F()){
+   f.saved=false;f.request();f.controller.accept(f.visible);
+   check(Handler.pending()>0,"confirmed insert queued work before undo");
+   int calls=f.providerCalls;f.undo();Handler.advance(120);Handler.pump();
+   check(f.deletes==1&&f.providerCalls==calls&&f.visible==null,"undo cancels follow-up before any provider call");
+  }
+ }
  public static void main(String[]args)throws Exception{
   List<PersonalPhraseAssociation.Choice> grouped=new ArrayList<>();
   grouped.add(new PersonalPhraseAssociation.Choice("for","语料补全",true));
@@ -226,6 +271,7 @@ public class LocalControllerChecks {
    check(f.deletes==1&&f.text.equals("Thank you ")&&!f.controller.hasUndo(),"the newer rendered undo works exactly once");
   }
   try(F f=new F()){f.text="Thank you , after";f.caret=10;String before=f.text;f.request();f.controller.accept(f.visible);check(f.text.endsWith(", after"),"middle insertion preserves trailing text");f.undo();check(f.text.equals(before),"middle undo restores exact full text");}
+  nextAfterChoice();
   check(MixedComposition.active("nihao`OpenAI")&&!MixedComposition.active("nihao`OpenAI`"),"Java literal boundary parity");check(MixedComposition.raw("nihao``zhongwen").equals("nihaozhongwen"),"Java raw strips metadata only");check(!MixedComposition.literalKey("中文")&&!MixedComposition.literalKey("\n")&&MixedComposition.literalKey("\\path @ x"),"Java literal grammar rejects nonASCII and controls");
   System.out.println("TOTAL "+checks+" PASS; actual controller synthetic Android only");
  }

@@ -81,11 +81,11 @@ final class PersonalPhraseAssociation implements AutoCloseable {
         selectionUnsettled=unsettled;selectionPending=true;
         if(undo!=null&&(undo.after.start!=start||undo.after.end!=end||composing))undo=null;
         if(selectionUnsettled){cancel(true);return;}
-        request(start);
+        request(start,null);
     }
     void textEdited(){main();selectionPending=selectionUnsettled=false;acknowledgedEdit=true;request();}
-    void request(){request(-1);}
-    private void request(int notifiedCaret){
+    void request(){request(-1,null);}
+    private void request(int notifiedCaret,Undo committed){
         main();long id=generation+1;cancel(false);
         if(generation!=id)return;
         if(closed||!host.allowed()){
@@ -97,6 +97,8 @@ final class PersonalPhraseAssociation implements AutoCloseable {
         boolean selectionRequest=selectionPending,cursorEnabled=host.cursorEnabled(),compare=selectionRequest&&!cursorEnabled;
         int session=host.session();InputConnection owner=host.connection();PersonalPhraseSuggestions.Language language=host.language();
         if(owner==null||language==null||generation!=id)return;
+        if(committed!=null&&(!localEnabled||owner!=committed.owner||session!=committed.session||
+                language!=committed.language||!current(id,session,owner,language)))return;
         String prior=observedOwner==owner&&observedSession==session?observedText:null;
         boolean editWithoutBaseline=acknowledgedEdit&&prior==null;
         debounce=()->{if(!current(id,session,owner,language)||numericPanel!=host.numericPanel()||
@@ -107,6 +109,7 @@ final class PersonalPhraseAssociation implements AutoCloseable {
                     before=host.read(owner);
                     if(workerCancelled(id))return;
                     if(before!=null&&(before.start!=before.end||(notifiedCaret>=0&&before.start!=notifiedCaret)))before=null;
+                    if(committed!=null&&!WangshuIme.sameVoiceSnapshot(committed.after,before))before=null;
                     if(before!=null&&(!compare||editWithoutBaseline||(prior!=null&&!prior.equals(before.text)))){
                         data=savedEnabled?host.phrases():new PhraseData(0,Collections.emptyList());
                         if(workerCancelled(id))return;
@@ -272,10 +275,19 @@ final class PersonalPhraseAssociation implements AutoCloseable {
             if(!accepted){host.unavailable();return;}
             // An acknowledged insert is not enough for Undo. Retain a token only
             // after exact text/caret readback in the same editor and input session.
-            if(!sameEditor(selected.session,selected.owner,selected.language)){host.show(null);return;}
+            if(!sameEditor(selected.session,selected.owner,selected.language))return;
             SplitSelection.Snapshot after;try{after=host.read(selected.owner);}catch(RuntimeException refused){after=null;}
-            if(sameEditor(selected.session,selected.owner,selected.language)&&inserted(selected.snapshot,after,choice.suffix))undo=new Undo(selected,after,choice.suffix.length());
-            host.show(null);
+            if(sameEditor(selected.session,selected.owner,selected.language)&&inserted(selected.snapshot,after,choice.suffix)){
+                Undo committed=new Undo(selected,after,choice.suffix.length());
+                undo=committed;
+                if(choice.builtin&&selectionCurrent(selected,choice,next)){
+                    selectionPending=selectionUnsettled=false;
+                    acknowledgedEdit=true;
+                    request(-1,committed);
+                    return;
+                }
+            }
+            if(generation==next)host.show(null);
         }finally{editing=false;}
     }
     private static boolean inserted(SplitSelection.Snapshot before,SplitSelection.Snapshot after,String suffix){
@@ -293,11 +305,14 @@ final class PersonalPhraseAssociation implements AutoCloseable {
             if(!current(id,saved.session,saved.owner,saved.language)){host.unavailable();host.show(null);return;}
             SplitSelection.Snapshot now;try{now=host.read(saved.owner);}catch(RuntimeException refused){now=null;}
             if(!current(id,saved.session,saved.owner,saved.language)||!WangshuIme.sameVoiceSnapshot(saved.after,now)){host.unavailable();host.show(null);return;}
+            cancel(false);
+            long retractGeneration=id+1;
+            if(!current(retractGeneration,saved.session,saved.owner,saved.language)){host.unavailable();return;}
             // Single targeted delete, never replace all matching text, poll, retry,
             // or roll back after an uncertain editor response.
             boolean accepted;
             try{accepted=host.retract(saved.owner,saved.session,saved.after,
-                    ()->current(id,saved.session,saved.owner,saved.language),saved.units);}
+                    ()->current(retractGeneration,saved.session,saved.owner,saved.language),saved.units);}
             catch(RuntimeException uncertain){accepted=false;}
             if(!sameEditor(saved.session,saved.owner,saved.language)){host.unavailable();host.show(null);return;}
             try{now=host.read(saved.owner);}catch(RuntimeException refused){now=null;}

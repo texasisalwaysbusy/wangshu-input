@@ -157,6 +157,75 @@ static void dispatchHostChanges(){
     while(PeekMessageW(&message,nullptr,WM_APP,0xBFFF,PM_REMOVE))DispatchMessageW(&message);
 }
 
+static void startNextChoice(Fixture& f){
+    f.builtin();
+    WindowsPersonalTestAccess::english(f.s);
+    f.text(L"THE WEATH");
+    f.release('H');
+    f.waitPrediction();
+    expect(f.first()==L"ER");
+}
+
+static void nextAfterChoiceChecks(){
+    test("builtin choice and external edit refresh the same next words",[]{
+        std::wstring first;
+        for(bool choose:{false,true}){
+            Fixture f(true);
+            f.cursorPredictions(false);
+            startNextChoice(f);
+            auto* element=f.ui();
+            const auto stale=retain(element);
+            element->Release();
+            if(choose)expect(SUCCEEDED(stale->Finalize()));
+            else{f.text(L"THE WEATHER");notifySelection(f.c,true,true);}
+            expect(!WindowsPersonalTestAccess::pending(f.s));
+            dispatchHostChanges();
+            expect(f.c->doc.value==L"THE WEATHER"&&f.c->doc.cursor==11);
+            if(!WindowsPersonalTestAccess::pending(f.s)){
+                throw std::runtime_error(choose?"accepted suffix did not queue next words":"external edit did not queue next words");
+            }
+            f.waitPrediction();
+            if(choose)expect(f.first()==first);
+            else first=f.first();
+            const int writes=f.c->doc.textWrites;
+            expect(writes==(choose?1:0)&&FAILED(stale->Finalize())&&f.c->doc.textWrites==writes);
+        }
+    });
+    test("builtin choice follow-up is discarded on focus loss before dispatch",[]{
+        Fixture f(true);startNextChoice(f);
+        expect(SUCCEEDED(f.choose())&&f.c->doc.textWrites==1);
+        f.s->OnSetFocus(FALSE);dispatchHostChanges();f.waitPrediction();
+        expect(!f.m->element&&f.c->doc.value==L"THE WEATHER"&&f.c->doc.textWrites==1);
+    });
+    test("successful caret callback at the wrong location cannot start a follow-up",[]{
+        Fixture f(true);startNextChoice(f);
+        f.c->afterSelection=[&]{f.c->doc.cursor=2;};
+        expect(SUCCEEDED(f.choose())&&f.c->doc.value==L"THE WEATHER"&&f.c->doc.cursor==2);
+        dispatchHostChanges();expect(!WindowsPersonalTestAccess::pending(f.s)&&f.c->doc.textWrites==1);
+    });
+    test("unreported replacement after choice prevents follow-up for the old edit",[]{
+        Fixture f(true);startNextChoice(f);
+        expect(SUCCEEDED(f.choose())&&f.c->doc.textWrites==1);
+        f.text(L"THE WEATHXX");
+        dispatchHostChanges();expect(!WindowsPersonalTestAccess::pending(f.s)&&f.c->doc.value==L"THE WEATHXX");
+    });
+    test("private scope after a choice prevents a follow-up text read",[]{
+        Fixture f(true);startNextChoice(f);
+        int reads=-1;
+        f.c->afterSelection=[&]{f.c->scope=IS_PRIVATE;f.c->doc.noRead=true;reads=f.c->fullReads;};
+        expect(SUCCEEDED(f.choose())&&f.c->doc.textWrites==1&&reads>=0);
+        dispatchHostChanges();
+        expect(!WindowsPersonalTestAccess::pending(f.s)&&f.c->fullReads==reads&&f.c->doc.value==L"THE WEATHER");
+    });
+    test("failed host acknowledgement does not trigger or replay a follow-up",[]{
+        Fixture f(true);startNextChoice(f);
+        f.c->doc.writeThenFail=true;
+        expect(FAILED(f.choose())&&f.c->doc.textWrites==1);
+        dispatchHostChanges();
+        expect(!WindowsPersonalTestAccess::pending(f.s)&&f.c->doc.value==L"THE WEATHER"&&f.c->doc.textWrites==1);
+    });
+}
+
 static void checkScopeNotifications(){
     test("property-only PRIVATE edit revokes speech review immediately",[]{
         Fixture f(true);
@@ -706,6 +775,7 @@ int main(int argc,char** argv){
 #endif
  if(argc!=1)return 2;
  checkScopeNotifications();
+ nextAfterChoiceChecks();
  test("default off creates no candidate",[]{Fixture f;f.release();expect(!f.m->element&&f.c->doc.value==L"he");});
  test("explicit setting enables English suffix",[]{Fixture f;f.enabled();f.release();expect(f.first()==L"llo"&&f.c->doc.value==L"he");});
  test("explicit TSF choice appends",[]{Fixture f;f.enabled();f.release();expect(SUCCEEDED(f.choose())&&f.c->doc.value==L"hello");});

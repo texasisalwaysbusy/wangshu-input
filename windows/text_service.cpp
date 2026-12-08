@@ -327,6 +327,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     struct HostEdit {
         unsigned long long revision, focus, generation;
         bool cursorMovement;
+        std::shared_ptr<const wangshu::voice_position::Snapshot> expectedAfter;
     };
     std::optional<HostEdit> pendingHostEdit;
     ITfSource* textEditSource=nullptr;
@@ -876,6 +877,13 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         return textEditAllowed()&&!composition&&buffer.empty()&&!editorPanel&&!clipboardPanel&&
             !listening&&!voiceSapiStarting&&voiceReview.empty();
     }
+    void queueHostRefresh(bool cursorMovement,
+                          std::shared_ptr<const wangshu::voice_position::Snapshot> expectedAfter={}){
+        const bool posted=pendingHostEdit.has_value();
+        pendingHostEdit=HostEdit{revision,focusEpoch,calculationGeneration,cursorMovement,std::move(expectedAfter)};
+        if(!posted&&(!ensurePredictionWindow()||!PostMessageW(predictionWindow,HostEditMessage,0,0)))
+            pendingHostEdit.reset();
+    }
     void refreshHostEdit() noexcept{
         const auto pending=std::exchange(pendingHostEdit,{});
         if(!pending||!canRefreshHostEdit()||!textEditContext)return;
@@ -885,7 +893,14 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         auto* foreground=focused();
         const bool matches=foreground==target.get();
         drop(foreground);
-        if(matches&&target.get()==textEditContext&&current())requestCalculation(target.get(),pending->cursorMovement);
+        if(!matches||target.get()!=textEditContext||!current())return;
+        if(pending->expectedAfter){
+            // The host may acknowledge a write and still move the caret or alter
+            // the text. Recheck its snapshot after the write lock is released.
+            const auto fresh=predictionPosition(target.get());
+            if(!fresh||!(*fresh==*pending->expectedAfter)||target.get()!=textEditContext||!current())return;
+        }
+        requestCalculation(target.get(),pending->cursorMovement);
     }
     void captureCaret(ITfContext* c,TfEditCookie cookie,ITfRange* range){
         const auto stamp=revision;
@@ -1429,7 +1444,21 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         if(SUCCEEDED(h)){
             bool placed=false;wangshu::voice_position::Range end;if(SUCCEEDED(wangshu::voice_position::clone(range.get(),end))&&SUCCEEDED(end->Collapse(cookie,TF_ANCHOR_END))&&current()){TF_SELECTION position{end.get(),{TF_AE_NONE,FALSE}};placed=SUCCEEDED(c->SetSelection(cookie,1,&position));}
             if(!current())return h;
-            clearCalculation();status=placed?(proof.builtin?L"已追加本地联想":proof.association?L"已追加本地常用语候选":proof.calculationKind==wangshu::context_math::Kind::Substitution?L"已追加代入表达式；未知变量保持原样":L"已追加精确计算结果"):L"候选已写入；编辑器未确认光标，请检查原文";update();
+            std::shared_ptr<const wangshu::voice_position::Snapshot> expectedAfter;
+            if(placed&&proof.builtin){
+                try{
+                    auto expected=std::make_shared<wangshu::voice_position::Snapshot>(*before);
+                    expected->text.insert(expected->caret,text);
+                    expected->caret+=text.size();
+                    expectedAfter=std::move(expected);
+                }catch(const std::bad_alloc&){/* Follow-up work is optional after an applied write. */}
+            }
+            const auto epoch=focusEpoch;
+            clearCalculation();
+            if(revision!=token||focusEpoch!=epoch||calculationGeneration!=proof.calculationGeneration+1)return h;
+            if(expectedAfter&&c==textEditContext&&canRefreshHostEdit())
+                queueHostRefresh(false,std::move(expectedAfter));
+            status=placed?(proof.builtin?L"已追加本地联想":proof.association?L"已追加本地常用语候选":proof.calculationKind==wangshu::context_math::Kind::Substitution?L"已追加代入表达式；未知变量保持原样":L"已追加精确计算结果"):L"候选已写入；编辑器未确认光标，请检查原文";update();
         }else{status=L"编辑器未确认候选写入；请核对原文，未自动重试";update();}
         return h;
     }
@@ -2694,12 +2723,9 @@ public:
         const auto previousGeneration=calculationGeneration;
         ++calculationGeneration;
         calculationPosition.reset();
-        const bool alreadyPosted=pendingHostEdit.has_value();
-        const bool priorText=alreadyPosted&&pendingHostEdit->generation==previousGeneration&&
+        const bool priorText=pendingHostEdit&&pendingHostEdit->generation==previousGeneration&&
             pendingHostEdit->revision==revision&&!pendingHostEdit->cursorMovement;
-        pendingHostEdit=HostEdit{revision,focusEpoch,calculationGeneration,!text&&!priorText};
-        if(!alreadyPosted&&(!ensurePredictionWindow()||!PostMessageW(predictionWindow,HostEditMessage,0,0)))
-            pendingHostEdit.reset();
+        queueHostRefresh(!text&&!priorText);
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE OnCompositionTerminated(TfEditCookie,ITfComposition* c) override{if(c==composition){clearUppercase();invalidatePending();drop(composition);drop(composingContext);compositionText.clear();buffer.clear();page=0;update();}return S_OK;}
