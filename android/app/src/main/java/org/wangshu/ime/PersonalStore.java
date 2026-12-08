@@ -248,6 +248,32 @@ final class PersonalStore {
         putWord(-1,pinyin,word);
     }
 
+    // Keep the reviewed row check and the write under the same store lock.
+    private void checkEditorRow(String type, int index, JSONObject expected) throws IOException {
+        ensureReadable();
+        if (index == -1 && expected == null) return;
+        JSONArray rows = data.optJSONArray(type);
+        JSONObject current = rows == null ? null : rows.optJSONObject(index);
+        if (expected == null || current == null || !current.toString().equals(expected.toString())) {
+            throw new StaleDataException();
+        }
+    }
+
+    synchronized void putWord(int index, JSONObject expected, String pinyin, String word) throws IOException {
+        checkEditorRow("words", index, expected);
+        putWord(index, pinyin, word);
+    }
+
+    synchronized void putPhrase(int index, JSONObject expected, String value, String shortcut) throws IOException {
+        checkEditorRow("phrases", index, expected);
+        putPhrase(index, value, shortcut);
+    }
+
+    synchronized void remove(String type, int index, JSONObject expected) throws IOException {
+        checkEditorRow(type, index, expected);
+        remove(type, index);
+    }
+
     synchronized void putWord(int index,String pinyin,String word)throws IOException {
         try{JSONObject next=snapshot();JSONArray list=next.getJSONArray("words");JSONObject w=new JSONObject().put("pinyin",key(pinyin)).put("text",wordText(word));
             if(index>=0){if(index>=list.length())throw new IOException("条目已改变，请重新打开");list.put(index,w);}else list.put(w);save(next);
