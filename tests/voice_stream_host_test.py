@@ -2,12 +2,18 @@
 """Compile actual voice Task with deterministic Android/decoder doubles. No audio or model I/O."""
 from pathlib import Path
 import hashlib
+import argparse
 import json
 import subprocess
-import sys
 
 root = Path(__file__).resolve().parents[1]
-out = Path(sys.argv[1]).resolve()
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("output", type=Path)
+parser.add_argument("--jni-directory", type=Path,
+                    help="Existing host build of production voice_tone_jni.cpp")
+args = parser.parse_args()
+out = args.output.resolve()
+jni_directory = args.jni_directory.resolve(strict=True) if args.jni_directory else None
 if not out.is_relative_to(root / 'reports') or out.exists():
     raise SystemExit('Expected a new reports/ directory')
 out.mkdir(parents=True)
@@ -45,8 +51,12 @@ public class OnlineRecognizerConfig {
     public void setMaxActivePaths(int limit){paths=limit;}
 }''',
     'com/k2fsa/sherpa/onnx/OnlineStream.java': '''package com.k2fsa.sherpa.onnx;
-public class OnlineStream {public static Runnable beforeInputFinished;int pending;public void acceptWaveform(float[] samples,int rate){pending++;}
-public void inputFinished(){if(beforeInputFinished!=null)beforeInputFinished.run();}public void release(){}}''',
+public class OnlineStream {
+public static Runnable beforeInputFinished;
+public static int lastFinishedFrames;
+int pending,frames;
+public void acceptWaveform(float[] samples,int rate){pending++;frames+=samples.length;}
+public void inputFinished(){lastFinishedFrames=frames;if(beforeInputFinished!=null)beforeInputFinished.run();}public void release(){}}''',
     'com/k2fsa/sherpa/onnx/OnlineRecognizer.java': '''package com.k2fsa.sherpa.onnx;
 public class OnlineRecognizer {
 public static Runnable beforeCreateStream;
@@ -92,10 +102,11 @@ public class VoiceStreamChecks {
  }
  static class Events implements OfflineVoice.Listener {
   Source source;int partials,results,failures;
+  String transcript;
   final java.util.List<String> states=new java.util.ArrayList<>();
   public void state(String s){states.add(s);}
   public void partial(String text){partials++;require(!source.closed,"Preview before cleanup");}
-  public void result(String text){results++;require(source.closed&&(source.stopped||source.starts==0),"Final result follows recorder cleanup");
+  public void result(String text){transcript=text;results++;require(source.closed&&(source.stopped||source.starts==0),"Final result follows recorder cleanup");
    if(source.starts==0)require(text.isEmpty(),"Early finish returns no text");}
   public void failure(String text){failures++;require(source.closed,"Failure follows recorder cleanup");}
  }
@@ -226,6 +237,71 @@ public class VoiceStreamChecks {
   require(source.starts==1&&source.stops==1&&source.closes==1&&source.reads==0&&events.results==0&&events.failures==1,
       "Failed start still runs bounded cleanup");
  }
+ static class ToneSource extends Source {
+  final int toneFrom,toneTo;
+  final CountDownLatch firstReadFed=new CountDownLatch(1);
+  final CountDownLatch allowReads=new CountDownLatch(1);
+  final CountDownLatch fed=new CountDownLatch(1);
+  final java.util.Random noise=new java.util.Random(902);
+  ToneSource(int toneFrom,int toneTo){this.toneFrom=toneFrom;this.toneTo=toneTo;}
+  @Override public int read(short[] samples){
+   int index=reads++;
+   if(index==1){
+    firstReadFed.countDown();
+    try{require(allowReads.await(3,TimeUnit.SECONDS),"Timed out waiting for first preview check");}
+    catch(InterruptedException e){throw new AssertionError(e);}
+   }
+   if(index>=8){fed.countDown();SystemClock.sleep(2);return 0;}
+   int amplitude=toneFrom==0?700:7500;
+   for(int i=0;i<samples.length;i++){
+    int frame=index*samples.length+i;
+    samples[i]=(short)(index>=toneFrom&&index<toneTo?
+        Math.round(10000*Math.sin(2*Math.PI*3000*frame/16000)):
+        noise.nextInt(2*amplitude+1)-amplitude);
+   }
+   return samples.length;
+  }
+ }
+ static void toneCapture(Context context,int toneFrom,int toneTo,boolean cancel)throws Exception {
+  ToneSource source=new ToneSource(toneFrom,toneTo);
+  Events events=new Events();events.source=source;
+  OfflineVoice.Task task=new OfflineVoice.Task(context,events,()->source);
+  int[] streams={0};
+  OnlineRecognizer.beforeCreateStream=()->{
+   if(++streams[0]==2&&cancel){
+    require(source.closed,"Trailing replay starts after closing capture");
+    task.cancel();
+   }
+  };
+  OnlineStream.lastFinishedFrames=0;
+  try{
+   task.start();
+   require(source.firstReadFed.await(3,TimeUnit.SECONDS),"First PCM block decoded");
+   Handler.drain();
+   if(toneFrom==0)require(events.partials==0,"Unconfirmed initial tone must not publish a decoder hypothesis");
+   source.allowReads.countDown();
+   require(source.fed.await(3,TimeUnit.SECONDS),"All fixtures delivered");
+   task.finish();
+   require(task.awaitStopped(3000),"Guarded worker completed");
+   Handler.drain();
+   require(source.closes==1&&events.failures==0,"Guarded recording cleaned up once");
+   if(cancel){
+    require(streams[0]==2&&events.results==0&&OnlineStream.lastFinishedFrames==0,
+        "Cancellation during tail replay suppresses final decoder and UI result");
+   }else if(toneTo==8&&toneFrom==0){
+    require(streams[0]==1&&events.results==1&&events.transcript.isEmpty()&&events.partials==0&&
+        OnlineStream.lastFinishedFrames==0,"A tone-only recording has no preview or transcript");
+   }else{
+    require(streams[0]==2&&events.results==1&&"synthetic hypothesis".equals(events.transcript)&&
+        OnlineStream.lastFinishedFrames==14400,"Restart decodes exactly 6400 speech frames plus 8000 silence");
+   }
+  }finally{
+   source.allowReads.countDown();
+   task.cancel();
+   task.awaitStopped(3000);
+   OnlineRecognizer.beforeCreateStream=null;
+  }
+ }
  static int checkCleanup(String name,Checked action){
   try{action.run();System.out.println("PASS "+name);return 0;}
   catch(Exception|AssertionError error){System.out.println("FAIL "+name+": "+error);return 1;}
@@ -252,12 +328,30 @@ public class VoiceStreamChecks {
   failures+=checkCleanup("queued states after finish",()->finishedSilencesQueuedRecordingStates(context,false));
   failures+=checkCleanup("queued states after capture failure",()->finishedSilencesQueuedRecordingStates(context,true));
   failures+=checkCleanup("active finalization remains visible",()->finalizingStateStillAppears(context));
+  if(args.length>0){
+   failures+=checkCleanup("pure tone never emits tentative or final hypothesis",()->toneCapture(context,0,8,false));
+   failures+=checkCleanup("bounded leading-tone restart",()->toneCapture(context,0,4,false));
+   failures+=checkCleanup("tail is excluded after microphone close",()->toneCapture(context,4,8,false));
+   failures+=checkCleanup("cancel during tail replay",()->toneCapture(context,4,8,true));
+  }
   failures+=checkCleanup("no restart after unconfirmed release",()->unconfirmedReleaseRefusesNextCapture(context));
   require(failures==0,"Capture cleanup boundary failures: "+failures);
   System.out.println("VoiceStreamChecks PASS: streaming, finish, cancellation, early end during stream setup, read failure; synthetic decoder/capture only");
  }
 }''',
 }
+if jni_directory is None:
+    sources["org/wangshu/ime/NativeBridge.java"] = """package org.wangshu.ime;
+final class NativeBridge {
+    private static int frames;
+    static long createToneGuard(){frames=0;return 1;}
+    static int observeTone(long guard,short[] audio,int count){frames+=count;return 0;}
+    static int endTone(long guard){return frames;}
+    static void destroyToneGuard(long guard){}
+}"""
+else:
+    sources["android/content/res/AssetManager.java"] = "package android.content.res; public class AssetManager {}"
+
 java_sources = []
 for name, text in sources.items():
     target = out / name
@@ -267,13 +361,18 @@ for name, text in sources.items():
 production = root / 'android/app/src/main/java/org/wangshu/ime'
 inputs = [production / 'OfflineVoice.java', production / 'VoicePreviewDelivery.java',
           root / 'tests/jvm/VoicePreviewDeliveryChecks.java']
+if jni_directory is not None:
+    inputs.append(production / 'NativeBridge.java')
 classes = out / 'classes'
 classes.mkdir()
 subprocess.run(['java', '-XX:-UsePerfData', 'com.sun.tools.javac.Main', '-encoding', 'UTF-8',
                 '-d', str(classes), *java_sources, *map(str, inputs)], check=True)
+jni_options = ["-Xcheck:jni", f"-Djava.library.path={jni_directory}"] if jni_directory is not None else []
 for name in ['VoicePreviewDeliveryChecks', 'VoiceStreamChecks']:
-    subprocess.run(['java', '-XX:-UsePerfData', '-cp', str(classes), 'org.wangshu.ime.' + name], check=True)
+    extra = ["jni"] if jni_directory is not None and name == "VoiceStreamChecks" else []
+    subprocess.run(['java', '-XX:-UsePerfData', *jni_options, '-cp', str(classes), 'org.wangshu.ime.' + name, *extra], check=True)
 (out / 'RESULT.json').write_text(json.dumps(dict(
     status='PASS', scope='Production Task with synthetic Android/decoder/capture; not voice quality or phone acceptance',
+    tone_guard='real JNI' if jni_directory is not None else 'double',
     sources={str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest() for path in inputs}
 ), indent=2), encoding='utf-8')

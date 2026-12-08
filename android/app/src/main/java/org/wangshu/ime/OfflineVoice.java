@@ -194,33 +194,108 @@ final class OfflineVoice {
             Capture audio=factory.create();
             synchronized(captureLock){recording=audio;}
             if(cancelled||finish)return "";
-            OnlineStream stream=recognizer.createStream("");
-            try{
-                int count;
+            try(CaptureDecoder decoder=new CaptureDecoder(recognizer)){
                 try{
-                    count=readCapture(audio,recognizer,stream);
+                    readCapture(audio,decoder);
                 }finally{
                     // A queued recording prompt must expire before we stop and release.
                     currentStatus=null;
                     preview.close();
                     releaseCapture();
                 }
-                if(cancelled||captureFailure()!=null||count<1600)return "";
+                if(cancelled||captureFailure()!=null||decoder.blocked)return "";
+                int end=NativeBridge.endTone(decoder.guard);
+                if(end-decoder.start<1600)return "";
                 state("本地识别中…",false);
+                return decoder.finish(end);
+            }
+        }
+
+        private final class CaptureDecoder implements AutoCloseable {
+            private final OnlineRecognizer recognizer;
+            // The 30-second capture plus margin for a read already in progress.
+            private final short[] audio=new short[32*16000];
+            private final long guard;
+            private OnlineStream stream;
+            private int frames;
+            private int start;
+            private boolean blocked;
+            private boolean previewBlocked;
+
+            CaptureDecoder(OnlineRecognizer recognizer){
+                this.recognizer=recognizer;
+                guard=NativeBridge.createToneGuard();
+                if(guard==0)throw new OutOfMemoryError("voice tone guard");
+                try{
+                    stream=recognizer.createStream("");
+                }catch(RuntimeException|Error failure){
+                    NativeBridge.destroyToneGuard(guard);
+                    throw failure;
+                }
+            }
+
+            void accept(short[] samples,int count){
+                if(count>audio.length-frames)throw new IllegalStateException("capture sample limit exceeded");
+                int from=frames;
+                System.arraycopy(samples,0,audio,from,count);
+                frames+=count;
+                int decision=NativeBridge.observeTone(guard,samples,count);
+                blocked=decision==-1;
+                previewBlocked=decision<0;
+                if(decision>0){
+                    start=decision;
+                    restart(frames);
+                }else{
+                    decode(from,frames);
+                }
+            }
+
+            private void decode(int from,int end){
+                if(cancelled||from>=end)return;
+                float[] samples=new float[end-from];
+                for(int i=0;i<samples.length;i++)samples[i]=audio[from+i]/32768f;
+                stream.acceptWaveform(samples,16000);
+                while(!cancelled&&recognizer.isReady(stream))recognizer.decode(stream);
+            }
+
+            private void restart(int end){
+                if(cancelled)return;
+                OnlineStream previous=stream;
+                stream=recognizer.createStream("");
+                previous.release();
+                for(int from=start;from<end&&!cancelled;){
+                    int next=Math.min(from+1600,end);
+                    decode(from,next);
+                    from=next;
+                }
+            }
+
+            String previewText(){
+                return previewBlocked?"":recognizer.getResult(stream).getText().trim();
+            }
+
+            String finish(int end){
+                if(end<frames)restart(end);
+                if(cancelled)return "";
                 stream.acceptWaveform(new float[8000],16000);
                 stream.inputFinished();
                 while(!cancelled&&recognizer.isReady(stream))recognizer.decode(stream);
                 return cancelled?"":recognizer.getResult(stream).getText().trim();
-            }finally{
-                stream.release();
+            }
+
+            @Override public void close(){
+                try{
+                    stream.release();
+                }finally{
+                    NativeBridge.destroyToneGuard(guard);
+                }
             }
         }
 
-        private int readCapture(Capture audio,OnlineRecognizer recognizer,OnlineStream stream){
-            if(!startCapture()||cancelled||finish)return 0;
+        private void readCapture(Capture audio,CaptureDecoder decoder){
+            if(!startCapture()||cancelled||finish)return;
             state("本地聆听 · 点击“完成”后核对文字",true);
             short[] pcm=new short[1600];
-            int count=0;
             long deadline=SystemClock.elapsedRealtime()+30000;
             long nextPreview=0;
             String lastPreview="";
@@ -230,19 +305,14 @@ final class OfflineVoice {
                 if(size<0){if(finish)break;throw new IllegalStateException("audio read");}
                 if(size==0){SystemClock.sleep(10);continue;}
                 if(size>pcm.length)throw new IllegalStateException("audio buffer size");
-                float[] samples=new float[size];
-                for(int i=0;i<size;i++)samples[i]=pcm[i]/32768f;
-                stream.acceptWaveform(samples,16000);
-                count+=size;
-                while(!cancelled&&recognizer.isReady(stream))recognizer.decode(stream);
+                decoder.accept(pcm,size);
                 long now=SystemClock.elapsedRealtime();
                 if(!cancelled&&!finish&&now>=nextPreview){
-                    String hypothesis=recognizer.getResult(stream).getText().trim();
+                    String hypothesis=decoder.previewText();
                     if(!hypothesis.equals(lastPreview)){preview.offer(hypothesis);lastPreview=hypothesis;}
                     nextPreview=now+200;
                 }
             }
-            return count;
         }
     }
 }

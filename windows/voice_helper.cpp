@@ -24,6 +24,7 @@
 #include <mutex>
 #include <optional>
 #include "../third_party/sherpa/c-api.h"
+#include "../core/voice_tone.h"
 
 static std::atomic<bool> finishRecording{false},cancelled{false};
 static bool recordingEnded(){return finishRecording||cancelled;}
@@ -41,9 +42,15 @@ static bool verify(const std::filesystem::path& path,const char* expected){
     BCryptCloseAlgorithmProvider(alg,0);
     const char* hex="0123456789abcdef";std::string actual;for(auto c:digest){actual+=hex[c>>4];actual+=hex[c&15];}return ok&&actual==expected;
 }
+struct CapturedSpeech {
+ wangshu::voice::ToneGuard tone;
+ std::vector<float> samples;
+};
+
 #define API(name) decltype(&name) p##name=nullptr
 struct Asr {
  HMODULE module=nullptr;const SherpaOnnxOnlineRecognizer* recognizer=nullptr;const SherpaOnnxOnlineStream* stream=nullptr;
+ std::unique_ptr<CapturedSpeech> capture;
  API(SherpaOnnxCreateOnlineRecognizer);API(SherpaOnnxDestroyOnlineRecognizer);API(SherpaOnnxCreateOnlineStream);API(SherpaOnnxDestroyOnlineStream);API(SherpaOnnxOnlineStreamAcceptWaveform);API(SherpaOnnxIsOnlineStreamReady);API(SherpaOnnxDecodeOnlineStream);API(SherpaOnnxGetOnlineStreamResult);API(SherpaOnnxDestroyOnlineRecognizerResult);API(SherpaOnnxOnlineStreamInputFinished);API(SherpaOnnxReadWave);API(SherpaOnnxFreeWave);
  ~Asr(){if(stream)pSherpaOnnxDestroyOnlineStream(stream);if(recognizer)pSherpaOnnxDestroyOnlineRecognizer(recognizer);if(module)FreeLibrary(module);}
  void load(const std::filesystem::path& base,const std::filesystem::path& models){
@@ -70,6 +77,45 @@ struct Asr {
   recognizer=pSherpaOnnxCreateOnlineRecognizer(&c);if(!recognizer)throw std::runtime_error("recognizer creation failed");stream=pSherpaOnnxCreateOnlineStream(recognizer);if(!stream)throw std::runtime_error("stream creation failed");
  }
  void accept(const float* samples,int n,int rate=16000){pSherpaOnnxOnlineStreamAcceptWaveform(stream,rate,samples,n);while(!cancelled&&pSherpaOnnxIsOnlineStreamReady(recognizer,stream))pSherpaOnnxDecodeOnlineStream(recognizer,stream);}
+ void restartCapture(int start,int end){
+  if(cancelled)return;
+  const auto* next=pSherpaOnnxCreateOnlineStream(recognizer);
+  if(!next)throw std::runtime_error("stream creation failed");
+  pSherpaOnnxDestroyOnlineStream(stream);
+  stream=next;
+  // Use the same bounded chunks as live capture and respond to cancellation.
+  for(int offset=start;offset<end&&!cancelled;){
+   const int count=(std::min)(1600,end-offset);
+   accept(capture->samples.data()+offset,count);
+   offset+=count;
+  }
+ }
+ void acceptCapture(const float* samples,int count){
+  if(!capture)capture=std::make_unique<CapturedSpeech>();
+  auto& current=*capture;
+  const int before=static_cast<int>(current.samples.size());
+  if(count>wangshu::voice::MaxCaptureSamples-before)
+   throw std::runtime_error("capture sample limit exceeded");
+  const int previousStart=current.tone.speechStart();
+  current.samples.insert(current.samples.end(),samples,samples+count);
+  current.tone.accept(samples,count);
+  if(current.tone.speechStart()!=previousStart)
+   restartCapture(current.tone.speechStart(),before+count);
+  else if(!cancelled)
+   accept(samples,count);
+ }
+ std::string capturedPreview()const{
+  return capture&&capture->tone.blocked()?std::string{}:snapshot();
+ }
+ std::string capturedResult(int sampleRate){
+  if(capture){
+   const int start=capture->tone.speechStart();
+   const int end=capture->tone.speechEnd();
+   if(capture->tone.blocked()||end<=start)return {};
+   if(end<static_cast<int>(capture->samples.size()))restartCapture(start,end);
+  }
+  return cancelled?std::string{}:result(sampleRate);
+ }
  std::string snapshot()const{
   const auto* result=pSherpaOnnxGetOnlineStreamResult(recognizer,stream);
   auto release=[this](const SherpaOnnxOnlineRecognizerResult* value){pSherpaOnnxDestroyOnlineRecognizerResult(value);};
@@ -120,7 +166,7 @@ public:
   samplesSinceLast+=count;
   if(samplesSinceLast<sampleRate/4||finishRecording||cancelled)return;
   samplesSinceLast=0;
-  auto text=asr.snapshot();
+  auto text=asr.capturedPreview();
   for(char& character:text)
    if(character=='\r'||character=='\n'||character=='\t')character=' ';
   if(text.size()>2048)text.clear();
@@ -214,7 +260,7 @@ struct Microphone {
     h.dwBytesRecorded=0;
     next=(next+1)%headers.size();
     if(!samples.empty()){
-     asr.accept(samples.data(),static_cast<int>(samples.size()));
+     asr.acceptCapture(samples.data(),static_cast<int>(samples.size()));
      hasAudio=true;
     }
     if(finishRecording||cancelled)break;
@@ -244,7 +290,7 @@ struct Microphone {
     throw std::runtime_error("invalid returned microphone buffer length");
    std::vector<float> samples(bytes/sizeof(short));
    for(size_t j=0;j<samples.size();++j)samples[j]=pcm[j]/32768.f;
-   asr.accept(samples.data(),static_cast<int>(samples.size()));
+   asr.acceptCapture(samples.data(),static_cast<int>(samples.size()));
    hasAudio=true;
   }
   return hasAudio;
@@ -296,14 +342,16 @@ int wmain(int argc,wchar_t** argv){
     for(int offset=0;offset<wave->num_samples;){
      const int count=(std::min)(sampleRate/10,wave->num_samples-offset);
      if(count<=0)throw std::runtime_error("preview fixture sample rate too low");
-     asr.accept(wave->samples+offset,count,sampleRate);
+     if(sampleRate==wangshu::voice::SampleRate&&wave->num_samples<=wangshu::voice::MaxCaptureSamples)
+      asr.acceptCapture(wave->samples+offset,count);
+     else asr.accept(wave->samples+offset,count,sampleRate);
      preview.afterAudio(asr,count,sampleRate);
      offset+=count;
     }
    }else asr.accept(wave->samples,wave->num_samples,sampleRate);
   }else if(!recordingEnded())hasAudio=recordMicrophone(asr);
   if(!cancelled){
-   auto text=hasAudio?asr.result(sampleRate):std::string{};
+   auto text=hasAudio?asr.capturedResult(sampleRate):std::string{};
    if(text.size()>16384)throw std::runtime_error("result too large");
    for(char& c:text)if(c=='\r'||c=='\n')c=' ';
    std::cout<<"RESULT "<<text<<"\n"<<std::flush;

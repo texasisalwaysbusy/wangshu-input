@@ -9,6 +9,11 @@ final class NativeBridge {
     static native String[] predictInNumbers(String before,String after,boolean english);
     static native String[] enhanceChineseNextWords(AssetManager assets,String before,String after,String[] base);
     static native String[] symbols(String category);
+    static native long createToneGuard();
+    // -1 blocks preview and final text, -2 only preview. Positive values restart at that frame.
+    static native int observeTone(long guard,short[] samples,int count);
+    static native int endTone(long guard);
+    static native void destroyToneGuard(long guard);
     static native String voiceMath(String text);
     static native String punctuation(int ascii,boolean chinese);
 }
