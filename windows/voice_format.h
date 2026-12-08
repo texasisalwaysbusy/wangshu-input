@@ -143,7 +143,7 @@ inline std::wstring numbers(const std::wstring& text) {
     static const std::wstring digitClass=L"0-9零〇一二三四五六七八九";
     static const std::wstring integerClass=digitClass+L"两十百千万亿";
     static const std::wstring numberClass=integerClass+L"点负";
-    static const std::wstring units=L"摄氏度|度|公斤|千克|克|公里|厘米|毫米|米|毫升|升|小时|个|件|元";
+    static const std::wstring units=L"摄氏度|度|公斤|千克|克|公里|英里|厘米|毫米|米|毫升|升|小时|个|件|元";
     static const std::wstring percentPrefix=L"百分之";
     static const std::wregex date(L"(["+digitClass+L"]{4})年(["+integerClass+L"]{1,3})月(["+integerClass+L"]{1,3})([日号])");
     // Java's default regex whitespace is ASCII. The wide CRT class can
@@ -165,7 +165,23 @@ inline std::wstring numbers(const std::wstring& text) {
         if (day>days[month-1]+(month==2&&leap?1:0)) return match.str();
         return std::to_wstring(year)+L"年"+std::to_wstring(month)+L"月"+std::to_wstring(day)+match[4].str();
     });
-    auto ids=rewrite(dates,identifier,[](const std::wsmatch& match,wchar_t) {
+    static const std::wregex calendarYear(
+        LR"(((?:生于|建于|成立于|始于|截至|直到)|(?:^|[。！？!?；;])[ \t]*)((?:一[〇零一二三四五六七八九]{3}|二[〇零][〇零一二三四五六七八九]{2}))年)");
+    static const std::wregex yearEvent(
+        LR"((?:(?![〇零一二三四五六七八九十百千万亿两年月日号级級龄齡代至到])[㐀-鿿]){2,6}[前后时])");
+    auto years=rewrite(dates,calendarYear,[&dates](const std::wsmatch& match,wchar_t) {
+        const auto end=static_cast<size_t>(match.position()+match.length());
+        const auto cue=match[1].str();
+        const bool anchored=!cue.empty() && (cue.back()==L'于' || cue==L"截至" || cue==L"直到");
+        const bool comma=end<dates.size() && std::wstring_view(L"，,").find(dates[end])!=std::wstring_view::npos;
+        const bool ended=end==dates.size() || std::wstring_view(L"。！？!?；;").find(dates[end])!=std::wstring_view::npos;
+        if (comma || (anchored && (ended || std::regex_search(dates.cbegin()+end,dates.cend(),yearEvent,
+                std::regex_constants::match_continuous)))) {
+            return cue+digits(match[2].str())+L"年";
+        }
+        return match.str();
+    });
+    auto ids=rewrite(years,identifier,[](const std::wsmatch& match,wchar_t) {
         return match[1].str()+digits(match[2].str());
     });
     auto percentages=rewrite(ids,percent,[](const std::wsmatch& match,wchar_t previous) {

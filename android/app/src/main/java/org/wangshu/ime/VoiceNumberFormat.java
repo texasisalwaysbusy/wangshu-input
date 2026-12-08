@@ -12,10 +12,17 @@ final class VoiceNumberFormat {
     private static final String DIGITS = "0-9零〇一二三四五六七八九";
     private static final String INTEGER = DIGITS + "两十百千万亿";
     private static final String NUMBER = INTEGER + "点负";
-    private static final String UNIT = "摄氏度|度|公斤|千克|克|公里|厘米|毫米|米|毫升|升|小时|个|件|元";
+    private static final String UNIT = "摄氏度|度|公斤|千克|克|公里|英里|厘米|毫米|米|毫升|升|小时|个|件|元";
     private static final String PERCENT_PREFIX = "百分之";
     private static final Pattern DATE = Pattern.compile("(?<![" + NUMBER + "])([" + DIGITS
             + "]{4})年([" + INTEGER + "]{1,3})月([" + INTEGER + "]{1,3})([日号])");
+    // Keep the cue in the match so it survives formatting. Bare years need a clause boundary and comma.
+    private static final Pattern CALENDAR_YEAR = Pattern.compile(
+            "((?:生于|建于|成立于|始于|截至|直到)|(?:^|[。！？!?；;])[ \\t]*)"
+            + "((?:一[〇零一二三四五六七八九]{3}|二[〇零][〇零一二三四五六七八九]{2}))年");
+    private static final Pattern YEAR_EVENT = Pattern.compile(
+            "(?:(?![〇零一二三四五六七八九十百千万亿两年月日号级級龄齡代至到])"
+            + "[\u3400-\u9fff]){2,6}[前后时]");
     private static final Pattern IDENTIFIER = Pattern.compile(
             "((?:验证码|邮编|编号|序列号)(?:是|为|[：:])\\s*)([" + DIGITS
                     + "]{1,20})(?=\\s*(?:[。！？!?，,；;]|$))");
@@ -43,7 +50,8 @@ final class VoiceNumberFormat {
     static String apply(String raw) {
         if (raw.length() > 8192) return raw;
         String dates = rewrite(DATE, raw, match -> formatDate(match, raw));
-        String identifiers = rewrite(IDENTIFIER, dates, match -> match.group(1) + digits(match.group(2)));
+        String years = rewrite(CALENDAR_YEAR, dates, match -> formatYear(match, dates));
+        String identifiers = rewrite(IDENTIFIER, years, match -> match.group(1) + digits(match.group(2)));
         String percentages = rewrite(PERCENT, identifiers, match -> formatPercent(match, identifiers));
         String quantities = rewrite(QUANTITY, percentages, match -> formatQuantity(match, percentages));
         String scores = rewrite(SCORE, quantities, match -> {
@@ -84,6 +92,18 @@ final class VoiceNumberFormat {
             cursor = match.end();
         } while (match.find());
         return result.append(text, cursor, text.length()).toString();
+    }
+
+    private static String formatYear(MatchResult match, String text) {
+        int end = match.end();
+        String cue = match.group(1);
+        boolean comma = end < text.length() && "，,".indexOf(text.charAt(end)) >= 0;
+        boolean anchored = cue.endsWith("于") || cue.equals("截至") || cue.equals("直到");
+        boolean ended = end == text.length() || "。！？!?；;".indexOf(text.charAt(end)) >= 0;
+        if (comma || (anchored && (ended || YEAR_EVENT.matcher(text).region(end, text.length()).lookingAt()))) {
+            return cue + digits(match.group(2)) + "年";
+        }
+        return match.group();
     }
 
     private static String formatDate(MatchResult match, String text) {

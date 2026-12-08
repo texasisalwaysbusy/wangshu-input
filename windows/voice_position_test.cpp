@@ -202,6 +202,9 @@ static void formatSuite(const std::filesystem::path& folder){
    {L"规格是百分之三点五公斤，编号X_二〇二六年二月九日。",
     L"规格是百分之三点五公斤，编号X_二〇二六年二月九日。"},
    {L"编号 A_三米；旧值-负三摄氏度。",L"编号 A_三米；旧值-负三摄氏度。"},
+   {L"差值为负两点五英里，编号 A_三英里。",L"差值为-2.5英里，编号 A_三英里。"},
+   {L"建于一九八四年，编号一九八四年",L"建于1984年，编号一九八四年"},
+   {L"直到一九八四年二月三十日；百分之六英里。",L"直到一九八四年二月三十日；百分之六英里。"},
    {L"比分为二十一比二十，球队连胜十五场的纪录。",L"比分为21比20，球队连胜15场的纪录。"},
    {L"比例为三比二，比分零三比二。提到连胜十五场地。",L"比例为三比二，比分零三比二。提到连胜十五场地。"},
    {ambiguous,ambiguous},{prose,prose}};
@@ -219,9 +222,9 @@ static void formatSuite(const std::filesystem::path& folder){
   TextServiceTestAccess::mathPanel(numeric.s,true);
   TextServiceTestAccess::loadSpeechFormat(numeric.s,path);
   auto math=reopened.modifyLearning(numbers.revision,[](wangshu::LearningData& data){data.speechFormat=Mode::Math;});
-  const std::string datedRatio=u8"两千克，根号。二〇二六年零二月零九日，增长百分之三点五。比分三比二，连胜五场。";
+  const std::string datedRatio=u8"两千克，根号。二〇二六年零二月零九日，增长百分之三点五。比分三比二，连胜五场。建于一九八四年，步行六英里。";
   TextServiceTestAccess::recognizeSpeech(numeric.s,datedRatio);
-  expect(numeric.enter()&&numeric.c->doc.value==L"before2千克，根号。2026年2月9日，增长3.5%。比分3比2，连胜5场。after");
+  expect(numeric.enter()&&numeric.c->doc.value==L"before2千克，根号。2026年2月9日，增长3.5%。比分3比2，连胜5场。建于1984年，步行6英里。after");
   Fixture maths;expect(TextServiceTestAccess::beginVoice(maths.s,maths.c));
   TextServiceTestAccess::loadSpeechFormat(maths.s,path);
   const std::string spoken=u8"根号。比分三比二。";
@@ -234,7 +237,7 @@ static void formatSuite(const std::filesystem::path& folder){
   TextServiceTestAccess::mathPanel(original.s,true);
   TextServiceTestAccess::loadSpeechFormat(original.s,path);
   TextServiceTestAccess::recognizeSpeech(original.s,datedRatio);
-  expect(original.enter()&&original.c->doc.value==L"before两千克，根号。二〇二六年零二月零九日，增长百分之三点五。比分三比二，连胜五场。after");
+  expect(original.enter()&&original.c->doc.value==L"before两千克，根号。二〇二六年零二月零九日，增长百分之三点五。比分三比二，连胜五场。建于一九八四年，步行六英里。after");
  });
 }
 int main(int argc,char** argv){

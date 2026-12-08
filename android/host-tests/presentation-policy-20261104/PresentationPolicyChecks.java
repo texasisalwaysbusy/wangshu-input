@@ -52,6 +52,15 @@ public final class PresentationPolicyChecks {
         eq(calls[0],1,"numeric mode does not call the math converter");
         eq(VoiceNumberFormat.apply("二〇二四年二月二十九日，称了两千零六克。"),
                 "2024年2月29日，称了2006克。","valid leap day and unit positions");
+        String yearsAndMiles = "建于一九八四年，误差负两点五英里，编号 A_三英里。";
+        eq(VoiceResultPolicy.NUMBERS.apply(yearsAndMiles,false,converter),
+                "建于1984年，误差-2.5英里，编号 A_三英里。","calendar cue, mile quantity and protected identifier");
+        eq(VoiceResultPolicy.RAW.apply(yearsAndMiles,true,converter),yearsAndMiles,"raw keeps years and miles");
+        eq(VoiceResultPolicy.MATH_SYMBOLS.apply(yearsAndMiles,true,text->text),
+                yearsAndMiles,"math bypasses year and mile formatting");
+        String invalidDateAndRatio = "直到一九八四年二月三十日；百分之六英里。";
+        eq(VoiceNumberFormat.apply(invalidDateAndRatio),invalidDateAndRatio,
+                "invalid date and percentage attached to a unit stay intact");
         String sport="比分为二十一比二十，球队连胜十五场的纪录。";
         eq(VoiceResultPolicy.NUMBERS.apply(sport,false,converter),"比分为21比20，球队连胜15场的纪录。",
                 "format explicit score and consecutive match count");
