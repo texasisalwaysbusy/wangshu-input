@@ -113,9 +113,13 @@ void tests(const fs::path& folder) {
     merge=second.previewBackup(backup,Now+5);
     check(merge.added==1&&merge.conflicts==1,"merge preview separates additions and duplicate entries");
     first.configure(state.revision,false,7,Now+5);
-    check(rejected([&]{second.restoreBackup(merge);})&&first.read(Now+5).items.size()==1,
+    check(rejected([&]{second.restoreBackup(merge,Now+5);})&&first.read(Now+5).items.size()==1,
           "restore refuses a preview when another instance changed settings");
-    second.restoreBackup(second.previewBackup(backup,Now+5));
+    merge=second.previewBackup(backup,Now+5);
+    const auto beforeExpiry=readBytes(path);
+    check(rejected([&]{second.restoreBackup(merge,Now+7*Day+5);})&&readBytes(path)==beforeExpiry,
+          "expiry after preview requires fresh review and leaves destination unchanged");
+    second.restoreBackup(merge,Now+5);
     state=first.read(Now+5);
     check(state.items.size()==2&&!state.recording&&state.retentionDays==7,
           "explicit backup merge preserves settings, including the disabled recording switch");
@@ -134,7 +138,7 @@ void tests(const fs::path& folder) {
           "unreadable canonical file blocks recording and remains intact");
     auto repair=damaged.previewBackup(backup,Now+5);
     check(repair.repairing&&repair.added==2&&readBytes(broken).empty(),"corruption repair preview preserves original bytes");
-    damaged.restoreBackup(repair);
+    damaged.restoreBackup(repair,Now+5);
     const auto restored=damaged.read(Now+5);
     unsigned archives=0;
     for(const auto& file:fs::directory_iterator(folder)){
@@ -146,7 +150,7 @@ void tests(const fs::path& folder) {
           "confirmed repair retains the corrupt source and starts with recording off");
     check(rejected([&]{damaged.previewBackup(broken,Now+5);}),
           "live store cannot be interpreted as a user-selected backup");
-    check(rejected([&]{first.restoreBackup(repair);}),"restore preview is bound to its original store");
+    check(rejected([&]{first.restoreBackup(repair,Now+5);}),"restore preview is bound to its original store");
 
     state=first.read(Now+Day+5);
     first.configure(state.revision,true,1,Now+Day+5);

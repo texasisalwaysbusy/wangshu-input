@@ -241,7 +241,7 @@ struct App {
         if(plan.repairing)message+=L"\n当前文件不可读，将原样另存。恢复后的记录开关为关闭。";
         if(MessageBoxW(window,message.c_str(),L"剪贴板备份预览 · 确认恢复？",
                        MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)!=IDYES)return;
-        clipboard->restoreBackup(plan);
+        clipboard->restoreBackup(plan,now());
         reloadClipboard();
     }
     void exportClipboard(){

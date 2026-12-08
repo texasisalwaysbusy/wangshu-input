@@ -312,18 +312,20 @@ ClipboardRestorePreview ClipboardStore::previewBackup(const std::wstring& source
     return preview;
 }
 
-void ClipboardStore::restoreBackup(const ClipboardRestorePreview& preview) const {
+void ClipboardStore::restoreBackup(const ClipboardRestorePreview& preview,std::uint64_t now) const {
     WriteLock lock(path,ClipboardLockTimeout);
     if (preview.store!=path||storedBytes()!=preview.expected)
         throw std::runtime_error("Clipboard history changed; preview again");
     if (!preview.repairing&&!preview.added) return;
+    auto next=preview.result;
+    if (expire(next,now))
+        throw std::runtime_error("Clipboard items expired; preview again");
     if (preview.repairing) {
         if (!preview.expected) throw std::runtime_error("Clipboard recovery source is missing");
         const auto retained=path+L"."+uniqueSuffix()+L".invalid";
         writeCreated(retained,*preview.expected);
         if (readBytes(retained)!=*preview.expected) throw std::runtime_error("Clipboard recovery source could not be retained");
     }
-    auto next=preview.result;
     save(next);
 }
 

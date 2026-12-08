@@ -52,7 +52,7 @@ public:
 
     void exportBackup(const std::wstring& destination,const std::string& revision,std::uint64_t now) const;
     ClipboardRestorePreview previewBackup(const std::wstring& source,std::uint64_t now) const;
-    void restoreBackup(const ClipboardRestorePreview& preview) const;
+    void restoreBackup(const ClipboardRestorePreview& preview,std::uint64_t now) const;
 
 private:
     std::wstring path;
