@@ -1299,7 +1299,6 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         if(items.size()==builtinCandidates.size()&&
                 std::equal(items.begin(),items.end(),builtinCandidates.begin(),same)){stop();return;}
         for(const auto& original:builtinCandidates){
-            if(original.annotation=="语料下一词")continue;
             if(std::none_of(items.begin(),items.end(),[&](const auto& item){return same(item,original);})){
                 stop();return;
             }

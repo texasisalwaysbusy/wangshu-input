@@ -201,7 +201,7 @@ final class PersonalPhraseAssociation implements AutoCloseable {
                 List<Choice> values=new ArrayList<>();
                 for(Choice value:base.choices)if(!value.builtin)values.add(value);
                 Set<String> seen=new HashSet<>();
-                Set<String> returnedLocal=new HashSet<>();
+                Map<String,String> returnedLocal=new HashMap<>();
                 for(Choice value:values)seen.add(value.suffix);
                 int accepted=0;
                 for(Choice value:enhanced) {
@@ -209,13 +209,12 @@ final class PersonalPhraseAssociation implements AutoCloseable {
                     if(value==null||!value.builtin||value.suffix==null||value.suffix.isEmpty()||
                             value.suffix.length()>128||!seen.add(value.suffix))continue;
                     values.add(value);
-                    returnedLocal.add(value.suffix);
+                    returnedLocal.put(value.suffix,value.label);
                     accepted++;
                 }
-                if(accepted==0||!values.get(0).suffix.equals(base.suffix)||
-                        !returnedLocal.contains(local.get(0).suffix))return;
+                if(accepted==0||!values.get(0).suffix.equals(base.suffix))return;
                 for(Choice value:local){
-                    if(!value.label.equals("语料下一词")&&!returnedLocal.contains(value.suffix))return;
+                    if(!value.label.equals(returnedLocal.get(value.suffix)))return;
                 }
                 handler.post(()->publishEnhancement(job,values));
             }catch(RuntimeException unavailable){

@@ -46,7 +46,8 @@ public class LocalControllerChecks {
   public void unavailable(){unavailable++;}public void close(){controller.close();}
   void undo(){Runnable current=controller.undoAction();if(current!=null)current.run();}
   void request()throws Exception{controller.request();Handler.advance(120);await(()->visible!=null);}
-  void startModel()throws Exception {
+  void startModel()throws Exception {startModel(false);}
+  void startModel(boolean alternate)throws Exception {
    saved=false;
    model=true;
    language=PersonalPhraseSuggestions.Language.CHINESE;
@@ -55,9 +56,10 @@ public class LocalControllerChecks {
    modelStarted=new CountDownLatch(1);
    modelRelease=new CountDownLatch(1);
    modelReturned=new CountDownLatch(1);
-   localOverride=List.of(new PersonalPhraseAssociation.Choice("看看","语料下一词",true));
+   var first=new PersonalPhraseAssociation.Choice("看看","语料下一词",true);
+   localOverride=alternate?List.of(first,new PersonalPhraseAssociation.Choice("走走","语料下一词",true)):List.of(first);
    request();
-   check(modelStarted.await(2,TimeUnit.SECONDS)&&!visible.enhanced&&visible.choices.size()==1,
+   check(modelStarted.await(2,TimeUnit.SECONDS)&&!visible.enhanced&&visible.choices.size()==localOverride.size(),
          "normal choice is displayed while optional model is held");
   }
  }
@@ -85,6 +87,18 @@ public class LocalControllerChecks {
    check(d.choices.size()==8,"local-only grouped display bounded at eight");
    f.owner=new InputConnection(){};f.session++;
    f.controller.accept(d,d.choices.get(7));check(f.inserts==0,"late alternate lane cannot write a replacement editor");
+  }
+  try(F f=new F()){
+   f.startModel(true);var base=f.visible;
+   var enhancementWorker=PersonalPhraseAssociation.class.getDeclaredField("enhancementWorker");
+   enhancementWorker.setAccessible(true);
+   var worker=(ExecutorService)enhancementWorker.get(f.controller);
+   f.modelRelease.countDown();
+   worker.submit(()->{}).get(2,TimeUnit.SECONDS);
+   Handler.pump();
+   check(f.visible==base,"model cannot publish a list that dropped a base next word");
+   f.controller.accept(base,base.choices.get(1));
+   check(f.text.equals("我们一起去走走")&&f.inserts==1,"original next-word choice stays selectable");
   }
   try(F f=new F()){
    f.startModel();

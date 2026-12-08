@@ -383,6 +383,16 @@ static int enhancementSuite(){
      auto result=f.c->flush();
      expect(result.size()==1&&SUCCEEDED(result[0])&&f.c->doc.value==std::wstring(ModelText)+L"是");
  });
+ test("an enhancement that drops a base next word leaves the base display selectable",[]{
+     Fixture f;f.builtin();f.text(ModelText);
+     WindowsPersonalTestAccess::enhancer(f.s,[](const auto& base,const auto&,const auto&){
+         return std::vector<wangshu::Candidate>{base.front(),{"市场","模型下一词",0}};
+     });
+     f.release();f.waitBase();auto original=f.ui();f.waitPrediction();
+     expect(f.at(1)==L"是乎"&&SUCCEEDED(original->SetSelection(1))&&SUCCEEDED(original->Finalize()));
+     original->Release();
+     expect(f.c->doc.value==std::wstring(ModelText)+L"是乎"&&f.c->doc.textWrites==1);
+ });
  test("prediction fixtures release COM references and windows",[]{expect(objectCount==0&&predictionWindowCount==0);});
  std::cout<<"RESULT "<<passed<<" passed, "<<failed<<" failed; two-stage Windows prediction, mock TSF only"<<std::endl;
  return failed?1:0;
@@ -473,22 +483,30 @@ static int builtinSuite(){
  });
  test("Chinese next-word choice preserves separated right-side text",[]{
      Fixture f;f.builtin();f.text(L"你想不想，之后再说");f.c->doc.cursor=4;f.release();
-     f.waitPrediction();expect(f.at(2)==L"一起");
-     auto p=f.ui();expect(SUCCEEDED(p->SetSelection(2)));auto committed=p->Finalize();p->Release();
+     f.waitPrediction();
+     const auto& candidates=WindowsPersonalTestAccess::displayedPredictions(f.s);
+     auto retained=std::find_if(candidates.begin(),candidates.end(),[](const auto& row){
+         return row.text=="一起"&&row.annotation=="语料下一词";
+     });
+     expect(retained!=candidates.end()&&f.c->doc.textWrites==0);
+     const auto choice=static_cast<UINT>(retained-candidates.begin());
+     expect(f.at(choice)==L"一起");
+     auto p=f.ui();expect(SUCCEEDED(p->SetSelection(choice)));auto committed=p->Finalize();p->Release();
      expect(SUCCEEDED(committed));
-     expect(f.c->doc.value==L"你想不想一起，之后再说");
+     expect(f.c->doc.value==L"你想不想一起，之后再说"&&f.c->doc.textWrites==1&&f.c->doc.cursor==6);
  });
  test("Chinese completion and next-word lanes both arrive through the native worker",[]{
      Fixture f;f.builtin();f.text(L"一个小，之后");f.c->doc.cursor=3;f.release();
      f.waitPrediction();
      const auto& values=WindowsPersonalTestAccess::displayedPredictions(f.s);
      expect(values.size()>=2&&values.size()<=8&&values[0].annotation=="语料补全"&&
-            values[1].annotation=="语料下一词");
+            values[1].annotation=="语料下一词"&&values[1].text=="男孩");
      const auto alternate=f.at(1);
      expect(alternate==wide(values[1].text)&&f.c->doc.value==L"一个小，之后");
      auto p=f.ui();expect(SUCCEEDED(p->SetSelection(1)));
      auto result=p->Finalize();p->Release();
-     expect(SUCCEEDED(result)&&f.c->doc.value==L"一个小"+alternate+L"，之后");
+     expect(SUCCEEDED(result)&&f.c->doc.value==L"一个小"+alternate+L"，之后"&&
+            f.c->doc.textWrites==1&&f.c->doc.cursor==5);
  });
  test("queued alternate-lane selection cannot insert after the caret changes",[]{
      Fixture f;f.builtin();f.text(L"一个小，之后");f.c->doc.cursor=3;f.release();f.waitPrediction();

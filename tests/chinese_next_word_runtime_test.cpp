@@ -55,14 +55,25 @@ static Json checks(const OrtApiBase* api, const std::string& graph, const std::s
     auto ranked = model.rank(u"我在北京");
     require(!ranked.empty(), "control result empty");
     const auto result = wangshu::addChineseNextWords(base, "我在北京", "，做", model);
-    require(result.front().text == "中" &&
+    require(result.size()>base.size() && result[0].text=="中" && result[0].score==27 &&
+        result[1].text=="的" && result[1].annotation=="语料下一词" && result[1].score==10 &&
         std::none_of(result.begin(), result.end(), [](const auto& entry) { return entry.text == "做"; }),
-        "right-side duplicate shown");
+        "enhancement removed a base row or included a right-side duplicate");
+    auto full = base;
+    for (const auto* word : {"天", "地", "春", "夏", "秋", "冬"})
+        full.push_back({word,"语料下一词",11});
+    const auto unchanged = wangshu::addChineseNextWords(full, "我在北京", "", model);
+    const auto same = [](const auto& a, const auto& b){
+        return a.text==b.text && a.annotation==b.annotation && a.score==b.score;
+    };
+    require(unchanged.size()==8 && std::equal(full.begin(),full.end(),unchanged.begin(),same),
+        "enhancement replaced a row in a full base display");
     auto example = wangshu::addChineseNextWords({{"看书", "本地例句", 0}}, "我在北京", "", model);
     require(example.size() == 1 && example.front().text == "看书", "finite example changed");
     require(model.rank(u"").empty() && model.rank(std::u16string(257, u'中')).empty() &&
         model.rank(std::u16string(1, char16_t(0xd800))).empty(), "invalid context accepted");
-    return Json{{"rejected_assets", rejected}, {"guarded_contexts", 7}, {"invalid_contexts", 3}};
+    return Json{{"rejected_assets", rejected}, {"guarded_contexts", 7}, {"invalid_contexts", 3},
+        {"basis_retention", "PASS"}, {"full_base_retention", "PASS"}};
 }
 
 int wmain(int argc, wchar_t** argv) {

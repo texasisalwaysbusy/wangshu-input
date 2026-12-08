@@ -238,7 +238,8 @@ std::vector<ChineseNextWord::Prediction> ChineseNextWord::rank(std::u16string_vi
 
 std::vector<Candidate> addChineseNextWords(const std::vector<Candidate>& baseline,
     const std::string& before, const std::string& after, const ChineseNextWord& model) {
-    if (baseline.empty() || baseline.size() > 8 ||
+    constexpr size_t displayLimit = 8;
+    if (baseline.empty() || baseline.size() >= displayLimit ||
         !std::all_of(baseline.begin(), baseline.end(), [](const Candidate& candidate) {
             return completion(candidate) || candidate.annotation == "语料下一词";
         })) return baseline;
@@ -247,37 +248,30 @@ std::vector<Candidate> addChineseNextWords(const std::vector<Candidate>& baselin
     const auto line = local_prediction::eligibleLine(left, right, 4);
     if (line.empty() || !local_prediction::han(line.back())) return baseline;
 
-    std::vector<Candidate> completions, next;
+    std::vector<Candidate> additions;
     std::set<std::string> seen;
-    for (const auto& candidate : baseline) {
-        if (!completion(candidate)) continue;
-        completions.push_back(candidate);
-        seen.insert(candidate.text);
-    }
-    auto add = [&](const Candidate& candidate) {
-        if (next.size() < NextWordLimit && seen.insert(candidate.text).second) next.push_back(candidate);
-    };
-    const bool completionFirst = completion(baseline.front());
-    if (!completionFirst) add(baseline.front());
+    for (const auto& candidate : baseline) seen.insert(candidate.text);
+    const size_t available = std::min(NextWordLimit, displayLimit - baseline.size());
     for (const auto& prediction : model.rank(line)) {
-        if (next.size() == NextWordLimit) break;
+        if (additions.size() == available) break;
         const auto word = utf16(prediction.token);
         if (!hanWord(word) || local_prediction::duplicate(word, right)) continue;
-        const auto original = std::find_if(baseline.begin(), baseline.end(), [&](const Candidate& value) {
-            return value.text == prediction.token;
-        });
-        add(original != baseline.end() ? *original : Candidate{prediction.token, "模型下一词", 0});
+        if (seen.insert(prediction.token).second)
+            additions.push_back({prediction.token, "模型下一词", 0});
     }
-    for (const auto& candidate : baseline) {
-        if (!completion(candidate)) add(candidate);
+    if (additions.empty()) return baseline;
+    // Keep the lead from each existing lane visible when both are present.
+    // All later baseline choices retain their order and remain selectable.
+    const size_t pinned = baseline.size() > 1 &&
+        completion(baseline[0]) != completion(baseline[1]) ? 2 : 1;
+    std::vector<Candidate> display(baseline.begin(), baseline.begin() + pinned);
+    display.reserve(baseline.size() + additions.size());
+    size_t nextBase = pinned;
+    for (auto& addition : additions) {
+        display.push_back(std::move(addition));
+        if (nextBase < baseline.size()) display.push_back(baseline[nextBase++]);
     }
-    const auto& first = completionFirst ? completions : next;
-    const auto& second = completionFirst ? next : completions;
-    std::vector<Candidate> display;
-    for (size_t i = 0; i < std::max(first.size(), second.size()); ++i) {
-        if (i < first.size()) display.push_back(first[i]);
-        if (i < second.size()) display.push_back(second[i]);
-    }
+    display.insert(display.end(), baseline.begin() + nextBase, baseline.end());
     return display;
 }
 }  // namespace wangshu
