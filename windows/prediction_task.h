@@ -3,6 +3,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <utility>
 #include "../core/engine.h"
 
@@ -12,13 +13,49 @@ namespace wangshu {
 // TSF objects and all candidate validation stay on the apartment thread.
 class PredictionTask {
 public:
+    class Cancellation {
+    public:
+        using Stop = void (*)(void*);
+
+        bool cancelled() const { return cancelled_.load(std::memory_order_acquire); }
+
+        bool attach(void* context, Stop stop) {
+            std::lock_guard lock(mutex_);
+            if (cancelled() || stop_) return false;
+            context_ = context;
+            stop_ = stop;
+            return true;
+        }
+
+        void detach() {
+            std::lock_guard lock(mutex_);
+            stop_ = nullptr;
+            context_ = nullptr;
+        }
+
+    private:
+        friend class PredictionTask;
+
+        void cancel() {
+            std::lock_guard lock(mutex_);
+            if (cancelled_.exchange(true, std::memory_order_acq_rel)) return;
+            if (stop_) stop_(context_);
+        }
+
+        std::atomic<bool> cancelled_{false};
+        std::mutex mutex_;
+        void* context_ = nullptr;
+        Stop stop_ = nullptr;
+    };
+
     using Enhance = std::function<std::vector<Candidate>(const std::vector<Candidate>&,
-        const std::string&,const std::string&)>;
+        const std::string&,const std::string&,Cancellation&)>;
 
 private:
+    using Query = std::function<std::vector<Candidate>(Cancellation&)>;
     struct Payload {
         std::shared_ptr<PredictionTask> task;
-        std::function<std::vector<Candidate>()> query;
+        Query query;
         HMODULE module=nullptr;
     };
 
@@ -27,8 +64,8 @@ private:
         if (input->module) FreeLibraryWhenCallbackReturns(instance, input->module);
         auto result = input->task;
         try {
-            if (!result->cancelled_.load(std::memory_order_acquire))
-                result->candidates_ = input->query();
+            if (!result->cancellation_.cancelled())
+                result->candidates_ = input->query(result->cancellation_);
         } catch (...) {
             // A failed optional query leaves ordinary input available.
         }
@@ -37,10 +74,10 @@ private:
     }
 
     std::atomic<bool> ready_{false};
-    std::atomic<bool> cancelled_{false};
+    Cancellation cancellation_;
     std::vector<Candidate> candidates_;
 
-    static std::shared_ptr<PredictionTask> schedule(std::function<std::vector<Candidate>()> query) {
+    static std::shared_ptr<PredictionTask> schedule(Query query) {
         auto task = std::make_shared<PredictionTask>();
         auto input = std::make_unique<Payload>(Payload{task,std::move(query),nullptr});
         HMODULE module = nullptr;
@@ -59,7 +96,7 @@ public:
     static std::shared_ptr<PredictionTask> start(std::shared_ptr<const Engine> engine,
             std::string before, std::string after, bool english, bool numericPanel = false) {
         if (!engine || before.empty() || before.size() > 1024 || after.size() > 1024) return {};
-        return schedule([engine=std::move(engine),before=std::move(before),after=std::move(after),english,numericPanel] {
+        return schedule([engine=std::move(engine),before=std::move(before),after=std::move(after),english,numericPanel](Cancellation&) {
             return engine->predictForDisplay(before,after,english,numericPanel);
         });
     }
@@ -69,16 +106,16 @@ public:
         if (!provider || base.empty() || base.size()>8 || before.empty() ||
                 before.size()>1024 || after.size()>1024) return {};
         return schedule([provider=std::move(provider),base=std::move(base),
-                         before=std::move(before),after=std::move(after)] {
-            return provider(base,before,after);
+                         before=std::move(before),after=std::move(after)](Cancellation& cancellation) {
+            return provider(base,before,after,cancellation);
         });
     }
 
     bool ready() const { return ready_.load(std::memory_order_acquire); }
     // Keep the slot occupied until the callback exits, even after cancellation.
-    void cancel() { cancelled_.store(true, std::memory_order_release); }
+    void cancel() { cancellation_.cancel(); }
     std::vector<Candidate> take() {
-        if (!ready() || cancelled_.load(std::memory_order_acquire)) return {};
+        if (!ready() || cancellation_.cancelled()) return {};
         return std::move(candidates_);
     }
 };

@@ -47,14 +47,22 @@ public:
     explicit BundledNextWord(std::filesystem::path folder):folder_(std::move(folder)){}
 
     std::vector<Candidate> predict(const std::vector<Candidate>& base,
-            const std::string& before,const std::string& after) {
+            const std::string& before,const std::string& after,PredictionTask::Cancellation& cancellation) {
+        if(cancellation.cancelled())return {};
         std::unique_lock<std::mutex> lock(mutex_,std::try_to_lock);
         if(!lock.owns_lock())return {};
         if(!attempted_){
             attempted_=true;
             initialize();
         }
-        return model_?addChineseNextWords(base,before,after,*model_):std::vector<Candidate>{};
+        if(!model_)return {};
+        ChineseNextWord::Cancellation run;
+        if(!cancellation.attach(&run,[](void* active){
+            static_cast<ChineseNextWord::Cancellation*>(active)->cancel();
+        }))return {};
+        const auto detach=[](PredictionTask::Cancellation* bound){bound->detach();};
+        std::unique_ptr<PredictionTask::Cancellation,decltype(detach)> binding(&cancellation,detach);
+        return addChineseNextWords(base,before,after,*model_,&run);
     }
 private:
     void initialize() {
@@ -84,8 +92,9 @@ PredictionTask::Enhance makeBundledNextWord(const std::filesystem::path& locatio
     if(!location.is_absolute()||sizeof(void*)!=8)return {};
     auto bundle=std::make_shared<BundledNextWord>(location);
     return [bundle=std::move(bundle)](const std::vector<Candidate>& base,
-                                    const std::string& before,const std::string& after) {
-        return bundle->predict(base,before,after);
+                                    const std::string& before,const std::string& after,
+                                    PredictionTask::Cancellation& cancellation) {
+        return bundle->predict(base,before,after,cancellation);
     };
 }
 }

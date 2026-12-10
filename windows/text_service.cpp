@@ -307,6 +307,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     bool voiceStopInProgress=false,voiceSapiStarting=false;
     bool calculationAssociation=false;std::string associationPersonalRevision,associationLearningRevision;
     std::string calculation;wangshu::context_math::Kind calculationKind=wangshu::context_math::Kind::Value;std::shared_ptr<const wangshu::voice_position::Snapshot> calculationPosition;ITfContext* calculationTarget=nullptr;unsigned long long calculationGeneration=0;
+    enum class PredictionStage { Base, WaitingForModel, Model };
     struct PredictionRequest {
         std::shared_ptr<ITfContext> target;
         std::shared_ptr<const wangshu::voice_position::Snapshot> position;
@@ -315,7 +316,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         unsigned modes;
         bool english, numericPanel;
         std::string before, after;
-        bool enhancing=false;
+        PredictionStage stage=PredictionStage::Base;
     };
     std::shared_ptr<PredictionRequest> predictionRequest;
     std::shared_ptr<wangshu::PredictionTask> predictionWork;
@@ -1242,7 +1243,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         const auto now=GetTickCount64();
         predictionRequest=std::make_shared<PredictionRequest>(PredictionRequest{
             std::move(owner),{},std::move(settings),generation,requestRevision,focusEpoch,
-            now+60,now+750,candidateModes(),!chinese,math,{},{},false});
+            now+60,now+750,candidateModes(),!chinese,math,{},{},PredictionStage::Base});
         if(!SetTimer(predictionWindow,PredictionTimer,30,nullptr))stopPrediction();
     }
     std::shared_ptr<const wangshu::voice_position::Snapshot> predictionPosition(ITfContext* context){
@@ -1261,7 +1262,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         try{
             if(!request||!predictionCurrent(*request)){stop();return;}
             if(GetTickCount64()<request->due)return;
-            if(request->enhancing){
+            if(request->stage!=PredictionStage::Base){
                 if(predictionEnhancement&&!predictionEnhancement->ready())return;
             }else if(predictionWork&&!predictionWork->ready())return;
             if(!predictionSettingsCurrent(*request)){stop();return;}
@@ -1284,7 +1285,11 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             }
             if(!(*fresh==*request->position)||
                     !predictionSettingsCurrent(*request)||!predictionCurrent(*request)){stop();return;}
-            if(request->enhancing){
+            if(request->stage==PredictionStage::WaitingForModel){
+                if(!beginPredictionEnhancement(*request))stop();
+                return;
+            }
+            if(request->stage==PredictionStage::Model){
                 publishPredictionEnhancement(request);
                 return;
             }
@@ -1292,11 +1297,10 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             auto items=predictionWork->take();
             predictionWork.reset();
             if(items.empty()){stop();return;}
-            if(predictionEnhancement&&predictionEnhancement->ready())predictionEnhancement.reset();
             auto ordinary=[](const wangshu::Candidate& item){
                 return item.annotation=="语料补全"||item.annotation=="词典补全"||item.annotation=="语料下一词";
             };
-            const bool enhance=predictionEnhancer&&!predictionEnhancement&&!request->english&&
+            const bool enhance=predictionEnhancer&&!request->english&&
                 !request->numericPanel&&std::all_of(items.begin(),items.end(),ordinary);
             if(!enhance)stop();
             std::string first=items.front().text;
@@ -1309,12 +1313,20 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             status=std::move(hint);update();
             if(!enhance)return;
             if(!predictionCurrent(*request)){stop();return;}
-            request->enhancing=true;
+            request->stage=PredictionStage::WaitingForModel;
             request->expires=std::min(request->expires,GetTickCount64()+350);
-            predictionEnhancement=wangshu::PredictionTask::enhance(predictionEnhancer,builtinCandidates,
-                request->before,request->after);
-            if(!predictionEnhancement)stop();
+            if(!beginPredictionEnhancement(*request))stop();
         }catch(...){stop();}
+    }
+    bool beginPredictionEnhancement(PredictionRequest& request){
+        // An older cancelled invocation can still be returning from a native
+        // operation. Keep the current base visible and retry on the next poll.
+        if(predictionEnhancement&&!predictionEnhancement->ready())return true;
+        predictionEnhancement=wangshu::PredictionTask::enhance(predictionEnhancer,builtinCandidates,
+            request.before,request.after);
+        if(!predictionEnhancement)return false;
+        request.stage=PredictionStage::Model;
+        return true;
     }
     void publishPredictionEnhancement(const std::shared_ptr<PredictionRequest>& request){
         auto stop=[&]{if(predictionRequest==request)stopPrediction();};

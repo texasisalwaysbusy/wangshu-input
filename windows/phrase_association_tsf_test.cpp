@@ -455,11 +455,22 @@ static void selectionNotificationChecks(){
 constexpr wchar_t ModelText[]=L"竞争对手的价格远低于";
 struct DelayedModel {
     std::atomic<bool> entered{false},release{false},finished{false};
-    static std::shared_ptr<DelayedModel> start(Fixture& f){
+    std::atomic<unsigned> signals{0};
+    bool releaseOnCancel=false;
+    static std::shared_ptr<DelayedModel> start(Fixture& f,bool releaseOnCancel=false){
         auto state=std::make_shared<DelayedModel>();
-        WindowsPersonalTestAccess::enhancer(f.s,[state](const auto& base,const auto&,const auto&){
+        state->releaseOnCancel=releaseOnCancel;
+        WindowsPersonalTestAccess::enhancer(f.s,[state](const auto& base,const auto&,const auto&,
+                wangshu::PredictionTask::Cancellation& cancellation){
+            if(!cancellation.attach(state.get(),[](void* payload){
+                auto* state=static_cast<DelayedModel*>(payload);
+                ++state->signals;
+                if(state->releaseOnCancel)state->release=true;
+            }))return std::vector<wangshu::Candidate>{};
+            const auto detach=[](wangshu::PredictionTask::Cancellation* bound){bound->detach();};
+            std::unique_ptr<wangshu::PredictionTask::Cancellation,decltype(detach)> binding(&cancellation,detach);
             state->entered=true;
-            const auto expires=GetTickCount64()+500;
+            const auto expires=GetTickCount64()+1000;
             while(!state->release.load()&&GetTickCount64()<expires)Sleep(1);
             auto items=base;
             items.insert(items.begin()+1,{"市场","模型下一词",0});
@@ -473,11 +484,14 @@ struct DelayedModel {
         expect(f.first()==L"是"&&f.at(1)==L"是乎");
         return state;
     }
-    void finish(){
-        release=true;
+    void waitFinished(){
         const auto expires=GetTickCount64()+1000;
         while(!finished.load()&&GetTickCount64()<expires)Sleep(1);
         expect(finished.load());
+    }
+    void finish(){
+        release=true;
+        waitFinished();
     }
 };
 }
@@ -485,7 +499,7 @@ struct DelayedModel {
 static int enhancementSuite(){
  test("cancelled worker cannot deliver a completed result",[]{
      auto task=wangshu::PredictionTask::enhance(
-         [](const auto& base,const auto&,const auto&){return base;},{{"word","",0}},"a","");
+         [](const auto& base,const auto&,const auto&,auto&){return base;},{{"word","",0}},"a","");
      expect(bool(task));
      const auto deadline=GetTickCount64()+1000;
      while(!task->ready()&&GetTickCount64()<deadline)Sleep(1);
@@ -536,9 +550,26 @@ static int enhancementSuite(){
      expect(f.at(1)==L"是乎"&&FAILED(f.choose())&&f.c->doc.value==ModelText);
  });
  test("model result is discarded after focus loss",[]{
-     Fixture f;auto work=DelayedModel::start(f);
-     f.s->OnSetFocus(FALSE);work->finish();f.waitPrediction();
-     expect(!f.m->element&&f.c->doc.value==ModelText);
+     Fixture f;auto work=DelayedModel::start(f,true);
+     f.s->OnSetFocus(FALSE);work->waitFinished();f.waitPrediction();
+     expect(work->signals==1&&!f.m->element&&f.c->doc.value==ModelText);
+ });
+ test("an eligible replacement runs after the retired enhancement releases its slot",[]{
+     Fixture f;auto prior=DelayedModel::start(f);
+     WindowsPersonalTestAccess::expire(f.s);
+     expect(prior->signals==1&&!prior->finished);
+     auto calls=std::make_shared<std::atomic<unsigned>>(0);
+     WindowsPersonalTestAccess::enhancer(f.s,[calls](const auto& base,const auto&,const auto&,auto&){
+         ++*calls;
+         auto result=base;
+         result.insert(result.begin()+1,{"预算","模型下一词",0});
+         return result;
+     });
+     f.release();f.waitBase();
+     expect(f.at(1)==L"是乎"&&calls->load()==0&&!prior->finished);
+     prior->finish();
+     f.waitPrediction();
+     expect(prior->signals==1&&calls->load()==1&&f.at(1)==L"预算"&&f.c->doc.value==ModelText);
  });
  test("selection cancels a pending model before the deferred edit runs",[]{
      Fixture f;auto work=DelayedModel::start(f);
@@ -549,7 +580,7 @@ static int enhancementSuite(){
  });
  test("an enhancement that drops a base next word leaves the base display selectable",[]{
      Fixture f;f.builtin();f.text(ModelText);
-     WindowsPersonalTestAccess::enhancer(f.s,[](const auto& base,const auto&,const auto&){
+     WindowsPersonalTestAccess::enhancer(f.s,[](const auto& base,const auto&,const auto&,auto&){
          return std::vector<wangshu::Candidate>{base.front(),{"市场","模型下一词",0}};
      });
      f.release();f.waitBase();auto original=f.ui();f.waitPrediction();
