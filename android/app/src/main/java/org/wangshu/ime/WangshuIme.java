@@ -1154,6 +1154,14 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                     selection!=emojiSelectionRevision)return false;
             if(expected!=null&&!sameVoiceSnapshot(expected,connectionSnapshot(owner,true)))return false;
             if(!current.getAsBoolean()||!textWriteCurrent(bound,bound.raw)||selection!=emojiSelectionRevision)return false;
+            // Eligibility and connection queries can change the same editor without a
+            // selection callback. Keep the last document read next to the mutation.
+            if(expected!=null){
+                if(hostReportsComposing())return false;
+                SplitSelection.Snapshot latest=connectionSnapshot(owner,true);
+                if(hostReportsComposing()||!sameVoiceSnapshot(expected,latest)
+                        ||!textWriteFields(bound,bound.raw)||selection!=emojiSelectionRevision)return false;
+            }
             if(deleteBefore>0)return owner.deleteSurroundingText(deleteBefore,0);
             if(!insertEditorText(owner,value))return false;
             try{

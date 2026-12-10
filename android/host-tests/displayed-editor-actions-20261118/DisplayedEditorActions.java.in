@@ -61,6 +61,9 @@ final class DisplayedEditorActions {
         return a!=null&&b!=null&&a.start==b.start&&a.end==b.end&&a.text.equals(b.text);
     }
     void switchField(){editor=second;inputSession++;emojiViewGeneration++;}
+    boolean composing;
+    boolean hostReportsComposing(){return composing;}
+    boolean textWriteFields(TextWrite bound,String raw){return bound.session==inputSession&&raw.isEmpty();}
     /* PRODUCTION */
     boolean displayed(SplitSelection.Snapshot expected,String text,int delete,BooleanSupplier allowed)throws Exception {
         java.lang.reflect.Method method=getClass().getDeclaredMethod("writeDisplayedAction",InputConnection.class,
@@ -106,6 +109,28 @@ final class DisplayedEditorActions {
             moved.onCancel=()->moved.first.caret=2;
             check(!moved.displayed(expected,"",4,()->true)&&moved.first.writes==0,
                     "snapshot rescanned after cleanup protects an unreported caret move before undo");
+            for(boolean undo:new boolean[]{false,true}){
+                for(int change=0;change<3;change++){
+                    DisplayedEditorActions late=new DisplayedEditorActions();
+                    SplitSelection.Snapshot original=late.connectionSnapshot(late.first,true);
+                    final int kind=change;
+                    late.onRead=()->late.onConnection=()->{
+                        if(kind==0)late.first.caret=4;
+                        if(kind==1)late.first.text="REPLACED";
+                        if(kind==2)late.composing=true;
+                    };
+                    boolean ok=late.displayed(original,undo?"":" suffix",undo?4:0,()->true);
+                    check(!ok&&late.first.writes==0&&late.second.writes==0&&
+                            late.first.text.equals(kind==1?"REPLACED":"ORIGINAL")&&
+                            late.first.caret==(kind==0?4:8)&&!late.pendingCommitInFlight,
+                            "final owner query change "+kind+" refuses "+(undo?"undo":"insertion"));
+                }
+            }
+            DisplayedEditorActions reentered=new DisplayedEditorActions();
+            SplitSelection.Snapshot target=reentered.connectionSnapshot(reentered.first,true);
+            reentered.onRead=()->reentered.onRead=reentered::switchField;
+            check(!reentered.displayed(target," suffix",0,()->true)&&reentered.first.writes==0&&
+                    reentered.second.writes==0,"field switch during final read refuses insertion");
             DisplayedEditorActions invalidated=new DisplayedEditorActions();
             SplitSelection.Snapshot origin=invalidated.connectionSnapshot(invalidated.first,true);
             check(!invalidated.displayed(origin," suffix",0,()->false)&&invalidated.first.writes==0,

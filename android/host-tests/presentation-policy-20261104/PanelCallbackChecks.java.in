@@ -51,6 +51,8 @@ public final class PanelCallbackChecks {
     InputConnection getCurrentInputConnection(){return editor;}boolean isInputViewShown(){return shown;}
     boolean emojiPanelActive(){return emoji;}
     boolean textWriteCurrent(TextWrite bound,String raw){return bound.owner==editor&&bound.session==inputSession&&raw.isEmpty();}
+    boolean hostReportsComposing(){throw new AssertionError("symbol must not inspect composition");}
+    boolean textWriteFields(TextWrite action,String raw){return action.session==inputSession&&raw.isEmpty();}
     boolean prepareTextWrite(TextWrite bound,boolean invalidate){if(invalidate)beforeCaret.invalidate();return textWriteCurrent(bound,bound.raw);}
     boolean insertEditorText(InputConnection owner,String value){if(owner!=editor)return false;commits++;committed=value;return true;}
     SplitSelection.Snapshot connectionSnapshot(InputConnection owner,boolean text){throw new AssertionError("symbol must not read a snapshot");}
