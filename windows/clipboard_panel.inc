@@ -172,17 +172,13 @@ bool TextService::applyClipboard(const std::shared_ptr<ClipboardPanel>& panel,st
             !(before==panel->expected)||!allowed()) return E_ABORT;
         const auto range=wangshu::clipboard_edit::editRangeChecked(caret.get(),cookie,before,edit,allowed);
         if (!range||!allowed()||!wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get())||!owned()) return E_ABORT;
-        // Scope and focus queries may synchronously change the document while
-        // leaving the caret at the same offset. Rebind the original edit range
-        // to a fresh snapshot before issuing the single write.
-        wangshu::voice_position::Snapshot fresh;
-        if (!owned()||FAILED(wangshu::voice_position::captureChecked(context,cookie,fresh,false,allowed))||
-            !(fresh==before)||!owned()) return E_ABORT;
-        const auto checked=wangshu::clipboard_edit::editRangeChecked(caret.get(),cookie,fresh,edit,allowed);
+        // A prefix read or scope callback may replace the suffix without moving
+        // the caret. Check the edit range first, then the prefix and full body.
+        const auto checked=wangshu::clipboard_edit::editRangeChecked(caret.get(),cookie,before,edit,allowed);
         LONG start=1,end=1;
         if (!checked||FAILED(range->CompareStart(cookie,checked.get(),TF_ANCHOR_START,&start))||start||
             FAILED(range->CompareEnd(cookie,checked.get(),TF_ANCHOR_END,&end))||end||
-            !allowed()||!wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get())||!owned()) return E_ABORT;
+            !wangshu::grapheme_backspace::confirmTarget(context,cookie,caret.get(),before,allowed)||!owned()) return E_ABORT;
         attempted=true;
         if (FAILED(range->SetText(cookie,0,edit.replacement.c_str(),static_cast<LONG>(edit.replacement.size())))||
             !allowed()) return E_ABORT;

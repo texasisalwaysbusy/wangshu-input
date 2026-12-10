@@ -231,6 +231,40 @@ int main(int argc,char** argv) {
         check(withdrawalPreserved,"late host replacement survives obsolete split withdrawal");
         check(insertionPreserved,"late host edit rejects whole insertion before SetText");
 
+        auto suffixChange=[&](bool duringScope,bool withdraw) {
+            reset();
+            check(panel(),"open panel before trailing text changes");
+            if(withdraw) check(press(first,'2')&&press(first,'1'),"insert a block before changing the suffix");
+            const auto caret=first->doc.cursor;
+            const auto writes=first->doc.textWrites;
+            const auto expected=first->doc.value.substr(0,caret)+L"Q";
+            const auto target=first->fullReads+3;
+            bool prefixRead=false,changed=false;
+            auto mutate=[&] {
+                if(!prefixRead||changed)return;
+                changed=true;
+                first->doc.value=expected;
+            };
+            first->doc.onRangeRead=[&](LONG left,LONG right) {
+                if(first->fullReads==target&&left==0&&right==caret) {
+                    prefixRead=true;
+                    if(!duringScope)mutate();
+                }
+            };
+            first->onInputScope=mutate;
+            const bool accepted=press(first,'1');
+            first->onInputScope={};
+            first->doc.onRangeRead={};
+            std::cout<<"SUFFIX scope="<<duringScope<<" withdraw="<<withdraw<<" changed="<<changed
+                     <<" writes="<<first->doc.textWrites-writes<<'\n';
+            return accepted&&changed&&first->doc.textWrites==writes&&first->doc.value==expected&&
+                   first->doc.cursor==caret&&!WindowsClipboardTestAccess::visible(service);
+        };
+        bool suffixSafe=true;
+        for(bool scope:{false,true})for(bool withdraw:{false,true})
+            suffixSafe=suffixChange(scope,withdraw)&&suffixSafe;
+        check(suffixSafe,"clipboard suffix change at the final prefix or following scope stops paste and withdrawal");
+
         auto lateStateChange=[&](const std::function<void()>& change) {
             reset();
             check(panel(),"open before late host state change");
