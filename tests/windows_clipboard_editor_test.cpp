@@ -150,6 +150,46 @@ int main(int argc,char** argv) {
         check(dispatch(second,'1')&&first->doc.textWrites==0&&second->doc.value==secondText&&second->doc.textWrites==0,
               "stale key dispatch is consumed without writing either field");
         reset();
+        check(panel()&&preflight(first,'1'),"reserve a history key before the candidate view changes");
+        auto* historyView=candidate();
+        const bool splitSelected=SUCCEEDED(historyView->SetSelection(1))&&SUCCEEDED(historyView->Finalize());
+        historyView->Release();
+        check(splitSelected&&preflight(first,'1')&&dispatch(first,'1')&&first->doc.textWrites==0&&
+              first->doc.value==L"Hi AZ"&&WindowsClipboardTestAccess::visible(service),
+              "repeated preflight cannot turn an old whole-paste key into a split insertion");
+        reset();
+        check(panel()&&preflight(first,'1'),"reserve a history key before another field opens its panel");
+        focus(second);
+        second->doc=Document{};
+        second->doc.value=L"Second";
+        second->doc.cursor=6;
+        second->scope=IS_DEFAULT;
+        WindowsClipboardTestAccess::open(service,second);
+        check(WindowsClipboardTestAccess::visible(service)&&preflight(second,'1')&&dispatch(second,'1')&&
+              first->doc.textWrites==0&&second->doc.textWrites==0&&second->doc.value==L"Second",
+              "repeated preflight consumes a retired field key without pasting into the new field");
+        if(WindowsClipboardTestAccess::visible(service)){
+            BOOL keyUpEaten=TRUE;
+            service->OnTestKeyUp(second,'1',0,&keyUpEaten);
+            check(!keyUpEaten&&press(second,'1')&&second->doc.textWrites==1&&
+                  second->doc.value==L"SecondHi 中 Hi 👩🏽‍💻\r\n",
+                  "a new key after release can paste in the new field exactly once");
+        }
+        second->doc=Document{};
+        second->doc.value=secondText;
+
+        reset();
+        check(panel()&&preflight(first,'1'),"claim a key that the host will release without dispatching");
+        focus(second);
+        second->doc.cursor=0;
+        WindowsClipboardTestAccess::open(service,second);
+        BOOL releasedKeyEaten=TRUE;
+        service->OnTestKeyUp(second,'1',0,&releasedKeyEaten);
+        check(!releasedKeyEaten&&press(second,'1')&&second->doc.textWrites==1,
+              "key release discards an undelivered claim before a fresh press");
+        second->doc=Document{};
+        second->doc.value=secondText;
+        reset();
         check(panel()&&press(first,'2')&&press(first,'1'),"open and insert a token before caret moves");
         first->doc.cursor=1;
         check(press(first,'1')&&first->doc.value==L"Hi AHiZ"&&first->doc.textWrites==1,

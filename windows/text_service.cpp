@@ -2380,6 +2380,13 @@ public:
     }
     HRESULT STDMETHODCALLTYPE OnTestKeyDown(ITfContext* c,WPARAM k,LPARAM message,BOOL* eat) override{
         if(!eat)return E_POINTER;
+        // TSF may ask again before dispatch, after focus or the visible panel
+        // has changed. Keep the original claim until dispatch or key release.
+        if(clipboardKeyClaim&&clipboardKeyClaim->key==k&&clipboardKeyClaim->message==message){
+            *eat=TRUE;
+            return S_OK;
+        }
+        clipboardKeyClaim.reset();
         if(repeatedVoiceConfirmation(c,k)){*eat=TRUE;return S_OK;}
         if(claimEditorKey(c,k,message)){*eat=TRUE;return S_OK;}
         if(editorPanel&&voiceModifier(k)){*eat=FALSE;return S_OK;}
@@ -2398,7 +2405,6 @@ public:
             }
         }
         if(voiceUndo&&!voiceModifier(k)){clearVoiceUndo();update();}
-        clipboardKeyClaim.reset();
         if(auto panel=clipboardPanel){
             if(c==panel->owner.get()&&clipboardCurrent(panel,panel->generation)){
                 if(clipboardKey(k)){
@@ -2430,6 +2436,7 @@ public:
     }
     HRESULT STDMETHODCALLTYPE OnTestKeyUp(ITfContext* c,WPARAM key,LPARAM,BOOL* eat) override{
         if(!eat)return E_POINTER;
+        if(clipboardKeyClaim&&clipboardKeyClaim->key==key)clipboardKeyClaim.reset();
         if(editorKeyClaim&&editorKeyClaim->key==key)editorKeyClaim.reset();
         if(key==VK_BACK&&(batchBackDown||batchBackClaim)){*eat=TRUE;return S_OK;}
         if(key=='Z'){batchUndoClaim.reset();batchUndoDown=false;}
@@ -2447,6 +2454,7 @@ public:
     }
     HRESULT STDMETHODCALLTYPE OnKeyUp(ITfContext* c,WPARAM key,LPARAM,BOOL* eat) override{
         if(!eat)return E_POINTER;
+        if(clipboardKeyClaim&&clipboardKeyClaim->key==key)clipboardKeyClaim.reset();
         if(key==VK_BACK&&(batchBackDown||batchBackClaim)){
             const bool wasDown=std::exchange(batchBackDown,false);
             batchBackClaim.reset();
@@ -2577,6 +2585,15 @@ public:
     }
     HRESULT STDMETHODCALLTYPE OnKeyDown(ITfContext* c,WPARAM k,LPARAM l,BOOL* eat) override{
         if(!eat)return E_POINTER;
+        const auto clipboardClaim=std::exchange(clipboardKeyClaim,std::nullopt);
+        if(clipboardClaim&&clipboardClaim->key==k&&clipboardClaim->message==l){
+            *eat=TRUE;
+            try{
+                if(auto panel=clipboardClaim->panel.lock())
+                    if(c==panel->owner.get()&&clipboardCurrent(panel,clipboardClaim->generation))clipboardKeyDown(panel,k);
+            }catch(...){clearClipboard();status=L"剪贴板操作已停止，请核对正文";update();}
+            return S_OK;
+        }
         if(repeatedVoiceConfirmation(c,k)){*eat=TRUE;return S_OK;}
         if(dispatchEditorKey(c,k,l)){*eat=TRUE;return S_OK;}
         if(editorPanel&&voiceModifier(k)){*eat=FALSE;return S_OK;}
@@ -2591,15 +2608,6 @@ public:
             }
         }
         if(voiceUndo&&!voiceModifier(k)){clearVoiceUndo();update();}
-        const auto clipboardClaim=std::exchange(clipboardKeyClaim,std::nullopt);
-        if(clipboardClaim&&clipboardClaim->key==k&&clipboardClaim->message==l){
-            *eat=TRUE;
-            try{
-                if(auto panel=clipboardClaim->panel.lock())
-                    if(c==panel->owner.get()&&clipboardCurrent(panel,clipboardClaim->generation))clipboardKeyDown(panel,k);
-            }catch(...){clearClipboard();status=L"剪贴板操作已停止，请核对正文";update();}
-            return S_OK;
-        }
         if(uppercaseClaim&&uppercaseClaim->key==k&&uppercaseClaim->message==l){
             auto claim=std::exchange(uppercaseClaim,std::nullopt);
             *eat=TRUE;
