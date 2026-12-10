@@ -454,10 +454,11 @@ static void selectionNotificationChecks(){
 
 constexpr wchar_t ModelText[]=L"竞争对手的价格远低于";
 struct DelayedModel {
-    std::atomic<bool> release{false},finished{false};
+    std::atomic<bool> entered{false},release{false},finished{false};
     static std::shared_ptr<DelayedModel> start(Fixture& f){
         auto state=std::make_shared<DelayedModel>();
         WindowsPersonalTestAccess::enhancer(f.s,[state](const auto& base,const auto&,const auto&){
+            state->entered=true;
             const auto expires=GetTickCount64()+500;
             while(!state->release.load()&&GetTickCount64()<expires)Sleep(1);
             auto items=base;
@@ -466,6 +467,9 @@ struct DelayedModel {
             return items;
         });
         f.builtin();f.text(ModelText);f.release();f.waitBase();
+        const auto deadline=GetTickCount64()+1000;
+        while(!state->entered.load()&&GetTickCount64()<deadline)Sleep(1);
+        expect(state->entered.load());
         expect(f.first()==L"是"&&f.at(1)==L"是乎");
         return state;
     }
@@ -479,6 +483,16 @@ struct DelayedModel {
 }
 
 static int enhancementSuite(){
+ test("cancelled worker cannot deliver a completed result",[]{
+     auto task=wangshu::PredictionTask::enhance(
+         [](const auto& base,const auto&,const auto&){return base;},{{"word","",0}},"a","");
+     expect(bool(task));
+     const auto deadline=GetTickCount64()+1000;
+     while(!task->ready()&&GetTickCount64()<deadline)Sleep(1);
+     expect(task->ready());
+     task->cancel();
+     expect(task->take().empty());
+ });
  test("base precedes slow model; retired TSF UI cannot insert a newly reordered row",[]{
      Fixture f;auto work=DelayedModel::start(f);
      auto old=f.ui();expect(SUCCEEDED(old->SetSelection(1)));

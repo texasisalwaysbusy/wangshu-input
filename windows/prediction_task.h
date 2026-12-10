@@ -27,7 +27,8 @@ private:
         if (input->module) FreeLibraryWhenCallbackReturns(instance, input->module);
         auto result = input->task;
         try {
-            result->candidates_ = input->query();
+            if (!result->cancelled_.load(std::memory_order_acquire))
+                result->candidates_ = input->query();
         } catch (...) {
             // A failed optional query leaves ordinary input available.
         }
@@ -36,6 +37,7 @@ private:
     }
 
     std::atomic<bool> ready_{false};
+    std::atomic<bool> cancelled_{false};
     std::vector<Candidate> candidates_;
 
     static std::shared_ptr<PredictionTask> schedule(std::function<std::vector<Candidate>()> query) {
@@ -73,7 +75,12 @@ public:
     }
 
     bool ready() const { return ready_.load(std::memory_order_acquire); }
-    std::vector<Candidate> take() { return ready() ? std::move(candidates_) : std::vector<Candidate>{}; }
+    // Keep the slot occupied until the callback exits, even after cancellation.
+    void cancel() { cancelled_.store(true, std::memory_order_release); }
+    std::vector<Candidate> take() {
+        if (!ready() || cancelled_.load(std::memory_order_acquire)) return {};
+        return std::move(candidates_);
+    }
 };
 
 }

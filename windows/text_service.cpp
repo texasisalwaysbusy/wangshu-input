@@ -1186,8 +1186,11 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     void stopPrediction(){
         predictionRequest.reset();
         if(predictionWindow)KillTimer(predictionWindow,PredictionTimer);
-        if(predictionWork&&predictionWork->ready())predictionWork.reset();
-        if(predictionEnhancement&&predictionEnhancement->ready())predictionEnhancement.reset();
+        for(auto* slot : {&predictionWork,&predictionEnhancement}){
+            if(!*slot)continue;
+            (*slot)->cancel();
+            if((*slot)->ready())slot->reset();
+        }
     }
     void destroyPredictionWindow(){
         if(!predictionWindow)return;
