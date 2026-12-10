@@ -97,6 +97,26 @@ inline uint16_t englishWordId(std::u16string_view word) {
     return static_cast<uint16_t>(item - std::begin(englishWords) + 1);
 }
 
+#include "english_prefix_data.inc"
+static_assert(sizeof(englishPrefixRows) <= 640000, "English prefix index exceeded its offline byte budget");
+
+inline void completeEnglishInitial(uint16_t older, uint16_t previous, char16_t initial,
+                                   std::u16string_view after, bool uppercase,
+                                   size_t limit, std::vector<Result>& result) {
+    // Rows group by the two word IDs. Within a group they sort by decreasing
+    // sentence frequency and lexical word ID. At most two match each initial.
+    const uint32_t pair = (static_cast<uint32_t>(older) << 16) | previous;
+    const auto end = std::end(englishPrefixRows);
+    auto row = std::lower_bound(std::begin(englishPrefixRows), end, static_cast<uint64_t>(pair) << 32);
+    for (; row != end && (*row >> 32) == pair && result.size() < limit; ++row) {
+        const auto id = static_cast<uint16_t>(*row);
+        const auto word = text(englishWords[id - 1].text);
+        if (word.front() != initial) continue;
+        const int count = 65535 - static_cast<uint16_t>(*row >> 16);
+        append(result, std::u16string(word.substr(1)), count, true, after, uppercase);
+    }
+}
+
 inline void fromEnglishContext(uint64_t key, std::u16string_view prefix,
                                std::u16string_view after, bool uppercase,
                                size_t limit, std::vector<Result>& result) {
@@ -153,7 +173,7 @@ inline std::vector<Result> english(std::u16string_view line, std::u16string_view
         size_t start = line.size();
         while (start && englishCharacter(line[start - 1])) --start;
         typed = line.substr(start);
-        if (typed.size() < 2 || typed.size() >= 24 || !local_prediction::letter(typed.front()) ||
+        if (typed.empty() || typed.size() >= 24 || !local_prediction::letter(typed.front()) ||
             !local_prediction::boundary(line, start)) return {};
         preceding = line.substr(0, start);
     }
@@ -173,6 +193,12 @@ inline std::vector<Result> english(std::u16string_view line, std::u16string_view
                                uppercase, limit, result);
         }
         if (result.size() < limit) fromEnglishContext(key, prefix, after, uppercase, limit, result);
+    }
+    // A one-letter prefix requires an exact context of at least two words.
+    if (typed.size() == 1) {
+        if (middle && result.size() < limit)
+            completeEnglishInitial(middle, last, prefix.front(), after, uppercase, limit, result);
+        return result;
     }
     if (last && result.size() < limit) fromEnglishContext(last, prefix, after, uppercase, limit, result);
     if (!prefix.empty() && result.size() < limit)

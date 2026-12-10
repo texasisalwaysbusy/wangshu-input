@@ -82,6 +82,23 @@ int main(int argc,char** argv){
             require(same(engine.predict(text,"",false,4,true),engine.predictForDisplay(text,"",false,true)),
                     "numeric panel route unchanged");
         }
+        const auto oneLetter = engine.predictForDisplay("a lot o", "", true);
+        require(!oneLetter.empty() && oneLetter.front().text == "f",
+                "two-word context supplies an append-only English completion");
+        for (const auto& input : {"o", "lot o", "zzzzz lot o", "lot. o", "http://a lot o"})
+            require(engine.predictForDisplay(input, "", true).empty(),
+                    "one-letter completion requires safe multiword evidence");
+        require(engine.predictForDisplay("a lot o", "f", true).empty(),
+                "one-letter completion respects the interior caret");
+        const auto fromCorpus = engine.predictForDisplay("You can see the p", "", true);
+        require(fromCorpus.size() == 2 && fromCorpus[0].text == "oint" &&
+                fromCorpus[1].text == "roblem" && fromCorpus[0].annotation == "语料补全",
+                "observed two-word context offers only the untyped suffix");
+        for (const auto& item : engine.predictForDisplay("You can see the p", ", oint", true))
+            require(item.text != "oint", "new prefix candidates respect right-side duplicate suppression");
+        for (const auto& input : {"see. the p", "see/the p", "https://x/see the p"})
+            require(engine.predictForDisplay(input, "", true).empty(),
+                    "the additional index cannot cross a sentence boundary or sensitive prefix");
         require(engine.predictForDisplay("一个小","时").empty(),"interior caret remains refused");
         for(const auto& item:engine.predictForDisplay("一个小","，时"))
             require(item.text!="时","existing adjacent completion not repeated");

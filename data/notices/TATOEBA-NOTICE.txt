@@ -16,6 +16,11 @@ and histories with one or two omitted intervening words. See
 ../ENGLISH-NEXT-WORD-SOURCE.json for the verified build inputs.
 No source sentence corpus is distributed in the IME.
 
+The English first-letter completion index uses the same isolated training
+split. It counts each contiguous three-word sequence once per sentence,
+then keeps common continuations per two-word context and initial letter.
+Generator: tools/build_english_prefix_index.py (pinned training and vocabulary hashes).
+
 Full-spelling pinyin composition also uses adjacent Han character weights
 from the Mandarin export. The generator deduplicates sentences, aggregates
 pair counts, and retains positive weights for observed pairs with at least
