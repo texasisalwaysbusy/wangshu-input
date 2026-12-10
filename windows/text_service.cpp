@@ -1454,6 +1454,12 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         if(FAILED(h)||count!=1||!selection||FAILED(range->CompareStart(cookie,selection.get(),TF_ANCHOR_START,&first))||first||FAILED(range->CompareEnd(cookie,selection.get(),TF_ANCHOR_END,&last))||last)return E_ABORT;
         h=privacy.DoEditSession(cookie);if(FAILED(h))return h;
         if(!current()||!validCandidate(c,proof)||!current())return E_ABORT;
+        // A host query may move both the insertion range and the selection
+        // together. Compare the document and collapsed caret to the original
+        // candidate again after all insertion and privacy queries.
+        wangshu::voice_position::Snapshot finalPosition;
+        h=wangshu::voice_position::capture(c,cookie,finalPosition);
+        if(FAILED(h)||!current()||!(finalPosition==*before))return E_ABORT;
         auto text=wide(value);h=range->SetText(cookie,0,text.c_str(),static_cast<LONG>(text.size()));
         // A confirmed applied write is never replayed, even if the host changed
         // focus/session during it. Do not move old carets or clear newer UI.

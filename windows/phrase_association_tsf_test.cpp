@@ -612,6 +612,36 @@ static int bundledModelSuite(){
 }
 #endif
 
+static int lateCandidateSuite(){
+ for(int mode=0;mode<3;++mode){
+     const char* name=mode==0?"caret moved during insertion query":
+                      mode==1?"same-length replacement during insertion query":
+                              "selection expanded during insertion query";
+     test(name,[mode]{
+         Fixture f;f.builtin();WindowsPersonalTestAccess::english(f.s);
+         f.text(L"You can see the p");f.release('P');f.waitPrediction();
+         expect(f.first()==L"oint");
+         auto ui=f.ui();
+         bool queried=false;
+         f.c->beforeInsertionQuery=[&]{
+             queried=true;
+             auto& doc=f.c->doc;
+             if(mode==0)doc.cursor=3;
+             if(mode==1)doc.value.back()=L'x';
+             if(mode==2){doc.cursor=4;doc.selectionEnd=7;}
+         };
+         ui->Finalize();ui->Release();
+         const auto& doc=f.c->doc;
+         expect(queried&&doc.textWrites==0);
+         expect(doc.value==(mode==1?L"You can see the x":L"You can see the p"));
+         expect(doc.cursor==(mode==0?3:mode==1?17:4));
+         expect(doc.selectionEnd==(mode==2?7:-1));
+     });
+ }
+ std::cout<<"RESULT "<<passed<<" passed, "<<failed<<" failed; late candidate queries, mock TSF only"<<std::endl;
+ return failed?1:0;
+}
+
 static int builtinSuite(){
  test("built-in flag persists independently and can return to legacy format",[]{
      Fixture f;f.enabled();auto old=f.store->readLearningFresh();
@@ -813,6 +843,7 @@ static int builtinSuite(){
 }
 
 int main(int argc,char** argv){
+ if(argc==2&&std::string(argv[1])=="--late-candidate")return lateCandidateSuite();
  if(argc==2&&std::string(argv[1])=="--builtin")return builtinSuite();
  if(argc==2&&std::string(argv[1])=="--enhancement")return enhancementSuite();
 #ifdef WANGSHU_NEXT_WORD_DEV
