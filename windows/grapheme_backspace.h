@@ -68,6 +68,27 @@ inline std::optional<Plan> prepare(ITfContext* context,TfEditCookie cookie,ITfRa
     return plan;
 }
 
+// Validate the prefix before the complete text: a following combining mark
+// can extend the deletion cluster without changing the prefix. Recheck scope
+// before each text read and after the last callback.
+template<class Allowed>
+inline bool confirmTarget(ITfContext* context, TfEditCookie cookie, ITfRange* caret,
+                          const voice_position::Snapshot& expected, Allowed allowed) {
+    ITfRange *a=nullptr,*b=nullptr;
+    const HRESULT hr=context->GetStart(cookie,&a);
+    voice_position::Range full(a), prefix;
+    if (FAILED(hr)||!full||FAILED(voice_position::clone(full.get(),prefix))||
+        FAILED(prefix->ShiftEndToRange(cookie,caret,TF_ANCHOR_START))) return false;
+    std::wstring text;
+    if (FAILED(voice_position::readChecked(cookie,prefix.get(),text,false,allowed))||
+        text.size()!=expected.caret||expected.text.compare(0,text.size(),text)!=0) return false;
+    const HRESULT endResult=context->GetEnd(cookie,&b);
+    voice_position::Range end(b);
+    return SUCCEEDED(endResult)&&end&&SUCCEEDED(full->ShiftEndToRange(cookie,end.get(),TF_ANCHOR_END))&&
+        SUCCEEDED(voice_position::readChecked(cookie,full.get(),text,false,allowed))&&
+        text==expected.text&&allowed()&&sameCaret(context,cookie,caret);
+}
+
 inline voice_position::Range deletionRange(TfEditCookie cookie,ITfRange* caret,const Plan& plan) {
     voice_position::Range range;
     if (FAILED(voice_position::clone(caret,range))) return {};

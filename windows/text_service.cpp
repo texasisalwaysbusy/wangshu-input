@@ -1554,8 +1554,8 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 // current scope before taking the final text and caret snapshot.
                 if(!range||!current()||FAILED(guard.DoEditSession(cookie))||!current()||
                     !wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get()))return E_ABORT;
-                wangshu::voice_position::Snapshot fresh;
-                if(FAILED(wangshu::voice_position::capture(context,cookie,fresh))||!(fresh==before)||
+                auto allowed=[&]{return current()&&SUCCEEDED(guard.DoEditSession(cookie))&&current();};
+                if(!wangshu::grapheme_backspace::confirmTarget(context,cookie,caret.get(),before,allowed)||
                     !ownsBackspace(claim.revision,claim.epoch))return E_ABORT;
                 auto expected=before.text;
                 expected.erase(plan.begin,before.caret-plan.begin);

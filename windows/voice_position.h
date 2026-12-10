@@ -14,7 +14,8 @@ inline bool textValid(std::wstring_view text){
  for(size_t i=0;i<text.size();++i){unsigned c=text[i];if(!c||c==0xfffc)return false;if(c>=0xd800&&c<=0xdbff){if(++i==text.size()||text[i]<0xdc00||text[i]>0xdfff)return false;}else if(c>=0xdc00&&c<=0xdfff)return false;}return true;
 }
 // TSF moving reads must prove progress and reach the exact known end. No IGNOREEND.
-inline HRESULT read(TfEditCookie cookie,ITfRange* source,std::wstring& out,bool prefixMaySplitScalar=false){
+template<class Allowed>
+inline HRESULT readChecked(TfEditCookie cookie,ITfRange* source,std::wstring& out,bool prefixMaySplitScalar,Allowed allowed){
  Range cursor;if(FAILED(clone(source,cursor)))return E_FAIL;out.clear();
  for(unsigned call=0;call<64;++call){LONG relation=0;if(FAILED(cursor->CompareStart(cookie,source,TF_ANCHOR_END,&relation)))return E_FAIL;if(relation==0){
   std::wstring_view text(out);
@@ -22,6 +23,7 @@ inline HRESULT read(TfEditCookie cookie,ITfRange* source,std::wstring& out,bool 
   return textValid(text)?S_OK:E_FAIL;
  }if(relation>0)return E_FAIL;
   Range before;if(FAILED(clone(cursor.get(),before)))return E_FAIL;
+  if(!allowed())return E_ABORT;
   WCHAR chunk[2048];ULONG n=0;HRESULT h=cursor->GetText(cookie,TF_TF_MOVESTART,chunk,2048,&n);if(FAILED(h))return h;
   if(!n||n>2048||out.size()+n>MaxUnits)return E_FAIL;
   LONG progress=0,overshoot=0;if(FAILED(cursor->CompareStart(cookie,before.get(),TF_ANCHOR_START,&progress))||progress<=0||FAILED(cursor->CompareStart(cookie,source,TF_ANCHOR_END,&overshoot))||overshoot>0)return E_FAIL;
@@ -31,6 +33,9 @@ inline HRESULT read(TfEditCookie cookie,ITfRange* source,std::wstring& out,bool 
   if(FAILED(before->ShiftStart(cookie,static_cast<LONG>(n),&shifted,nullptr))||shifted!=static_cast<LONG>(n)||FAILED(cursor->CompareStart(cookie,before.get(),TF_ANCHOR_START,&exact))||exact)return E_FAIL;
   out.append(chunk,n);
  }return E_FAIL;
+}
+inline HRESULT read(TfEditCookie cookie,ITfRange* source,std::wstring& out,bool prefixMaySplitScalar=false){
+ return readChecked(cookie,source,out,prefixMaySplitScalar,[]{return true;});
 }
 // Caller must hold a TSF read/write cookie and reject sensitive scopes BEFORE capture.
 inline HRESULT capture(ITfContext* context,TfEditCookie cookie,Snapshot& out,bool prefixMaySplitScalar=false){
