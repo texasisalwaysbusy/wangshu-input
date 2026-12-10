@@ -67,6 +67,32 @@ const SherpaOnnxOnlineRecognizerResult* previewResult(const SherpaOnnxOnlineReco
     return &previewValue;
 }
 
+bool checkFirstPreview() {
+    Asr decoder;
+    decoder.pSherpaOnnxGetOnlineStreamResult = previewResult;
+    decoder.pSherpaOnnxDestroyOnlineRecognizerResult = destroy;
+    for (int mode : {0, 1, 2, 3}) {
+        std::ostringstream output;
+        {
+            PreviewReporter reporter(output);
+            previewValue.text = "";
+            for (int i=0; i<4; ++i) reporter.afterAudio(decoder,1600,16000);
+            cancelled = mode == 1;
+            finishRecording = mode == 2;
+            previewValue.text = "early";
+            reporter.afterAudio(decoder,1600,16000);
+            if (mode == 3) {
+                reporter.afterAudio(decoder,1600,16000);
+                previewValue.text = "not due";
+                reporter.afterAudio(decoder,1600,16000);
+            }
+        }
+        cancelled = finishRecording = false;
+        if (output.str() != ((mode == 0 || mode == 3) ? "PREVIEW early\n" : "")) return false;
+    }
+    return true;
+}
+
 bool checkProvisionalTonePreview() {
     Asr decoder;
     decoder.pSherpaOnnxGetOnlineStreamResult = previewResult;
@@ -139,6 +165,8 @@ int main() {
         return 1;
     }
     std::cout << "PASS provisional tone hides the first preview and broadband input releases it\n";
+    if (!checkFirstPreview()) return 1;
+    std::cout << "PASS early preview respects cadence, release and cancellation\n";
     if (!checkSlowPreviewOutput()) return 1;
     std::cout << "PASS blocked preview consumer does not block producer and only latest pending update is retained\n";
     return 0;

@@ -136,6 +136,7 @@ struct Asr {
 };
 class PreviewReporter {
  int samplesSinceLast=0;
+ bool published=false;
  std::string previous;
  std::ostream& output;
  std::mutex mutex;
@@ -168,13 +169,17 @@ public:
 
  void afterAudio(const Asr& asr,int count,int sampleRate){
   samplesSinceLast+=count;
-  if(samplesSinceLast<sampleRate/4||finishRecording||cancelled)return;
-  samplesSinceLast=0;
+  if(finishRecording||cancelled)return;
+  // Poll the first visible result on each capture block. Keep subsequent
+  // updates on the original clock even if the first one arrived early.
+  if(samplesSinceLast>=sampleRate/4)samplesSinceLast=0;
+  else if(published||samplesSinceLast<sampleRate/10)return;
   auto text=asr.capturedPreview();
   for(char& character:text)
    if(character=='\r'||character=='\n'||character=='\t')character=' ';
   if(text.size()>2048)text.clear();
   if(finishRecording||cancelled||text==previous)return;
+  published=true;
   previous=std::move(text);
   {
    std::lock_guard<std::mutex> lock(mutex);
