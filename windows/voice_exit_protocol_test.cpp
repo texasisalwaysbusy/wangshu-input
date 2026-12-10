@@ -4,7 +4,21 @@
 #include <stdexcept>
 #include <string>
 #include <functional>
+// Force the child to write and exit between an empty peek and its caller resuming.
+static std::function<void()> afterEmptyPeek;
+static BOOL WINAPI testPeek(HANDLE pipe, LPVOID buffer, DWORD size, LPDWORD read,
+                            LPDWORD available, LPDWORD remaining) {
+    BOOL ok = PeekNamedPipe(pipe, buffer, size, read, available, remaining);
+    if (ok && available && !*available && afterEmptyPeek) {
+        auto hook = std::move(afterEmptyPeek);
+        afterEmptyPeek = {};
+        hook();
+    }
+    return ok;
+}
+#define PeekNamedPipe testPeek
 #include "voice_process.h"
+#undef PeekNamedPipe
 
 static int passed=0,failed=0;
 static void require(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
@@ -33,6 +47,22 @@ static void ready(VoiceProcess&process,const std::filesystem::path& folder,const
 int wmain(int argc,wchar_t**argv){
     if(argc!=2)return 2;
     const auto folder=std::filesystem::path(argv[1]);
+    test("drain final write after an empty pipe observation", [&] {
+        VoiceProcess process;
+        ready(process, folder, L"");
+        OwnedProcess child(process.processId());
+        process.finish();
+        bool interleaved = false;
+        afterEmptyPeek = [&] {
+            interleaved = WaitForSingleObject(child.handle, 4000) == WAIT_OBJECT_0;
+        };
+        process.poll();
+        afterEmptyPeek = {};
+        require(interleaved && child.code() == 0, "child exited after empty peek");
+        pollUntil(process, 2000, [&] { return !process.active(); });
+        require(process.state == VoiceProcess::Complete && process.text == "1",
+                "buffered final result must survive successful exit");
+    });
     test("final text withheld until child naturally exits successfully",[&]{
         VoiceProcess p;ready(p,folder,L"--late-exit");OwnedProcess original(p.processId());p.finish();
         // The fixture flushes RESULT immediately but intentionally stays alive.

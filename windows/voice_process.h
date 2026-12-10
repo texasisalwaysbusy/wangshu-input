@@ -117,6 +117,9 @@ public:
         if(state==WaitingForExit){confirmFinalExit();return;}
         if(!active()||!output)return;
         if(GetTickCount64()>deadline){fail("Local voice timed out");return;}
+        // Only an empty pipe observed after exit proves that no final write remains.
+        // If the helper exits during this poll, drain its output on the next one.
+        const bool exited = WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
         DWORD available=0;BOOL peek=PeekNamedPipe(output,nullptr,0,nullptr,&available,nullptr);
         if(peek&&available){char b[4096];DWORD n=0;if(ReadFile(output,b,std::min<DWORD>(sizeof(b),available),&n,nullptr)){pending.append(b,n);if(pending.size()>32768){fail("Local voice response too large");return;}
             size_t pos=0;while((pos=pending.find('\n'))!=std::string::npos){std::string line=pending.substr(0,pos);pending.erase(0,pos+1);if(!line.empty()&&line.back()=='\r')line.pop_back();
@@ -130,7 +133,7 @@ public:
                 else if(line.rfind("ERROR ",0)==0){fail(line.substr(6));return;}
             }
         }}
-        if(!peek||WaitForSingleObject(process,0)==WAIT_OBJECT_0){
+        if(!peek || exited){
             // A final small write may remain buffered after process exit; drain it next poll.
             if(peek&&available)return;
             fail("Local recognition ended without a result");
