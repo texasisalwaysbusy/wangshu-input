@@ -65,6 +65,20 @@ int main(int argc,char**argv) {
     check(rank(shortInitials, "晚上好") > 0 && rank(shortInitials, "晚上好") <= 9,
           "three single-letter initials retain priority over two-syllable readings");
     check(e.lookup("nihao").front().text=="你好"&&e.lookup("shi").front().text=="是","exact common-word priorities unchanged");
+    const auto hui = collect(e, "jiuhui");
+    const auto ba = collect(e, "jiuba");
+    check(hui.front() == "酒会" && rank(hui, "就会") == 2,
+          "attested two-syllable phrase follows the exact dictionary word");
+    check(ba.size() >= 3 && ba[0] == "酒吧" && ba[1] == "九巴" && rank(ba, "就把") > 2,
+          "preserve both exact entries before a contextual alternative");
+    check(!rank(hui, "九挥") && !rank(ba, "酒八"), "unsupported pairs stay out");
+    check(collect(e, "jiuhui", 1) == hui && collect(e, "jiuba", 2) == ba &&
+          collect(e, "jiuba", 50) == ba, "exact and pair tiers have stable paging");
+    check(!rank(collect(e, "shuihua"), "说话") && !rank(collect(e, "yinxing"), "银行"),
+          "polyphonic characters do not create unsupported readings");
+    const auto alternatives = collect(e, "yibu");
+    check(rank(alternatives, "一部") && rank(alternatives, "一步") &&
+          alternatives == collect(e, "yibu", 1), "multiple readings remain visible across pages");
     const auto glassOfWater = collect(e,"niyaohebeishui");
     check(rank(glassOfWater,"你要喝杯水")==1,"full spelling ranks an independently composed phrase first");
     check(collect(e,"niyaohebeishui",50)==glassOfWater,"contextual composition is independent of page size");

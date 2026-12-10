@@ -161,7 +161,10 @@ std::vector<Candidate> Engine::lookup(const std::string& raw,size_t limit,size_t
         // A separator without letters is not a query and must not match every prefix.
         if(key.empty())return {};
         auto exact=words_.find(key);
-        if(exact!=words_.end())out=exact->second;
+        if (exact != words_.end()) {
+            out = exact->second;
+            if (out.size() < 9) pinyin::appendCommonReadings(key, out, mixedWords);
+        }
         else {
             // Offer prefix completions before enough letters exist for a whole syllable.
             size_t scanned=0;

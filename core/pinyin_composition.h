@@ -75,6 +75,37 @@ inline Syllables syllables(const std::map<std::string,std::vector<Candidate>>& w
     }
     return result;
 }
+// Reviewed everyday phrases missing from sparse exact readings. Corpus
+// adjacency alone cannot disambiguate polyphones (e.g. shui vs shuo).
+inline void appendCommonReadings(const std::string& key,
+                                 const std::vector<Candidate>& exact,
+                                 std::vector<Candidate>& extra) {
+    struct Reading { const char* key; const char* text; };
+    static constexpr Reading readings[] = {
+        {"aini", "爱你"}, {"bawo", "把我"}, {"bini", "比你"}, {"budong", "不懂"},
+        {"bugan", "不敢"}, {"butai", "不太"}, {"changde", "长得"}, {"chile", "吃了"},
+        {"daole", "到了"}, {"doubu", "都不"}, {"douhen", "都很"}, {"doushi", "都是"},
+        {"fangdao", "放到"}, {"fangzai", "放在"}, {"hele", "喝了"}, {"huibang", "会帮"},
+        {"huilai", "会来"}, {"jianguo", "见过"}, {"jianta", "见他"}, {"jiaota", "叫他"},
+        {"jiuba", "就把"}, {"jiudian", "九点"}, {"jiuhui", "就会"}, {"meiyi", "每一"},
+        {"quguo", "去过"}, {"santian", "三天"}, {"shige", "是个"}, {"shiwo", "是我"},
+        {"shuoguo", "说过"}, {"songdao", "送到"}, {"weini", "为你"}, {"xiangchi", "想吃"},
+        {"xianggen", "想跟"}, {"xianghe", "想和"}, {"xianghe", "想喝"}, {"xiangqu", "想去"},
+        {"xiangzuo", "想做"}, {"yiban", "一班"}, {"yibei", "一杯"}, {"yiben", "一本"},
+        {"yibu", "一步"}, {"yibu", "一部"}, {"yichang", "一场"}, {"yiduan", "一段"},
+        {"yifen", "一份"}, {"yijian", "一件"}, {"yiliang", "一辆"}, {"yimen", "一门"},
+        {"yiming", "一名"}, {"yiqian", "一千"}, {"yitai", "一台"}, {"yizhang", "一张"},
+        {"yizuo", "一座"}, {"youduo", "有多"}, {"youliang", "有两"}, {"yousi", "有四"},
+        {"youwu", "有五"}, {"zaizhe", "在这"}, {"zhuoshang", "桌上"}, {"zhuzai", "住在"},
+    };
+    const auto first = std::lower_bound(std::begin(readings), std::end(readings), key,
+        [](const Reading& entry, const std::string& value) { return entry.key < value; });
+    for (auto it = first; it != std::end(readings) && key == it->key; ++it) {
+        if (std::none_of(exact.begin(), exact.end(), [&](const Candidate& c) { return c.text == it->text; }))
+            extra.push_back({it->text, key});
+    }
+}
+
 struct Spelling {std::string text;size_t consumed;size_t omitted;};
 inline std::vector<Spelling> spellings(const std::string& key,size_t start,const Syllables& syllables) {
     std::vector<Spelling> result;
