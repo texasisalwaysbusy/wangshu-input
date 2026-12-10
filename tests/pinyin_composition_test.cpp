@@ -65,6 +65,14 @@ int main(int argc,char**argv) {
     check(rank(shortInitials, "晚上好") > 0 && rank(shortInitials, "晚上好") <= 9,
           "three single-letter initials retain priority over two-syllable readings");
     check(e.lookup("nihao").front().text=="你好"&&e.lookup("shi").front().text=="是","exact common-word priorities unchanged");
+    const auto partial = collect(e, "zhaoda");
+    check(rank(partial, "招打") == 1 && rank(partial, "找到") == 2,
+          "exact spelling retains first place while the next letter is pending");
+    check(collect(e, "ZHAO'DA", 1) == partial && collect(e, "zhaoda", 50) == partial,
+          "last-letter completion respects normalization and paging");
+    check(rank(collect(e, "yijin"), "已经") == 2, "another last-letter completion");
+    check(collect(e, "zhaoda`AI`") == std::vector<std::string>{"招打AI"},
+          "explicit mixed segments keep their original alternatives");
     const auto hui = collect(e, "jiuhui");
     const auto ba = collect(e, "jiuba");
     check(hui.front() == "酒会" && rank(hui, "就会") == 2,

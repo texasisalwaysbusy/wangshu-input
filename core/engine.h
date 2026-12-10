@@ -27,6 +27,8 @@ public:
     std::string punctuation(char ascii,bool chinese) const;
     size_t entries() const {return entryCount_;}
 private:
+    std::vector<Candidate> lookupImpl(const std::string& raw, size_t limit, size_t page,
+                                      bool allowCompletion) const;
     struct CompletionWord { std::u16string text; int score; };
     struct CompletionIndex {
         std::once_flag initialized;

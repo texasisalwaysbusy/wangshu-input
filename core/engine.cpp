@@ -134,6 +134,11 @@ bool Engine::load(const std::string& directory){
     return true;
 }
 std::vector<Candidate> Engine::lookup(const std::string& raw,size_t limit,size_t page) const{
+    return lookupImpl(raw, limit, page, true);
+}
+
+std::vector<Candidate> Engine::lookupImpl(const std::string& raw, size_t limit, size_t page,
+                                          bool allowCompletion) const {
     if(raw.empty()||raw.size()>128||limit==0||limit>50||page>100)return {};
     if(raw.find('`')!=std::string::npos){
         std::vector<mixed::Segment> segments;if(!mixed::parse(raw,segments))return {};
@@ -141,7 +146,7 @@ std::vector<Candidate> Engine::lookup(const std::string& raw,size_t limit,size_t
         for(const auto& segment:segments){
             std::vector<Candidate> part;
             if (segment.literal) part.push_back({segment.text, "原文英段", 0});
-            else part = lookup(segment.text, 3, 0);
+            else part = lookupImpl(segment.text, 3, 0, false);
             if(part.empty())return {};
             std::vector<Candidate> next;for(const auto& prefix:beam)for(const auto& suffix:part){
                 if(prefix.text.size()+suffix.text.size()>512)continue;
@@ -164,6 +169,29 @@ std::vector<Candidate> Engine::lookup(const std::string& raw,size_t limit,size_t
         if (exact != words_.end()) {
             out = exact->second;
             if (out.size() < 9) pinyin::appendCommonReadings(key, out, mixedWords);
+            // A complete spelling can also be one letter short of another word.
+            // Keep exact and common readings ahead of completions. Never expand
+            // explicit mixed segments, whose scores are combined across words.
+            const size_t occupied = out.size() + mixedWords.size();
+            if (allowCompletion && key.size() >= 4 && occupied < 9 && needed > occupied) {
+                std::vector<Candidate> extra;
+                std::string longer = key + 'a';
+                for (char last = 'a'; last <= 'z'; ++last) {
+                    longer.back() = last;
+                    const auto found = words_.find(longer);
+                    if (found == words_.end() || found->second.empty()) continue;
+                    const auto& word = found->second.front();
+                    const auto text = utf16(word.text);
+                    if (!pinyin::hasHanCount(text, 2) && !pinyin::hasHanCount(text, 3) &&
+                        !pinyin::hasHanCount(text, 4)) continue;
+                    const auto same = [&](const Candidate& c) { return c.text == word.text; };
+                    if (std::none_of(out.begin(), out.end(), same) &&
+                        std::none_of(mixedWords.begin(), mixedWords.end(), same))
+                        extra.push_back(word);
+                }
+                trim(extra, std::min<size_t>(3, 9 - occupied));
+                mixedWords.insert(mixedWords.end(), extra.begin(), extra.end());
+            }
         }
         else {
             // Offer prefix completions before enough letters exist for a whole syllable.
