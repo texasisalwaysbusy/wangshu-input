@@ -73,6 +73,13 @@ int main(int argc,char**argv) {
     check(rank(collect(e, "yijin"), "已经") == 2, "another last-letter completion");
     check(collect(e, "zhaoda`AI`") == std::vector<std::string>{"招打AI"},
           "explicit mixed segments keep their original alternatives");
+    const auto variant = e.lookupFuzzyVariant("zhaoda");
+    check(variant.size() == 1 && variant.front().text == "招打",
+          "fuzzy variants do not add the final-letter tier");
+    const auto common = e.lookupFuzzyVariant("jiuhui");
+    check(common.size() >= 2 && common[1].text == "就会",
+          "fuzzy variants retain attested common readings");
+    check(e.lookupFuzzyVariant("").empty(), "empty fuzzy variant is ignored");
     const auto hui = collect(e, "jiuhui");
     const auto ba = collect(e, "jiuba");
     check(hui.front() == "酒会" && rank(hui, "就会") == 2,

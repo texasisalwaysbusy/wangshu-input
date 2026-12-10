@@ -683,7 +683,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     private String[] fuzzyCandidates(String key){
         LinkedHashMap<String,String> values=new LinkedHashMap<>();
         try{for(String word:PersonalStore.get(this).words(key)){if(values.size()>=9)break;values.put(word,"模糊 "+key);}}catch(java.io.IOException unavailable){/* Exact/native candidates remain available. */}
-        String[] base=NativeBridge.lookup(key,0);for(int i=0;i+1<base.length&&values.size()<9;i+=2)if(!values.containsKey(base[i]))values.put(base[i],"模糊 "+key);
+        String[] base=NativeBridge.lookupFuzzyVariant(key);for(int i=0;i+1<base.length&&values.size()<9;i+=2)if(!values.containsKey(base[i]))values.put(base[i],"模糊 "+key);
         ArrayList<String> result=new ArrayList<>();for(Map.Entry<String,String> value:values.entrySet()){result.add(value.getKey());result.add(value.getValue());}return result.toArray(new String[0]);
     }
     private void phraseKeys(){keys.addView(personalPanel.build(compact(),keyHeight()));}

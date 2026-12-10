@@ -5,6 +5,7 @@ final class NativeBridge {
     static {System.loadLibrary("wangshuime");}
     static native long load(String directory);
     static native String[] lookup(String input,int page);
+    static native String[] lookupFuzzyVariant(String spelling);
     static native String[] predict(String before,String after,boolean english);
     static native String[] predictInNumbers(String before,String after,boolean english);
     static native long createPredictionCancellation();

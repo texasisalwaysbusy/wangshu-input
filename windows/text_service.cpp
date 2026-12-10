@@ -477,7 +477,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 if(variantCount>=PageSize||current.size()>=PageSize)break;
             }
             if(variantCount<PageSize&&current.size()<PageSize){
-                for(const auto& word:dictionary().lookup(key,PageSize)){
+                for(const auto& word:dictionary().lookupFuzzyVariant(key)){
                     append(word.text,word.score);
                     if(variantCount>=PageSize||current.size()>=PageSize)break;
                 }

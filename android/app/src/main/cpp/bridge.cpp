@@ -27,7 +27,23 @@ extern "C" JNIEXPORT jlong JNICALL Java_org_wangshu_ime_NativeBridge_load(JNIEnv
     std::atomic_store(&activeEngine,std::shared_ptr<const wangshu::Engine>(std::move(replacement)));
     return entries;
 }
-extern "C" JNIEXPORT jobjectArray JNICALL Java_org_wangshu_ime_NativeBridge_lookup(JNIEnv* e,jclass,jstring input,jint page){auto list=engineSnapshot()->lookup(str(e,input),9,page<0?0:static_cast<size_t>(page));jobjectArray out=e->NewObjectArray(static_cast<jsize>(list.size()*2),e->FindClass("java/lang/String"),nullptr);for(size_t i=0;i<list.size();i++){jstring a=java(e,list[i].text),b=java(e,list[i].annotation);e->SetObjectArrayElement(out,i*2,a);e->SetObjectArrayElement(out,i*2+1,b);e->DeleteLocalRef(a);e->DeleteLocalRef(b);}return out;}
+static jobjectArray candidatePairs(JNIEnv* e, const std::vector<wangshu::Candidate>& list) {
+    jobjectArray out=e->NewObjectArray(static_cast<jsize>(list.size()*2),e->FindClass("java/lang/String"),nullptr);
+    for (size_t i=0; i<list.size(); ++i) {
+        jstring a=java(e,list[i].text), b=java(e,list[i].annotation);
+        e->SetObjectArrayElement(out,i*2,a);
+        e->SetObjectArrayElement(out,i*2+1,b);
+        e->DeleteLocalRef(a);
+        e->DeleteLocalRef(b);
+    }
+    return out;
+}
+extern "C" JNIEXPORT jobjectArray JNICALL Java_org_wangshu_ime_NativeBridge_lookup(JNIEnv* e,jclass,jstring input,jint page) {
+    return candidatePairs(e,engineSnapshot()->lookup(str(e,input),9,page<0?0:static_cast<size_t>(page)));
+}
+extern "C" JNIEXPORT jobjectArray JNICALL Java_org_wangshu_ime_NativeBridge_lookupFuzzyVariant(JNIEnv* e,jclass,jstring input) {
+    return candidatePairs(e,engineSnapshot()->lookupFuzzyVariant(str(e,input)));
+}
 extern "C" JNIEXPORT jobjectArray JNICALL Java_org_wangshu_ime_NativeBridge_symbols(JNIEnv* e,jclass,jstring category){auto list=engineSnapshot()->symbols(str(e,category));jobjectArray out=e->NewObjectArray(static_cast<jsize>(list.size()*2),e->FindClass("java/lang/String"),nullptr);for(size_t i=0;i<list.size();i++){jstring a=java(e,list[i].text),b=java(e,list[i].alias);e->SetObjectArrayElement(out,i*2,a);e->SetObjectArrayElement(out,i*2+1,b);e->DeleteLocalRef(a);e->DeleteLocalRef(b);}return out;}
 extern "C" JNIEXPORT jstring JNICALL Java_org_wangshu_ime_NativeBridge_voiceMath(JNIEnv* e,jclass,jstring text){return java(e,engineSnapshot()->voiceMath(str(e,text)));}
 extern "C" JNIEXPORT jstring JNICALL Java_org_wangshu_ime_NativeBridge_punctuation(JNIEnv* e,jclass,jint c,jboolean chinese){return java(e,engineSnapshot()->punctuation(static_cast<char>(c),chinese));}

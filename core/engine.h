@@ -16,6 +16,11 @@ class Engine {
 public:
     bool load(const std::string& directory);
     std::vector<Candidate> lookup(const std::string& input,size_t limit=9,size_t page=0) const;
+    // Fuzzy spellings share one nine-item shortcut. Completing one variant
+    // would displace direct matches for the remaining variants.
+    std::vector<Candidate> lookupFuzzyVariant(const std::string& spelling) const {
+        return lookupImpl(spelling, 9, 0, false);
+    }
     std::vector<Candidate> predict(const std::string& before,const std::string& after,bool english=false,
                                    size_t limit=4,bool numericPanel=false) const;
     // Presentation query: separate bounded Chinese completion and next-word
