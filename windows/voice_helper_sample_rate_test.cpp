@@ -67,6 +67,35 @@ const SherpaOnnxOnlineRecognizerResult* previewResult(const SherpaOnnxOnlineReco
     return &previewValue;
 }
 
+bool checkProvisionalTonePreview() {
+    Asr decoder;
+    decoder.pSherpaOnnxGetOnlineStreamResult = previewResult;
+    decoder.pSherpaOnnxDestroyOnlineRecognizerResult = destroy;
+    decoder.capture = std::make_unique<CapturedSpeech>();
+    auto& guard = decoder.capture->tone;
+    previewValue.text = "temporary";
+    // At the first 300 ms preview, only one complete tone block has arrived.
+    std::array<float, 4800> samples{};
+    for (int i = 3840; i < 4800; ++i)
+        samples[i] = 0.25f * std::sin(2.0 * 3.141592653589793 * 3000 * i / 16000);
+    guard.accept(samples.data(), 4800);
+    if (!guard.previewBlocked() || guard.blocked()) return false;
+    std::ostringstream output;
+    {
+        PreviewReporter reporter(output);
+        reporter.afterAudio(decoder, 4800, 16000);
+    }
+    if (!output.str().empty() || !decoder.capturedPreview().empty()) return false;
+    // Broadband input must release the provisional gate.
+    unsigned seed = 42;
+    for (auto& value : samples) {
+        seed = seed * 1664525u + 1013904223u;
+        value = static_cast<float>(seed >> 16) / 131072.f - 0.25f;
+    }
+    guard.accept(samples.data(), 4800);
+    return !guard.previewBlocked() && decoder.capturedPreview() == "temporary";
+}
+
 bool checkSlowPreviewOutput() {
     Asr decoder;
     decoder.pSherpaOnnxGetOnlineStreamResult = previewResult;
@@ -105,6 +134,11 @@ int main() {
             return 1;
         std::cout << "PASS " << rate << " Hz input and half-second tail keep one sample rate\n";
     }
+    if (!checkProvisionalTonePreview()) {
+        std::cout << "FAIL provisional tone preview or release\n";
+        return 1;
+    }
+    std::cout << "PASS provisional tone hides the first preview and broadband input releases it\n";
     if (!checkSlowPreviewOutput()) return 1;
     std::cout << "PASS blocked preview consumer does not block producer and only latest pending update is retained\n";
     return 0;

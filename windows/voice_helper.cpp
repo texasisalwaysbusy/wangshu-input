@@ -108,7 +108,7 @@ struct Asr {
   decodeCaptureThrough(current.tone.decodableEnd());
  }
  std::string capturedPreview()const{
-  return capture&&capture->tone.blocked()?std::string{}:snapshot();
+  return capture&&capture->tone.previewBlocked()?std::string{}:snapshot();
  }
  std::string capturedResult(int sampleRate){
   if(capture){
