@@ -13,6 +13,18 @@ public final class BatchCleanupChecks {
     int inputSession = 1;
     int composingSession;
     boolean hostComposing;
+    boolean pendingCommitInFlight, candidateChoiceInFlight, inputEntryInFlight;
+    long emojiSelectionRevision;
+    StringBuilder buffer = new StringBuilder();
+    BeforeCaret beforeCaret;
+    Runnable voiceCleanup;
+    static final class BeforeCaret {
+        boolean hasUndo() { return false; }
+        void invalidate() {}
+    }
+    boolean hasVoiceWork() { return voiceCleanup != null; }
+    void cancelVoice() { Runnable callback = voiceCleanup; voiceCleanup = null; callback.run(); }
+    void refresh() {}
     static final class EditorActions {
         /* ACTUAL_UTF16_CHECK */
     }
@@ -52,6 +64,7 @@ public final class BatchCleanupChecks {
         String text = "ROOT";
         int composingStart = -1, composingEnd, partialStart = -1, documentOffset, reads;
         boolean styled;
+        boolean commitNoop;
         ExtractedText getExtractedText(ExtractedTextRequest request, int options) {
             reads++;
             ExtractedText result = new ExtractedText();
@@ -101,13 +114,15 @@ public final class BatchCleanupChecks {
         }
         boolean commitText(String value, int cursor) {
             commits++;
+            if (commitNoop) return true;
             if (composingStart >= 0) {
                 start = composingStart;
                 end = composingEnd;
                 composingStart = -1;
             }
-            text = text.substring(0, start) + value + text.substring(end);
-            start = end = start + value.length();
+            int first = Math.min(start, end), last = Math.max(start, end);
+            text = text.substring(0, first) + value + text.substring(last);
+            start = end = first + value.length();
             if (fault == Fault.COMMIT_SWITCH) switchOwner();
             if (fault == Fault.COMMIT_PRIVATE) priv = true;
             if (fault == Fault.COMMIT_QUERY_THROW) queryThrows = true;
@@ -181,6 +196,64 @@ public final class BatchCleanupChecks {
         untouchedReplacement();
     }
     public static void main(String[] args) {
+        run("whole item preserves a live styled composition", () -> {
+            BatchCleanupChecks h = new BatchCleanupChecks(Fault.NONE);
+            h.original.composition();
+            check(!h.insert(h.splitOwner(), "x") && h.original.commits == 0
+                && h.original.text.equals("ROOT"), "whole item changed composing text");
+        });
+        run("whole item preserves a composition reported during cleanup", () -> {
+            BatchCleanupChecks h = new BatchCleanupChecks(Fault.NONE);
+            h.voiceCleanup = () -> {
+                h.hostComposing = true;
+                h.composingSession = h.inputSession;
+                h.original.composingStart = 1;
+                h.original.composingEnd = 3;
+            };
+            check(!h.insert(h.splitOwner(), "x") && h.original.commits == 0
+                && h.original.text.equals("ROOT"), "plain snapshot overrode notified composition");
+        });
+        run("whole item cannot follow a different caret in the same connection", () -> {
+            BatchCleanupChecks h = new BatchCleanupChecks(Fault.NONE);
+            h.voiceCleanup = () -> h.original.start = h.original.end = 1;
+            check(!h.insert(h.splitOwner(), "x") && h.original.commits == 0
+                && h.original.text.equals("ROOT") && h.original.start == 1, "item followed the new caret");
+        });
+        run("whole item preserves an equal-length replacement during cleanup", () -> {
+            BatchCleanupChecks h = new BatchCleanupChecks(Fault.NONE);
+            h.voiceCleanup = () -> h.original.text = "SAFE";
+            check(!h.insert(h.splitOwner(), "x") && h.original.commits == 0
+                && h.original.text.equals("SAFE"), "item was inserted into replaced text");
+        });
+        run("whole item cannot reenter from cleanup", () -> {
+            BatchCleanupChecks h = new BatchCleanupChecks(Fault.NONE);
+            Object owner = h.splitOwner();
+            h.voiceCleanup = () -> h.nestedRejected = !h.insert(owner, "nested");
+            check(h.insert(owner, "x") && h.nestedRejected && h.original.commits == 1
+                && h.original.text.equals("ROOTx"), "cleanup dispatched a nested insertion");
+        });
+        run("whole item cannot replace an unobservable range", () -> {
+            BatchCleanupChecks h = new BatchCleanupChecks(Fault.NONE);
+            h.original.partialStart = 0;
+            h.original.start = 1; h.original.end = 3;
+            check(!h.insert(h.splitOwner(), "x") && h.original.commits == 0
+                && h.original.text.equals("ROOT"), "partial editor snapshot allowed a replacement");
+        });
+        run("whole item reports an acknowledged no-op as unconfirmed", () -> {
+            BatchCleanupChecks h = new BatchCleanupChecks(Fault.NONE);
+            h.original.commitNoop = true;
+            check(!h.insert(h.splitOwner(), "x") && h.original.commits == 1
+                && h.original.text.equals("ROOT"), "host acknowledgment alone was treated as insertion");
+        });
+        run("whole item preserves normal caret and reversed range insertion", () -> {
+            BatchCleanupChecks h = new BatchCleanupChecks(Fault.NONE);
+            check(h.insert(h.splitOwner(), "字") && h.original.commits == 1
+                && h.original.text.equals("ROOT字"), "stable caret insertion failed");
+            h.original.start = 3; h.original.end = 1;
+            check(h.insert(h.splitOwner(), "词") && h.original.commits == 2
+                && h.original.text.equals("R词T字") && h.original.start == 2
+                && h.original.end == 2, "stable reversed range replacement failed");
+        });
         run("styled composing range prevents replacement beyond the caret", () -> {
             BatchCleanupChecks h = new BatchCleanupChecks(Fault.NONE);
             h.original.composition();

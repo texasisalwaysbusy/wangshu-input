@@ -23,6 +23,7 @@ def extract(prefix, text=text):
     return text[start:end]
 
 methods = '\n'.join(extract(p) for p in [
+    'public boolean insert(Object candidate,',
     'private static final class SplitOwner ', 'public Object splitOwner()',
     'public boolean splitCurrent(', 'public SplitSelection.Snapshot snapshotSplit(',
     'public boolean replaceSplit(', 'private SplitSelection.Snapshot snapshotFrom(',

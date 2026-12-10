@@ -689,19 +689,35 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     private void phraseKeys(){keys.addView(personalPanel.build(compact(),keyHeight()));}
     public Context context(){return this;}
     public boolean insert(Object candidate,String value){
-        boolean hadUndo=false,accepted=false;
+        if(pendingCommitInFlight||candidateChoiceInFlight||inputEntryInFlight||
+                value==null||value.isEmpty()||buffer.length()!=0)return false;
+        pendingCommitInFlight=true;
+        boolean hadUndo=false;
         try{
-            if(!splitCurrent(candidate))return false;
+            long selection=emojiSelectionRevision;
+            SplitSelection.Snapshot before=snapshotSplit(candidate);
+            if(before==null||selection!=emojiSelectionRevision||buffer.length()!=0)return false;
             InputConnection editor=((SplitOwner)candidate).connection;
+
+            int start=Math.min(before.start,before.end),end=Math.max(before.start,before.end);
+            String expected=before.text.substring(0,start)+value+before.text.substring(end);
+            int caret=start+value.length();
+            if(expected.length()>32768||!EditorActions.validUtf16(value))return false;
+
             hadUndo=beforeCaret!=null&&beforeCaret.hasUndo();
             if(beforeCaret!=null)beforeCaret.invalidate();
             if(hasVoiceWork())cancelVoice();
-            // Cleanup may reenter the service; never reacquire a different target.
-            if(!splitCurrent(candidate))return false;
-            accepted=editor.commitText(value,1)&&splitCurrent(candidate);
-        }catch(RuntimeException uncertain){/* A request may have applied; never retry. */}
-        if(hadUndo)refresh();
-        return accepted;
+            // Cleanup can change the selection or text even while the connection stays the same.
+            if(!SplitSelection.Snapshot.matches(snapshotSplit(candidate),before.text,before.start,before.end)||
+                    selection!=emojiSelectionRevision||buffer.length()!=0)return false;
+            return editor.commitText(value,1)&&
+                    SplitSelection.Snapshot.matches(snapshotSplit(candidate),expected,caret,caret);
+        }catch(RuntimeException uncertain){
+            return false; // A request may already have applied.
+        }finally{
+            try{if(hadUndo)refresh();}
+            finally{pendingCommitInFlight=false;}
+        }
     }
     public void close(){phrasesOpen=false;personalPanel.resetSplit();rebuild();}
     public void redraw(){rebuild();}
