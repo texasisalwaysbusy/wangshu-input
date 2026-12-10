@@ -72,8 +72,10 @@ struct SplitSelection {
     }
 };
 
-inline voice_position::Range editRange(ITfRange* caret,TfEditCookie cookie,
-                                       const voice_position::Snapshot& before,const Edit& edit) {
+template<class Allowed>
+inline voice_position::Range editRangeChecked(ITfRange* caret,TfEditCookie cookie,
+                                              const voice_position::Snapshot& before,const Edit& edit,
+                                              Allowed allowed) {
     voice_position::Range range;
     if (edit.begin>edit.end||edit.end>before.caret||FAILED(voice_position::clone(caret,range))) return {};
     const auto left=-static_cast<LONG>(before.caret-edit.begin),right=-static_cast<LONG>(before.caret-edit.end);
@@ -81,13 +83,19 @@ inline voice_position::Range editRange(ITfRange* caret,TfEditCookie cookie,
     if ((left&&(FAILED(range->ShiftStart(cookie,left,&moved,nullptr))||moved!=left))||
         (right&&(FAILED(range->ShiftEnd(cookie,right,&moved,nullptr))||moved!=right))) return {};
     std::wstring text;
-    if (FAILED(voice_position::read(cookie,range.get(),text))||
+    if (FAILED(voice_position::readChecked(cookie,range.get(),text,false,allowed))||
         before.text.compare(edit.begin,edit.end-edit.begin,text)!=0) return {};
     return range;
 }
 
-inline voice_position::Range expectedCaret(ITfContext* context,TfEditCookie cookie,
-                                            const voice_position::Snapshot& expected) {
+inline voice_position::Range editRange(ITfRange* caret,TfEditCookie cookie,
+                                       const voice_position::Snapshot& before,const Edit& edit) {
+    return editRangeChecked(caret,cookie,before,edit,[]{return true;});
+}
+
+template<class Allowed>
+inline voice_position::Range expectedCaretChecked(ITfContext* context,TfEditCookie cookie,
+                                                   const voice_position::Snapshot& expected,Allowed allowed) {
     ITfRange* raw=nullptr;
     auto result=context->GetStart(cookie,&raw);
     voice_position::Range caret(raw);
@@ -98,15 +106,20 @@ inline voice_position::Range expectedCaret(ITfContext* context,TfEditCookie cook
     std::wstring text;
     if (FAILED(result)||!end||FAILED(voice_position::clone(caret.get(),full))||
         FAILED(full->ShiftEndToRange(cookie,end.get(),TF_ANCHOR_END))||
-        FAILED(voice_position::read(cookie,full.get(),text))||text!=expected.text) return {};
+        FAILED(voice_position::readChecked(cookie,full.get(),text,false,allowed))||text!=expected.text) return {};
     LONG moved=0;
     if (expected.caret&&(FAILED(caret->ShiftEnd(cookie,static_cast<LONG>(expected.caret),&moved,nullptr))||
                          moved!=static_cast<LONG>(expected.caret))) return {};
     std::wstring prefix;
-    if (FAILED(voice_position::read(cookie,caret.get(),prefix))||
+    if (FAILED(voice_position::readChecked(cookie,caret.get(),prefix,false,allowed))||
         expected.text.compare(0,expected.caret,prefix)!=0||
         FAILED(caret->Collapse(cookie,TF_ANCHOR_END))) return {};
     return caret;
+}
+
+inline voice_position::Range expectedCaret(ITfContext* context,TfEditCookie cookie,
+                                            const voice_position::Snapshot& expected) {
+    return expectedCaretChecked(context,cookie,expected,[]{return true;});
 }
 
 inline bool boundary(const voice_position::Snapshot& position) {

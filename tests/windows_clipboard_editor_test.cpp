@@ -297,6 +297,54 @@ int main(int argc,char** argv) {
               second->doc.value==secondText&&second->doc.textWrites==0,
               "focus loss inside write cannot move selection or edit the next field");
 
+        auto changeScopeDuringRead=[&](const char* phase,int readsUntilPhase,int expectedWrites,
+                                       int expectedSelections,bool shortText) {
+            reset();
+            first->doc.value=shortText?L"Text":std::wstring(4200,L'A');
+            first->doc.cursor=shortText?0:2200;
+            const auto original=first->doc.value;
+            if(readsUntilPhase>0) check(panel(),"open synthetic clipboard before changing scope during a read");
+            const auto target=first->fullReads+std::max(1,readsUntilPhase);
+            bool changed=false;
+            int subsequentReads=0;
+            first->doc.onRangeRead=[&](LONG,LONG) {
+                if(changed) {
+                    ++subsequentReads;
+                } else if(first->fullReads==target) {
+                    changed=true;
+                    first->scope=IS_PASSWORD;
+                }
+            };
+            const bool accepted=readsUntilPhase==0||press(first,'1');
+            if(readsUntilPhase==0) panel();
+            first->doc.onRangeRead={};
+            const bool closed=!WindowsClipboardTestAccess::visible(service);
+            const auto expected=expectedWrites?original.substr(0,2200)+wide(sample)+original.substr(2200):original;
+            const bool safe=accepted&&changed&&subsequentReads==0&&closed&&first->doc.value==expected&&
+                first->doc.textWrites==expectedWrites&&first->selections==expectedSelections;
+            std::cout<<"PRIVATE "<<phase<<" changed="<<changed<<" later_reads="<<subsequentReads
+                     <<" text_writes="<<first->doc.textWrites<<" selection_writes="<<first->selections
+                     <<" panel_closed="<<closed<<" safe="<<safe<<'\n';
+            return safe;
+        };
+        const bool openGuard=changeScopeDuringRead("open",0,0,0,false);
+        const bool singleGuard=changeScopeDuringRead("single-read-open",0,0,0,true);
+        const bool verifyGuard=changeScopeDuringRead("verify",1,0,0,false);
+        const bool initialGuard=changeScopeDuringRead("initial-write",2,0,0,false);
+        const bool finalGuard=changeScopeDuringRead("final-write",3,0,0,false);
+        const bool placeGuard=changeScopeDuringRead("caret-placement",4,1,0,false);
+        const bool confirmGuard=changeScopeDuringRead("result-confirmation",5,1,1,false);
+        check(openGuard&&singleGuard&&verifyGuard&&initialGuard&&finalGuard&&placeGuard&&confirmGuard,
+              "clipboard privacy transition does not read additional text or continue a retired action");
+
+        reset();
+        first->doc.value=std::wstring(4200,L'A');
+        first->doc.cursor=2200;
+        check(panel()&&press(first,'1')&&first->doc.textWrites==1&&first->selections==1&&
+              first->doc.value==std::wstring(2200,L'A')+wide(sample)+std::wstring(2000,L'A')&&
+              first->doc.cursor==2200+static_cast<LONG>(wide(sample).size()),
+              "ordinary multi-chunk clipboard insertion preserves exact text and selection");
+
         service->Deactivate();
         service->Release();
         manager->Release();

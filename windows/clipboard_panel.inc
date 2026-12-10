@@ -57,10 +57,11 @@ bool TextService::verifyClipboard(const std::shared_ptr<ClipboardPanel>& panel,s
     if (!current()) return false;
     auto* context=panel->owner.get();
     const auto result=runSynchronousEdit(context,TF_ES_READ,[&](TfEditCookie cookie) {
-        if (!current()||FAILED(clipboardScope(context,cookie))||!current()) return E_ABORT;
+        auto allowed=[&]{return current()&&SUCCEEDED(clipboardScope(context,cookie))&&current();};
+        if (!allowed()) return E_ABORT;
         wangshu::voice_position::Snapshot fresh;
-        if (FAILED(wangshu::voice_position::capture(context,cookie,fresh))||
-            !current()||!(fresh==panel->expected)) return E_ABORT;
+        if (FAILED(wangshu::voice_position::captureChecked(context,cookie,fresh,false,allowed))||
+            !(fresh==panel->expected)||!allowed()) return E_ABORT;
         return S_OK;
     });
     return result==S_OK&&current();
@@ -78,8 +79,9 @@ void TextService::startClipboard(ITfContext* context) {
     panel->owner=std::shared_ptr<ITfContext>(context,[](ITfContext* value){value->Release();});
     panel->epoch=epoch;
     if (runSynchronousEdit(context,TF_ES_READ,[&](TfEditCookie cookie) {
-            if (!current()||FAILED(clipboardScope(context,cookie))||!current()||
-                FAILED(wangshu::voice_position::capture(context,cookie,panel->expected))||!current()||
+            auto allowed=[&]{return current()&&SUCCEEDED(clipboardScope(context,cookie))&&current();};
+            if (!allowed()||
+                FAILED(wangshu::voice_position::captureChecked(context,cookie,panel->expected,false,allowed))||!allowed()||
                 !wangshu::clipboard_edit::boundary(panel->expected)) return E_ABORT;
             return S_OK;
         })!=S_OK||!current()) {
@@ -162,36 +164,35 @@ bool TextService::applyClipboard(const std::shared_ptr<ClipboardPanel>& panel,st
     };
     auto* context=panel->owner.get();
     const auto result=runSynchronousEdit(context,TF_ES_READWRITE,[&](TfEditCookie cookie) {
-        if (!current()||FAILED(clipboardScope(context,cookie))||!current()) return E_ABORT;
+        auto allowed=[&]{return owned()&&current()&&SUCCEEDED(clipboardScope(context,cookie))&&current()&&owned();};
+        if (!allowed()) return E_ABORT;
         const auto caret=wangshu::grapheme_backspace::collapsedCaret(context,cookie);
         wangshu::voice_position::Snapshot before;
-        if (!caret||FAILED(wangshu::voice_position::capture(context,cookie,before))||
-            !(before==panel->expected)||!current()) return E_ABORT;
-        const auto range=wangshu::clipboard_edit::editRange(caret.get(),cookie,before,edit);
-        if (!range||!current()||FAILED(clipboardScope(context,cookie))||
-            !wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get())||!current()) return E_ABORT;
+        if (!caret||FAILED(wangshu::voice_position::captureChecked(context,cookie,before,false,allowed))||
+            !(before==panel->expected)||!allowed()) return E_ABORT;
+        const auto range=wangshu::clipboard_edit::editRangeChecked(caret.get(),cookie,before,edit,allowed);
+        if (!range||!allowed()||!wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get())||!owned()) return E_ABORT;
         // Scope and focus queries may synchronously change the document while
         // leaving the caret at the same offset. Rebind the original edit range
         // to a fresh snapshot before issuing the single write.
         wangshu::voice_position::Snapshot fresh;
-        if (!owned()||FAILED(wangshu::voice_position::capture(context,cookie,fresh))||
+        if (!owned()||FAILED(wangshu::voice_position::captureChecked(context,cookie,fresh,false,allowed))||
             !(fresh==before)||!owned()) return E_ABORT;
-        const auto checked=wangshu::clipboard_edit::editRange(caret.get(),cookie,fresh,edit);
+        const auto checked=wangshu::clipboard_edit::editRangeChecked(caret.get(),cookie,fresh,edit,allowed);
         LONG start=1,end=1;
         if (!checked||FAILED(range->CompareStart(cookie,checked.get(),TF_ANCHOR_START,&start))||start||
             FAILED(range->CompareEnd(cookie,checked.get(),TF_ANCHOR_END,&end))||end||
             !wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get())||!owned()) return E_ABORT;
         attempted=true;
         if (FAILED(range->SetText(cookie,0,edit.replacement.c_str(),static_cast<LONG>(edit.replacement.size())))||
-            !current()||FAILED(clipboardScope(context,cookie))||!current()) return E_ABORT;
-        const auto placed=wangshu::clipboard_edit::expectedCaret(context,cookie,edit.after);
-        if (!placed||!current()) return E_ABORT;
+            !allowed()) return E_ABORT;
+        const auto placed=wangshu::clipboard_edit::expectedCaretChecked(context,cookie,edit.after,allowed);
+        if (!placed||!allowed()) return E_ABORT;
         TF_SELECTION selection{placed.get(),{TF_AE_NONE,FALSE}};
-        if (FAILED(context->SetSelection(cookie,1,&selection))||!current()||
-            FAILED(clipboardScope(context,cookie))||!current()) return E_ABORT;
+        if (FAILED(context->SetSelection(cookie,1,&selection))||!allowed()) return E_ABORT;
         wangshu::voice_position::Snapshot after;
-        if (FAILED(wangshu::voice_position::capture(context,cookie,after))||
-            !(after==edit.after)||!current()) return E_ABORT;
+        if (FAILED(wangshu::voice_position::captureChecked(context,cookie,after,false,allowed))||
+            !(after==edit.after)||!allowed()) return E_ABORT;
         return S_OK;
     });
     return result==S_OK&&current();
