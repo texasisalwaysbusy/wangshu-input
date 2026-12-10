@@ -282,6 +282,74 @@ int main(int argc,char** argv){
   expect(f.c->doc.textWrites==0&&f.c->doc.value==L"BEFOREafter"&&f.c->doc.cursor==6);
   expect(!TextServiceTestAccess::hasVoice(f.s)&&TextServiceTestAccess::recovery(f.s));
  });
+ test("final voice confirmation catches replacement after the caret during prefix read", []{
+  Fixture f;
+  f.stage();
+  bool checkingWrite=false,replaced=false;
+  int prefixes=0;
+  f.c->beforeInsertionQuery=[&]{checkingWrite=true;};
+  f.c->doc.onRangeRead=[&](LONG start,LONG end){
+   if(checkingWrite&&start==0&&end==6&&++prefixes==2){
+    f.c->doc.value.replace(6,5,L"OTHER");
+    replaced=true;
+   }
+  };
+  const bool consumed=f.enter();
+  std::cout<<"EVIDENCE final-prefix fired="<<replaced<<" writes="<<f.c->doc.textWrites<<"\n";
+  expect(consumed&&replaced&&f.c->doc.textWrites==0&&f.c->doc.value==L"beforeOTHER");
+  expect(!TextServiceTestAccess::hasVoice(f.s)&&TextServiceTestAccess::recovery(f.s));
+ });
+ test("voice write snapshot stops reading and writing after a late password transition", []{
+  Fixture f;
+  f.stage();
+  bool checkingWrite=false,changed=false;
+  int bodies=0,extraReads=0;
+  f.c->beforeInsertionQuery=[&]{checkingWrite=true;};
+  f.c->doc.onRangeRead=[&](LONG start,LONG end){
+   if(changed){++extraReads;return;}
+   if(checkingWrite&&start==0&&end==11&&++bodies==2){
+    f.c->scope=IS_PASSWORD;
+    changed=true;
+   }
+  };
+  const bool consumed=f.enter();
+  std::cout<<"EVIDENCE final-scope fired="<<changed<<" extra_reads="<<extraReads
+           <<" writes="<<f.c->doc.textWrites<<"\n";
+  expect(consumed&&changed&&extraReads==0&&f.c->doc.textWrites==0&&f.c->doc.value==L"beforeafter");
+  expect(!TextServiceTestAccess::hasVoice(f.s)&&!TextServiceTestAccess::recovery(f.s));
+ });
+ test("initial voice binding stops reading remaining blocks after password transition", []{
+  Fixture f;
+  f.c->doc.value.assign(4102,L'x');
+  bool changed=false;
+  int extraReads=0;
+  f.c->doc.onRangeRead=[&](LONG,LONG){
+   if(changed){++extraReads;return;}
+   changed=true;
+   f.c->scope=IS_PASSWORD;
+  };
+  const bool bound=TextServiceTestAccess::beginVoice(f.s,f.c);
+  std::cout<<"EVIDENCE binding-scope fired="<<changed<<" extra_reads="<<extraReads<<"\n";
+  expect(!bound&&changed&&extraReads==0&&f.c->doc.textWrites==0);
+ });
+ test("voice write readback stops after password transition without replay or undo", []{
+  Fixture f;
+  f.stage();
+  bool changed=false;
+  int extraReads=0;
+  f.c->doc.onRangeRead=[&](LONG,LONG){
+   if(changed){++extraReads;return;}
+   if(f.c->doc.textWrites==1){
+    changed=true;
+    f.c->scope=IS_PASSWORD;
+   }
+  };
+  const bool consumed=f.enter();
+  std::cout<<"EVIDENCE readback-scope fired="<<changed<<" extra_reads="<<extraReads
+           <<" writes="<<f.c->doc.textWrites<<"\n";
+  expect(consumed&&changed&&extraReads==0&&f.c->doc.textWrites==1&&f.c->doc.value==L"beforespeechafter");
+  expect(!TextServiceTestAccess::canUndoSpeech(f.s)&&!TextServiceTestAccess::recovery(f.s));
+ });
  test("voice undo preserves text replaced during the last scope query", []{
   Fixture f;
   f.stage();
