@@ -5,3 +5,6 @@ core/long_english_data.inc text eol=lf
 android/app/src/main/java/org/wangshu/ime/EmojiPinyin.java text eol=lf
 # The rebuilt ASR receipt binds the exact bytes of this dependency lock.
 docs/speech-dependencies.json text eol=lf
+# Android validates these packaged bytes against data/version.json.
+data/pinyin.tsv text eol=lf
+data/symbols.tsv text eol=lf
