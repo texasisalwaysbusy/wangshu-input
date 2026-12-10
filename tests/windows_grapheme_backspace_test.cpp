@@ -149,6 +149,43 @@ int main() {
               first->doc.textWrites == 0 && first->selections == 0,
               "late replacement at the same offset remains intact");
 
+        const auto lateRangeChange = [&](auto change, const std::wstring& expected, LONG caret,
+                                         LONG end, const char* description) {
+            complex();
+            check(preflight(first), "claim before the deletion range is read");
+            unsigned readsAfterChange = 0;
+            bool changed = false;
+            first->doc.onRangeRead = [&](LONG left, LONG right) {
+                if (changed) {
+                    ++readsAfterChange;
+                    return;
+                }
+                if (left == 1 && right == 3) {
+                    change();
+                    changed = true;
+                }
+            };
+            const bool consumed = dispatch(first);
+            first->doc.onRangeRead = {};
+            std::cout << "OBSERVED " << description << " callback=" << changed
+                      << " later reads=" << readsAfterChange << " text writes=" << first->doc.textWrites
+                      << " selection writes=" << first->selections << "\n";
+            return changed && consumed && first->doc.textWrites == 0 && first->selections == 0 &&
+                   first->doc.value == expected && first->doc.cursor == caret &&
+                   first->doc.selectionEnd == end && (first->scope != IS_PASSWORD || readsAfterChange == 0);
+        };
+        const bool lateCaret = lateRangeChange([&] { first->doc.cursor = 1; }, accent, 1, -1,
+                                               "caret moves while reading the deletion range");
+        const bool lateSelection = lateRangeChange([&] { first->doc.selectionEnd = 4; }, accent,
+                                                   3, 4, "selection expands while reading the deletion range");
+        const std::wstring extended = L"Ae\u0301\u0302";
+        const bool lateCluster = lateRangeChange([&] { first->doc.value = extended; }, extended,
+                                                 3, -1, "following text extends the deletion cluster");
+        const bool lateScope = lateRangeChange([&] { first->scope = IS_PASSWORD; }, accent,
+                                               3, -1, "input scope becomes private while reading the deletion range");
+        check(lateCaret && lateSelection && lateCluster && lateScope,
+              "deletion-range reentry consumes the key and leaves the changed field intact");
+
         complex();
         first->doc.denyText=true;
         check(preflight(first)&&dispatch(first)&&first->doc.value==accent&&first->doc.textWrites==0,

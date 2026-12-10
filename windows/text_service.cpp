@@ -1549,12 +1549,14 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 if(FAILED(wangshu::voice_position::capture(context,cookie,before))||!(before==plan.before)||
                     !current()||FAILED(guard.DoEditSession(cookie))||!current()||
                     !wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get()))return E_ABORT;
-                // A scope or focus query can replace text without moving the caret.
-                wangshu::voice_position::Snapshot fresh;
-                if(!ownsBackspace(claim.revision,claim.epoch)||
-                    FAILED(wangshu::voice_position::capture(context,cookie,fresh))||!(fresh==before))return E_ABORT;
                 auto range=wangshu::grapheme_backspace::deletionRange(cookie,caret.get(),plan);
-                if(!range||!ownsBackspace(claim.revision,claim.epoch))return E_ABORT;
+                // Reading the deletion range can reenter the editor. Check the
+                // current scope before taking the final text and caret snapshot.
+                if(!range||!current()||FAILED(guard.DoEditSession(cookie))||!current()||
+                    !wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get()))return E_ABORT;
+                wangshu::voice_position::Snapshot fresh;
+                if(FAILED(wangshu::voice_position::capture(context,cookie,fresh))||!(fresh==before)||
+                    !ownsBackspace(claim.revision,claim.epoch))return E_ABORT;
                 auto expected=before.text;
                 expected.erase(plan.begin,before.caret-plan.begin);
                 const auto result=range->SetText(cookie,0,L"",0);
