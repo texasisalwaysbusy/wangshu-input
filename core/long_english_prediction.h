@@ -92,7 +92,7 @@ inline bool ordinaryWords(std::u16string_view line) {
             apostrophe = false;
             continue;
         }
-        if (value != u'\'' || apostrophe || i == 0 || i + 1 >= line.size() ||
+        if (local_prediction::fold(value) != u'\'' || apostrophe || i == 0 || i + 1 >= line.size() ||
                 !local_prediction::letter(line[i - 1]) || !local_prediction::letter(line[i + 1])) return false;
         apostrophe = true;
     }

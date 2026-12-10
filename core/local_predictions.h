@@ -15,7 +15,18 @@ inline const std::vector<Example>& examples(){static const std::vector<Example> 
 inline bool letter(char16_t c){return(c>=u'a'&&c<=u'z')||(c>=u'A'&&c<=u'Z');}
 inline bool han(char16_t c){return (c>=0x3400&&c<=0x4dbf)||(c>=0x4e00&&c<=0x9fff);}
 inline char16_t lower(char16_t c){return c>=u'A'&&c<=u'Z'?c+32:c;}
-inline bool equalFold(std::u16string_view a,std::u16string_view b){if(a.size()!=b.size())return false;for(size_t i=0;i<a.size();++i)if(lower(a[i])!=lower(b[i]))return false;return true;}
+
+inline char16_t fold(char16_t c) {
+    if (c == u'\u2019') return u'\'';
+    return lower(c);
+}
+
+inline bool equalFold(std::u16string_view a, std::u16string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (fold(a[i]) != fold(b[i])) return false;
+    return true;
+}
 inline bool separator(char16_t c){return c==u' '||c==u'\t'||c==u'\n'||c==u'\r'||std::u16string_view(u",!?;，。！？；、…").find(c)!=std::u16string_view::npos;}
 inline bool valid(std::u16string_view text){for(size_t i=0;i<text.size();++i){auto c=text[i];if(c>=0xd800&&c<=0xdbff){if(++i>=text.size()||text[i]<0xdc00||text[i]>0xdfff)return false;}else if(c>=0xdc00&&c<=0xdfff)return false;}return true;}
 inline bool boundary(std::u16string_view text,size_t at){return at==0||separator(text[at-1])||han(text[at-1]);}

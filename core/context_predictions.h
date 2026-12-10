@@ -84,7 +84,7 @@ inline std::u16string_view previousWord(std::u16string_view& line) {
 
 inline std::u16string englishKey(std::u16string_view word) {
     std::u16string key(word);
-    for (auto& c : key) c = c == u'’' ? u'\'' : local_prediction::lower(c);
+    for (auto& c : key) c = local_prediction::fold(c);
     return key;
 }
 

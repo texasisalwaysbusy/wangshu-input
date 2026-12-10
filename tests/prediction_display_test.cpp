@@ -6,6 +6,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using wangshu::Candidate;
@@ -82,6 +83,30 @@ int main(int argc,char** argv){
             require(same(engine.predict(text,"",false,4,true),engine.predictForDisplay(text,"",false,true)),
                     "numeric panel route unchanged");
         }
+        unsigned apostropheMismatches = 0;
+        for (const std::u16string_view plain : {u"I don't know what ", u"I can't believe you ",
+                u"I didn't think it ", u"I don't want to ", u"We don't have any ",
+                u"THAT'S THE WAY IT ", u"I don't think that's ", u"I don't know what I'",
+                u"She doesn't want to "}) {
+            auto smart = std::u16string(plain);
+            std::replace(smart.begin(), smart.end(), u'\'', u'\u2019');
+            const auto expected = engine.predictForDisplay(wangshu::utf8(std::u16string(plain)), "", true);
+            const auto actual = engine.predictForDisplay(wangshu::utf8(smart), "", true);
+            require(!expected.empty(), "straight-apostrophe fixture has candidates");
+            if (!same(expected, actual)) ++apostropheMismatches;
+        }
+        const auto contraction = engine.predictForDisplay("didn", "", true);
+        require(!contraction.empty() && contraction.front().text == "'t", "contraction suffix fixture");
+        const auto straightDuplicate = engine.predictForDisplay("didn", ", 't", true);
+        const auto smartDuplicate = engine.predictForDisplay("didn", ", \xe2\x80\x99t", true);
+        require(straightDuplicate.empty(), "straight apostrophe already on the right");
+        if (!same(straightDuplicate, smartDuplicate)) ++apostropheMismatches;
+        require(same(contraction, engine.predictForDisplay("didn", ", \xe2\x80\x99s", true)),
+                "a different contraction suffix on the right is not suppressed");
+        require(engine.predictForDisplay("didn", "\xe2\x80\x99t", true).empty(),
+                "adjacent smart apostrophe remains an interior caret");
+        std::cout << "Apostrophe parity mismatches " << apostropheMismatches << '\n';
+        require(apostropheMismatches == 0, "smart and straight apostrophe parity and duplicate suppression");
         const auto oneLetter = engine.predictForDisplay("a lot o", "", true);
         require(!oneLetter.empty() && oneLetter.front().text == "f",
                 "two-word context supplies an append-only English completion");
