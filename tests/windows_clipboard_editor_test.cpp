@@ -298,7 +298,7 @@ int main(int argc,char** argv) {
               "focus loss inside write cannot move selection or edit the next field");
 
         auto changeScopeDuringRead=[&](const char* phase,int readsUntilPhase,int expectedWrites,
-                                       int expectedSelections,bool shortText) {
+                                       int expectedSelections,bool shortText,bool finalPrefix=false) {
             reset();
             first->doc.value=shortText?L"Text":std::wstring(4200,L'A');
             first->doc.cursor=shortText?0:2200;
@@ -307,10 +307,10 @@ int main(int argc,char** argv) {
             const auto target=first->fullReads+std::max(1,readsUntilPhase);
             bool changed=false;
             int subsequentReads=0;
-            first->doc.onRangeRead=[&](LONG,LONG) {
+            first->doc.onRangeRead=[&](LONG left,LONG right) {
                 if(changed) {
                     ++subsequentReads;
-                } else if(first->fullReads==target) {
+                } else if(first->fullReads==target&&(!finalPrefix||(left==2048&&right==2200))) {
                     changed=true;
                     first->scope=IS_PASSWORD;
                 }
@@ -332,6 +332,10 @@ int main(int argc,char** argv) {
         const bool verifyGuard=changeScopeDuringRead("verify",1,0,0,false);
         const bool initialGuard=changeScopeDuringRead("initial-write",2,0,0,false);
         const bool finalGuard=changeScopeDuringRead("final-write",3,0,0,false);
+        check(changeScopeDuringRead("last-prefix",3,0,0,false,true),
+              "clipboard privacy transition during the last prefix chunk prevents insertion");
+        check(changeScopeDuringRead("last-empty-prefix",3,0,0,true),
+              "clipboard privacy transition at the start of a short field prevents insertion");
         const bool placeGuard=changeScopeDuringRead("caret-placement",4,1,0,false);
         const bool confirmGuard=changeScopeDuringRead("result-confirmation",5,1,1,false);
         check(openGuard&&singleGuard&&verifyGuard&&initialGuard&&finalGuard&&placeGuard&&confirmGuard,

@@ -182,7 +182,7 @@ bool TextService::applyClipboard(const std::shared_ptr<ClipboardPanel>& panel,st
         LONG start=1,end=1;
         if (!checked||FAILED(range->CompareStart(cookie,checked.get(),TF_ANCHOR_START,&start))||start||
             FAILED(range->CompareEnd(cookie,checked.get(),TF_ANCHOR_END,&end))||end||
-            !wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get())||!owned()) return E_ABORT;
+            !allowed()||!wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get())||!owned()) return E_ABORT;
         attempted=true;
         if (FAILED(range->SetText(cookie,0,edit.replacement.c_str(),static_cast<LONG>(edit.replacement.size())))||
             !allowed()) return E_ABORT;
