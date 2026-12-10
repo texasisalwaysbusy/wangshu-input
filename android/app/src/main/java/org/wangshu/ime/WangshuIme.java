@@ -1471,15 +1471,17 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     private static SplitSelection.Snapshot connectionSnapshot(InputConnection editor,boolean rejectComposing){
         if(editor==null)return null;
         try{
+            final int maxUnits=32768;
             ExtractedTextRequest request=new ExtractedTextRequest();
-            request.hintMaxChars=32768;
-            request.hintMaxLines=1000;
+            // Reserve a whole surrogate pair beyond the accepted length.
+            request.hintMaxChars=maxUnits+2;
+            request.hintMaxLines=maxUnits+1;
             if(rejectComposing)request.flags=InputConnection.GET_TEXT_WITH_STYLES;
             ExtractedText x=editor.getExtractedText(request,0);
             if (x == null || x.startOffset != 0 || x.partialStartOffset != -1) return null;
             CharSequence value = x.text;
             int start = x.selectionStart, end = x.selectionEnd;
-            if (value == null || value.length() > 32768) return null;
+            if (value == null || value.length() > maxUnits) return null;
             if(rejectComposing&&value instanceof android.text.Spanned){
                 android.text.Spanned styled=(android.text.Spanned)value;
                 for(Object span:styled.getSpans(0,styled.length(),Object.class)){
@@ -1487,7 +1489,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 }
             }
             String text = value.toString();
-            if (text.length() > 32768 || start < 0 || end < 0 || start > text.length() ||
+            if (text.length() > maxUnits || start < 0 || end < 0 || start > text.length() ||
                     end > text.length() || !EditorActions.validUtf16(text)) return null;
             android.icu.text.BreakIterator boundary=android.icu.text.BreakIterator.getCharacterInstance(Locale.ROOT);
             boundary.setText(text);

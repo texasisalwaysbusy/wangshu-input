@@ -3,9 +3,9 @@ import android.view.inputmethod.*;
 public final class ChromeChecks {
  static int checks,failures;static void check(boolean value,String label){checks++;if(!value)failures++;System.out.println((value?"PASS ":"FAIL ")+label);}
  static class Connection implements InputConnection {
-  String text;int start,end,deletes,commits,finishes,compositions,partial=-1,offset;int composingStart=-1,composingEnd=-1;boolean omit,rejectFinish;Runnable extractHook,finishHook,commitHook;boolean rejectCommit,throwCommit;
+  String text;int start,end,deletes,commits,finishes,compositions,partial=-1,offset;int composingStart=-1,composingEnd=-1;boolean omit,rejectFinish,honorExtractionHints;Runnable extractHook,finishHook,commitHook;boolean rejectCommit,throwCommit;
   Connection(String t,int caret){text=t;start=end=caret;}
-  public ExtractedText getExtractedText(ExtractedTextRequest request,int flags){if(omit)return null;ExtractedText x=new ExtractedText();x.text=text;x.startOffset=offset;x.partialStartOffset=partial;x.partialEndOffset=text.length();x.selectionStart=start;x.selectionEnd=end;if(extractHook!=null){Runnable r=extractHook;extractHook=null;r.run();}return x;}
+  public ExtractedText getExtractedText(ExtractedTextRequest request,int flags){if(omit)return null;ExtractedText x=new ExtractedText();x.text=honorExtractionHints?request.capForTest(text):text;x.startOffset=offset;x.partialStartOffset=partial;x.partialEndOffset=text.length();x.selectionStart=start;x.selectionEnd=end;if(extractHook!=null){Runnable r=extractHook;extractHook=null;r.run();}return x;}
   public boolean finishComposingText(){finishes++;composingStart=composingEnd=-1;if(finishHook!=null){Runnable r=finishHook;finishHook=null;r.run();}return !rejectFinish;}
   public boolean deleteSurroundingText(int b,int a){deletes++;text=text.substring(0,start-b)+text.substring(end+a);start=end=start-b;return true;}
   public boolean setSelection(int a,int b){start=a;end=b;return true;}
@@ -34,6 +34,32 @@ public final class ChromeChecks {
         &&service.buffer.toString().equals("ni"),label);
  }
  public static void main(String[] args){
+  Connection nearLimit=new Connection("a".repeat(32768),1);
+  nearLimit.honorExtractionHints=true;
+  WangshuIme bounded=new WangshuIme(nearLimit);
+  check(bounded.fullSnapshot(),"exactly 32768 units remain visible to the service");
+  bounded.type("ni");
+  nearLimit.text+="Z";
+  bounded.confirmCandidate();
+  System.out.println("OBS preedit after document crossed the limit writes="+nearLimit.commits);
+  check(!bounded.fullSnapshot()&&nearLimit.commits==0&&nearLimit.text.length()==32769,
+        "text beyond the service snapshot limit cannot be confirmed from a clipped prefix");
+  Connection scalarLimit=new Connection("a".repeat(32768),1);
+  scalarLimit.honorExtractionHints=true;
+  WangshuIme scalarService=new WangshuIme(scalarLimit);
+  scalarService.type("ni");
+  scalarLimit.text+="🧪";
+  scalarService.confirmCandidate();
+  check(!scalarService.fullSnapshot()&&scalarLimit.commits==0,
+        "returning whole surrogate pairs cannot hide overflow from confirmation");
+  Connection manyLines=new Connection("a\n".repeat(1000)+"END",2003);
+  manyLines.honorExtractionHints=true;
+  WangshuIme multiline=new WangshuIme(manyLines);
+  boolean complete=multiline.fullSnapshot();
+  multiline.type("ni");
+  multiline.confirmCandidate();
+  check(complete&&manyLines.text.endsWith("END你")&&manyLines.commits==1,
+        "service verifies and edits the last line within the size limit");
   for(boolean delayed:new boolean[]{false,true}){
    Connection field=new Connection("ROOT",4);
    WangshuIme ime=new WangshuIme(field);

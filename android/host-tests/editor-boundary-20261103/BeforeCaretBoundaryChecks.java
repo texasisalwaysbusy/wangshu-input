@@ -2,7 +2,7 @@ package org.wangshu.ime;
 import android.view.inputmethod.*;
 public final class BeforeCaretBoundaryChecks {
  static int checks;static void check(boolean b,String s){if(!b)throw new AssertionError(s);checks++;}
- static class F implements BeforeCaretEditor.Provider,InputConnection {String text="abcXYZ";int start=3,end=3,begins,ends,commits,selections;long session=1;boolean chromeSnapshot;int partialStart=-1;boolean privateInput,rejectBegin,throwBegin,throwCommit,throwEnd,falseCommit;BeforeCaretEditor e=new BeforeCaretEditor(this);public BeforeCaretEditor.InputSession current(){return new BeforeCaretEditor.InputSession(this,session,privateInput);}public ExtractedText getExtractedText(ExtractedTextRequest r,int f){ExtractedText x=new ExtractedText();x.text=text;x.partialStartOffset=partialStart;if(chromeSnapshot)x.partialEndOffset=text.length();x.selectionStart=start;x.selectionEnd=end;return x;}public boolean beginBatchEdit(){begins++;if(throwBegin)throw new IllegalStateException();return !rejectBegin;}public boolean endBatchEdit(){ends++;if(throwEnd)throw new IllegalStateException();return false;}public boolean setSelection(int a,int b){selections++;start=a;end=b;return true;}public boolean commitText(CharSequence v,int p){commits++;text=text.substring(0,start)+v+text.substring(end);start=end=start+v.length();if(throwCommit)throw new IllegalStateException();return !falseCommit;}}
+ static class F implements BeforeCaretEditor.Provider,InputConnection {String text="abcXYZ";int start=3,end=3,begins,ends,commits,selections;long session=1;boolean chromeSnapshot,honorExtractionHints;int partialStart=-1;boolean privateInput,rejectBegin,throwBegin,throwCommit,throwEnd,falseCommit;BeforeCaretEditor e=new BeforeCaretEditor(this);public BeforeCaretEditor.InputSession current(){return new BeforeCaretEditor.InputSession(this,session,privateInput);}public ExtractedText getExtractedText(ExtractedTextRequest r,int f){ExtractedText x=new ExtractedText();x.text=honorExtractionHints?r.capForTest(text):text;x.partialStartOffset=partialStart;if(chromeSnapshot)x.partialEndOffset=text.length();x.selectionStart=start;x.selectionEnd=end;return x;}public boolean beginBatchEdit(){begins++;if(throwBegin)throw new IllegalStateException();return !rejectBegin;}public boolean endBatchEdit(){ends++;if(throwEnd)throw new IllegalStateException();return false;}public boolean setSelection(int a,int b){selections++;start=a;end=b;return true;}public boolean commitText(CharSequence v,int p){commits++;text=text.substring(0,start)+v+text.substring(end);start=end=start+v.length();if(throwCommit)throw new IllegalStateException();return !falseCommit;}}
  public static void main(String[] args){
   F f=new F();check(f.e.deleteBeforeCaret().state==BeforeCaretEditor.State.APPLIED&&f.text.equals("XYZ"),"exact prefix delete");check(f.begins==1&&f.ends==1&&f.commits==1,"one begin/end/write");check(f.e.undo().state==BeforeCaretEditor.State.APPLIED&&f.text.equals("abcXYZ"),"exact undo");check(!f.e.hasUndo(),"one undo only");
   f=new F();f.rejectBegin=true;check(f.e.deleteBeforeCaret().state==BeforeCaretEditor.State.REJECTED&&f.selections==0&&f.commits==0&&f.ends==1,"rejected begin balances attempted call per InputConnection contract, no text write");
@@ -26,6 +26,15 @@ public final class BeforeCaretBoundaryChecks {
   check(f.e.undo(oldUndo).state==BeforeCaretEditor.State.REJECTED&&f.commits==writes&&f.e.undoTicket()==currentUndo,"obsolete hint cannot apply or consume a new undo");
   check(f.e.undo(currentUndo).state==BeforeCaretEditor.State.APPLIED&&f.text.equals("defUVW"),"newer hint restores exactly its own prefix");
   check(f.e.undo(currentUndo).state==BeforeCaretEditor.State.REJECTED&&f.commits==writes+1,"replayed hint does not apply twice");
+  f=new F();
+  f.honorExtractionHints=true;
+  String original="a".repeat(32765)+"👩\u200d💻";
+  f.text=original;
+  f.start=f.end=32768;
+  BeforeCaretEditor.Result clipped=f.e.deleteBeforeCaret();
+  System.out.println("OBS scalar cap bulk writes="+f.commits);
+  check(clipped.state==BeforeCaretEditor.State.REJECTED&&f.text.equals(original)
+        &&f.begins==0&&f.commits==0&&!f.e.hasUndo(),"a capped emoji sequence never authorizes bulk deletion");
   System.out.println("PASS before-caret "+checks+" synthetic checks; native acceptance NOT_RUN");
  }
 }

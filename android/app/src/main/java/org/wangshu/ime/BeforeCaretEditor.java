@@ -85,7 +85,9 @@ public final class BeforeCaretEditor {
         if(!active(owner,epoch))return null;
         try{
             ExtractedTextRequest request=new ExtractedTextRequest();
-            request.hintMaxChars=MAX_UTF16+1;request.hintMaxLines=MAX_UTF16+1;
+            // Reserve a whole surrogate pair beyond the accepted length.
+            request.hintMaxChars=MAX_UTF16+2;
+            request.hintMaxLines=MAX_UTF16+1;
             request.flags=InputConnection.GET_TEXT_WITH_STYLES;
             ExtractedText value=owner.connection.getExtractedText(request,0);
             // Only partialStartOffset identifies a delta. For a full snapshot,

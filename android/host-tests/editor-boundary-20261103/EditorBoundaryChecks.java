@@ -7,9 +7,9 @@ public final class EditorBoundaryChecks {
   final Fixture f;String text="abcXYZ";int start=3,end=3,extracts,selections,commits,deletes,selectedReads,beforeReads,afterReads,downs,ups,menus;Runnable extractHook,selectedHook,beforeHook,afterHook,selectionHook,keyHook,menuHook;boolean reject,throwExtract,throwSelected,throwSelection,omitExtract,partial;CharSequence styled;int requestFlags,finishes;boolean rejectFinish,throwFinish;Runnable finishHook;
   boolean acknowledgeWithoutApplying;
   Runnable afterDelete;
-  boolean chromeSnapshot;int partialStart=-1,startOffset;
+  boolean chromeSnapshot,honorExtractionHints;int partialStart=-1,startOffset;
   Conn(Fixture f){this.f=f;}void once(int kind){Runnable r=kind==0?extractHook:kind==1?selectedHook:kind==2?beforeHook:afterHook;if(kind==0)extractHook=null;else if(kind==1)selectedHook=null;else if(kind==2)beforeHook=null;else afterHook=null;if(r!=null)r.run();}
-  public ExtractedText getExtractedText(ExtractedTextRequest r,int flags){extracts++;requestFlags=r.flags;if(throwExtract)throw new IllegalStateException();if(omitExtract)return null;ExtractedText x=new ExtractedText();x.text=styled==null?text:styled;x.startOffset=startOffset;x.partialStartOffset=partialStart;if(chromeSnapshot)x.partialEndOffset=text.length();if(partial)x.partialStartOffset=0;x.selectionStart=start;x.selectionEnd=end;once(0);return x;}
+  public ExtractedText getExtractedText(ExtractedTextRequest r,int flags){extracts++;requestFlags=r.flags;if(throwExtract)throw new IllegalStateException();if(omitExtract)return null;ExtractedText x=new ExtractedText();x.text=styled==null?(honorExtractionHints?r.capForTest(text):text):styled;x.startOffset=startOffset;x.partialStartOffset=partialStart;if(chromeSnapshot)x.partialEndOffset=text.length();if(partial)x.partialStartOffset=0;x.selectionStart=start;x.selectionEnd=end;once(0);return x;}
   public CharSequence getSelectedText(int flags){selectedReads++;if(throwSelected)throw new IllegalStateException();String s=text.substring(Math.min(start,end),Math.max(start,end));once(1);return s.isEmpty()?null:s;}
   public CharSequence getTextBeforeCursor(int n,int flags){beforeReads++;String s=text.substring(Math.max(0,Math.min(start,end)-n),Math.min(start,end));once(2);return s;}
   public CharSequence getTextAfterCursor(int n,int flags){afterReads++;String s=text.substring(Math.max(start,end),Math.min(text.length(),Math.max(start,end)+n));once(3);return s;}
@@ -58,6 +58,38 @@ public final class EditorBoundaryChecks {
   attempt("truncated RI context cannot invent a flag boundary for forward delete",f->{f.first.text="🇦".repeat(2051);f.first.start=f.first.end=4098;return !f.actions.delete(true)&&f.first.deletes==0;});
   attempt("truncated RI context cannot invent a flag boundary for backspace",f->{f.first.text="🇦".repeat(2051);f.first.start=f.first.end=4098;return !f.actions.delete(false)&&f.first.deletes==0;});
   attempt("long complete snapshot permits safe ordinary backspace",f->{f.first.text="a".repeat(12000);f.first.start=f.first.end=6000;return f.actions.delete(false)&&f.first.text.length()==11999&&f.first.extracts==3;});
+  attempt("request limit cannot silently split a combining cluster before forward delete",f->{
+      f.first.honorExtractionHints=true;
+      String original="a".repeat(99999)+"e\u0301Z";
+      f.first.text=original;
+      f.first.start=f.first.end=99999;
+      EditorActions.Deletion result=f.actions.deleteDetails(true);
+      System.out.println("OBS cap-edge forward delete writes="+f.first.deletes);
+      return !result.accepted&&f.first.text.equals(original)&&f.first.deletes==0&&f.first.finishes==0;
+  });
+  attempt("Unicode-aligned extraction cannot hide a supplementary scalar beyond the limit",f->{
+      f.first.honorExtractionHints=true;
+      String original="a".repeat(100000)+"🧪";
+      f.first.text=original;
+      f.first.start=f.first.end=50000;
+      boolean deleted=f.actions.delete(false);
+      System.out.println("OBS scalar cap backspace writes="+f.first.deletes);
+      return !deleted&&f.first.text.equals(original)&&f.first.finishes==0&&f.first.deletes==0;
+  });
+  attempt("exactly 100000 units with request limit honored remain editable",f->{
+      f.first.honorExtractionHints=true;
+      f.first.text="a".repeat(100000);
+      f.first.start=f.first.end=50000;
+      return f.actions.delete(false)&&f.first.deletes==1&&f.first.extracts==3&&f.first.text.length()==99999;
+  });
+  attempt("end navigation reaches all lines within the document size limit",f->{
+      f.first.honorExtractionHints=true;
+      f.first.text="a\n".repeat(10000)+"LAST";
+      f.first.start=f.first.end=0;
+      boolean moved=f.actions.move(1,true);
+      System.out.println("OBS end navigation caret="+f.first.end+" length="+f.first.text.length());
+      return moved&&f.first.end==f.first.text.length()&&f.first.selections==1;
+  });
   attempt("long text above complete-snapshot bound fails closed",f->{f.first.text="a".repeat(100001);f.first.start=f.first.end=6000;return !f.actions.delete(false)&&f.first.deletes==0;});
   attempt("withheld full snapshot fails closed without surrounding-text fallback",f->{f.first.omitExtract=true;return !f.actions.delete(false)&&f.first.deletes==0&&f.first.selectedReads==0&&f.first.beforeReads==0;});
   attempt("partial full snapshot fails closed",f->{f.first.partial=true;return !f.actions.delete(false)&&f.first.deletes==0;});

@@ -51,7 +51,11 @@ final class EditorActions {
     private ExtractedText snapshot(Owner owner){return snapshot(owner,false);}
     private ExtractedText snapshot(Owner owner,boolean rejectComposing){
         if(!current(owner))return null;
-        ExtractedTextRequest request=new ExtractedTextRequest();request.hintMaxChars=MAX_SNAPSHOT;request.hintMaxLines=10000;request.flags=InputConnection.GET_TEXT_WITH_STYLES;
+        ExtractedTextRequest request=new ExtractedTextRequest();
+        // Reserve a whole surrogate pair beyond the accepted length.
+        request.hintMaxChars=MAX_SNAPSHOT+2;
+        request.hintMaxLines=MAX_SNAPSHOT+1;
+        request.flags=InputConnection.GET_TEXT_WITH_STYLES;
         ExtractedText value=owner.connection.getExtractedText(request,0);
         // Only partialStartOffset identifies a delta. For a full snapshot,
         // partialEndOffset is unused; Chromium sets it to text.length().

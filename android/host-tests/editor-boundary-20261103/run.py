@@ -19,7 +19,19 @@ stubs={
 'android/text/Spanned.java':'''package android.text;public interface Spanned extends CharSequence {int SPAN_COMPOSING=256;Object[] getSpans(int s,int e,Class<?> c);int getSpanFlags(Object o);}''',
 'android/view/KeyEvent.java':'''package android.view;public final class KeyEvent {public static final int META_SHIFT_ON=1,ACTION_DOWN=0,ACTION_UP=1;public final int action;public KeyEvent(long d,long e,int a,int c,int r,int m){action=a;}}''',
 'android/view/inputmethod/ExtractedText.java':'''package android.view.inputmethod;public final class ExtractedText {public CharSequence text;public int startOffset,partialStartOffset=-1,partialEndOffset=-1,selectionStart,selectionEnd;}''',
-'android/view/inputmethod/ExtractedTextRequest.java':'''package android.view.inputmethod;public final class ExtractedTextRequest {public int hintMaxChars,hintMaxLines,flags;}''',
+'android/view/inputmethod/ExtractedTextRequest.java':'''package android.view.inputmethod;public final class ExtractedTextRequest {public int hintMaxChars,hintMaxLines,flags;
+ public String capForTest(String value) {
+  int end=Math.min(value.length(),hintMaxChars);
+  if(end>0&&end<value.length()&&Character.isSurrogatePair(value.charAt(end-1),value.charAt(end)))end--;
+  int offset=0;
+  for(int line=0;line<hintMaxLines;line++){
+   int newline=value.indexOf((char)10,offset);
+   if(newline<0||newline>=end)return value.substring(0,end);
+   offset=newline+1;
+  }
+  return value.substring(0,offset);
+ }
+}''',
 'android/view/inputmethod/InputConnection.java':'''package android.view.inputmethod;import android.view.KeyEvent;public interface InputConnection {int GET_TEXT_WITH_STYLES=1;default ExtractedText getExtractedText(ExtractedTextRequest r,int f){return null;}default CharSequence getSelectedText(int f){return null;}default CharSequence getTextBeforeCursor(int n,int f){return null;}default CharSequence getTextAfterCursor(int n,int f){return null;}default boolean setSelection(int s,int e){return false;}default boolean commitText(CharSequence v,int p){return false;}default boolean deleteSurroundingText(int b,int a){return false;}default boolean sendKeyEvent(KeyEvent e){return false;}default boolean performContextMenuAction(int id){return false;}default boolean finishComposingText(){return false;}default boolean beginBatchEdit(){return false;}default boolean endBatchEdit(){return false;}}''',
 'android/R.java':'''package android;public final class R {public static final class id {public static final int selectAll=1,copy=2,cut=3,paste=4;}}''',
 'org/wangshu/ime/WangshuIme.java':'''package org.wangshu.ime;import android.view.inputmethod.InputConnection;final class WangshuIme {InputConnection connection;int inputSession=1;Runnable onConnection;ACCESSORInputConnection getCurrentInputConnection(){InputConnection old=connection;if(onConnection!=null){Runnable r=onConnection;onConnection=null;r.run();}return old;}}'''
