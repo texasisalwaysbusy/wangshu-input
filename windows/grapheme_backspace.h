@@ -49,9 +49,10 @@ inline bool complexNeighbor(TfEditCookie cookie,ITfRange* caret) {
 
 // The caller must first check the input scope. Only complex neighbors need a
 // complete, bounded snapshot so combining and flag boundaries are unambiguous.
-inline std::optional<Plan> prepare(ITfContext* context,TfEditCookie cookie,ITfRange* caret) {
+template<class Allowed>
+inline std::optional<Plan> prepare(ITfContext* context,TfEditCookie cookie,ITfRange* caret,Allowed allowed) {
     Plan plan;
-    if (FAILED(voice_position::capture(context,cookie,plan.before,true))||
+    if (FAILED(voice_position::captureChecked(context,cookie,plan.before,true,allowed))||
         !sameCaret(context,cookie,caret)||!plan.before.caret) return {};
     const auto& source=plan.before.text;
     static_assert(sizeof(wchar_t)==sizeof(char16_t),"TSF text must be UTF-16");
@@ -89,7 +90,8 @@ inline bool confirmTarget(ITfContext* context, TfEditCookie cookie, ITfRange* ca
         text==expected.text&&allowed()&&sameCaret(context,cookie,caret);
 }
 
-inline voice_position::Range deletionRange(TfEditCookie cookie,ITfRange* caret,const Plan& plan) {
+template<class Allowed>
+inline voice_position::Range deletionRange(TfEditCookie cookie,ITfRange* caret,const Plan& plan,Allowed allowed) {
     voice_position::Range range;
     if (FAILED(voice_position::clone(caret,range))) return {};
     const auto length=plan.before.caret-plan.begin;
@@ -97,7 +99,7 @@ inline voice_position::Range deletionRange(TfEditCookie cookie,ITfRange* caret,c
     LONG moved=0;
     if (FAILED(range->ShiftStart(cookie,shift,&moved,nullptr))||moved!=shift) return {};
     std::wstring contents;
-    if (FAILED(voice_position::read(cookie,range.get(),contents))||
+    if (FAILED(voice_position::readChecked(cookie,range.get(),contents,false,allowed))||
         plan.before.text.compare(plan.begin,length,contents)!=0) return {};
     LONG end=1;
     if (FAILED(range->CompareEnd(cookie,caret,TF_ANCHOR_END,&end))||end) return {};

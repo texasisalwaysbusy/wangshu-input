@@ -194,6 +194,28 @@ int main() {
         }
 
         const std::wstring longText = accent + std::wstring(4096, L'x');
+        unsigned totalPrivateReads = 0;
+        for (bool inPreflight : {true, false}) {
+            set(longText, 3);
+            if (!inPreflight) check(preflight(first), "claim before initial full read");
+            unsigned reads = 0;
+            bool switched = false;
+            first->doc.onRangeRead = [&](LONG left, LONG right) {
+                if (switched) { ++reads; return; }
+                if (left == 0 && right == static_cast<LONG>(longText.size())) {
+                    switched = true;
+                    first->scope = IS_PASSWORD;
+                }
+            };
+            const bool result = inPreflight ? preflight(first) : dispatch(first);
+            first->doc.onRangeRead = {};
+            std::cout << "initial preflight=" << inPreflight << " switched=" << switched
+                      << " additional reads=" << reads << " writes=" << first->doc.textWrites << "\n";
+            check(switched && result != inPreflight && !first->doc.textWrites &&
+                  !first->selections && first->doc.value == longText, "scope transition cancels initial read");
+            totalPrivateReads += reads;
+        }
+        check(!totalPrivateReads, "initial snapshots stop reading when scope changes");
         set(longText, 3);
         check(preflight(first), "claim before a multi-chunk read");
         bool rangeSeen = false, privateNow = false;

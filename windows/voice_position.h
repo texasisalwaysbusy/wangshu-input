@@ -38,7 +38,8 @@ inline HRESULT read(TfEditCookie cookie,ITfRange* source,std::wstring& out,bool 
  return readChecked(cookie,source,out,prefixMaySplitScalar,[]{return true;});
 }
 // Caller must hold a TSF read/write cookie and reject sensitive scopes BEFORE capture.
-inline HRESULT capture(ITfContext* context,TfEditCookie cookie,Snapshot& out,bool prefixMaySplitScalar=false){
+template<class Allowed>
+inline HRESULT captureChecked(ITfContext* context,TfEditCookie cookie,Snapshot& out,bool prefixMaySplitScalar,Allowed allowed){
  if(!context)return E_POINTER;
  TF_SELECTION selected{};ULONG count=0;HRESULT h=context->GetSelection(cookie,TF_DEFAULT_SELECTION,1,&selected,&count);Range selection(selected.range);
  if(FAILED(h)||count!=1||!selection||selected.style.fInterimChar)return E_FAIL;
@@ -48,11 +49,14 @@ inline HRESULT capture(ITfContext* context,TfEditCookie cookie,Snapshot& out,boo
  if(FAILED(start->CompareStart(cookie,selection.get(),TF_ANCHOR_START,&relation))||relation>0||FAILED(end->CompareEnd(cookie,selection.get(),TF_ANCHOR_END,&relation))||relation<0)return E_FAIL;
  Range full,prefix;if(FAILED(clone(start.get(),full))||FAILED(clone(start.get(),prefix)))return E_FAIL;
  if(FAILED(full->ShiftEndToRange(cookie,end.get(),TF_ANCHOR_END))||FAILED(prefix->ShiftEndToRange(cookie,selection.get(),TF_ANCHOR_START)))return E_FAIL;
- Snapshot fresh;std::wstring before;if(FAILED(read(cookie,full.get(),fresh.text))||FAILED(read(cookie,prefix.get(),before,prefixMaySplitScalar)))return E_FAIL;
+ Snapshot fresh;std::wstring before;if(FAILED(readChecked(cookie,full.get(),fresh.text,false,allowed))||FAILED(readChecked(cookie,prefix.get(),before,prefixMaySplitScalar,allowed)))return E_FAIL;
  fresh.caret=before.size();if(fresh.caret>fresh.text.size()||fresh.text.compare(0,before.size(),before)!=0)return E_FAIL;
  // The cookie is the host's consistency lock; still reject inconsistent selection providers.
  TF_SELECTION after{};count=0;h=context->GetSelection(cookie,TF_DEFAULT_SELECTION,1,&after,&count);Range again(after.range);
  if(FAILED(h)||count!=1||!again||after.style.fInterimChar||FAILED(again->CompareStart(cookie,selection.get(),TF_ANCHOR_START,&relation))||relation||FAILED(again->CompareEnd(cookie,selection.get(),TF_ANCHOR_END,&relation))||relation)return E_FAIL;
  out=std::move(fresh);return S_OK;
+}
+inline HRESULT capture(ITfContext* context,TfEditCookie cookie,Snapshot& out,bool prefixMaySplitScalar=false){
+ return captureChecked(context,cookie,out,prefixMaySplitScalar,[]{return true;});
 }
 }

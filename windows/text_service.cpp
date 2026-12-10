@@ -1526,7 +1526,8 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 auto caret=wangshu::grapheme_backspace::collapsedCaret(context,cookie);
                 if(!caret||!wangshu::grapheme_backspace::complexNeighbor(cookie,caret.get())||
                     !current()||FAILED(guard.DoEditSession(cookie))||!current())return E_ABORT;
-                plan=wangshu::grapheme_backspace::prepare(context,cookie,caret.get());
+                auto allowed=[&]{return current()&&SUCCEEDED(guard.DoEditSession(cookie))&&current();};
+                plan=wangshu::grapheme_backspace::prepare(context,cookie,caret.get(),allowed);
                 if(!plan||FAILED(guard.DoEditSession(cookie)))return E_ABORT;
                 return S_OK;
             });
@@ -1546,15 +1547,15 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 auto caret=wangshu::grapheme_backspace::collapsedCaret(context,cookie);
                 if(!caret||plan.insideCluster)return E_ABORT;
                 wangshu::voice_position::Snapshot before;
-                if(FAILED(wangshu::voice_position::capture(context,cookie,before))||!(before==plan.before)||
+                auto allowed=[&]{return current()&&SUCCEEDED(guard.DoEditSession(cookie))&&current();};
+                if(FAILED(wangshu::voice_position::captureChecked(context,cookie,before,false,allowed))||!(before==plan.before)||
                     !current()||FAILED(guard.DoEditSession(cookie))||!current()||
                     !wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get()))return E_ABORT;
-                auto range=wangshu::grapheme_backspace::deletionRange(cookie,caret.get(),plan);
+                auto range=wangshu::grapheme_backspace::deletionRange(cookie,caret.get(),plan,allowed);
                 // Reading the deletion range can reenter the editor. Check the
                 // current scope before taking the final text and caret snapshot.
                 if(!range||!current()||FAILED(guard.DoEditSession(cookie))||!current()||
                     !wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get()))return E_ABORT;
-                auto allowed=[&]{return current()&&SUCCEEDED(guard.DoEditSession(cookie))&&current();};
                 if(!wangshu::grapheme_backspace::confirmTarget(context,cookie,caret.get(),before,allowed)||
                     !ownsBackspace(claim.revision,claim.epoch))return E_ABORT;
                 auto expected=before.text;
