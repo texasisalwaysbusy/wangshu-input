@@ -194,17 +194,28 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         public boolean localEnabled(){return (numbers?numericPredictionsEnabled():builtinPredictionsEnabled())&&DataFiles.ready&&!LearningStore.paused();}
         public boolean enhancementEnabled(){return BuildConfig.NEXT_WORD_MODEL;}
         public List<PersonalPhraseAssociation.Choice> enhanceLocalSuggestions(String before,String after,
-                List<PersonalPhraseAssociation.Choice> base) {
+                List<PersonalPhraseAssociation.Choice> base,
+                PersonalPhraseAssociation.EnhancementCancellation cancellation) {
             if(!BuildConfig.NEXT_WORD_MODEL)return Collections.emptyList();
             String[] input=new String[2*base.size()];
             for(int i=0;i<base.size();i++){
                 input[2*i]=base.get(i).suffix;
                 input[2*i+1]=base.get(i).label;
             }
-            String[] rows=NativeBridge.enhanceChineseNextWords(getAssets(),before,after,input);
-            List<PersonalPhraseAssociation.Choice> values=new ArrayList<>();
-            for(int i=0;i+1<rows.length;i+=2)values.add(new PersonalPhraseAssociation.Choice(rows[i],rows[i+1],true));
-            return values;
+            long run=NativeBridge.createPredictionCancellation();
+            if(run==0)return Collections.emptyList();
+            try{
+                if(!cancellation.bind(()->NativeBridge.cancelPrediction(run)))return Collections.emptyList();
+                String[] rows=NativeBridge.enhanceChineseNextWords(getAssets(),before,after,input,run);
+                if(rows==null)return Collections.emptyList();
+                List<PersonalPhraseAssociation.Choice> values=new ArrayList<>();
+                for(int i=0;i+1<rows.length;i+=2)values.add(new PersonalPhraseAssociation.Choice(rows[i],rows[i+1],true));
+                return values;
+            }finally{
+                // Unbinding waits for a concurrent cancel signal before releasing the handle.
+                cancellation.unbind();
+                NativeBridge.destroyPredictionCancellation(run);
+            }
         }
         public boolean numericPanel(){return numbers;}
         public boolean cursorEnabled(){

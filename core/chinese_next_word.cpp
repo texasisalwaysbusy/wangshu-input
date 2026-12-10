@@ -191,7 +191,23 @@ ChineseNextWord::ChineseNextWord(const OrtApiBase* api, const void* graph, size_
 
 ChineseNextWord::~ChineseNextWord() = default;
 
-std::vector<ChineseNextWord::Prediction> ChineseNextWord::rank(std::u16string_view context) const {
+void ChineseNextWord::Cancellation::cancel() {
+    std::lock_guard lock(mutex_);
+    if (cancelled_) return;
+    cancelled_ = true;
+    if (options_) {
+        OrtObject<OrtStatus> status(api_->RunOptionsSetTerminate(options_), api_->ReleaseStatus);
+    }
+}
+
+bool ChineseNextWord::Cancellation::cancelled() const {
+    std::lock_guard lock(mutex_);
+    return cancelled_;
+}
+
+std::vector<ChineseNextWord::Prediction> ChineseNextWord::rank(
+    std::u16string_view context, Cancellation* cancellation) const {
+    if (cancellation && cancellation->cancelled()) return {};
     if (context.empty() || context.size() > 256 || !local_prediction::valid(context)) return {};
     auto ids = state_->encode(context);
     const auto& api = state_->api;
@@ -203,10 +219,30 @@ std::vector<ChineseNextWord::Prediction> ChineseNextWord::rank(std::u16string_vi
     const OrtValue* inputs[] = {input.get()};
     const char* inputNames[] = {"input_ids"};
     const char* outputNames[] = {"logits"};
+    OrtObject<OrtRunOptions> options(nullptr, api.ReleaseRunOptions);
+    if (cancellation) {
+        OrtRunOptions* rawOptions = nullptr;
+        check(api, api.CreateRunOptions(&rawOptions));
+        options.reset(rawOptions);
+        std::lock_guard lock(cancellation->mutex_);
+        if (cancellation->cancelled_ || cancellation->options_) return {};
+        cancellation->api_ = &api;
+        cancellation->options_ = options.get();
+    }
     OrtValue* rawOutput = nullptr;
-    check(api, api.Run(state_->session.get(), nullptr, inputNames, inputs, 1,
-        outputNames, 1, &rawOutput));
+    OrtStatus* rawStatus = api.Run(state_->session.get(), options.get(), inputNames, inputs, 1,
+        outputNames, 1, &rawOutput);
     OrtObject<OrtValue> output(rawOutput, api.ReleaseValue);
+    if (cancellation) {
+        std::lock_guard lock(cancellation->mutex_);
+        cancellation->options_ = nullptr;
+        cancellation->api_ = nullptr;
+        if (cancellation->cancelled_) {
+            OrtObject<OrtStatus> status(rawStatus, api.ReleaseStatus);
+            return {};
+        }
+    }
+    check(api, rawStatus);
     OrtTensorTypeAndShapeInfo* rawShape = nullptr;
     check(api, api.GetTensorTypeAndShape(output.get(), &rawShape));
     OrtObject<OrtTensorTypeAndShapeInfo> shape(rawShape, api.ReleaseTensorTypeAndShapeInfo);
@@ -237,7 +273,8 @@ std::vector<ChineseNextWord::Prediction> ChineseNextWord::rank(std::u16string_vi
 }
 
 std::vector<Candidate> addChineseNextWords(const std::vector<Candidate>& baseline,
-    const std::string& before, const std::string& after, const ChineseNextWord& model) {
+    const std::string& before, const std::string& after, const ChineseNextWord& model,
+    ChineseNextWord::Cancellation* cancellation) {
     constexpr size_t displayLimit = 8;
     if (baseline.empty() || baseline.size() >= displayLimit ||
         !std::all_of(baseline.begin(), baseline.end(), [](const Candidate& candidate) {
@@ -252,7 +289,7 @@ std::vector<Candidate> addChineseNextWords(const std::vector<Candidate>& baselin
     std::set<std::string> seen;
     for (const auto& candidate : baseline) seen.insert(candidate.text);
     const size_t available = std::min(NextWordLimit, displayLimit - baseline.size());
-    for (const auto& prediction : model.rank(line)) {
+    for (const auto& prediction : model.rank(line, cancellation)) {
         if (additions.size() == available) break;
         const auto word = utf16(prediction.token);
         if (!hanWord(word) || local_prediction::duplicate(word, right)) continue;

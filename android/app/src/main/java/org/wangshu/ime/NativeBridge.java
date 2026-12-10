@@ -7,7 +7,10 @@ final class NativeBridge {
     static native String[] lookup(String input,int page);
     static native String[] predict(String before,String after,boolean english);
     static native String[] predictInNumbers(String before,String after,boolean english);
-    static native String[] enhanceChineseNextWords(AssetManager assets,String before,String after,String[] base);
+    static native long createPredictionCancellation();
+    static native void cancelPrediction(long cancellation);
+    static native void destroyPredictionCancellation(long cancellation);
+    static native String[] enhanceChineseNextWords(AssetManager assets,String before,String after,String[] base,long cancellation);
     static native String[] symbols(String category);
     static native long createToneGuard();
     // -1 blocks preview and final text, -2 only preview. Positive values restart at that frame.

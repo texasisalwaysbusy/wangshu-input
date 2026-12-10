@@ -35,6 +35,10 @@ final class PersonalPhraseAssociation implements AutoCloseable {
         default List<Choice> enhanceLocalSuggestions(String before,String after,List<Choice> choices){
             return Collections.emptyList();
         }
+        default List<Choice> enhanceLocalSuggestions(String before,String after,List<Choice> choices,
+                EnhancementCancellation cancellation) {
+            return enhanceLocalSuggestions(before,after,choices);
+        }
         default boolean retract(InputConnection owner,int session,SplitSelection.Snapshot expected,
                                 BooleanSupplier current,int utf16){return false;}
     }
@@ -44,9 +48,35 @@ final class PersonalPhraseAssociation implements AutoCloseable {
             new ArrayBlockingQueue<>(1),r->{Thread t=new Thread(r,"local-next-word");t.setDaemon(true);return t;},
             new ThreadPoolExecutor.DiscardOldestPolicy());
     private static final long ENHANCEMENT_BUDGET_MS = 350;
+    static final class EnhancementCancellation {
+        private boolean cancelled;
+        private Runnable stop;
+
+        synchronized boolean bind(Runnable cancelRun) {
+            if(cancelled)return false;
+            stop=cancelRun;
+            return true;
+        }
+
+        synchronized void unbind() {
+            stop=null;
+        }
+
+        synchronized void cancel() {
+            if(cancelled)return;
+            cancelled=true;
+            if(stop!=null){
+                Runnable cancelRun=stop;
+                stop=null;
+                cancelRun.run();
+            }
+        }
+    }
+
     private static final class Enhancement {
         final Display base;
         final boolean savedEnabled;
+        final EnhancementCancellation cancellation=new EnhancementCancellation();
         final long deadline=SystemClock.elapsedRealtime()+ENHANCEMENT_BUDGET_MS;
         Future<?> future;
         Runnable expire;
@@ -160,6 +190,7 @@ final class PersonalPhraseAssociation implements AutoCloseable {
         pendingEnhancement=null;
         if(old==null)return;
         handler.removeCallbacks(old.expire);
+        old.cancellation.cancel();
         if(old.future!=null)old.future.cancel(true);
     }
 
@@ -196,7 +227,7 @@ final class PersonalPhraseAssociation implements AutoCloseable {
                 SplitSelection.Snapshot snapshot=base.snapshot;
                 List<Choice> enhanced=host.enhanceLocalSuggestions(
                         snapshot.text.substring(0,snapshot.start),snapshot.text.substring(snapshot.end),
-                        Collections.unmodifiableList(local));
+                        Collections.unmodifiableList(local),job.cancellation);
                 if(enhanced==null||enhanced.isEmpty()||workerCancelled(base.generation)||
                         SystemClock.elapsedRealtime()>=job.deadline)return;
                 SplitSelection.Snapshot fresh=host.read(base.owner);

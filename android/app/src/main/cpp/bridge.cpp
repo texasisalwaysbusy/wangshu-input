@@ -1,6 +1,7 @@
 #include <jni.h>
 #include <memory>
 #include <mutex>
+#include <new>
 #include "engine.h"
 #ifdef WANGSHU_NEXT_WORD_MODEL
 #include "chinese_next_word.h"
@@ -99,12 +100,45 @@ struct ModelRuntime {
     }
 };
 std::mutex modelWorker;
+
+wangshu::ChineseNextWord::Cancellation* predictionCancellation(jlong handle) {
+    return reinterpret_cast<wangshu::ChineseNextWord::Cancellation*>(static_cast<intptr_t>(handle));
+}
 }
 #endif
 
-extern "C" JNIEXPORT jobjectArray JNICALL Java_org_wangshu_ime_NativeBridge_enhanceChineseNextWords(
-    JNIEnv* env,jclass,jobject assets,jstring before,jstring after,jobjectArray base){
+extern "C" JNIEXPORT jlong JNICALL Java_org_wangshu_ime_NativeBridge_createPredictionCancellation(
+    JNIEnv*,jclass){
 #ifdef WANGSHU_NEXT_WORD_MODEL
+    return reinterpret_cast<intptr_t>(new(std::nothrow) wangshu::ChineseNextWord::Cancellation);
+#else
+    return 0;
+#endif
+}
+
+extern "C" JNIEXPORT void JNICALL Java_org_wangshu_ime_NativeBridge_cancelPrediction(
+    JNIEnv*,jclass,jlong handle){
+#ifdef WANGSHU_NEXT_WORD_MODEL
+    if(auto* cancellation=predictionCancellation(handle))cancellation->cancel();
+#else
+    (void)handle;
+#endif
+}
+
+extern "C" JNIEXPORT void JNICALL Java_org_wangshu_ime_NativeBridge_destroyPredictionCancellation(
+    JNIEnv*,jclass,jlong handle){
+#ifdef WANGSHU_NEXT_WORD_MODEL
+    delete predictionCancellation(handle);
+#else
+    (void)handle;
+#endif
+}
+
+extern "C" JNIEXPORT jobjectArray JNICALL Java_org_wangshu_ime_NativeBridge_enhanceChineseNextWords(
+    JNIEnv* env,jclass,jobject assets,jstring before,jstring after,jobjectArray base,jlong handle){
+#ifdef WANGSHU_NEXT_WORD_MODEL
+    auto* cancellation=predictionCancellation(handle);
+    if(!cancellation||cancellation->cancelled())return predictionRows(env,{});
     std::unique_lock<std::mutex> lock(modelWorker,std::try_to_lock);
     if(!lock.owns_lock()||!base)return predictionRows(env,{});
     try{
@@ -126,12 +160,13 @@ extern "C" JNIEXPORT jobjectArray JNICALL Java_org_wangshu_ime_NativeBridge_enha
         }
         // The optional worker initializes the immutable package assets once.
         // A permanently unavailable package falls back for this process.
+        if(cancellation->cancelled())return predictionRows(env,{});
         static const auto runtime=[&]()->std::unique_ptr<ModelRuntime>{
             try{return std::make_unique<ModelRuntime>(AAssetManager_fromJava(env,assets));}
             catch(const std::exception&){return {};}
         }();
-        if(runtime&&runtime->model)return predictionRows(env,
-            wangshu::addChineseNextWords(prior,left,right,*runtime->model));
+        if(runtime&&runtime->model&&!cancellation->cancelled())return predictionRows(env,
+            wangshu::addChineseNextWords(prior,left,right,*runtime->model,cancellation));
     }catch(const std::exception&){
         if(env->ExceptionCheck())return nullptr;
     }
@@ -140,6 +175,7 @@ extern "C" JNIEXPORT jobjectArray JNICALL Java_org_wangshu_ime_NativeBridge_enha
     (void)before;
     (void)after;
     (void)base;
+    (void)handle;
 #endif
     return predictionRows(env,{});
 }

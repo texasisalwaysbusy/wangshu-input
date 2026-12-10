@@ -3,8 +3,11 @@
 #include "engine.h"
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 
+struct OrtApi;
 struct OrtApiBase;
+struct OrtRunOptions;
 
 namespace wangshu {
 
@@ -24,7 +27,20 @@ public:
         std::string token;
     };
 
-    std::vector<Prediction> rank(std::u16string_view context) const;
+    class Cancellation {
+    public:
+        void cancel();
+        bool cancelled() const;
+
+    private:
+        friend class ChineseNextWord;
+        mutable std::mutex mutex_;
+        bool cancelled_ = false;
+        const OrtApi* api_ = nullptr;
+        OrtRunOptions* options_ = nullptr;
+    };
+
+    std::vector<Prediction> rank(std::u16string_view context, Cancellation* cancellation = nullptr) const;
 
 private:
     struct State;
@@ -32,6 +48,7 @@ private:
 };
 
 std::vector<Candidate> addChineseNextWords(const std::vector<Candidate>& baseline,
-    const std::string& before, const std::string& after, const ChineseNextWord& model);
+    const std::string& before, const std::string& after, const ChineseNextWord& model,
+    ChineseNextWord::Cancellation* cancellation = nullptr);
 
 }  // namespace wangshu
