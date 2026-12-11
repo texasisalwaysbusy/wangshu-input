@@ -1614,6 +1614,9 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         final InputConnection connection;
         final int session;
         final VoiceResultPolicy policy;
+        String status = "";
+        String preview = "";
+        boolean finishing;
 
         ToolbarVoice(InputConnection connection,int session,VoiceResultPolicy policy){
             this.connection=connection;
@@ -1624,7 +1627,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
 
     private boolean toolbarVoiceCurrent(ToolbarVoice capture){
         return capture!=null&&toolbarVoice==capture&&voiceScope(capture.session,capture.connection)
-                &&toolbarVoice==capture;
+                &&isInputViewShown()&&toolbarVoice==capture;
     }
     private boolean acceptToolbarVoice(ToolbarVoice capture){
         if(toolbarVoiceCurrent(capture))return true;
@@ -1639,10 +1642,16 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         if(recognizer!=null){cancelVoice();return;}
         if(offlineTask!=null){
             ToolbarVoice capture=toolbarVoice;
-            if(!acceptToolbarVoice(capture))return;
+            if(!acceptToolbarVoice(capture)||capture.finishing)return;
+            capture.finishing=true;
+            capture.preview="";
+            voiceState="识别中…";
             try{offlineTask.finish();}
             catch(RuntimeException unavailable){failToolbarVoice(capture,"无法确认本地录音结束，请核对麦克风指示");return;}
-            if(toolbarVoice==capture)voiceToolState("识别中…",ToolbarIcon.Kind.BUSY);
+            if(toolbarVoice==capture){
+                voiceToolState("识别中…",ToolbarIcon.Kind.BUSY);
+                refreshCompositionStatus();
+            }
             return;
         }
         if(toolbarVoice!=null){cancelVoice();return;}
@@ -1678,12 +1687,21 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
 
     private void startBundledVoice(ToolbarVoice capture){
         voiceState="正在准备本地语音…";
+        capture.status=voiceState;
         try{
             OfflineVoice.Task created=new OfflineVoice.Task(this,new OfflineVoice.Listener(){
                 public void state(String text){
-                    if(!acceptToolbarVoice(capture))return;
+                    if(!acceptToolbarVoice(capture)||capture.finishing)return;
+                    capture.status=text;
+                    if(!capture.preview.isEmpty())return;
                     voiceState=text;
-                    refresh();
+                    refreshCompositionStatus();
+                }
+                public void partial(String text){
+                    if(!acceptToolbarVoice(capture)||capture.finishing)return;
+                    capture.preview=text==null?"":text;
+                    voiceState=capture.preview.isEmpty()?capture.status:capture.preview;
+                    refreshCompositionStatus();
                 }
                 public void result(String text){completeToolbarVoice(capture,text);}
                 public void failure(String text){failToolbarVoice(capture,text);}

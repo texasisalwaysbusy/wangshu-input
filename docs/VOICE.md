@@ -8,11 +8,15 @@
 
 语音结果需要核对。长按空格和可配右侧动作存在宿主兼容边界；“结果已保留”不等于编辑器已经收到文本。无可用模型或设备端服务时不转云。麦克风图标颜色不是录音状态的独立证明。
 
+当前开发候选的工具栏语音在使用随附的本地识别器时，将实时文字显示在键盘状态行。点击完成后，在独立核对区查看最终转写，再选择插入。取消、切换输入框或隐藏键盘会清除预览。
+
 Package `org.wangshu.ime` includes the sherpa-onnx ASR path. Import the release's specified `wangshu-voice-zh-en-v1.zip` through settings. The model is separate from the APK; verify its source and SHA-256, and grant microphone access when using speech. Only the pinned model package is supported, not arbitrary ONNX files.
 
 The current source is sherpa-onnx bilingual streaming Zipformer 2023-02-20, identified by `voice-model-source.json`. The package is typically about 176 MB compressed and 199 MB extracted; re-import needs extra space. Consult the actual release manifest. English/mixed quality, partials, number/punctuation formatting and real-device latency remain incompletely validated.
 
 Review results. Hold-space and configurable right-side actions have host-specific limits. A retained result is not proof of editor insertion. Unavailable models or on-device services do not trigger cloud fallback. Microphone icon color alone does not prove capture state.
+
+The current development candidate displays live text from the bundled recognizer in the keyboard status row when recording from the toolbar. After tapping Finish, review the final transcript before choosing Insert. Cancelling, switching fields or hiding the keyboard clears the preview.
 
 ## Basic Typing Preview
 

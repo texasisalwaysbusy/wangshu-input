@@ -14,7 +14,7 @@ public final class ToolbarVoiceChecks {
     private int inputSession = 42, reviewSession = -1;
     private boolean password, reviewCanInsert, shown = true;
     private long voiceReviewRevision, voiceEditEpoch;
-    private String voiceReview, voiceReviewReason = "", voiceState = "", notice = "";
+    private String voiceReview, voiceReviewReason = "", voiceState = "", notice = "", displayedStatus = "";
     private final View voiceReviewPanel = new View();
     private final ClipboardManager clipboardManager = new ClipboardManager();
     private OfflineVoice.Task offlineTask;
@@ -26,9 +26,9 @@ public final class ToolbarVoiceChecks {
     static final class InputConnection {}
     private InputConnection getCurrentInputConnection() { return active; }
     private boolean isInputViewShown() { return shown; }
-    private void rebuild() {}
-    private void refresh() {}
-    private void refreshCompositionStatus() {}
+    private void rebuild() { refreshCompositionStatus(); }
+    private void refresh() { refreshCompositionStatus(); }
+    private void refreshCompositionStatus() { displayedStatus = offlineTask == null ? "" : voiceState; }
     private void cancelHoldForOtherInput() { voiceEditEpoch++; }
     private boolean finishRaw() { return true; }
     private void toast(String message) { notice = message; }
@@ -161,7 +161,76 @@ public final class ToolbarVoiceChecks {
         System.out.println((passed ? "PASS " : "FAIL ") + label);
     }
 
+    private static void previewChecks() {
+        var h = setup(true);
+        h.startVoice();
+        var task = h.offlineTask;
+        task.listener.state("聆听");
+        task.listener.partial("实时文字");
+        check("实时文字".equals(h.displayedStatus) && h.voiceReview == null && h.clipboardManager.clip == null,
+              "bundled partial is visible in the keyboard status only");
+        task.listener.state("仍在聆听");
+        check("实时文字".equals(h.displayedStatus), "listening state cannot overwrite an active partial");
+        task.listener.partial("");
+        check("仍在聆听".equals(h.displayedStatus), "an empty partial clears stale text and restores status");
+        task.listener.partial("待确认预览");
+        h.startVoice();
+        h.startVoice();
+        task.listener.state("结束后状态迟到");
+        task.listener.partial("结束后迟到");
+        check(task.finishes == 1 && "识别中…".equals(h.displayedStatus) && h.voiceReview == null,
+              "manual finish clears preview once and blocks later partials");
+        task.listener.result("最终文字");
+        task.listener.partial("最终后迟到");
+        check("最终文字".equals(h.voiceReview) && h.displayedStatus.isEmpty()
+              && h.offlineTask == null && h.clipboardManager.clip == null,
+              "only final text enters review; late preview cannot replace it or copy");
+
+        h = setup(true);
+        h.startVoice();
+        task = h.offlineTask;
+        task.listener.partial("当前文字");
+        h.active = h.b;
+        task.listener.partial("原输入框文字");
+        check(h.offlineTask == null && task.cancels == 1 && h.displayedStatus.isEmpty() && h.voiceReview == null,
+              "a partial from a detached connection cancels and clears the preview");
+
+        h = setup(true);
+        h.startVoice();
+        task = h.offlineTask;
+        h.cancelVoice();
+        h.startVoice();
+        var owned = h.offlineTask;
+        owned.listener.partial("新录音");
+        task.listener.partial("已取消录音");
+        check(h.offlineTask == owned && "新录音".equals(h.displayedStatus),
+              "revoked partial neither updates nor cancels a new recording");
+
+        h.password = true;
+        owned.listener.partial("私密范围");
+        check(h.offlineTask == null && owned.cancels == 1 && h.displayedStatus.isEmpty(),
+              "a switch to a password field clears the preview and cancels capture");
+
+        h = setup(true);
+        h.startVoice();
+        task = h.offlineTask;
+        task.listener.state("开始聆听");
+        h.shown = false;
+        task.listener.partial("键盘隐藏后");
+        check(h.offlineTask == null && task.cancels == 1 && h.displayedStatus.isEmpty() && h.voiceReview == null,
+              "a hidden keyboard cannot accept a partial");
+
+        h = setup(false);
+        h.startVoice();
+        var device = h.recognizer;
+        h.shown = false;
+        device.result("键盘隐藏后的结果");
+        check(h.recognizer == null && device.cancels == 1 && device.destroys == 1 && h.voiceReview == null,
+              "the device recognizer cannot reopen review after the keyboard is hidden");
+    }
+
     public static void main(String[] args) {
+        previewChecks();
         for (boolean local : new boolean[]{true, false}) {
             String backend = local ? "bundled" : "device";
             var h = setup(local);
