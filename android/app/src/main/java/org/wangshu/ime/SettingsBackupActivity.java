@@ -17,6 +17,8 @@ public final class SettingsBackupActivity extends Activity {
     private int pickerRequest;
     private long generation;
     private AlertDialog previewDialog;
+    private boolean foreground;
+    private Runnable pendingPreview;
     private int dp(int value){return Math.round(value*getResources().getDisplayMetrics().density);}
     @Override public void onCreate(Bundle saved){
         super.onCreate(saved);
@@ -36,7 +38,7 @@ public final class SettingsBackupActivity extends Activity {
     }
     private void add(LinearLayout panel,String label,Runnable action){Button button=new Button(this);button.setText(label);button.setAllCaps(false);button.setMinHeight(dp(48));KeyboardSkin.key(this,button,false);button.setOnClickListener(view->action.run());panel.addView(button,new LinearLayout.LayoutParams(-1,-2));}
     private boolean live(){return !isFinishing()&&!isDestroyed();}
-    private boolean available(){return live()&&!busy&&pickerRequest==0&&previewDialog==null;}
+    private boolean available(){return foreground&&live()&&!busy&&pickerRequest==0&&previewDialog==null;}
     private void failed(long operation,String message){if(operation!=generation||!live())return;busy=false;status.setText(message);new AlertDialog.Builder(this).setTitle("操作未完成").setMessage(message).setPositiveButton("知道了",null).show();}
     private void chooseFile(int request){
         if(!available())return;
@@ -79,14 +81,24 @@ public final class SettingsBackupActivity extends Activity {
             if(!AppPreferences.writable(this))throw new IOException("共用设置只能合并到可读的本机设置。请先使用完整 Android 备份修复。");
             byte[] before=AppPreferences.snapshot(this);
             Map<SettingsBackup.Key,Object> incoming=SettingsBackup.mergePortable(bytes,before);
-            runOnUiThread(()->{if(operation==generation&&live()){busy=false;preview(incoming,before,null,operation,true);}});
+            runOnUiThread(()->offerPreview(operation,()->preview(incoming,before,null,operation,true)));
             return;
         }
         Map<SettingsBackup.Key,Object> incoming=SettingsBackup.decode(bytes);
         AppPreferences.RecoveryPreview recovery=AppPreferences.writable(this)?null:AppPreferences.previewRecovery(this,bytes);
         byte[] before=recovery==null?AppPreferences.snapshot(this):null;
-        runOnUiThread(()->{if(operation==generation&&live()){busy=false;preview(incoming,before,recovery,operation,false);}});
+        runOnUiThread(()->offerPreview(operation,()->preview(incoming,before,recovery,operation,false)));
     }
+    private void offerPreview(long operation, Runnable showPreview) {
+        if (operation != generation || !live()) return;
+        if (!foreground) {
+            pendingPreview = showPreview;
+            return;
+        }
+        busy = false;
+        showPreview.run();
+    }
+
     private String describe(SettingsBackup.Key key,Object value){
         if(key.name.equals("enterActionsEnabled"))return Boolean.TRUE.equals(value)?"允许回车执行应用发送等动作":"禁止回车发送等动作";
         if(key.name.equals("numberSymbols"))return "自定义符号/手动文字："+value.toString().replace("\n"," · ");
@@ -121,14 +133,34 @@ public final class SettingsBackupActivity extends Activity {
         text.setText(getString(R.string.settings_backup_preview,note,details,privacy));
         ScrollView scroll=new ScrollView(this);scroll.addView(text);
         previewDialog=new AlertDialog.Builder(this).setTitle(portable?"预览共用设置":recovery==null?"还原设置预览":"故障修复预览")
-            .setView(scroll).setNegativeButton("取消",(dialog,which)->{if(operation==generation)status.setText("已取消，设置未修改。");})
-            .setPositiveButton(portable?"确认合并":recovery==null?"确认整组还原":"保留证据并确认修复",(dialog,which)->restore(incoming,before,recovery,operation))
-            .setOnCancelListener(dialog->{if(operation==generation)status.setText("已取消，设置未修改。");}).create();
-        previewDialog.setOnDismissListener(dialog->previewDialog=null);previewDialog.show();
+            .setView(scroll).setNegativeButton("取消",(dialog,which)->cancelPreview(dialog))
+            .setPositiveButton(portable?"确认合并":recovery==null?"确认整组还原":"保留证据并确认修复",(dialog,which)->restore(dialog,incoming,before,recovery,operation))
+            .setOnCancelListener(this::cancelPreview).create();
+        previewDialog.setOnDismissListener(dialog -> {
+            if (previewDialog == dialog) previewDialog = null;
+        });
+        previewDialog.show();
     }
-    private void restore(Map<SettingsBackup.Key,Object> incoming,byte[] before,AppPreferences.RecoveryPreview recovery,long operation){
-        if(busy||!live()||operation!=generation)return;
-        busy=true;status.setText(recovery==null?"正在整组保存设置…":"正在保留故障证据并修复；请等待结果…");
+    private void dismissPreview() {
+        AlertDialog current = previewDialog;
+        previewDialog = null;
+        if (current != null) current.dismiss();
+    }
+
+    private void cancelPreview(DialogInterface dialog) {
+        if (dialog != previewDialog) return;
+        dismissPreview();
+        status.setText("已取消，设置未修改。");
+    }
+
+    private void restore(DialogInterface dialog,Map<SettingsBackup.Key,Object> incoming,byte[] before,
+                         AppPreferences.RecoveryPreview recovery,long operation){
+        AlertDialog current = previewDialog;
+        if (current == null || current != dialog || !current.isShowing()
+            || !foreground || busy || !live() || operation != generation) return;
+        busy = true;
+        dismissPreview();
+        status.setText(recovery==null?"正在整组保存设置…":"正在保留故障证据并修复；请等待结果…");
         io.execute(()->{try{
             File evidence;
             if(recovery==null){AppPreferences.restore(this,before,incoming);evidence=null;}else evidence=AppPreferences.recover(this,recovery);
@@ -137,5 +169,29 @@ public final class SettingsBackupActivity extends Activity {
                 "修复已保存并在本次进程读回一致。故障副本留在本应用私有目录："+evidence.getName()+"。本次进程继续暂停，请自行重启应用及输入法后核对；设备持久性仍需实际核对。自动学习及剪贴板记录已关闭，须分别重新确认开启。");}});
         }catch(Exception error){runOnUiThread(()->failed(operation,error instanceof IOException?error.getMessage():"保存结果未确认，请保留现场并核对；未自动重试。"));}});
     }
-    @Override protected void onDestroy(){generation++;if(previewDialog!=null)previewDialog.dismiss();io.shutdown();super.onDestroy();}
+    @Override protected void onResume() {
+        super.onResume();
+        foreground = true;
+        Runnable ready = pendingPreview;
+        pendingPreview = null;
+        if (ready != null && live()) {
+            busy = false;
+            ready.run();
+        }
+    }
+
+    @Override protected void onPause() {
+        foreground = false;
+        if (previewDialog != null) cancelPreview(previewDialog);
+        super.onPause();
+    }
+
+    @Override protected void onDestroy() {
+        generation++;
+        foreground = false;
+        pendingPreview = null;
+        dismissPreview();
+        io.shutdown();
+        super.onDestroy();
+    }
 }
