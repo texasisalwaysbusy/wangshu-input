@@ -46,15 +46,17 @@ class BundledNextWord {
 public:
     explicit BundledNextWord(std::filesystem::path folder):folder_(std::move(folder)){}
 
+    void prepare() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ensureModel();
+    }
+
     std::vector<Candidate> predict(const std::vector<Candidate>& base,
             const std::string& before,const std::string& after,PredictionTask::Cancellation& cancellation) {
         if(cancellation.cancelled())return {};
         std::unique_lock<std::mutex> lock(mutex_,std::try_to_lock);
         if(!lock.owns_lock())return {};
-        if(!attempted_){
-            attempted_=true;
-            initialize();
-        }
+        ensureModel();
         if(!model_)return {};
         ChineseNextWord::Cancellation run;
         if(!cancellation.attach(&run,[](void* active){
@@ -65,7 +67,9 @@ public:
         return addChineseNextWords(base,before,after,*model_,&run);
     }
 private:
-    void initialize() {
+    void ensureModel() {
+        if(attempted_)return;
+        attempted_=true;
         const auto dll=folder_/L"onnxruntime.dll";
         ReadFileHandle runtimeFile(dll);
         if(runtimeFile.verified(18093408,"590ef4358a8fb8e4fcea23113838eed4384f12f358eab4412d6c3e22e3048a0e").empty())return;
@@ -88,13 +92,15 @@ private:
 };
 }
 
-PredictionTask::Enhance makeBundledNextWord(const std::filesystem::path& location) {
+PredictionTask::Provider makeBundledNextWord(const std::filesystem::path& location) {
     if(!location.is_absolute()||sizeof(void*)!=8)return {};
     auto bundle=std::make_shared<BundledNextWord>(location);
-    return [bundle=std::move(bundle)](const std::vector<Candidate>& base,
-                                    const std::string& before,const std::string& after,
-                                    PredictionTask::Cancellation& cancellation) {
-        return bundle->predict(base,before,after,cancellation);
+    return {
+        [bundle](const std::vector<Candidate>& base,const std::string& before,
+                 const std::string& after,PredictionTask::Cancellation& cancellation) {
+            return bundle->predict(base,before,after,cancellation);
+        },
+        [bundle]{bundle->prepare();}
     };
 }
 }

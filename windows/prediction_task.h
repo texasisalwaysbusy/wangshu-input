@@ -51,6 +51,13 @@ public:
     using Enhance = std::function<std::vector<Candidate>(const std::vector<Candidate>&,
         const std::string&,const std::string&,Cancellation&)>;
 
+    // Preparation owns the bundled model only. It has no text or TSF arguments.
+    using Prepare = std::function<void()>;
+    struct Provider {
+        Enhance enhance;
+        Prepare prepare;
+    };
+
 private:
     using Query = std::function<std::vector<Candidate>(Cancellation&)>;
     struct Payload {
@@ -98,6 +105,14 @@ public:
         if (!engine || before.empty() || before.size() > 1024 || after.size() > 1024) return {};
         return schedule([engine=std::move(engine),before=std::move(before),after=std::move(after),english,numericPanel](Cancellation&) {
             return engine->predictForDisplay(before,after,english,numericPanel);
+        });
+    }
+
+    static std::shared_ptr<PredictionTask> prepare(Prepare load) {
+        if (!load) return {};
+        return schedule([load=std::move(load)](Cancellation&) {
+            load();
+            return std::vector<Candidate>{};
         });
     }
 

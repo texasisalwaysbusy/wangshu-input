@@ -19,7 +19,10 @@ struct WindowsPersonalTestAccess {
  static bool calculating(TextService* s){return s->predictionWork!=nullptr;}
  static HWND dispatchWindow(TextService* s){return s->predictionWindow;}
  static const std::vector<wangshu::Candidate>& displayedPredictions(TextService* s){return s->builtinCandidates;}
- static void enhancer(TextService* s,wangshu::PredictionTask::Enhance provider){s->predictionEnhancer=std::move(provider);}
+ static void enhancer(TextService* s,wangshu::PredictionTask::Enhance provider){s->predictionProvider={std::move(provider),{}};}
+ static void provider(TextService* s,wangshu::PredictionTask::Provider provider){s->predictionProvider=std::move(provider);}
+ static void restricted(TextService* s){s->updateInputPrivacy(true);}
+ static auto preparation(TextService* s){return s->predictionPreparation;}
  static void simulatePredictionPaint(TextService* s){s->paintedPredictionGeneration=s->calculationGeneration;}
  static void predictionMouse(HWND window,UINT message){
      TextService::WindowProc(window,message,0,MAKELPARAM(20,77));
@@ -496,6 +499,117 @@ struct DelayedModel {
 };
 }
 
+namespace {
+struct PreparationProbe {
+    std::atomic<unsigned> starts{0},calls{0};
+    std::atomic<bool> released{false},finished{false};
+    static std::shared_ptr<PreparationProbe> install(Fixture& f){
+        auto state=std::make_shared<PreparationProbe>();
+        WindowsPersonalTestAccess::provider(f.s,{
+            [state](const auto& base,const auto&,const auto&,auto&){
+                ++state->calls;
+                auto result=base;
+                result.insert(result.begin()+1,{"市场","模型下一词",0});
+                return result;
+            },
+            [state]{
+                ++state->starts;
+                const auto deadline=GetTickCount64()+3000;
+                while(!state->released&&GetTickCount64()<deadline)Sleep(1);
+                state->finished=true;
+            }
+        });
+        return state;
+    }
+    void waitStarted(){
+        const auto deadline=GetTickCount64()+1000;
+        while(!starts&&GetTickCount64()<deadline)Sleep(1);
+        expect(starts==1);
+    }
+    void finish(){
+        released=true;
+        const auto deadline=GetTickCount64()+1000;
+        while(!finished&&GetTickCount64()<deadline)Sleep(1);
+        expect(finished);
+    }
+};
+}
+
+static int preparationSuite(){
+ test("activation, disabled, English, numeric, paused, private and secure input skip preparation",[]{
+     for(int mode=0;mode<8;++mode){
+         Fixture f;expect(!WindowsPersonalTestAccess::preparation(f.s));
+         auto work=PreparationProbe::install(f);
+         if(mode)f.builtin();
+         if(mode==1)WindowsPersonalTestAccess::english(f.s);
+         if(mode==2){f.numeric();WindowsPersonalTestAccess::math(f.s);}
+         if(mode==3)WindowsPersonalTestAccess::pause(f.s);
+         if(mode==4)WindowsPersonalTestAccess::restricted(f.s);
+         if(mode>=5){
+             const DWORD flags[]={TF_TMAE_SECUREMODE,TF_TMAE_COMLESS,TF_TMAE_CONSOLE};
+             expect(SUCCEEDED(f.s->Deactivate()));
+             expect(SUCCEEDED(f.s->ActivateEx(f.m,409,flags[mode-5])));
+             WindowsPersonalTestAccess::store(f.s,f.store->path());
+             work=PreparationProbe::install(f);
+         }
+         f.text(ModelText);f.release();f.waitPrediction();
+         expect(!WindowsPersonalTestAccess::preparation(f.s)&&!work->starts&&!work->calls);
+     }
+ });
+ test("preparation needs no editor read and does not delay base words",[]{
+     Fixture f;auto work=PreparationProbe::install(f);
+     f.builtin();f.text(ModelText);
+     unsigned reads=0;
+     f.c->doc.onRangeRead=[&](LONG,LONG){++reads;};
+     f.release();work->waitStarted();
+     expect(reads==0&&!work->calls);
+     f.waitBase();expect(reads&&f.at(1)==L"是乎"&&!work->calls);
+     const auto atBase=reads;
+     WindowsPersonalTestAccess::tick(f.s);expect(reads==atBase);
+     f.c->doc.onRangeRead={};
+     work->finish();f.waitPrediction();
+     expect(work->calls==1&&f.at(1)==L"市场"&&f.c->doc.textWrites==0);
+ });
+ test("expiry, further typing and focus loss retain only the text-free preparation",[]{
+     Fixture f;auto work=PreparationProbe::install(f);
+     f.builtin();f.text(ModelText);f.release();work->waitStarted();
+     auto task=WindowsPersonalTestAccess::preparation(f.s);
+     f.waitBase();WindowsPersonalTestAccess::expire(f.s);
+     expect(f.at(1)==L"是乎"&&!work->calls);
+     f.release();f.release();f.s->OnSetFocus(FALSE);
+     expect(!WindowsPersonalTestAccess::pending(f.s)&&!f.m->element);
+     f.s->OnSetFocus(TRUE);f.release();f.waitBase();
+     expect(WindowsPersonalTestAccess::preparation(f.s)==task&&!work->calls);
+     work->finish();f.waitPrediction();
+     expect(work->starts==1&&work->calls==1&&f.at(1)==L"市场");
+ });
+ test("disabling suggestions before preparation finishes prevents a text query",[]{
+     Fixture f;auto work=PreparationProbe::install(f);
+     f.builtin();f.text(ModelText);f.release();work->waitStarted();
+     f.waitBase();f.builtin(false);work->finish();f.waitPrediction();
+     expect(!work->calls&&FAILED(f.choose())&&f.c->doc.textWrites==0);
+ });
+ test("deactivation does not wait for preparation or leak it into reactivation",[]{
+     Fixture f;auto prior=PreparationProbe::install(f);
+     f.builtin();f.text(ModelText);f.release();prior->waitStarted();
+     auto old=WindowsPersonalTestAccess::preparation(f.s);
+     expect(SUCCEEDED(f.s->Deactivate())&&!prior->finished&&!WindowsPersonalTestAccess::preparation(f.s));
+     expect(!WindowsPersonalTestAccess::pending(f.s)&&!WindowsPersonalTestAccess::dispatchWindow(f.s));
+     expect(SUCCEEDED(f.s->ActivateEx(f.m,409,TF_TMAE_UIELEMENTENABLEDONLY)));
+     WindowsPersonalTestAccess::store(f.s,f.store->path());
+     auto next=PreparationProbe::install(f);
+     f.release();next->waitStarted();f.waitBase();
+     expect(WindowsPersonalTestAccess::preparation(f.s)!=old);
+     prior->finish();WindowsPersonalTestAccess::tick(f.s);
+     expect(!prior->calls&&!next->calls&&f.at(1)==L"是乎");
+     next->finish();f.waitPrediction();
+     expect(next->calls==1&&f.at(1)==L"市场"&&f.c->doc.textWrites==0);
+ });
+ test("preparation fixtures release COM and timer references",[]{expect(objectCount==0&&predictionWindowCount==0);});
+ std::cout<<"RESULT "<<passed<<" passed, "<<failed<<" failed; text-free model preparation under mock TSF"<<std::endl;
+ return failed?1:0;
+}
+
 static int enhancementSuite(){
  test("cancelled worker cannot deliver a completed result",[]{
      auto task=wangshu::PredictionTask::enhance(
@@ -603,7 +717,7 @@ static int bundledModelSuite(){
  });
  test("invalid optional bundle leaves base words selectable",[]{
      Fixture f;auto absent=std::filesystem::path(modulePath()).parent_path()/L"missing-model-fixture";
-     WindowsPersonalTestAccess::enhancer(f.s,wangshu::makeBundledNextWord(absent));
+     WindowsPersonalTestAccess::provider(f.s,wangshu::makeBundledNextWord(absent));
      f.builtin();f.text(ModelText);f.release();f.waitBase();f.waitPrediction();
      expect(f.first()==L"是"&&f.at(1)==L"是乎");
  });
@@ -845,6 +959,7 @@ static int builtinSuite(){
 int main(int argc,char** argv){
  if(argc==2&&std::string(argv[1])=="--late-candidate")return lateCandidateSuite();
  if(argc==2&&std::string(argv[1])=="--builtin")return builtinSuite();
+ if(argc==2&&std::string(argv[1])=="--preparation")return preparationSuite();
  if(argc==2&&std::string(argv[1])=="--enhancement")return enhancementSuite();
 #ifdef WANGSHU_NEXT_WORD_DEV
  if(argc==2&&std::string(argv[1])=="--bundled-model")return bundledModelSuite();
