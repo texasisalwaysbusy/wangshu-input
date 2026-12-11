@@ -1577,11 +1577,18 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 // Once a write was attempted, the key is consumed even if the host rejects or partly applies it.
                 if(FAILED(result)||!allowed())return E_ABORT;
                 if(FAILED(range->Collapse(cookie,TF_ANCHOR_START))||!allowed())return E_ABORT;
-                // SetText may have moved the host caret to the deletion point or
-                // left it at the old anchor. Do not replace a new user selection.
-                if(!wangshu::grapheme_backspace::sameCaret(context,cookie,range.get())&&
-                   !wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get()))return E_ABORT;
-                if(!allowed())return E_ABORT;
+                // SetText may leave the caret at either anchor. Bind the one actually
+                // observed; a scope or focus query can synchronously move the selection.
+                ITfRange* observed=range.get();
+                if(!wangshu::grapheme_backspace::sameCaret(context,cookie,observed)){
+                    observed=caret.get();
+                    if(!wangshu::grapheme_backspace::sameCaret(context,cookie,observed))return E_ABORT;
+                }
+                // allowed() ends in host status/focus calls. Recheck scope after them,
+                // then compare the caret and check local ownership without another query.
+                if(!allowed()||FAILED(guard.DoEditSession(cookie))||
+                    !wangshu::grapheme_backspace::sameCaret(context,cookie,observed)||
+                    !ownsBackspace(claim.revision,claim.epoch))return E_ABORT;
                 TF_SELECTION selection{range.get(),{TF_AE_NONE,FALSE}};
                 if(FAILED(context->SetSelection(cookie,1,&selection))||!allowed())return E_ABORT;
                 wangshu::voice_position::Snapshot after;

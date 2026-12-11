@@ -266,6 +266,57 @@ int main() {
         check(readback&&postWriteReads==1&&first->doc.textWrites==1&&first->selections==1,
               "post-delete verification stops on the first change to a private scope");
 
+        // Discover every post-write query before selection. Inject independently
+        // at each input-scope and status callback, including the last of each kind.
+        complex();
+        unsigned scopes=0,statuses=0;
+        auto beforeSelection=[&] { return first->doc.textWrites==1 && !first->selections; };
+        first->onInputScope=[&] { if(beforeSelection())++scopes; };
+        std::function<void()> countStatus=[&] {
+            if(beforeSelection())++statuses;
+            first->onStatus=countStatus;
+        };
+        first->onStatus=countStatus;
+        bool normal=preflight(first)&&dispatch(first);
+        first->onInputScope={};
+        first->onStatus={};
+        check(normal&&scopes&&statuses&&first->selections==1,
+              "post-write scope and status queries precede the final caret update");
+        bool stable=true;
+        for(bool viaStatus : {false,true}) {
+            for(unsigned trigger=1;trigger<=(viaStatus?statuses:scopes);++trigger) {
+                for(int event=0;event<3;++event) {
+                    complex();
+                    unsigned queries=0,postSwitchReads=0;
+                    bool fired=false;
+                    auto change=[&] {
+                        if(!beforeSelection()||++queries!=trigger)return;
+                        fired=true;
+                        if(event==0){first->doc.cursor=0;first->doc.selectionEnd=2;}
+                        if(event==1)first->doc.cursor=0;
+                        if(event==2)first->scope=IS_PASSWORD;
+                    };
+                    first->doc.onRangeRead=[&](LONG,LONG){if(fired)++postSwitchReads;};
+                    std::function<void()> changeOnStatus=[&] {
+                        change();
+                        first->onStatus=changeOnStatus;
+                    };
+                    if(viaStatus)first->onStatus=changeOnStatus;
+                    else first->onInputScope=change;
+                    bool eaten=preflight(first)&&dispatch(first);
+                    first->onInputScope={};
+                    first->onStatus={};
+                    first->doc.onRangeRead={};
+                    bool ok=eaten&&fired&&first->doc.value==L"AZ"&&first->doc.textWrites==1&&
+                            first->selections==0&&postSwitchReads==0;
+                    std::cout<<"POST-WRITE status="<<viaStatus<<" query="<<trigger<<" event="<<event
+                             <<" fired="<<fired<<" selections="<<first->selections<<" laterReads="<<postSwitchReads<<"\n";
+                    stable=stable&&ok;
+                }
+            }
+        }
+        check(stable,"scope/status reentry cannot overwrite a new selection or read the changed field");
+
         complex();
         first->doc.denyText=true;
         check(preflight(first)&&dispatch(first)&&first->doc.value==accent&&first->doc.textWrites==0,
