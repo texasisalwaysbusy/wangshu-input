@@ -149,16 +149,22 @@ inline void completeEnglish(std::u16string_view prefix, std::u16string_view afte
                             bool uppercase, size_t limit, std::vector<Result>& result) {
     auto row = std::lower_bound(std::begin(englishWords), std::end(englishWords), prefix,
         [](const Word& entry, std::u16string_view needle) { return text(entry.text) < needle; });
-    std::vector<Word> matches;
+    std::vector<const Word*> matches;
     for (; row != std::end(englishWords) && startsWith(text(row->text), prefix); ++row)
-        if (text(row->text).size() > prefix.size()) matches.push_back(*row);
-    std::stable_sort(matches.begin(), matches.end(), [](const Word& left, const Word& right) {
-        return left.count > right.count;
-    });
-    for (const auto& match : matches) {
+        if (text(row->text).size() > prefix.size()) matches.push_back(row);
+    // All pointers belong to englishWords. Earlier rows win frequency ties.
+    // Pull another word only if a slot remains after context and caret filtering.
+    const auto lowerPriority = [](const Word* a, const Word* b) {
+        return a->count != b->count ? a->count < b->count : a > b;
+    };
+    std::make_heap(matches.begin(), matches.end(), lowerPriority);
+    while (!matches.empty() && result.size() < limit) {
+        const auto* match = matches.front();
+        append(result, std::u16string(text(match->text).substr(prefix.size())),
+               match->count, true, after, uppercase);
         if (result.size() == limit) break;
-        append(result, std::u16string(text(match.text).substr(prefix.size())),
-               match.count, true, after, uppercase);
+        std::pop_heap(matches.begin(), matches.end(), lowerPriority);
+        matches.pop_back();
     }
 }
 
