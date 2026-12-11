@@ -16,6 +16,14 @@ from windows_receipts import (PROJECT, TEST_OUTPUTS, CHECKS, child, existing_fil
     load_build, new_destination, passed_output, read_json, require, sha, source_inputs,
     verify_map, verify_same_build, write_json_new, write_new)
 
+def write_member(archive, name, data):
+    """Use stable ZIP metadata across host clocks and operating systems."""
+    member = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+    member.create_system = 3
+    member.external_attr = 0o100644 << 16
+    archive.writestr(member, data, compress_type=zipfile.ZIP_DEFLATED)
+
+
 
 def load_runtime(path, production, tests, synthetic=False):
     path = existing_file(path)
@@ -127,8 +135,8 @@ def package_source(args):
             for name, digest in before.items():
                 data = child(PROJECT, name).read_bytes()
                 require(hashlib.sha256(data).hexdigest() == digest, 'Source changed: ' + name)
-                output.writestr('source/' + name, data)
-            output.writestr('CANDIDATE-STATUS.json', json.dumps(status, indent=2) + '\n')
+                write_member(output, 'source/' + name, data)
+            write_member(output, 'CANDIDATE-STATUS.json', json.dumps(status, indent=2) + '\n')
         require(source_members() == before, 'Source bytes/membership changed during packaging')
         with zipfile.ZipFile(archive) as output:
             require(output.testzip() is None and set(output.namelist()) ==
@@ -201,7 +209,7 @@ def main():
             for name, path in sorted(members.items()):
                 data = path.read_bytes()
                 require(hashlib.sha256(data).hexdigest() == member_digests[name], 'Package member changed: ' + name)
-                output.writestr(name, data)
+                write_member(output, name, data)
         verify_same_build(production, 'production')
         verify_same_build(tests, 'tests')
         require(sha(runtime['path']) == runtime['sha256'], 'Runtime receipt changed during packaging')

@@ -193,6 +193,15 @@ artifact_path = good['root'] / 'package/artifact.json'
 check('synthetic-only archive verifies successfully', result.returncode == 0 and artifact_path.is_file(), result.stderr)
 artifact = json.loads(artifact_path.read_text())
 archive = good['root'] / 'package' / artifact['archive']
+repeat = invoke(good, 'package', suffix='package-repeat')
+repeat_archive = good['root'] / 'package-repeat' / artifact['archive']
+check('identical inputs reproduce the complete binary archive',
+      repeat.returncode == 0 and digest(repeat_archive) == digest(archive), repeat.stderr)
+with zipfile.ZipFile(archive) as package:
+    check('member metadata is independent of build time and host permissions',
+          all(member.date_time == (1980, 1, 1, 0, 0, 0)
+              and member.create_system == 3 and member.external_attr == 0o100644 << 16
+              for member in package.infolist()))
 check('synthetic package cannot be mistaken for native acceptance',
       artifact['state'] == 'SYNTHETIC_CONTRACT_PASS' and artifact['evidence_kind'] == 'SYNTHETIC_CONTRACT_ONLY'
       and archive.name == 'SYNTHETIC-CONTRACT-NOT-FOR-INSTALLATION.zip')
