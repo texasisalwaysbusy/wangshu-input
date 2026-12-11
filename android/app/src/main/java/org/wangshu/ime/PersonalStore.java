@@ -209,7 +209,35 @@ final class PersonalStore {
         try{JSONArray rows=data.getJSONArray("phrases");ArrayList<String> out=new ArrayList<>();for(int i=0;i<rows.length();i++)out.add(rows.getJSONObject(i).getString("text"));return new PersonalPhraseAssociation.PhraseData(revision,out);}
         catch(JSONException invalid){throw new IOException("个人短语暂不可读，原数据保留",invalid);}
     }
-    static byte[] bytes(JSONObject value)throws IOException {try{java.nio.ByteBuffer encoded=StandardCharsets.UTF_8.newEncoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT).onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT).encode(java.nio.CharBuffer.wrap(value.toString()));byte[] bytes=new byte[encoded.remaining()];encoded.get(bytes);return bytes;}catch(java.nio.charset.CharacterCodingException e){throw new IOException("个人数据包含不完整的 Unicode 字符",e);}}
+    static byte[] bytes(JSONObject value)throws IOException {
+        String json=value.toString();
+        if(json.contains("\\/")){
+            // Match the shared file's compact slash representation. Consume
+            // whole escapes so a literal backslash followed by a slash stays intact.
+            StringBuilder compact=new StringBuilder(json.length());
+            for(int i=0;i<json.length();i++){
+                char current=json.charAt(i);
+                if(current=='\\'&&i+1<json.length()){
+                    char escaped=json.charAt(++i);
+                    if(escaped!='/')compact.append(current);
+                    compact.append(escaped);
+                }else compact.append(current);
+            }
+            json=compact.toString();
+        }
+        try{
+            java.nio.ByteBuffer encoded=StandardCharsets.UTF_8.newEncoder()
+                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                    .encode(java.nio.CharBuffer.wrap(json));
+            if(encoded.remaining()>MAX_BYTES)throw new IOException("文件超过 1 MiB 限制");
+            byte[] bytes=new byte[encoded.remaining()];
+            encoded.get(bytes);
+            return bytes;
+        }catch(java.nio.charset.CharacterCodingException e){
+            throw new IOException("个人数据包含不完整的 Unicode 字符",e);
+        }
+    }
     private void save(JSONObject next)throws IOException {
         ensureReadable();
         try(PersonalRecoveryFiles.Lock ignored=PersonalRecoveryFiles.lock(path)){
