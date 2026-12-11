@@ -60,7 +60,7 @@ totals={'windows-personal-store-test.exe':'TOTAL 40 PASS; synthetic',
 'tsf-edit-test.exe':'TOTAL 99 PASS; synthetic',
 'windows-personal-tsf-test.exe':'TOTAL 99 PASS; synthetic\\nTOTAL 17 additional PASS; synthetic',
 'phrase-association-tsf-test.exe':'RESULT 40 passed, 0 failed; production Windows PE/mock TSF, no real device',
-'windows-authored-manager-test.exe':'TOTAL 32 PASS; production manager with synthetic storage and controls; GUI NOT_RUN',
+'windows-authored-manager-test.exe':'TOTAL 36 PASS; production manager with synthetic storage and controls; GUI NOT_RUN',
 'dll-smoke.exe':'TOTAL 17 PASS; synthetic'}
 line=totals[name]
 if action=='wrong-total':line=line.replace('40','400')
@@ -176,7 +176,7 @@ runtime = json.loads(good['runtime'].read_text())
 check('all six synthetic suites including the manager are required', result.returncode == 0 and
       runtime['state'] == 'PASS' and [x['suite'] for x in runtime['runs']] ==
       ['store', 'tsf-edit', 'tsf', 'association', 'dll', 'manager']
-      and runtime['checks']['association'] == 40 and runtime['checks']['manager'] == 32, result.stderr)
+      and runtime['checks']['association'] == 40 and runtime['checks']['manager'] == 36, result.stderr)
 check('executables/data staged away from immutable build roots', len(calls(good)) == 5 and
       all(Path(x['argv'][0]).is_relative_to(good['root'] / 'runtime/work') for x in calls(good)) and
       all(Path(x['localappdata']).is_relative_to(good['root'] / 'runtime/work') for x in calls(good)))
