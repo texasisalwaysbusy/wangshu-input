@@ -1777,7 +1777,8 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         SpeechRecognizer device=recognizer;
         recognizer=null;
         boolean released=releaseDeviceRecognizer(device,false);
-        boolean current=voiceResultCurrent(capture.connection,capture.session,revision,epoch);
+        boolean current=isInputViewShown()&&voiceResultCurrent(capture.connection,capture.session,revision,epoch)
+                &&isInputViewShown();
         if(toolbarVoice!=null||revision!=voiceReviewRevision||epoch!=voiceEditEpoch)return;
 
         if(!released)toast("设备端识别器释放未确认，请核对麦克风指示");

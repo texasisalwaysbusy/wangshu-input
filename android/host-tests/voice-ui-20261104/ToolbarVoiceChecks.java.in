@@ -227,6 +227,14 @@ public final class ToolbarVoiceChecks {
         device.result("键盘隐藏后的结果");
         check(h.recognizer == null && device.cancels == 1 && device.destroys == 1 && h.voiceReview == null,
               "the device recognizer cannot reopen review after the keyboard is hidden");
+
+        h = setup(false);
+        h.startVoice();
+        var hiding = h;
+        h.recognizer.duringCleanup = () -> hiding.shown = false;
+        h.recognizer.result("关闭识别器时隐藏");
+        check(h.voiceReview == null && h.recognizer == null,
+              "review requires the keyboard to remain visible through recognizer cleanup");
     }
 
     public static void main(String[] args) {
