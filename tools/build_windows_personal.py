@@ -50,7 +50,13 @@ def add(arch,name,flags,sources,extra):
     if arch not in toolchains:toolchains[arch]=compiler(arch)
     for source in sources:
         if not source.is_file():raise SystemExit('Required source missing: '+str(source))
-    commands.append([str(toolchains[arch]),'-std=c++17','-O2','-Wall','-Wextra']+flags+list(map(str,sources))+['-o',str(output/name)]+extra);names.append(name)
+    # Commands run from PROJECT. Relative inputs keep the checkout path out of diagnostics embedded in PE files.
+    inputs_relative = [source.relative_to(PROJECT).as_posix() for source in sources]
+    commands.append([
+        str(toolchains[arch]), '-std=c++17', '-O2', '-Wall', '-Wextra', '-Wl,--no-insert-timestamp',
+        *flags, *inputs_relative, '-o', str(output / name), *extra,
+    ])
+    names.append(name)
 if options.tests:
     for source,name,unicode in [
         ('windows/dll_smoke.cpp','dll-smoke.exe',True),
@@ -60,7 +66,7 @@ if options.tests:
         ('windows/phrase_association_tsf_test.cpp','phrase-association-tsf-test.exe',False)]:
         add('x64',name,['-static']+(['-municode'] if unicode else []),[PROJECT/source]+([] if name=='dll-smoke.exe' else native),libs)
     add('x64','windows-authored-manager-test.exe',
-        ['-static','-municode','-I'+str(PROJECT/'windows')],
+        ['-static','-municode','-Iwindows'],
         [PROJECT/'tests/windows_authored_manager_test.cpp']+native,libs+['-lcomdlg32','-lshell32'])
 else:
     if not options.voice_helper_only:
