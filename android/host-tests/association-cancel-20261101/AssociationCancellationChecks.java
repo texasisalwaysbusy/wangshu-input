@@ -59,6 +59,7 @@ public final class AssociationCancellationChecks {
         final Object controller;
         final ThreadPoolExecutor worker;
         volatile boolean allowed = true, throwAfterGate, interruptAfterRead;
+        boolean local, numeric;
         int session = 1, displayed, inserted, unavailable;
         volatile Object visible;
         boolean closed;
@@ -72,6 +73,14 @@ public final class AssociationCancellationChecks {
                 public SplitSelection.Snapshot read(InputConnection owner) { return readFixture(owner); }
                 public PersonalPhraseAssociation.PhraseData phrases() { compute(); return new PersonalPhraseAssociation.PhraseData(1, List.of("thank you")); }
                 public long revision() { mainOnly(); return 1; }
+                public boolean localEnabled() { mainOnly(); return local; }
+                public boolean savedEnabled() { mainOnly(); return !local; }
+                public boolean numericPanel() { mainOnly(); return numeric; }
+                public List<PersonalPhraseAssociation.Choice> localSuggestions(String left, String right,
+                        PersonalPhraseSuggestions.Language language, boolean numbers) {
+                    compute();
+                    return List.of(new PersonalPhraseAssociation.Choice(numbers ? "年" : "you", "local", true));
+                }
                 public void show(PersonalPhraseAssociation.Display value) { showFixture(value); }
                 public boolean insert(InputConnection owner,int expectedSession,SplitSelection.Snapshot expected,
                                       BooleanSupplier current,String value) {
@@ -165,6 +174,30 @@ public final class AssociationCancellationChecks {
     }
     public static void main(String[] args) throws Exception {
         Looper.getMainLooper();
+        for (boolean numeric : new boolean[]{false,true}) {
+            run("local coalescing and cursor " + numeric, () -> {
+                try (Fixture f = new Fixture(true, Stage.NONE, false)) {
+                    f.local = true; f.numeric = numeric;
+                    PersonalPhraseAssociation c = (PersonalPhraseAssociation) f.controller;
+                    for (int i = 0; i < 8; ++i) { c.textEdited(); Handler.advance(40); }
+                    Handler.advance(7);
+                    f.drained();
+                    check(f.reads.get() == 0, "rapid edits do not start obsolete reads");
+                    Handler.advance(1); f.drained(); Handler.pump();
+                    check(f.displayed == 1 && f.computations.get() == 1, "latest edit dispatches once at 48 ms");
+                    c.selectionChanged(6,6,false,true); Handler.advance(48); f.drained(); Handler.pump();
+                    check(f.displayed == 2 && f.computations.get() == 2, "settled cursor dispatches at 48 ms");
+                    int reads = f.reads.get();
+                    c.textEdited(); Handler.advance(47); f.session++; Handler.advance(1); f.drained();
+                    check(f.reads.get() == reads, "session switch vetoes fast dispatch before read");
+                    c.textEdited(); Handler.advance(47); f.local = false; Handler.advance(1); f.drained();
+                    check(f.reads.get() == reads, "disabled source vetoes queued read");
+                    f.local = true;
+                    c.textEdited(); Handler.advance(47); f.allowed = false; Handler.advance(1); f.drained();
+                    check(f.reads.get() == reads, "private transition vetoes fast dispatch");
+                }
+            });
+        }
         for (boolean phrase : new boolean[]{true, false}) {
             String kind = phrase ? "phrase" : "math";
             run(kind + " healthy request", () -> {

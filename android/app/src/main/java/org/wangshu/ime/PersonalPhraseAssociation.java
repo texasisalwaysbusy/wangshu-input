@@ -132,7 +132,8 @@ final class PersonalPhraseAssociation implements AutoCloseable {
         String prior=observedOwner==owner&&observedSession==session?observedText:null;
         boolean editWithoutBaseline=acknowledgedEdit&&prior==null;
         debounce=()->{if(!current(id,session,owner,language)||numericPanel!=host.numericPanel()||
-                (selectionRequest&&cursorEnabled!=host.cursorEnabled()))return;long deadline=SystemClock.elapsedRealtime()+1000;timeout=()->{if(id==generation)cancel(false);};handler.postDelayed(timeout,1000);
+                savedEnabled!=host.savedEnabled()||localEnabled!=host.localEnabled()||
+                (selectionRequest&&cursorEnabled!=host.cursorEnabled())||closed||id!=generation)return;long deadline=SystemClock.elapsedRealtime()+1000;timeout=()->{if(id==generation)cancel(false);};handler.postDelayed(timeout,1000);
             running=worker.submit(()->{SplitSelection.Snapshot before=null;PhraseData data=null;String suffix=null;List<Choice> choices=new ArrayList<>();
                 try{
                     if(workerCancelled(id))return;
@@ -182,7 +183,12 @@ final class PersonalPhraseAssociation implements AutoCloseable {
                     host.show(base);
                     if(localEnabled)requestEnhancement(base,savedEnabled);
                 });
-            });};handler.postDelayed(debounce,120);
+            });};
+        // Coalesce 40 ms typing bursts while leaving time for the worker and
+        // editor readback. Keep passive refreshes and saved-only queries quiet.
+        boolean interactive=localEnabled&&(acknowledgedEdit||committed!=null||
+                (selectionRequest&&cursorEnabled));
+        handler.postDelayed(debounce,interactive?48:120);
     }
 
     private void cancelEnhancement() {
