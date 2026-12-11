@@ -1575,14 +1575,18 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 expected.erase(plan.begin,before.caret-plan.begin);
                 const auto result=range->SetText(cookie,0,L"",0);
                 // Once a write was attempted, the key is consumed even if the host rejects or partly applies it.
-                if(FAILED(result)||!current())return E_ABORT;
-                if(FAILED(range->Collapse(cookie,TF_ANCHOR_START))||!current())return E_ABORT;
+                if(FAILED(result)||!allowed())return E_ABORT;
+                if(FAILED(range->Collapse(cookie,TF_ANCHOR_START))||!allowed())return E_ABORT;
+                // SetText may have moved the host caret to the deletion point or
+                // left it at the old anchor. Do not replace a new user selection.
+                if(!wangshu::grapheme_backspace::sameCaret(context,cookie,range.get())&&
+                   !wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get()))return E_ABORT;
+                if(!allowed())return E_ABORT;
                 TF_SELECTION selection{range.get(),{TF_AE_NONE,FALSE}};
-                if(FAILED(context->SetSelection(cookie,1,&selection))||!current()||
-                    FAILED(guard.DoEditSession(cookie)))return E_ABORT;
+                if(FAILED(context->SetSelection(cookie,1,&selection))||!allowed())return E_ABORT;
                 wangshu::voice_position::Snapshot after;
-                if(FAILED(wangshu::voice_position::capture(context,cookie,after))||
-                    after.text!=expected||after.caret!=plan.begin||!current())return E_ABORT;
+                if(FAILED(wangshu::voice_position::captureChecked(context,cookie,after,false,allowed))||
+                    after.text!=expected||after.caret!=plan.begin||!allowed())return E_ABORT;
                 return S_OK;
             });
             if(!current())return;

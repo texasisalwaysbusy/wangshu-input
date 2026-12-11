@@ -238,6 +238,34 @@ int main() {
               first->doc.textWrites == 1 && first->selections == 1,
               "ordinary multi-chunk confirmation deletes only the intended cluster");
 
+        // A successful SetText may call into the editor before the TSF selection is set.
+        complex();
+        first->doc.afterWrite=[&] { first->doc.cursor=0; first->doc.selectionEnd=2; };
+        bool moved=preflight(first)&&dispatch(first);
+        bool preserved=moved&&first->doc.value==L"AZ"&&first->doc.textWrites==1&&first->selections==0&&
+            first->doc.cursor==0&&first->doc.selectionEnd==2;
+        std::cout<<"OBSERVED changed selection after write consumed="<<moved<<" selections="<<first->selections<<"\n";
+
+        complex();
+        first->doc.afterWrite=[&] { first->scope=IS_PASSWORD; };
+        bool switched=preflight(first)&&dispatch(first);
+        bool protectedAfterWrite=switched&&first->doc.value==L"AZ"&&first->doc.textWrites==1&&first->selections==0;
+        std::cout<<"OBSERVED private after write consumed="<<switched<<" selections="<<first->selections<<"\n";
+
+        set(longText,3);
+        unsigned postWriteReads=0;
+        first->doc.onRangeRead=[&](LONG,LONG) {
+            if (!first->selections) return;
+            if (++postWriteReads==1) first->scope=IS_PASSWORD;
+        };
+        bool readback=preflight(first)&&dispatch(first);
+        first->doc.onRangeRead={};
+        std::cout<<"OBSERVED private final readback consumed="<<readback<<" later reads="<<(postWriteReads-1)<<"\n";
+        check(preserved,"a selection made during deletion survives the post-write callback");
+        check(protectedAfterWrite,"no selection write in an editor that became private during deletion");
+        check(readback&&postWriteReads==1&&first->doc.textWrites==1&&first->selections==1,
+              "post-delete verification stops on the first change to a private scope");
+
         complex();
         first->doc.denyText=true;
         check(preflight(first)&&dispatch(first)&&first->doc.value==accent&&first->doc.textWrites==0,
