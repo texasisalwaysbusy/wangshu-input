@@ -17,6 +17,16 @@ int main(int argc,char**argv){
         check(e.lookup("\\alpha").front().text=="α","math alias alpha");check(e.lookup("\\Gamma").front().text=="Γ","math case preserved");check(e.lookup("\\X").front().text=="𝕏","non-BMP mathematical symbol");
         check(e.voiceMath("大于等于，小于等于，根号，乘以")=="≥，≤，√，×","longest mathematical voice phrases first");
         check(e.voiceMath("二分之一等于四分之一乘以二")=="½=¼×二","spoken fraction and operator conversion in explicit math mode");
+        check(e.voiceMath("十二分之一，一百零三分之二，三分之二十，四分之一百") ==
+              "十二分之一，一百零三分之二，三分之二十，四分之一百",
+              "longer denominators and numerators stay intact");
+        check(e.voiceMath("二点二分之一，三分之一点五，二分之一.五，三分之二.") ==
+              "二点二分之一，三分之一点五，二分之一.五，⅔.",
+              "fraction boundaries distinguish decimals from sentence punctuation");
+        check(e.voiceMath("三分之二，十二分之一，一又二分之一。") == "⅔，十二分之一，一又½。",
+              "a skipped partial fraction does not suppress independent short fractions");
+        check(e.voiceMath("三分之二分之一，３二分之一，三分之二〇") == "三分之二分之一，３二分之一，三分之二〇",
+              "nested fractions and adjacent digit forms do not convert partially");
         std::set<std::string> aliases;bool validSymbols=true;for(const auto& s:e.symbols()){validSymbols&=aliases.insert(s.alias).second;validSymbols&=wangshu::utf8(wangshu::utf16(s.text))==s.text;}check(validSymbols&&aliases.size()>=200,"200+ unique mathematical aliases with valid Unicode roundtrip");
         check(e.lookup("\\psi").front().text=="ψ"&&e.lookup("\\Upsilon").front().text=="Υ"&&e.lookup("\\sub9").front().text=="₉","complete Greek and digit subscript access");
         check(e.punctuation(',',true)=="，"&&e.punctuation(',',false)==",","shared Chinese/English punctuation");

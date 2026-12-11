@@ -388,12 +388,51 @@ std::vector<Candidate> Engine::predictForDisplay(const std::string& before,const
 }
 std::vector<Symbol> Engine::symbols(const std::string& category) const{std::vector<Symbol> out;for(const auto& s:symbols_)if(category.empty()||s.category==category)out.push_back(s);return out;}
 std::string Engine::punctuation(char c,bool chinese)const{if(!chinese)return std::string(1,c);const std::map<char,std::string> names={{',',"comma"},{'.',"period"},{'?',"question"},{'!',"exclamation"},{';',"semicolon"},{':',"colon"}};auto it=names.find(c);if(it!=names.end())for(const auto& s:symbols_)if(s.alias==it->second)return s.text;return std::string(1,c);}
+// A short fraction may be embedded in a longer numerator or denominator.
+// Match complete UTF-8 tokens at the boundary without decoding the whole transcript.
+static bool numeralEdge(std::string_view text, bool atEnd) {
+    static constexpr std::string_view tokens[] = {
+        "0","1","2","3","4","5","6","7","8","9","０","１","２","３","４","５","６","７","８","９",
+        "零","〇","一","二","两","兩","三","四","五","六","七","八","九","十","百","千","万","萬","亿","億","兆","分之"
+    };
+    for (auto token : tokens) {
+        if (text.size() < token.size()) continue;
+        const auto start = atEnd ? text.size() - token.size() : 0;
+        if (text.substr(start, token.size()) == token) return true;
+    }
+    return false;
+}
+
+static bool extendsFraction(std::string_view before, std::string_view after) {
+    if (numeralEdge(before, true) || numeralEdge(after, false)) return true;
+    for (std::string_view point : {"点", "點", ".", "．"}) {
+        if (after.substr(0, point.size()) == point && numeralEdge(after.substr(point.size()), false)) return true;
+        if (before.size() >= point.size() && before.substr(before.size()-point.size()) == point &&
+            numeralEdge(before.substr(0, before.size()-point.size()), true)) return true;
+    }
+    return false;
+}
+
 std::string Engine::voiceMath(const std::string& input) const{
     if(input.size()>100000)return input;
     std::vector<std::pair<std::string,std::string>> substitutions;
     for(const auto& s:symbols_)if(!s.spoken.empty()){std::istringstream in(s.spoken);std::string phrase;while(std::getline(in,phrase,'|'))if(!phrase.empty())substitutions.push_back({phrase,s.text});}
     std::sort(substitutions.begin(),substitutions.end(),[](const auto& a,const auto& b){return a.first.size()>b.first.size();});std::string out=input;
-    for(const auto& item:substitutions){size_t at=0;while((at=out.find(item.first,at))!=std::string::npos){out.replace(at,item.first.size(),item.second);at+=item.second.size();}}
+    for (const auto& [phrase, symbol] : substitutions) {
+        const bool fraction = phrase.find("分之") != std::string::npos;
+        size_t at = 0;
+        while ((at = out.find(phrase, at)) != std::string::npos) {
+            if (fraction) {
+                std::string_view text(out);
+                if (extendsFraction(text.substr(0, at), text.substr(at + phrase.size()))) {
+                    at += phrase.size();
+                    continue;
+                }
+            }
+            out.replace(at, phrase.size(), symbol);
+            at += symbol.size();
+        }
+    }
     return out;
 }
 std::u16string utf16(const std::string& text){
