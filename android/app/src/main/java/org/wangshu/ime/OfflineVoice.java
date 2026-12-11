@@ -222,6 +222,7 @@ final class OfflineVoice {
             private int start;
             private boolean blocked;
             private boolean previewBlocked;
+            private boolean newDecode;
 
             CaptureDecoder(OnlineRecognizer recognizer){
                 this.recognizer=recognizer;
@@ -256,7 +257,10 @@ final class OfflineVoice {
                     for(int i=0;i<count;i++)samples[i]=audio[decodedThrough+i]/32768f;
                     stream.acceptWaveform(samples,16000);
                     decodedThrough+=count;
-                    while(!cancelled&&recognizer.isReady(stream))recognizer.decode(stream);
+                    while(!cancelled&&recognizer.isReady(stream)){
+                        recognizer.decode(stream);
+                        newDecode=true;
+                    }
                 }
             }
 
@@ -265,11 +269,14 @@ final class OfflineVoice {
                 OnlineStream previous=stream;
                 stream=recognizer.createStream("");
                 decodedThrough=start;
+                newDecode=false;
                 previous.release();
             }
 
             String previewText(){
-                return previewBlocked?"":recognizer.getResult(stream).getText().trim();
+                if(previewBlocked)return "";
+                newDecode=false;
+                return recognizer.getResult(stream).getText().trim();
             }
 
             String finish(int end){
@@ -297,6 +304,7 @@ final class OfflineVoice {
             short[] pcm=new short[1600];
             long deadline=SystemClock.elapsedRealtime()+30000;
             long nextPreview=0;
+            boolean published=false;
             String lastPreview="";
             while(!cancelled&&!finish&&SystemClock.elapsedRealtime()<deadline){
                 int size=audio.read(pcm);
@@ -306,10 +314,17 @@ final class OfflineVoice {
                 if(size>pcm.length)throw new IllegalStateException("audio buffer size");
                 decoder.accept(pcm,size);
                 long now=SystemClock.elapsedRealtime();
-                if(!cancelled&&!finish&&now>=nextPreview){
+                // A blank result must not delay the first real hypothesis.
+                // After publication keep the existing 200 ms polling clock.
+                boolean due=now>=nextPreview;
+                if(!cancelled&&!finish&&(due||(!published&&decoder.newDecode&&!decoder.previewBlocked))){
                     String hypothesis=decoder.previewText();
-                    if(!hypothesis.equals(lastPreview)){preview.offer(hypothesis);lastPreview=hypothesis;}
-                    nextPreview=now+200;
+                    if(!hypothesis.equals(lastPreview)){
+                        preview.offer(hypothesis);
+                        lastPreview=hypothesis;
+                        published=true;
+                    }
+                    if(due)nextPreview=now+200;
                 }
             }
         }

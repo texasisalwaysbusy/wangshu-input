@@ -26,7 +26,8 @@ public class Handler { public static final ConcurrentLinkedQueue<Runnable> queue
 public Handler(Looper loop){} public boolean post(Runnable action){queue.add(action);return true;}
 public static void drain(){Runnable action;while((action=queue.poll())!=null)action.run();}}''',
     'android/os/SystemClock.java': '''package android.os; public class SystemClock {
-public static long elapsedRealtime(){return System.nanoTime()/1000000;}
+public static volatile long fixed=-1;
+public static long elapsedRealtime(){return fixed>=0?fixed:System.nanoTime()/1000000;}
 public static void sleep(long millis){try{Thread.sleep(millis);}catch(InterruptedException e){Thread.currentThread().interrupt();}}}''',
     'android/media/AudioFormat.java': 'package android.media; public class AudioFormat {public static final int CHANNEL_IN_MONO=1,ENCODING_PCM_16BIT=2;}',
     'android/media/MediaRecorder.java': 'package android.media; public class MediaRecorder {public static class AudioSource {public static final int VOICE_RECOGNITION=1;}}',
@@ -66,8 +67,12 @@ public OnlineRecognizer(Object assets,OnlineRecognizerConfig config){
 }
 public OnlineStream createStream(String s){if(beforeCreateStream!=null)beforeCreateStream.run();return new OnlineStream();}
 public boolean isReady(OnlineStream stream){return stream.pending>0;}
-public void decode(OnlineStream stream){stream.pending--;}public Result getResult(OnlineStream stream){return new Result();}
-public void release(){}public static class Result {public String getText(){return "synthetic hypothesis";}}}''',
+public void decode(OnlineStream stream){stream.pending--;}public static int blankUntil;
+public Result getResult(OnlineStream stream){return new Result(stream.frames>=blankUntil);}
+public void release(){}public static class Result {
+ private final boolean visible;
+ Result(boolean visible){this.visible=visible;}
+ public String getText(){return visible?"synthetic hypothesis":"";}}}''',
     'org/wangshu/ime/VoiceModels.java': '''package org.wangshu.ime; import android.content.Context; import java.io.File;
 class VoiceModels {static final Object MODEL_FILES_LOCK=new Object();static boolean available(Context c){return true;}
 static void verifyForLoad(Context c)throws java.io.IOException{
@@ -339,8 +344,32 @@ public class VoiceStreamChecks {
   catch(Exception|AssertionError error){System.out.println("FAIL "+name+": "+error);return 1;}
  }
  interface Checked{void run()throws Exception;}
+ static void firstNonempty(Context context)throws Exception {
+  CountDownLatch consumed=new CountDownLatch(1);
+  Source source=new Source(){
+   public int read(short[] samples){
+    if(++reads<=2){SystemClock.fixed=reads*100;return samples.length;}
+    consumed.countDown();SystemClock.sleep(2);return 0;
+   }
+  };
+  Events events=new Events();events.source=source;
+  OfflineVoice.Task task=new OfflineVoice.Task(context,events,()->source);
+  SystemClock.fixed=0;OnlineRecognizer.blankUntil=3200;
+  try{
+   task.start();
+   require(consumed.await(3,TimeUnit.SECONDS),"Two capture blocks consumed");
+   Handler.drain();
+   require(events.partials==1&&events.results==0,"First nonempty decode must preview at 200 ms, before the next periodic poll");
+  }finally{
+   task.cancel();
+   require(task.awaitStopped(3000),"Timed preview worker stopped");
+   OnlineRecognizer.blankUntil=0;SystemClock.fixed=-1;Handler.drain();
+  }
+  require(events.results==0&&events.failures==0&&source.closed,"Cancellation after early preview cannot commit");
+  System.out.println("PASS first nonempty capture block and cancellation");
+ }
  public static void main(String[] args)throws Exception {
-  Context context=new Context();endDuringStreamCreation(context,true);endDuringStreamCreation(context,false);
+  Context context=new Context();if(args.length==0)firstNonempty(context);endDuringStreamCreation(context,true);endDuringStreamCreation(context,false);
   Source source=new Source();Events events=new Events();events.source=source;
   OfflineVoice.Task task=new OfflineVoice.Task(context,events,()->source);task.start();preview(events);
   require(events.results==0,"Partial must not finalize");task.finish();require(task.awaitStopped(3000),"Finish stopped worker");Handler.drain();
