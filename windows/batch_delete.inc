@@ -26,10 +26,10 @@
         Snapshot before;
         const auto result = runSynchronousEdit(context, TF_ES_READ, [&](TfEditCookie cookie) -> HRESULT {
             VoiceGuard guard(context, true);
-            if (!current() || FAILED(guard.DoEditSession(cookie)) || !current()) return E_ABORT;
-            if (FAILED(wangshu::voice_position::capture(context, cookie, before)) || !before.caret ||
-                !wangshu::clipboard_edit::boundary(before) || !current() ||
-                FAILED(guard.DoEditSession(cookie)) || !current()) return E_ABORT;
+            auto allowed = [&]{ return current() && SUCCEEDED(guard.DoEditSession(cookie)) && current(); };
+            if (!allowed() ||
+                FAILED(wangshu::voice_position::captureChecked(context, cookie, before, false, allowed)) ||
+                !before.caret || !wangshu::clipboard_edit::boundary(before) || !allowed()) return E_ABORT;
             return S_OK;
         });
         if (result != S_OK || !current()) return {};
@@ -160,30 +160,28 @@
             bool attempted = false;
             const auto result = runSynchronousEdit(context, TF_ES_READWRITE, [&](TfEditCookie cookie) -> HRESULT {
                 VoiceGuard guard(context, true);
-                if (!current() || FAILED(guard.DoEditSession(cookie)) || !current()) return E_ABORT;
+                auto allowed = [&]{ return current() && SUCCEEDED(guard.DoEditSession(cookie)) && current(); };
+                if (!allowed()) return E_ABORT;
                 auto caret = wangshu::grapheme_backspace::collapsedCaret(context, cookie);
                 Snapshot before;
-                if (!caret || FAILED(wangshu::voice_position::capture(context, cookie, before)) ||
-                    !(before == expected) || !current()) return E_ABORT;
-                if (FAILED(guard.DoEditSession(cookie)) || !current() ||
-                    !wangshu::grapheme_backspace::sameCaret(context, cookie, caret.get())) return E_ABORT;
-                // Verify the original edit after the late scope and focus queries.
-                Snapshot fresh;
-                if (!owned() || FAILED(wangshu::voice_position::capture(context, cookie, fresh)) ||
-                    !(fresh == before)) return E_ABORT;
-                auto range = wangshu::clipboard_edit::editRange(caret.get(), cookie, fresh, edit);
-                if (!range || !owned()) return E_ABORT;
+                if (!caret ||
+                    FAILED(wangshu::voice_position::captureChecked(context, cookie, before, false, allowed)) ||
+                    !(before == expected) || !allowed()) return E_ABORT;
+                auto range = wangshu::clipboard_edit::editRangeChecked(caret.get(), cookie, before, edit, allowed);
+                // The host can change the suffix while supplying the prefix or edit range.
+                if (!range ||
+                    !wangshu::grapheme_backspace::confirmTarget(context, cookie, caret.get(), before, allowed) ||
+                    !owned()) return E_ABORT;
                 attempted = true;
                 if (FAILED(range->SetText(cookie, 0, edit.replacement.c_str(), static_cast<LONG>(edit.replacement.size()))) ||
-                    !current() || FAILED(guard.DoEditSession(cookie)) || !current()) return E_FAIL;
-                auto placed = wangshu::clipboard_edit::expectedCaret(context, cookie, edit.after);
-                if (!placed || !current()) return E_FAIL;
+                    !allowed()) return E_FAIL;
+                auto placed = wangshu::clipboard_edit::expectedCaretChecked(context, cookie, edit.after, allowed);
+                if (!placed || !allowed()) return E_FAIL;
                 TF_SELECTION selection{placed.get(), {TF_AE_NONE, FALSE}};
-                if (FAILED(context->SetSelection(cookie, 1, &selection)) || !current() ||
-                    FAILED(guard.DoEditSession(cookie)) || !current()) return E_FAIL;
+                if (FAILED(context->SetSelection(cookie, 1, &selection)) || !allowed()) return E_FAIL;
                 Snapshot after;
-                return SUCCEEDED(wangshu::voice_position::capture(context, cookie, after)) &&
-                    after == edit.after && current() ? S_OK : E_FAIL;
+                return SUCCEEDED(wangshu::voice_position::captureChecked(context, cookie, after, false, allowed)) &&
+                    after == edit.after && allowed() ? S_OK : E_FAIL;
             });
             if (!batchCurrent(context, operation->stamp, operation->epoch) || generation != batchGeneration) return;
             invalidatePending();

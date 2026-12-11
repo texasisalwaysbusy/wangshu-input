@@ -235,6 +235,89 @@ int main() {
                   restoring.context->doc.textWrites == 1 && restoring.context->selections == 1,
                   "same-offset replacement during undo is preserved without a new write");
         });
+        test("late editor callbacks protect batch preview, deletion, undo and readback", []{
+            bool safe = true;
+            {
+                Fixture f;
+                f.context->doc.value.assign(4102, L'x');
+                bool switched = false;
+                int extraReads = 0;
+                f.context->doc.onRangeRead = [&](LONG, LONG) {
+                    if (switched) { ++extraReads; return; }
+                    switched = true;
+                    f.context->scope = IS_PASSWORD;
+                };
+                const bool consumed = f.press();
+                std::cout << "OBSERVED preview-password reached=" << switched
+                          << " extra_reads=" << extraReads << " writes=" << f.context->doc.textWrites << "\n";
+                safe &= switched && !consumed && extraReads == 0 && f.context->doc.textWrites == 0;
+            }
+            for (bool password : {false, true}) {
+                Fixture f;
+                check(f.press(), "arm before final prefix");
+                int prefixes = 0;
+                int extraReads = 0;
+                bool changed = false;
+                f.context->doc.onRangeRead = [&](LONG start, LONG end) {
+                    if (changed && password) ++extraReads;
+                    if (start != 0 || end != 6 || ++prefixes != 3) return;
+                    changed = true;
+                    if (password) f.context->scope = IS_PASSWORD;
+                    else f.context->doc.value.replace(6, 5, L"OTHER");
+                };
+                const bool consumed = f.release();
+                std::cout << "OBSERVED delete-final-prefix password=" << password << " reached=" << changed
+                          << " extra_reads=" << extraReads << " writes=" << f.context->doc.textWrites << "\n";
+                safe &= consumed && changed && extraReads == 0 && f.context->doc.textWrites == 0 &&
+                        f.context->selections == 0 && f.context->doc.cursor == 6 &&
+                        f.context->doc.value == (password ? L"beforeafter" : L"beforeOTHER");
+            }
+            {
+                Fixture f;
+                check(f.press() && f.release(), "delete before late undo privacy change");
+                int bodies = 0;
+                int extraReads = 0;
+                bool switched = false;
+                f.context->doc.onRangeRead = [&](LONG start, LONG end) {
+                    if (switched) { ++extraReads; return; }
+                    if (start != 0 || end != 5 || ++bodies != 2) return;
+                    switched = true;
+                    f.context->scope = IS_PASSWORD;
+                };
+                const bool consumed = f.press('Z');
+                std::cout << "OBSERVED undo-password reached=" << switched << " extra_reads=" << extraReads
+                          << " writes=" << f.context->doc.textWrites - 1 << "\n";
+                safe &= consumed && switched && extraReads == 0 && f.context->doc.textWrites == 1 &&
+                        f.context->selections == 1 && f.context->doc.value == L"after" && f.context->doc.cursor == 0;
+            }
+            for (bool undo : {false, true}) {
+                Fixture f;
+                check(f.press(), "arm before readback scope change");
+                if (undo) check(f.release(), "delete before undo readback");
+                const int writes = f.context->doc.textWrites;
+                const int selections = f.context->selections;
+                int extraReads = 0;
+                bool switched = false;
+                f.context->doc.onRangeRead = [&](LONG, LONG) {
+                    if (switched) { ++extraReads; return; }
+                    if (f.context->doc.textWrites != writes + 1) return;
+                    switched = true;
+                    f.context->scope = IS_PASSWORD;
+                };
+                const bool consumed = undo ? f.press('Z') : f.release();
+                f.context->doc.onRangeRead = {};
+                f.context->scope = IS_DEFAULT;
+                f.release(true, nullptr, undo ? 'Z' : VK_BACK);
+                const bool undoOffered = f.press('Z');
+                std::cout << "OBSERVED readback-password undo=" << undo << " reached=" << switched
+                          << " extra_reads=" << extraReads << " writes=" << f.context->doc.textWrites - writes
+                          << " selections=" << f.context->selections - selections << " offered=" << undoOffered << "\n";
+                safe &= consumed && switched && extraReads == 0 && !undoOffered &&
+                        f.context->doc.textWrites == writes + 1 && f.context->selections == selections &&
+                        f.context->doc.value == (undo ? L"beforeafter" : L"after");
+            }
+            check(safe, "late batch callbacks must stop protected reads and prevent unconfirmed writes or undo");
+        });
         std::cout << passed << " scoped batch deletion checks passed\n";
         return 0;
     } catch (const std::exception& error) {
