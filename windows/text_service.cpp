@@ -144,7 +144,20 @@ public:
  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** out)override{if(!out)return E_POINTER;*out=nullptr;if(id!=IID_IUnknown&&id!=IID_ITfEditSession)return E_NOINTERFACE;*out=this;AddRef();return S_OK;}
  ULONG STDMETHODCALLTYPE AddRef()override{return InterlockedIncrement(&refs);}
  ULONG STDMETHODCALLTYPE Release()override{ULONG n=InterlockedDecrement(&refs);if(!n)delete this;return n;}
- HRESULT STDMETHODCALLTYPE DoEditSession(TfEditCookie cookie)override{try{snapshot.reset();VoiceGuard guard(context,prediction);HRESULT h=guard.DoEditSession(cookie);if(FAILED(h))return h;auto fresh=std::make_shared<wangshu::voice_position::Snapshot>();h=wangshu::voice_position::capture(context,cookie,*fresh);if(FAILED(h))return h;h=guard.DoEditSession(cookie);if(SUCCEEDED(h))snapshot=std::move(fresh);return h;}catch(...){return E_FAIL;}}
+ HRESULT STDMETHODCALLTYPE DoEditSession(TfEditCookie cookie)override{
+    try{
+        snapshot.reset();
+        VoiceGuard guard(context,prediction);
+        HRESULT scope=S_OK;
+        auto readable=[&]{scope=guard.DoEditSession(cookie);return SUCCEEDED(scope);};
+        if(!readable())return scope;
+        auto fresh=std::make_shared<wangshu::voice_position::Snapshot>();
+        const auto captured=wangshu::voice_position::captureChecked(context,cookie,*fresh,false,readable);
+        if(FAILED(captured))return FAILED(scope)?scope:captured;
+        if(readable())snapshot=std::move(fresh);
+        return scope;
+    }catch(...){return E_FAIL;}
+ }
 };
 
 // The edit cookie is usable only inside the synchronous callback. Disarm a
@@ -1739,6 +1752,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                                     context==voiceTarget&&bound==voicePosition;};
             VoiceGuard guard(context);
             auto readable=[&]{
+                if(!current())return false;
                 const auto allowed=guard.DoEditSession(cookie);
                 if(!current())return false;
                 if(allowed==E_ACCESSDENIED){
@@ -1752,7 +1766,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             auto edit=wangshu::clipboard_edit::insert(*bound,inserted);
             if(!edit)return false;
             wangshu::voice_position::Snapshot actual;
-            if(FAILED(wangshu::voice_position::capture(context,cookie,actual))||!(actual==edit->after)||
+            if(FAILED(wangshu::voice_position::captureChecked(context,cookie,actual,false,readable))||!(actual==edit->after)||
                !current()||!readable())return false;
             auto* focusedContext=focused();
             const bool same=focusedContext==context;
@@ -1853,16 +1867,19 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         drop(top);
         if(!same||!current())return E_ABORT;
         VoiceGuard guard(c);
+        HRESULT scope=S_OK;
+        auto readable=[&]{
+            if(!current()){scope=E_ABORT;return false;}
+            const auto allowed=guard.DoEditSession(cookie);
+            scope=current()?allowed:E_ABORT;
+            return SUCCEEDED(scope);
+        };
         auto verify=[&]{
-            const HRESULT allowed=guard.DoEditSession(cookie);
-            if(!current())return E_ABORT;
-            if(FAILED(allowed))return allowed;
+            if(!readable())return scope;
             if(!wangshu::grapheme_backspace::sameCaret(c,cookie,writeRange)||!current())return E_ABORT;
-            wangshu::voice_position::Snapshot fresh;
-            const auto captured=wangshu::voice_position::capture(c,cookie,fresh);
-            if(FAILED(captured))return captured;
-            return current()&&fresh==*bound&&
-                wangshu::grapheme_backspace::sameCaret(c,cookie,writeRange)&&current()?S_OK:E_ABORT;
+            if(!wangshu::grapheme_backspace::confirmTarget(c,cookie,writeRange,*bound,readable)||!current())
+                return FAILED(scope)?scope:E_ABORT;
+            return S_OK;
         };
         // Both scope lookup and the snapshot can invoke the host. Recheck
         // scope, text and the actual write range under the same edit cookie.
