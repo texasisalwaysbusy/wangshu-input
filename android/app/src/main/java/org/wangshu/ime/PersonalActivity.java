@@ -397,8 +397,9 @@ public final class PersonalActivity extends Activity {
         status("已验证 "+format+" 文件，等待确认；尚未写入。");
         String canceled = "已取消导入，本机数据未修改。";
         AlertDialog preview=new AlertDialog.Builder(this).setTitle("合并导入预览")
-                .setMessage("已验证 "+format+" 格式。合并后将有 "+plan.wordCount+" 个词条、"+plan.phraseCount+
-                        " 条常用语、"+plan.favoriteCount+" 项收藏。已有顺序和同音的不同词条保留，相同记录去重。本机个人数据变化后，请重新预览。")
+                .setMessage("已验证 "+format+" 格式。\n新增 "+plan.addedWords+" 个词条、"+plan.addedPhrases+
+                        " 条常用语、"+plan.addedFavorites+" 项收藏。\n合并后将有 "+plan.wordCount+" 个词条、"+plan.phraseCount+
+                        " 条常用语、"+plan.favoriteCount+" 项收藏。保留已有顺序。拼音忽略大小写和单引号，同音不同词保留，重复记录只保留一份。本机个人数据变化后，请重新预览。")
                 .setNegativeButton("取消",(dialog,which)->{if(takeDataPreview(dialog))status(canceled);})
                 .setPositiveButton("确认合并",(dialog,which)->{if(takeDataPreview(dialog))confirmMerge(plan);})
                 .create();

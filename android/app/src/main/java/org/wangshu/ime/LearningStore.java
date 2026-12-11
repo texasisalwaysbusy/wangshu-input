@@ -104,6 +104,10 @@ final class LearningStore {
         if (hasTarget && !hasBase) throw new IOException("Missing learning migration baseline");
         LearningStore previous = new LearningStore(legacy);
         LearningStore snapshot = new LearningStore(baseline);
+        // A missing mirror is not evidence that the old version removed every word.
+        if (hasBase && snapshot.size() > 0 && !hasFile(legacy)) {
+            throw new IOException("Missing learning rollback mirror");
+        }
         if (!hasBase) snapshot.save(previous.model.copy(), CandidateLearning.Update.CHANGED);
         LearningStore active = new LearningStore(target);
         if (!hasTarget) active.save(snapshot.model.copy(), CandidateLearning.Update.CHANGED);

@@ -221,6 +221,9 @@ PersonalImportPreview WindowsPersonalStore::previewImport(const PersonalData& in
     if(preview.repair_)preview.data_=std::move(checked);
     else if(current)preview.data_=current->merged(checked);
     else preview.data_=std::move(checked);
+    preview.addedWords_=preview.data_.words.size()-(current?current->words.size():0);
+    preview.addedPhrases_=preview.data_.phrases.size()-(current?current->phrases.size():0);
+    preview.addedFavorites_=preview.data_.favorites.size()-(current?current->favorites.size():0);
     return preview;
 }
 PersonalSnapshot WindowsPersonalStore::confirmImport(const PersonalImportPreview& preview){

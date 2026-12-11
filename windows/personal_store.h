@@ -30,9 +30,13 @@ class PersonalImportPreview {
     std::wstring path_;
     std::optional<PersonalFileState> main_,backup_;
     PersonalData data_;
+    size_t addedWords_=0,addedPhrases_=0,addedFavorites_=0;
     bool repair_=false,fromBackup_=false;
 public:
     const PersonalData& data()const{return data_;}
+    size_t addedWords()const{return addedWords_;}
+    size_t addedPhrases()const{return addedPhrases_;}
+    size_t addedFavorites()const{return addedFavorites_;}
     bool repair()const{return repair_;}
     bool usesLocalBackup()const{return fromBackup_;}
 };

@@ -355,7 +355,7 @@ final class PersonalStore {
         private final PersonalStore owner;
         private final long revision;
         private final byte[] payload;
-        final int wordCount,phraseCount,favoriteCount;
+        final int wordCount,phraseCount,favoriteCount,addedWords,addedPhrases,addedFavorites;
 
         private ImportPreview(PersonalStore owner,long revision,JSONObject merged)throws JSONException,IOException {
             this.owner=owner;
@@ -364,6 +364,9 @@ final class PersonalStore {
             wordCount=merged.getJSONArray("words").length();
             phraseCount=merged.getJSONArray("phrases").length();
             favoriteCount=PersonalStore.favoriteCount(merged);
+            addedWords=wordCount-owner.data.getJSONArray("words").length();
+            addedPhrases=phraseCount-owner.data.getJSONArray("phrases").length();
+            addedFavorites=favoriteCount-PersonalStore.favoriteCount(owner.data);
         }
     }
     synchronized ImportPreview prepareImport(JSONObject incoming)throws IOException {

@@ -603,12 +603,16 @@ struct App {
         auto preview=store->previewImport(incoming);
         auto& merged=preview.data();
         const bool repair=preview.repair();
-        auto message=L"完成后将有 "+std::to_wstring(merged.words.size())+L" 个词条、"+
+        std::wstring message;
+        if(!repair)message=L"新增 "+std::to_wstring(preview.addedWords())+L" 个词条、"+
+            std::to_wstring(preview.addedPhrases())+L" 条常用语、"+
+            std::to_wstring(preview.addedFavorites())+L" 项收藏。\n";
+        message+=L"完成后将有 "+std::to_wstring(merged.words.size())+L" 个词条、"+
             std::to_wstring(merged.phrases.size())+L" 条常用语、"+
             std::to_wstring(merged.favorites.size())+L" 项收藏。\n";
         if(repair)message+=L"将以所选备份修复，损坏文件另存保留。";
         else if(preview.usesLocalBackup())message+=L"将有效本机备份与所选文件合并，损坏主文件另存保留。";
-        else message+=L"保留已有内容，重复条目去重。";
+        else message+=L"保留已有内容。拼音忽略大小写和单引号，同音不同词保留，重复记录只保留一份。";
         message+=L"\n本机文件变化后，请重新预览。";
         if(MessageBoxW(window,message.c_str(),repair?L"备份修复预览":L"导入预览",MB_OKCANCEL|MB_ICONQUESTION)!=IDOK)return;
         snapshot=store->confirmImport(preview);
