@@ -5,6 +5,7 @@ import android.media.*;
 import android.os.*;
 import com.k2fsa.sherpa.onnx.*;
 import java.io.File;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -82,7 +83,16 @@ final class OfflineVoice {
     }
     static final class Task {
         private static final long CAPTURE_LIMIT_MS = 30_000;
-        private static final ScheduledThreadPoolExecutor captureClock = makeCaptureClock();
+        private static final long HANDOFF_MS = 1200, RESOURCE_WATCH_MS = 2000;
+        private static final Semaphore admissions = new Semaphore(2);
+        private static final Semaphore owner = new Semaphore(1);
+        private static final ScheduledThreadPoolExecutor captureClock = makeCaptureClock("ime-voice-deadline");
+        // The deadline thread may itself be blocked inside AudioRecord.stop().
+        private static final ScheduledThreadPoolExecutor resourceClock = makeCaptureClock("ime-voice-resource");
+        private ScheduledFuture<?> resourceWatch;
+        private long resourceEpoch;
+        private long handoffDeadline = Long.MAX_VALUE;
+        private static final String BUSY = "上次录音结束未确认，请核对麦克风指示后重试";
         private final Context context;private final Listener listener;private final CaptureFactory factory;private final Handler ui=new Handler(Looper.getMainLooper());
         private volatile boolean cancelled=false,finish=false;private Thread thread;
         private volatile String currentStatus;
@@ -105,16 +115,69 @@ final class OfflineVoice {
                 if(!cancelled&&!finish)listener.partial(text);
             });
         }
-        private static ScheduledThreadPoolExecutor makeCaptureClock() {
+        private static ScheduledThreadPoolExecutor makeCaptureClock(String name) {
             ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1, action -> {
-                Thread timer = new Thread(action, "ime-voice-deadline");
+                Thread timer = new Thread(action, name);
                 timer.setDaemon(true);
                 return timer;
             });
             executor.setRemoveOnCancelPolicy(true);
             return executor;
         }
-        void start(){thread=new Thread(this::run,"ime-offline-voice");thread.start();}
+        // Reserve before spawning. Only one short handoff can wait for the previous owner.
+        void start(){
+            if(!admissions.tryAcquire()){
+                busy();
+                return;
+            }
+            boolean reserved=owner.tryAcquire();
+            try{
+                if(!reserved)handoffDeadline=SystemClock.elapsedRealtime()+HANDOFF_MS;
+                thread=new Thread(()->runAdmitted(reserved),"ime-offline-voice");
+                thread.start();
+            }catch(RuntimeException|Error failed){
+                if(reserved)owner.release();
+                admissions.release();
+                throw failed;
+            }
+        }
+        private void busy(){ui.post(()->{if(!cancelled)listener.failure(BUSY);});}
+        private void runAdmitted(boolean reserved){
+            try{
+                if(!reserved){
+                    long left=handoffDeadline-SystemClock.elapsedRealtime();
+                    reserved=left>0&&owner.tryAcquire(left,TimeUnit.MILLISECONDS);
+                    if(!reserved||SystemClock.elapsedRealtime()>=handoffDeadline){
+                        busy();
+                        return;
+                    }
+                }
+                run();
+            }catch(InterruptedException interrupted){
+                Thread.currentThread().interrupt();
+                busy();
+            }finally{
+                if(reserved)owner.release();
+                admissions.release();
+            }
+        }
+        // This lock protects timer identity only. Never acquire the driver lock here.
+        private synchronized void watchResource(){
+            if(resourceWatch!=null)return;
+            long epoch=++resourceEpoch;
+            resourceWatch=resourceClock.schedule(()->resourceExpired(epoch),RESOURCE_WATCH_MS,TimeUnit.MILLISECONDS);
+        }
+        private synchronized void clearResourceWatch(){
+            if(resourceWatch!=null)resourceWatch.cancel(false);
+            resourceWatch=null;
+        }
+        private synchronized void resourceExpired(long epoch){
+            if(resourceWatch==null||epoch!=resourceEpoch)return;
+            // Quarantine the task, not the driver. The owner alone completes normal cleanup.
+            finish=true;
+            cancelled=true;
+            ui.post(this::warnCancelledCapture);
+        }
         boolean awaitStopped(long milliseconds)throws InterruptedException{Thread t=thread;if(t==null)return true;t.join(milliseconds);return !t.isAlive();}
         void finish(){
             requestStop();
@@ -126,11 +189,15 @@ final class OfflineVoice {
             finish=true;
             // The worker publishes the deadline before its last finish check preceding read.
             // Only an armed capture can need an independent stop to unblock that read.
-            if(captureDeadline!=null)captureClock.execute(this::stopRecording);
+            if(captureDeadline!=null){
+                watchResource();
+                captureClock.execute(this::stopRecording);
+            }
         }
         private void stopRecording(){
             finish=true;
             synchronized(captureLock){
+                if(captureStarted)watchResource();
                 if(!stopCaptureLocked())closeCaptureLocked();
             }
         }
@@ -153,13 +220,19 @@ final class OfflineVoice {
         private boolean startCapture(){
             synchronized(captureLock){
                 if(cancelled||finish)return false;
+                if(SystemClock.elapsedRealtime()>=handoffDeadline){
+                    captureFailure=BUSY;
+                    return false;
+                }
                 // A failed start can still leave native state requiring cleanup.
                 captureStarted=true;
                 recording.start();
-                if(cancelled||finish)return false;
-                // The capture worker can be blocked inside AudioRecord.read at the deadline.
-                captureDeadline = captureClock.schedule(this::stopRecording, captureLimitMs, TimeUnit.MILLISECONDS);
-                return true;
+                synchronized(this){
+                    if(cancelled||finish)return false;
+                    clearResourceWatch();
+                    captureDeadline=captureClock.schedule(this::stopRecording,captureLimitMs,TimeUnit.MILLISECONDS);
+                    return true;
+                }
             }
         }
         private boolean stopCaptureLocked(){
@@ -189,8 +262,10 @@ final class OfflineVoice {
         }
         private void releaseCapture(){
             synchronized(captureLock){
+                if(recording!=null)watchResource();
                 stopCaptureLocked();
                 closeCaptureLocked();
+                clearResourceWatch();
             }
         }
         private String captureFailure(){
@@ -253,6 +328,11 @@ final class OfflineVoice {
         private String recognizeWithCapture() throws Exception {
             OnlineRecognizer recognizer=recognizer(context);
             if(cancelled||finish)return "";
+            if(SystemClock.elapsedRealtime()>=handoffDeadline){
+                captureFailure=BUSY;
+                return "";
+            }
+            watchResource();
             Capture audio=factory.create();
             synchronized(captureLock){recording=audio;}
             if(cancelled||finish)return "";

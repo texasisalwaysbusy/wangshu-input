@@ -157,6 +157,180 @@ public class VoiceStreamChecks {
           "Deadline clears queued preview and delivers one final callback after cleanup");
  }
  enum DriverStall { START, STOP, CLOSE }
+ static void watchCase(Context context,DriverStall phase,boolean cancel,boolean natural)throws Exception {
+  CountDownLatch blocked=new CountDownLatch(1),resume=new CountDownLatch(1);
+  CountDownLatch inRead=new CountDownLatch(1),stopDone=new CountDownLatch(1);
+  Source source=new Source(){
+   void gate(CountDownLatch latch){
+    try{require(latch.await(12,TimeUnit.SECONDS),"watch case driver deadline");}
+    catch(InterruptedException e){throw new AssertionError(e);}
+   }
+   void stall(DriverStall here){if(phase==here){blocked.countDown();gate(resume);}}
+   public void start(){super.start();stall(DriverStall.START);}
+   public int read(short[] samples){
+    inRead.countDown();gate(stopDone);return -3;
+   }
+   public void stop(){stall(DriverStall.STOP);super.stop();stopDone.countDown();}
+   public void close(){stall(DriverStall.CLOSE);super.close();}
+  };
+  Events owner=new Events();owner.source=source;
+  OfflineVoice.Task old=new OfflineVoice.Task(context,owner,()->source,natural?180:30000);
+  Source later=new Source();
+  Events refused=new Events(){
+   public void failure(String message){
+    require(message.contains("录音")&&message.contains("未确认"),"Explicit pending-resource failure");
+    failures++;
+   }
+  };
+  refused.source=later;
+  java.util.ArrayList<OfflineVoice.Task> attempts=new java.util.ArrayList<>();
+  boolean warning=false,expired=false;
+  long workers=0;
+  old.start();
+  try {
+   if(phase!=DriverStall.START){
+    require(inRead.await(2,TimeUnit.SECONDS),"Capture did not start");
+    if(!natural){if(cancel)old.cancel();else old.finish();}
+   }
+   require(blocked.await(2,TimeUnit.SECONDS),"Driver did not stall");
+   if(phase==DriverStall.START&&cancel)old.cancel();
+   if(phase==DriverStall.STOP&&cancel){
+    for(int i=0;i<8;i++){
+     OfflineVoice.Task request=new OfflineVoice.Task(context,refused,()->later);
+     attempts.add(request);request.start();
+    }
+   }
+   workers=Thread.getAllStackTraces().keySet().stream()
+       .filter(t->t.getName().equals("ime-offline-voice")&&t.isAlive()).count();
+   long limit=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(3600);
+   do {
+    Handler.drain();
+    warning=owner.warnings==1;
+    expired=refused.failures==attempts.size();
+    if(warning&&expired)break;
+    Thread.sleep(5);
+   }while(System.nanoTime()<limit);
+   System.out.println("WATCH phase="+phase+" cancel="+cancel+" natural="+natural+
+       " warnings="+owner.warnings+" rejected="+refused.failures+" workers="+workers);
+   require(owner.partials==0&&owner.results==0&&owner.failures==0,"No active delivery before cleanup");
+   require(later.starts==0,"No overlap before cleanup");
+  }finally{
+   if(!warning)old.cancel(); // Always disarm an unfixed startup before releasing its latch.
+   for(OfflineVoice.Task request:attempts)request.cancel();
+   resume.countDown();
+   require(old.awaitStopped(3000),"Owner did not release");
+   for(OfflineVoice.Task request:attempts)require(request.awaitStopped(3000),"Queued request stuck");
+   Handler.drain();
+  }
+  require(workers<=2,"Unbounded capture waiters");
+  require(expired&&warning,"Stall did not warn or reject pending work in time");
+  require(source.stops==1&&source.closes==1&&later.starts==0,"No driver retries or delayed launches");
+  require(owner.results==0&&owner.failures==0&&owner.warnings==1,"No stale result after a watchdog warning");
+  OfflineVoice.Task recovery=new OfflineVoice.Task(context,refused,()->later);
+  recovery.start();
+  try{require(later.started.await(2,TimeUnit.SECONDS),"Recovery after confirmed release");}
+  finally{recovery.cancel();require(recovery.awaitStopped(3000),"Recovery did not close");}
+  Handler.drain();
+  require(later.starts==1&&later.closes==1&&refused.warnings==0,"Fresh capture recovered cleanly");
+ }
+ static void queuedEnd(Context context,boolean cancel)throws Exception {
+  Source old=new Source(),next=new Source();
+  old.closeEntered=new CountDownLatch(1);old.allowClose=new CountDownLatch(1);
+  Events owner=new Events();owner.source=old;
+  Events waiting=new Events(){
+   public void result(String text){require(text.isEmpty(),"Queued finish produces no text");results++;}
+  };
+  waiting.source=next;
+  OfflineVoice.Task active=new OfflineVoice.Task(context,owner,()->old);
+  OfflineVoice.Task queued=new OfflineVoice.Task(context,waiting,()->next);
+  active.start();preview(owner);active.cancel();
+  try{
+   require(old.closeEntered.await(3,TimeUnit.SECONDS),"Handoff owner waiting in close");
+   queued.start();
+   if(cancel)queued.cancel();else queued.finish();
+  }finally{old.allowClose.countDown();}
+  require(active.awaitStopped(3000)&&queued.awaitStopped(3000),"Queued requests retired");
+  Handler.drain();
+  require(next.starts==0&&next.reads==0&&next.closes==0,"No deferred audio after queued end");
+  require(waiting.results==(cancel?0:1)&&waiting.failures==0&&waiting.warnings==0,
+          "Only a queued finish may deliver an empty result");
+ }
+ static void uninterruptedCapture(Context context)throws Exception {
+  Source source=new Source();
+  Events events=new Events();events.source=source;
+  OfflineVoice.Task task=new OfflineVoice.Task(context,events,()->source);
+  task.start();
+  try {
+   preview(events);Thread.sleep(2400);Handler.drain();
+   require(events.warnings==0&&events.results==0&&events.failures==0&&!source.stopped,
+           "The resource timer must not limit ordinary speech");
+  } finally {task.finish();require(task.awaitStopped(3000),"Normal recording should terminate");}
+  Handler.drain();
+  require(events.results==1&&events.warnings==0&&source.stops==1&&source.closes==1,
+          "Delivery after ordinary recording");
+ }
+ static void expiredHandoff(Context context)throws Exception {
+  Source old=new Source(),next=new Source();
+  old.closeEntered=new CountDownLatch(1);old.allowClose=new CountDownLatch(1);
+  Events owner=new Events();owner.source=old;
+  Events refused=new Events(){
+   public void failure(String text){require(text.contains("未确认"),"Pending request failed explicitly");failures++;}
+  };
+  refused.source=next;
+  OfflineVoice.Task active=new OfflineVoice.Task(context,owner,()->old);
+  OfflineVoice.Task waiting=new OfflineVoice.Task(context,refused,()->next);
+  active.start();preview(owner);active.cancel();
+  try{
+   require(old.closeEntered.await(2,TimeUnit.SECONDS),"First owner releasing");
+   waiting.start();
+   require(waiting.awaitStopped(3000),"Waiting request expired without a new driver");
+   Handler.drain();
+   require(refused.failures==1&&refused.results==0,"One refusal while previous owner is held");
+  }finally{
+   old.allowClose.countDown();require(active.awaitStopped(3000),"Owner release succeeds");
+  }
+  Handler.drain();
+  require(next.starts==0&&next.reads==0&&next.closes==0,"Expired request never opens a microphone");
+ }
+ static void slowPostReleaseDecode(Context context)throws Exception {
+  Source source=new Source();
+  Events events=new Events();events.source=source;
+  OfflineVoice.Task task=new OfflineVoice.Task(context,events,()->source);
+  CountDownLatch reached=new CountDownLatch(1),resume=new CountDownLatch(1);
+  OnlineStream.beforeInputFinished=()->{
+   reached.countDown();
+   try{require(resume.await(5,TimeUnit.SECONDS),"Decode timeout");}
+   catch(InterruptedException e){throw new AssertionError(e);}
+  };
+  try {
+   task.start();preview(events);task.finish();
+   require(reached.await(2,TimeUnit.SECONDS),"Final decoding after microphone cleanup");
+   Thread.sleep(2350);Handler.drain();
+   require(source.closed&&events.warnings==0&&events.results==0,"No resource warning after release");
+  } finally {
+   resume.countDown();require(task.awaitStopped(3000),"Final decode resumed");
+   OnlineStream.beforeInputFinished=null;
+  }
+  Handler.drain();
+  require(events.results==1&&events.warnings==0&&events.failures==0,"Final result remains available");
+ }
+
+ static void watchCases(Context context)throws Exception {
+  int bad=0;
+  bad+=checkCleanup("stalled stop and blocked queue",()->watchCase(context,DriverStall.STOP,true,false));
+  bad+=checkCleanup("startup never acknowledged",()->watchCase(context,DriverStall.START,false,false));
+  bad+=checkCleanup("cancelled startup blocked",()->watchCase(context,DriverStall.START,true,false));
+  bad+=checkCleanup("finish stalled in close",()->watchCase(context,DriverStall.CLOSE,false,false));
+  bad+=checkCleanup("deadline stop blocked",()->watchCase(context,DriverStall.STOP,false,true));
+  bad+=checkCleanup("queued cancellation",()->queuedEnd(context,true));
+  bad+=checkCleanup("queued finish",()->queuedEnd(context,false));
+  bad+=checkCleanup("expired request cannot record later",()->expiredHandoff(context));
+  bad+=checkCleanup("normal capture longer than resource timer",()->uninterruptedCapture(context));
+  bad+=checkCleanup("slow final decode after release",()->slowPostReleaseDecode(context));
+  require(bad==0,"Watchdog failures: "+bad);
+ }
+
+
  static void endWithStalledDriver(Context context,DriverStall stall,boolean cancel)throws Exception {
   CountDownLatch blocked=new CountDownLatch(1),resume=new CountDownLatch(1);
   CountDownLatch inRead=new CountDownLatch(1),readStopped=new CountDownLatch(1);
@@ -483,6 +657,7 @@ public class VoiceStreamChecks {
  }
  public static void main(String[] args)throws Exception {
   Context context=new Context();
+  if(args.length==1&&args[0].equals("watch")){watchCases(context);return;}
   if(args.length==1&&args[0].equals("cancel-close")){cancelledCleanup(context,true);return;}
   if(args.length==0)firstNonempty(context);endDuringStreamCreation(context,true);endDuringStreamCreation(context,false);
   Source source=new Source();Events events=new Events();events.source=source;
@@ -557,7 +732,7 @@ subprocess.run(['java', '-XX:-UsePerfData', 'com.sun.tools.javac.Main', '-encodi
                 '-d', str(classes), *java_sources, *map(str, inputs)], check=True)
 jni_options = ["-Xcheck:jni", f"-Djava.library.path={jni_directory}"] if jni_directory is not None else []
 # An unconfirmed release permanently blocks the next capture in this process.
-checks = [('VoicePreviewDeliveryChecks', []), ('VoiceStreamChecks', ['cancel-close']),
+checks = [('VoiceStreamChecks', ['watch']), ('VoicePreviewDeliveryChecks', []), ('VoiceStreamChecks', ['cancel-close']),
           ('VoiceStreamChecks', ['jni'] if jni_directory is not None else [])]
 failed = []
 for name, extra in checks:

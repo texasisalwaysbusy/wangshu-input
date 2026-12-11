@@ -1380,7 +1380,9 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         public void result(String text){if(owns())voiceHold.result(token,formatVoiceResult(resultPolicy,text));}
         public void failure(String text){if(owns())voiceHold.failure(token,text);}
         public void captureWarning(){
-            if(captureSequence==voiceCaptureSequence&&token.inputSession==inputSession&&!password)
+            if(captureSequence!=voiceCaptureSequence||token.inputSession!=inputSession||password)return;
+            if(owns())voiceHold.cancel(token,VoiceHoldController.CancelReason.RECOGNIZER_FAILURE);
+            if(voiceScope(token.inputSession,connection)&&captureSequence==voiceCaptureSequence)
                 toast("录音停止或资源释放未确认，请核对麦克风指示");
         }
     }
@@ -1714,7 +1716,9 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 public void result(String text){completeToolbarVoice(capture,text);}
                 public void failure(String text){failToolbarVoice(capture,text);}
                 public void captureWarning(){
-                    if(captureSequence==voiceCaptureSequence&&capture.session==inputSession&&!password)
+                    if(captureSequence!=voiceCaptureSequence||capture.session!=inputSession||password)return;
+                    if(toolbarVoice==capture)cancelVoice();
+                    if(voiceScope(capture.session,capture.connection)&&captureSequence==voiceCaptureSequence)
                         toast("录音停止或资源释放未确认，请核对麦克风指示");
                 }
             });

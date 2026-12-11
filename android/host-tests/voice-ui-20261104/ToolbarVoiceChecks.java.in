@@ -167,6 +167,20 @@ public final class ToolbarVoiceChecks {
         var h = setup(true);
         h.startVoice();
         var task = h.offlineTask;
+        h.startVoice();
+        task.listener.captureWarning();
+        task.listener.result("late result");
+        check(h.notice.contains("麦克风指示")&&h.offlineTask==null&&h.voiceReview==null
+              &&h.displayedStatus.isEmpty(),"watchdog retires current toolbar and rejects late result");
+        h=setup(true);
+        h.startVoice();
+        task=h.offlineTask;
+        h.active=h.b;
+        task.listener.captureWarning();
+        check(h.offlineTask==null&&h.notice.isEmpty(),"new connection receives no retired warning");
+        h=setup(true);
+        h.startVoice();
+        task=h.offlineTask;
         task.listener.state("聆听");
         task.listener.partial("实时文字");
         check("实时文字".equals(h.displayedStatus) && h.voiceReview == null && h.clipboardManager.clip == null,

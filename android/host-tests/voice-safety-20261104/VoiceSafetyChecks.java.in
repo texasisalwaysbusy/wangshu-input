@@ -69,6 +69,22 @@ public final class WangshuIme extends VoiceContext {
         WangshuIme h=subject();h.voiceButton=null;h.cancelVoice();check(h.statusRefreshes==1,"null toolbar cancellation safe");
     }
     static void gestures(){
+        WangshuIme blocked=subject();
+        VoiceHoldController.Token pending=hold(blocked,VoiceHoldController.RightAction.KEEP_TEXT);
+        OfflineVoice.Task late=blocked.heldVoice.task;
+        blocked.voiceHold.up(pending,1,150,20,700);
+        late.listener.captureWarning();
+        late.listener.result("must not insert");
+        check(blocked.lastToast.contains("麦克风指示")&&blocked.heldVoice==null
+              &&blocked.voiceReview==null&&((Editor)blocked.connection).writes==0,
+              "resource timeout retires the held owner and rejects late results");
+        WangshuIme changed=subject();
+        hold(changed,VoiceHoldController.RightAction.KEEP_TEXT);
+        OfflineVoice.Task stale=changed.heldVoice.task;
+        changed.connection=new Editor();
+        stale.listener.captureWarning();
+        check(changed.lastToast.isEmpty()&&changed.heldVoice==null,
+              "a replaced connection receives no resource warning");
         WangshuIme warning=subject();
         VoiceHoldController.Token held=hold(warning,VoiceHoldController.RightAction.KEEP_TEXT);
         OfflineVoice.Task retired=warning.heldVoice.task;
