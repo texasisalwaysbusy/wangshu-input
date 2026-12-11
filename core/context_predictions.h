@@ -27,7 +27,7 @@ inline void append(std::vector<Result>& result, std::u16string value, int count,
         for (auto& c : value)
             if (c >= u'a' && c <= u'z') c -= 32;
     }
-    if (local_prediction::duplicate(value, after)) return;
+    if (local_prediction::duplicate(value, after, partial)) return;
     if (std::none_of(result.begin(), result.end(), [&](const Result& row) {
             return local_prediction::equalFold(row.suffix, value);
         })) {

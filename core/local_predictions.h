@@ -45,11 +45,14 @@ inline bool safeLine(std::u16string_view text){
  }
  return true;
 }
-inline bool duplicate(std::u16string_view suffix,std::u16string_view after){
+inline bool duplicate(std::u16string_view suffix,std::u16string_view after,bool completingWord=false){
  size_t start=0;
  while(start<after.size()&&(separator(after[start])||sentencePeriod(after,start)))++start;
  if(start==after.size())return false;
  const auto count=std::min(suffix.size(),after.size()-start);
+ // A completion tail such as "er" is not the following word "error".
+ if(completingWord&&count&&count==suffix.size()&&start+count<after.size()&&
+    letter(after[start+count])&&std::all_of(suffix.begin(),suffix.end(),letter))return false;
  return count&&equalFold(suffix.substr(0,count),after.substr(start,count));
 }
 inline std::u16string_view eligibleLine(std::u16string_view before,std::u16string_view after,size_t limit){
@@ -101,7 +104,7 @@ inline std::vector<Result> suggest(std::u16string_view before,std::u16string_vie
      bool upper=true;size_t letters=0;auto caseTyped=typed;while(!caseTyped.empty()&&caseTyped.back()==u' ')caseTyped.remove_suffix(1);
      size_t at=caseTyped.size();while(at&&letter(caseTyped[at-1]))--at;for(auto c:caseTyped.substr(at)){if(c>=u'a'&&c<=u'z')upper=false;letters+=letter(c);}
      if(upper&&letters>=2){for(auto& c:word)if(c>=u'a'&&c<=u'z')c-=32;for(auto& c:full)if(c>=u'a'&&c<=u'z')c-=32;}
-     if(!word.empty()&&word.size()<=64&&!duplicate(word,after))out.push_back({word,row,count,false});
+     if(!word.empty()&&word.size()<=64&&!duplicate(word,after,english&&partial))out.push_back({word,row,count,false});
      if(full.size()<=128&&!full.empty()&&full!=word&&!duplicate(full,after))out.push_back({full,row,count,true});
     }
    }

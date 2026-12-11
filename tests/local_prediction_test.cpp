@@ -89,6 +89,12 @@ int main(int argc,char**argv){try{wangshu::Engine e;check(argc==2&&e.load(argv[1
        "corpus completes outside the examples and preserves all-caps");
  check(e.predict("The weath","er",true).empty(),"corpus declines a caret inside an existing word");
  check(!has(e.predict("The weath"," er",true),"er"),"corpus filters a duplicate after a separator");
+ check(has(e.predict("The weath"," eroded",true),"er")&&has(e.predict("THE WEATH",", ERROR",true),"ER"),
+       "completion before a longer following word sharing its prefix");
+ check(!has(e.predict("The weath"," ER.",true),"er")&&!has(e.predict("The weath"," er!",true),"er"),
+       "standalone following suffix still suppressed irrespective of case");
+ check(has(e.predict("I would li"," keyboard",true),"ke")&&!has(e.predict("I would li"," ke",true),"ke"),
+       "example completion distinguishes a word prefix from a duplicate");
  const auto longContext=e.predict("Would you like some ","",true,2);
  const auto shortContext=e.predict("zxq like some ","",true,2);
  check(longContext.size()==2&&longContext[1].text=="tea"&&
