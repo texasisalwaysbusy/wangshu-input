@@ -184,6 +184,12 @@ final class EditorActions {
             // a false/throwing finish is never followed by a guessed deletion.
             if(!owner.connection.finishComposingText())return new Deletion(DeleteFailure.COMPOSING);
             if(!sameOwner(owner))return new Deletion(DeleteFailure.OWNER);
+            // A cached extraction may lag a synchronous selection callback. Do not apply
+            // the old grapheme length or range after the editor reports a new position.
+            if (selectionRevision != owner.selection &&
+                    (notifiedStart != value.selectionStart || notifiedEnd != value.selectionEnd)) {
+                return new Deletion(DeleteFailure.CHANGED);
+            }
             owner=new Owner(owner.connection,owner.session,owner.generation,selectionRevision);
             ExtractedText after=snapshot(owner,true);
             if(after==null||value.selectionStart!=after.selectionStart||value.selectionEnd!=after.selectionEnd||!text.equals(after.text.toString())||!current(owner))return new Deletion(DeleteFailure.CHANGED);

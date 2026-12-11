@@ -7,6 +7,8 @@ import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.*;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /** Real Android AtomicFile/prefs on new UUID fixtures. Never changes the real learning file/prefs. */
 final class LearningStoreChecks {
@@ -14,6 +16,35 @@ final class LearningStoreChecks {
     private static void check(boolean ok,String name){if(!ok)throw new AssertionError(name);checks++;log.append("PASS ").append(name).append('\n');}
     private static byte[] bytes(File file)throws IOException{try(InputStream in=new FileInputStream(file);ByteArrayOutputStream out=new ByteArrayOutputStream()){byte[] b=new byte[4096];int n;while((n=in.read(b))!=-1)out.write(b,0,n);return out.toByteArray();}}
     private static void write(File file,byte[] data)throws IOException{try(FileOutputStream out=new FileOutputStream(file)){out.write(data);out.getFD().sync();}}
+    private static void checkMigration(File folder, long now) throws IOException {
+        File source = new File(folder, "migration");
+        File missing = new File(folder, "missing-mirror");
+        check(source.mkdir() && missing.mkdir(), "new migration fixtures");
+        LearningStore seed = LearningStore.openVersioned(source);
+        seed.pin("xian", "先", now);
+        seed.pin("xi'an", "西安", now);
+        File current = new File(missing, "candidate-learning-v2.tsv");
+        File baseline = new File(missing, "candidate-learning-migration-base.tsv");
+        File mirror = new File(missing, "candidate-learning-v1.tsv");
+        byte[] model = bytes(new File(source, current.getName()));
+        byte[] base = bytes(new File(source, baseline.getName()));
+        write(current, model);
+        write(baseline, base);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                LearningStore.openVersioned(missing);
+                throw new AssertionError("missing mirror treated as an empty ranking");
+            } catch (IOException expected) {
+                check(!mirror.exists() && Arrays.equals(model, bytes(current)) &&
+                        Arrays.equals(base, bytes(baseline)), "missing mirror preserves both generations");
+            }
+        }
+        write(mirror, bytes(new File(source, mirror.getName())));
+        LearningStore restored = LearningStore.openVersioned(missing);
+        check(restored.size() == 2 && restored.pinned("xian", "先") && restored.pinned("xi'an", "西安"),
+                "restoring the matching mirror recovers plain and segmented pins");
+    }
+
     static String run(Instrumentation test)throws Exception{
         checks=0;log=new StringBuilder();Context context=test.getTargetContext();File folder=new File(context.getCacheDir(),"learning-check-"+UUID.randomUUID());check(folder.mkdirs(),"isolated test directory created without replacing existing data");
         File file=new File(folder,"model.tsv");LearningStore store=new LearningStore(file);check(store.size()==0&&store.revision()==0&&!file.exists(),"opening an absent model does not create or record anything");long now=35L*24*60*60*1000;
@@ -28,7 +59,26 @@ final class LearningStoreChecks {
         check(refused&&failed.size()==0&&failed.revision()==0&&Arrays.equals(original,bytes(blocker)),"failed AtomicFile start never installs the mutated copy or overwrites the blocker");
         File corrupt=new File(folder,"corrupt.tsv");write(corrupt,new byte[]{(byte)0xff,0,1});before=bytes(corrupt);refused=false;try{new LearningStore(corrupt);}catch(IOException expected){refused=true;}
         check(refused&&Arrays.equals(before,bytes(corrupt)),"corrupt existing data is rejected without replacement");
-        String name="learning-policy-check-"+UUID.randomUUID();SharedPreferences prefs=context.getSharedPreferences(name,0);File isolatedFiles=new File(folder,name+"-preferences");if(!isolatedFiles.mkdir())throw new AssertionError("settings fixture folder");Context isolated=new ContextWrapper(context){@Override public Context getApplicationContext(){return this;}@Override public java.io.File getFilesDir(){return isolatedFiles;}@Override public java.io.File getDataDir(){return isolatedFiles;}@Override public SharedPreferences getSharedPreferences(String key,int mode){return super.getSharedPreferences(key.equals(LearningStore.PREFERENCES)?name:(AppPreferences.managed(key)||key.equals(AppPreferences.FILE))?name+"-"+key:key,mode);}};
+        checkMigration(folder, now);
+        String name = "learning-policy-check-" + UUID.randomUUID();
+        File isolatedFiles = new File(folder, name + "-preferences");
+        if (!isolatedFiles.mkdir()) throw new AssertionError("settings fixture folder");
+        Context isolated = new ContextWrapper(context) {
+            @Override public Context getApplicationContext() { return this; }
+            @Override public File getFilesDir() { return isolatedFiles; }
+            @Override public File getDataDir() { return isolatedFiles; }
+            @Override public SharedPreferences getSharedPreferences(String key, int mode) {
+                return super.getSharedPreferences(name + "-" + key, mode);
+            }
+        };
+        // Wait on the instrumentation thread. A different process-wide owner must
+        // never be paused or have its consent changed by this isolated suite.
+        CountDownLatch loaded = new CountDownLatch(1);
+        LearningStore.prepare(isolated, loaded::countDown);
+        check(loaded.await(10, TimeUnit.SECONDS) &&
+                new File(isolatedFiles, "candidate-learning-v2.tsv").isFile() &&
+                LearningStore.get(isolated).size() == 0, "isolated learning store loaded in a fresh process");
+        SharedPreferences prefs = AppPreferences.open(isolated, LearningStore.PREFERENCES);
         boolean previous=LearningStore.paused();try{
             LearningStore.pause(false);check(!LearningStore.mayLearn(isolated,false),"fresh isolated preferences default automatic learning off");
             check(prefs.edit().putBoolean(LearningStore.ENABLED,true).commit()&&LearningStore.mayLearn(isolated,false),"explicit isolated opt-in permits eligible learning");

@@ -5,11 +5,25 @@ public final class EditorBoundaryChecks {
  static final class Fixture {final WangshuIme ime=new WangshuIme();final Conn first=new Conn(this),second=new Conn(this);final EditorActions actions=new EditorActions(ime);Fixture(){ime.connection=first;}void swap(){ime.connection=second;ime.inputSession++;}}
  static final class Conn implements InputConnection {
   final Fixture f;String text="abcXYZ";int start=3,end=3,extracts,selections,commits,deletes,selectedReads,beforeReads,afterReads,downs,ups,menus;Runnable extractHook,selectedHook,beforeHook,afterHook,selectionHook,keyHook,menuHook;boolean reject,throwExtract,throwSelected,throwSelection,omitExtract,partial;CharSequence styled;int requestFlags,finishes;boolean rejectFinish,throwFinish;Runnable finishHook;
+  ExtractedText delayedSnapshot;
+  void moveWithDelayedSnapshot(int a,int b) {
+      // Deliver the fresh selection callback before a host's cached extraction has caught up.
+      delayedSnapshot=new ExtractedText();
+      delayedSnapshot.text=text;
+      delayedSnapshot.selectionStart=start;
+      delayedSnapshot.selectionEnd=end;
+      start=a;end=b;
+      f.actions.selection(a,b);
+  }
   boolean acknowledgeWithoutApplying;
   Runnable afterDelete;
   boolean chromeSnapshot,honorExtractionHints;int partialStart=-1,startOffset;
   Conn(Fixture f){this.f=f;}void once(int kind){Runnable r=kind==0?extractHook:kind==1?selectedHook:kind==2?beforeHook:afterHook;if(kind==0)extractHook=null;else if(kind==1)selectedHook=null;else if(kind==2)beforeHook=null;else afterHook=null;if(r!=null)r.run();}
-  public ExtractedText getExtractedText(ExtractedTextRequest r,int flags){extracts++;requestFlags=r.flags;if(throwExtract)throw new IllegalStateException();if(omitExtract)return null;ExtractedText x=new ExtractedText();x.text=styled==null?(honorExtractionHints?r.capForTest(text):text):styled;x.startOffset=startOffset;x.partialStartOffset=partialStart;if(chromeSnapshot)x.partialEndOffset=text.length();if(partial)x.partialStartOffset=0;x.selectionStart=start;x.selectionEnd=end;once(0);return x;}
+  public ExtractedText getExtractedText(ExtractedTextRequest r,int flags){extracts++;requestFlags=r.flags;if(throwExtract)throw new IllegalStateException();if(omitExtract)return null;
+      if(delayedSnapshot!=null){
+          ExtractedText snapshot=delayedSnapshot;delayedSnapshot=null;return snapshot;
+      }
+      ExtractedText x=new ExtractedText();x.text=styled==null?(honorExtractionHints?r.capForTest(text):text):styled;x.startOffset=startOffset;x.partialStartOffset=partialStart;if(chromeSnapshot)x.partialEndOffset=text.length();if(partial)x.partialStartOffset=0;x.selectionStart=start;x.selectionEnd=end;once(0);return x;}
   public CharSequence getSelectedText(int flags){selectedReads++;if(throwSelected)throw new IllegalStateException();String s=text.substring(Math.min(start,end),Math.max(start,end));once(1);return s.isEmpty()?null:s;}
   public CharSequence getTextBeforeCursor(int n,int flags){beforeReads++;String s=text.substring(Math.max(0,Math.min(start,end)-n),Math.min(start,end));once(2);return s;}
   public CharSequence getTextAfterCursor(int n,int flags){afterReads++;String s=text.substring(Math.max(start,end),Math.min(text.length(),Math.max(start,end)+n));once(3);return s;}
@@ -24,6 +38,31 @@ public final class EditorBoundaryChecks {
  interface Operation {boolean run(Fixture f);}
  static void attempt(String name,Operation op){try{check(op.run(new Fixture()),name);}catch(RuntimeException e){check(false,name+" (threw "+e.getClass().getSimpleName()+")");}}
  public static void main(String[] args){
+  attempt("a stale post-finish snapshot must not split a supplementary character on backspace",f->{
+      f.first.text="A😀B";f.first.start=f.first.end=1;
+      f.first.finishHook=()->f.first.moveWithDelayedSnapshot(3,3);
+      boolean accepted=f.actions.delete(false);
+      System.out.println("OBS stale backspace writes="+f.first.deletes+" utf16="+EditorActions.validUtf16(f.first.text));
+      return !accepted&&f.first.deletes==0&&f.first.commits==0&&f.first.text.equals("A😀B");
+  });
+  attempt("a stale post-finish snapshot must not split a supplementary character on forward delete",f->{
+      f.first.text="A😀B";f.first.start=f.first.end=3;
+      f.first.finishHook=()->f.first.moveWithDelayedSnapshot(1,1);
+      boolean accepted=f.actions.delete(true);
+      System.out.println("OBS stale forward writes="+f.first.deletes+" utf16="+EditorActions.validUtf16(f.first.text));
+      return !accepted&&f.first.deletes==0&&f.first.commits==0&&f.first.text.equals("A😀B");
+  });
+  attempt("a stale post-finish snapshot must not erase a different selection",f->{
+      f.first.start=0;f.first.end=3;
+      f.first.finishHook=()->f.first.moveWithDelayedSnapshot(3,6);
+      boolean accepted=f.actions.delete(false);
+      System.out.println("OBS stale selection commits="+f.first.commits+" text="+f.first.text);
+      return !accepted&&f.first.commits==0&&f.first.deletes==0&&f.first.text.equals("abcXYZ");
+  });
+  attempt("repeated matching selection notifications while finishing still permit a single deletion",f->{
+      f.first.finishHook=()->{f.actions.selection(3,3);f.actions.selection(3,3);};
+      return f.actions.delete(false)&&f.first.deletes==1&&f.first.text.equals("abXYZ");
+  });
   attempt("cancel selection refuses a relocated active end inside a combining character",f->{
       f.first.text="Ae\u0301Z";f.first.start=f.first.end=1;
       if(!f.actions.toggle())return false;
