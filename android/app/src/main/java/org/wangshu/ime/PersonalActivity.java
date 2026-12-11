@@ -20,6 +20,43 @@ public final class PersonalActivity extends Activity {
     private boolean busy;
     private TextView operationStatus;
     private AlertDialog activeDataPreview;
+    // Entry editor ownership is separate from import and recovery previews.
+    private boolean foreground;
+    private EntryEditor activeEntryEditor;
+    private AlertDialog activeEntryDelete;
+    private EntryDraft pausedEntryDraft;
+
+    private static final class EntryDraft {
+        final String type;
+        final int index;
+        final JSONObject item;
+        final String key;
+        final String text;
+
+        EntryDraft(String type, int index, JSONObject item, String key, String text) {
+            this.type = type;
+            this.index = index;
+            this.item = item;
+            this.key = key;
+            this.text = text;
+        }
+    }
+
+    private static final class EntryEditor {
+        final EntryDraft draft;
+        final AlertDialog dialog;
+        final EditText key;
+        final EditText value;
+
+        EntryEditor(EntryDraft draft, AlertDialog dialog, EditText key, EditText value) {
+            this.draft = draft;
+            this.dialog = dialog;
+            this.key = key;
+            this.value = value;
+        }
+    }
+
+
     private String operationMessage="导入只在预览确认后写入；备份不包含剪贴板或录音。";
     @Override public void onCreate(Bundle saved){super.onCreate(saved);tab=saved!=null?saved.getString("tab","words"):getIntent().getBooleanExtra("favorites",false)?"favorites":getIntent().getBooleanExtra("phrases",false)?"phrases":"words";openStore();}
     private int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
@@ -30,6 +67,8 @@ public final class PersonalActivity extends Activity {
         catch(IOException unavailable){showRecovery();}
     }
     private void createPanel(){
+        pausedEntryDraft = null;
+        closeEntryEditor();
         closeDataPreview();
         ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);if(android.os.Build.VERSION.SDK_INT>=30)scroll.setOnApplyWindowInsetsListener((v,insets)->{android.graphics.Insets bars=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());android.graphics.Insets ime=insets.getInsets(WindowInsets.Type.ime());v.setPadding(bars.left,bars.top,bars.right,Math.max(bars.bottom,ime.bottom));return insets;});panel=new LinearLayout(this);panel.setOrientation(LinearLayout.VERTICAL);panel.setFocusableInTouchMode(true);panel.setPadding(dp(18),dp(16),dp(18),dp(24));panel.setBackgroundColor(getColor(R.color.paper));scroll.addView(panel);setContentView(scroll);panel.requestFocus();
         operationStatus=null;
@@ -56,10 +95,11 @@ public final class PersonalActivity extends Activity {
         operationStatus=label(operationMessage,12);panel.addView(operationStatus);
         if(favoritesTab)showFavorites(favorites);
         else{
-        button(panel,tab.equals("words")?"添加词条":"添加常用语",()->edit(-1,null));
+        LinearLayout entryPanel = panel;
+        button(panel,tab.equals("words")?"添加词条":"添加常用语",()->{if(panel==entryPanel)edit(-1,null);});
         LinearLayout list=new LinearLayout(this);list.setOrientation(LinearLayout.VERTICAL);panel.addView(list);
         try{panel.addView(label(entries.length()+" 条",12));if(entries.length()==0)list.addView(label(tab.equals("words")?"为专业术语添加全拼，之后可直接从候选栏选择。":"保存多行文字；点击键盘工具栏“剪贴板”，切换到“常用语”即可调用。",15));
-            for(int i=0;i<entries.length();i++){final int index=i;JSONObject item=entries.getJSONObject(i);String text=item.getString("text"),prefix=tab.equals("words")?item.getString("pinyin"):item.optString("shortcut","");Button b=new Button(this);b.setAllCaps(false);b.setText(prefix.isEmpty()?text:getString(R.string.personal_entry_label,prefix,text));b.setMaxLines(3);b.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);b.setPadding(dp(12),dp(10),dp(12),dp(10));b.setMinHeight(dp(56));b.setContentDescription("编辑个人条目 "+(i+1));KeyboardSkin.key(this,b,false);b.setOnClickListener(v->edit(index,item));list.addView(b,new LinearLayout.LayoutParams(-1,-2));}
+            for(int i=0;i<entries.length();i++){final int index=i;JSONObject item=entries.getJSONObject(i);String text=item.getString("text"),prefix=tab.equals("words")?item.getString("pinyin"):item.optString("shortcut","");Button b=new Button(this);b.setAllCaps(false);b.setText(prefix.isEmpty()?text:getString(R.string.personal_entry_label,prefix,text));b.setMaxLines(3);b.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);b.setPadding(dp(12),dp(10),dp(12),dp(10));b.setMinHeight(dp(56));b.setContentDescription("编辑个人条目 "+(i+1));KeyboardSkin.key(this,b,false);b.setOnClickListener(v->{if(panel==entryPanel)edit(index,item);});list.addView(b,new LinearLayout.LayoutParams(-1,-2));}
         }catch(Exception e){error(e instanceof PersonalStore.UnconfirmedSaveException?e.getMessage():"读取失败，文件保留");}
         }
         button(panel,"从 JSON / TSV 文件合并导入",()->{if(!busy){
@@ -207,16 +247,144 @@ public final class PersonalActivity extends Activity {
             }
         });
     }
-    private void edit(int index,JSONObject item){
-        if(busy){Toast.makeText(this,"文件操作进行中，请稍候",Toast.LENGTH_SHORT).show();return;}
-        boolean words=tab.equals("words");String type=tab;LinearLayout fields=new LinearLayout(this);fields.setOrientation(LinearLayout.VERTICAL);fields.setPadding(dp(20),dp(8),dp(20),dp(8));
-        EditText key=new EditText(this);key.setSingleLine(true);key.setHint(words?"全拼，例如 wangshu（ü 用 v）":"可选英文简称，例如 thanks");key.setContentDescription(words?"词条拼音":"常用语简称");key.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);fields.addView(key);
-        EditText value=new EditText(this);value.setHint(words?"词条文字":"常用语内容（支持换行）");value.setContentDescription("个人条目内容");value.setMinLines(words?1:3);value.setMaxLines(8);value.setInputType(android.text.InputType.TYPE_CLASS_TEXT|(words?0:android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE));fields.addView(value);
-        if(item!=null){key.setText(item.optString(words?"pinyin":"shortcut",""));value.setText(item.optString("text",""));}
-        AlertDialog dialog=new AlertDialog.Builder(this).setTitle(index<0?(words?"添加词条":"添加常用语"):"编辑条目").setView(fields).setPositiveButton("保存",null).setNegativeButton("取消",null).setNeutralButton(index>=0?"删除":null,null).create();
-        dialog.setOnShowListener(d->{dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{try{if(words)store.putWord(index,item,key.getText().toString(),value.getText().toString());else store.putPhrase(index,item,value.getText().toString(),key.getText().toString());((android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(value.getWindowToken(),0);dialog.dismiss();show();}catch(IOException e){value.setError(e.getMessage());}});
-            if(index>=0)dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v->new AlertDialog.Builder(this).setTitle("删除此条目？").setMessage("只删除这条个人数据，不影响内置词库。").setNegativeButton("取消",null).setPositiveButton("删除",(a,w)->{try{store.remove(type,index,item);dialog.dismiss();show();}catch(IOException e){error(e instanceof PersonalStore.UnconfirmedSaveException||e instanceof PersonalStore.StaleDataException?e.getMessage():"删除未完成，请重新打开后检查");}}).show());});dialog.show();
+    private void edit(int index, JSONObject item) {
+        if (!foreground || isFinishing() || isDestroyed()) return;
+        if (busy) {
+            Toast.makeText(this, "文件操作进行中，请稍候", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String key = item == null ? "" : item.optString(tab.equals("words") ? "pinyin" : "shortcut", "");
+        String text = item == null ? "" : item.optString("text", "");
+        openEntryEditor(new EntryDraft(tab, index, item, key, text));
     }
+
+    private void openEntryEditor(EntryDraft draft) {
+        closeEntryEditor();
+        boolean words = draft.type.equals("words");
+        LinearLayout fields = new LinearLayout(this);
+        fields.setOrientation(LinearLayout.VERTICAL);
+        fields.setPadding(dp(20), dp(8), dp(20), dp(8));
+
+        EditText key = new EditText(this);
+        key.setSingleLine(true);
+        key.setHint(words ? "全拼，例如 wangshu（ü 用 v）" : "可选英文简称，例如 thanks");
+        key.setContentDescription(words ? "词条拼音" : "常用语简称");
+        key.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        key.setText(draft.key);
+        fields.addView(key);
+
+        EditText value = new EditText(this);
+        value.setHint(words ? "词条文字" : "常用语内容（支持换行）");
+        value.setContentDescription("个人条目内容");
+        value.setMinLines(words ? 1 : 3);
+        value.setMaxLines(8);
+        value.setInputType(android.text.InputType.TYPE_CLASS_TEXT | (words ? 0 : android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE));
+        value.setText(draft.text);
+        fields.addView(value);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+            .setTitle(draft.index < 0 ? (words ? "添加词条" : "添加常用语") : "编辑条目")
+            .setView(fields).setPositiveButton("保存", null).setNegativeButton("取消", null)
+            .setNeutralButton(draft.index >= 0 ? "删除" : null, null).create();
+        EntryEditor editor = new EntryEditor(draft, dialog, key, value);
+        activeEntryEditor = editor;
+        dialog.setOnDismissListener(ignored -> {
+            if (activeEntryEditor == editor) closeEntryEditor();
+        });
+        dialog.setOnShowListener(ignored -> {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> saveEntry(editor));
+            if (draft.index >= 0) {
+                dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+                    .setOnClickListener(view -> confirmEntryDelete(editor));
+            }
+        });
+        dialog.show();
+    }
+
+    private void closeEntryEditor() {
+        EntryEditor editor = activeEntryEditor;
+        activeEntryEditor = null;
+        closeEntryDelete();
+        if (editor != null) editor.dialog.dismiss();
+    }
+
+    private void closeEntryDelete() {
+        AlertDialog confirmation = activeEntryDelete;
+        activeEntryDelete = null;
+        if (confirmation != null) confirmation.dismiss();
+    }
+
+    private boolean canWriteEntry(EntryEditor editor) {
+        return foreground && !busy && !isFinishing() && !isDestroyed()
+            && editor == activeEntryEditor && editor.dialog.isShowing();
+    }
+
+    private void saveEntry(EntryEditor editor) {
+        if (!canWriteEntry(editor) || activeEntryDelete != null) return;
+        EntryDraft draft = editor.draft;
+        String key = editor.key.getText().toString();
+        String value = editor.value.getText().toString();
+        try {
+            if (draft.type.equals("words")) store.putWord(draft.index, draft.item, key, value);
+            else store.putPhrase(draft.index, draft.item, value, key);
+        } catch (IOException failure) {
+            editor.value.setError(failure.getMessage());
+            return;
+        }
+        activeEntryEditor = null;
+        ((android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE))
+            .hideSoftInputFromWindow(editor.value.getWindowToken(), 0);
+        editor.dialog.dismiss();
+        show();
+    }
+
+    private void confirmEntryDelete(EntryEditor editor) {
+        if (!canWriteEntry(editor) || activeEntryDelete != null) return;
+        EntryDraft draft = editor.draft;
+        AlertDialog confirmation = new AlertDialog.Builder(this).setTitle("删除此条目？")
+            .setMessage("只删除这条个人数据，不影响内置词库。").setNegativeButton("取消", null)
+            .setPositiveButton("删除", (dialog, which) -> {
+                AlertDialog current = activeEntryDelete;
+                if (current == null || current != dialog || !current.isShowing() || !canWriteEntry(editor)) return;
+                closeEntryDelete();
+                try {
+                    store.remove(draft.type, draft.index, draft.item);
+                } catch (IOException failure) {
+                    error(failure instanceof PersonalStore.UnconfirmedSaveException
+                        || failure instanceof PersonalStore.StaleDataException
+                        ? failure.getMessage() : "删除未完成，请重新打开后检查");
+                    return;
+                }
+                closeEntryEditor();
+                show();
+            }).create();
+        activeEntryDelete = confirmation;
+        confirmation.setOnDismissListener(dialog -> {
+            if (dialog == activeEntryDelete) activeEntryDelete = null;
+        });
+        confirmation.show();
+    }
+
+    @Override protected void onPause() {
+        foreground = false;
+        EntryEditor editor = activeEntryEditor;
+        if (editor != null && editor.dialog.isShowing()) {
+            EntryDraft draft = editor.draft;
+            pausedEntryDraft = new EntryDraft(draft.type, draft.index, draft.item,
+                editor.key.getText().toString(), editor.value.getText().toString());
+        }
+        closeEntryEditor();
+        super.onPause();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        foreground = true;
+        EntryDraft draft = pausedEntryDraft;
+        pausedEntryDraft = null;
+        if (draft != null && !isFinishing() && !isDestroyed()) openEntryEditor(draft);
+    }
+
     @Override protected void onSaveInstanceState(Bundle out){out.putString("tab",tab);super.onSaveInstanceState(out);}
     private void error(String message){if(!isFinishing()&&!isDestroyed())new AlertDialog.Builder(this).setTitle("未完成").setMessage(message).setPositiveButton("知道了",null).show();}
     private void status(String message){operationMessage=message;if(operationStatus!=null)operationStatus.setText(message);}
@@ -262,5 +430,12 @@ public final class PersonalActivity extends Activity {
             else error("文件操作未完成，个人词库未替换。请检查所选文件权限或本机存储空间。");
         });}});
     }
-    @Override protected void onDestroy(){closeDataPreview();io.shutdown();super.onDestroy();}
+    @Override protected void onDestroy() {
+        foreground = false;
+        pausedEntryDraft = null;
+        closeEntryEditor();
+        closeDataPreview();
+        io.shutdown();
+        super.onDestroy();
+    }
 }
