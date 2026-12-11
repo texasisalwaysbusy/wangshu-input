@@ -5,6 +5,9 @@ import android.media.*;
 import android.os.*;
 import com.k2fsa.sherpa.onnx.*;
 import java.io.File;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 
 /** Audio stays in RAM and is processed by the CPU-only local model; no history. */
@@ -76,28 +79,46 @@ final class OfflineVoice {
         public void close(){audio.release();}
     }
     static final class Task {
+        private static final long CAPTURE_LIMIT_MS = 30_000;
+        private static final ScheduledThreadPoolExecutor captureClock = makeCaptureClock();
         private final Context context;private final Listener listener;private final CaptureFactory factory;private final Handler ui=new Handler(Looper.getMainLooper());
         private volatile boolean cancelled=false,finish=false;private Thread thread;
         private volatile String currentStatus;
         private final Object captureLock = new Object();
         private Capture recording;
+        private ScheduledFuture<?> captureDeadline;
         private boolean captureStarted;
         private String captureFailure;
         private static final String RELEASE_NOT_CONFIRMED="本地录音释放未确认，请核对系统麦克风指示";
         private final VoicePreviewDelivery preview;
+        private final long captureLimitMs;
         Task(Context c,Listener l){this(c,l,Microphone::new);}
         // Package-private source injection tests the production session with synthetic PCM, not a physical microphone.
-        Task(Context c,Listener l,CaptureFactory f){
+        Task(Context c,Listener l,CaptureFactory f){this(c,l,f,CAPTURE_LIMIT_MS);}
+        Task(Context c,Listener l,CaptureFactory f,long captureLimitMs){
             context=c.getApplicationContext();listener=l;factory=f;
+            this.captureLimitMs=captureLimitMs;
             preview=new VoicePreviewDelivery(action->ui.post(action),text->{
                 if(!cancelled&&!finish)listener.partial(text);
             });
         }
+        private static ScheduledThreadPoolExecutor makeCaptureClock() {
+            ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1, action -> {
+                Thread timer = new Thread(action, "ime-voice-deadline");
+                timer.setDaemon(true);
+                return timer;
+            });
+            executor.setRemoveOnCancelPolicy(true);
+            return executor;
+        }
         void start(){thread=new Thread(this::run,"ime-offline-voice");thread.start();}
         boolean awaitStopped(long milliseconds)throws InterruptedException{Thread t=thread;if(t==null)return true;t.join(milliseconds);return !t.isAlive();}
         void finish(){
-            finish=true;
+            stopRecording();
             preview.close();
+        }
+        private void stopRecording(){
+            finish=true;
             synchronized(captureLock){
                 if(!stopCaptureLocked())closeCaptureLocked();
             }
@@ -109,11 +130,17 @@ final class OfflineVoice {
                 // A failed start can still leave native state requiring cleanup.
                 captureStarted=true;
                 recording.start();
+                // The capture worker can be blocked inside AudioRecord.read at the deadline.
+                captureDeadline = captureClock.schedule(this::stopRecording, captureLimitMs, TimeUnit.MILLISECONDS);
                 return true;
             }
         }
         private boolean stopCaptureLocked(){
             if(!captureStarted)return true;
+            if (captureDeadline != null) {
+                captureDeadline.cancel(false);
+                captureDeadline = null;
+            }
             captureStarted=false;
             try{
                 recording.stop();
@@ -302,7 +329,7 @@ final class OfflineVoice {
             if(!startCapture()||cancelled||finish)return;
             state("本地聆听 · 点击“完成”后核对文字",true);
             short[] pcm=new short[1600];
-            long deadline=SystemClock.elapsedRealtime()+30000;
+            long deadline=SystemClock.elapsedRealtime()+captureLimitMs;
             long nextPreview=0;
             boolean published=false;
             String lastPreview="";

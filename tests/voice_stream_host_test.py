@@ -121,6 +121,40 @@ public class VoiceStreamChecks {
   require(events.partials==1,"Actual Task publishes a partial while capture is active");
   require(events.states.stream().anyMatch(s->s.contains("聆听")),"Active capture still announces listening");
  }
+ static void captureDeadlineWhileReadIsBlocked(Context context)throws Exception {
+  final CountDownLatch insideRead=new CountDownLatch(1), releaseRead=new CountDownLatch(1);
+  Source source=new Source(){
+   @Override public int read(short[] samples){
+    if(reads++==0)return samples.length;
+    insideRead.countDown();
+    try{require(releaseRead.await(5,TimeUnit.SECONDS),"Synthetic read was never released");}
+    catch(InterruptedException e){throw new AssertionError(e);}
+    return -3;
+   }
+   @Override public void stop(){
+    super.stop();
+    releaseRead.countDown();
+   }
+  };
+  Events events=new Events();events.source=source;
+  OfflineVoice.Task task=new OfflineVoice.Task(context,events,()->source,1_000);
+  boolean autoStopped;
+  task.start();
+  try{
+   require(insideRead.await(2,TimeUnit.SECONDS),"Capture reached a stalled second read");
+   autoStopped=task.awaitStopped(2500);
+  }finally{
+   if(!source.closed)task.cancel();
+   releaseRead.countDown();
+   require(task.awaitStopped(3000),"Stalled read cleanup finished");
+   Handler.drain();
+  }
+  require(autoStopped,"Capture deadline must stop recording while the worker is still inside read");
+  require(source.starts==1&&source.stops==1&&source.closes==1,
+          "The deadline stops and releases capture exactly once");
+  require(events.results==1&&events.failures==0&&events.partials==0,
+          "Deadline clears queued preview and delivers one final callback after cleanup");
+ }
  static void endDuringStreamCreation(Context context,boolean cancel)throws Exception {
   Source source=new Source();Events events=new Events();events.source=source;
   OfflineVoice.Task task=new OfflineVoice.Task(context,events,()->source);
@@ -389,6 +423,7 @@ public class VoiceStreamChecks {
   failures+=checkCleanup("queued states after finish",()->finishedSilencesQueuedRecordingStates(context,false));
   failures+=checkCleanup("queued states after capture failure",()->finishedSilencesQueuedRecordingStates(context,true));
   failures+=checkCleanup("active finalization remains visible",()->finalizingStateStillAppears(context));
+  failures+=checkCleanup("recording deadline while the capture read is stalled",()->captureDeadlineWhileReadIsBlocked(context));
   if(args.length>0){
    failures+=checkCleanup("pure tone never emits tentative or final hypothesis",()->toneCapture(context,0,8,false));
    failures+=checkCleanup("bounded leading-tone restart",()->toneCapture(context,0,4,false));
