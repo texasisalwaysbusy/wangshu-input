@@ -38,6 +38,50 @@ public final class EditorBoundaryChecks {
  interface Operation {boolean run(Fixture f);}
  static void attempt(String name,Operation op){try{check(op.run(new Fixture()),name);}catch(RuntimeException e){check(false,name+" (threw "+e.getClass().getSimpleName()+")");}}
  public static void main(String[] args){
+  attempt("a delayed matching callback cannot authorize backspace after an intervening caret change",f->{
+      f.first.text="A😀B";f.first.start=f.first.end=1;
+      f.first.finishHook=()->{
+          f.first.moveWithDelayedSnapshot(3,3);
+          f.actions.selection(1,1);
+      };
+      boolean accepted=f.actions.delete(false);
+      System.out.println("OBS mixed backward writes="+f.first.deletes+" valid="+EditorActions.validUtf16(f.first.text));
+      return !accepted&&f.first.deletes==0&&f.first.commits==0&&f.first.text.equals("A😀B");
+  });
+  attempt("matching callbacks on both sides of a caret change cannot authorize forward deletion",f->{
+      f.first.text="A😀B";f.first.start=f.first.end=3;
+      f.first.finishHook=()->{
+          f.actions.selection(3,3);
+          f.first.moveWithDelayedSnapshot(1,1);
+          f.actions.selection(3,3);
+          f.actions.selection(3,3);
+      };
+      boolean accepted=f.actions.delete(true);
+      System.out.println("OBS mixed forward writes="+f.first.deletes+" valid="+EditorActions.validUtf16(f.first.text));
+      return !accepted&&f.first.deletes==0&&f.first.commits==0&&f.first.text.equals("A😀B");
+  });
+  attempt("an old selection callback cannot hide a move to a different selected range",f->{
+      f.first.start=0;f.first.end=3;
+      f.first.finishHook=()->{
+          f.first.moveWithDelayedSnapshot(3,6);
+          f.actions.selection(0,3);
+      };
+      boolean accepted=f.actions.delete(false);
+      System.out.println("OBS mixed selection commits="+f.first.commits+" text="+f.first.text);
+      return !accepted&&f.first.deletes==0&&f.first.commits==0&&f.first.text.equals("abcXYZ");
+  });
+  attempt("a refused edit does not block the next stable edit with repeated matching callbacks",f->{
+      f.first.finishHook=()->{f.first.start=f.first.end=5;f.actions.selection(5,5);};
+      if(f.actions.delete(false)||f.first.deletes!=0)return false;
+      f.first.finishHook=()->{for(int i=0;i<4;i++)f.actions.selection(5,5);};
+      return f.actions.delete(false)&&f.first.deletes==1&&f.first.text.equals("abcXZ");
+  });
+  attempt("notifications from before the action do not poison a stable selected deletion",f->{
+      f.first.start=0;f.first.end=3;
+      f.actions.selection(6,6);
+      f.first.finishHook=()->{f.actions.selection(0,3);f.actions.selection(0,3);};
+      return f.actions.delete(false)&&f.first.commits==1&&f.first.text.equals("XYZ");
+  });
   attempt("a stale post-finish snapshot must not split a supplementary character on backspace",f->{
       f.first.text="A😀B";f.first.start=f.first.end=1;
       f.first.finishHook=()->f.first.moveWithDelayedSnapshot(3,3);

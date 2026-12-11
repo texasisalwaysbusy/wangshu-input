@@ -23,7 +23,14 @@ final class EditorActions {
     EditorActions(WangshuIme service){ime=service;}
     private void clearSelection(){selecting=false;}
     void reset(){generation++;clearSelection();stateConnection=null;}
-    void selection(int start,int end){selectionRevision++;notifiedStart=start;notifiedEnd=end;}
+    // Length of the most recent run of identical selection callbacks.
+    private long matchingSelectionCount;
+    void selection(int start,int end){
+        matchingSelectionCount = start == notifiedStart && end == notifiedEnd ? matchingSelectionCount + 1 : 1;
+        selectionRevision++;
+        notifiedStart = start;
+        notifiedEnd = end;
+    }
     private boolean sameOwner(Owner owner){
         return owner!=null&&owner.connection!=null&&owner.generation==generation
             &&owner.session==ime.editorSession()&&owner.connection==ime.getCurrentInputConnection()
@@ -186,8 +193,10 @@ final class EditorActions {
             if(!sameOwner(owner))return new Deletion(DeleteFailure.OWNER);
             // A cached extraction may lag a synchronous selection callback. Do not apply
             // the old grapheme length or range after the editor reports a new position.
+            // A late matching callback must not hide an intervening move.
             if (selectionRevision != owner.selection &&
-                    (notifiedStart != value.selectionStart || notifiedEnd != value.selectionEnd)) {
+                    (notifiedStart != value.selectionStart || notifiedEnd != value.selectionEnd ||
+                     selectionRevision - owner.selection > matchingSelectionCount)) {
                 return new Deletion(DeleteFailure.CHANGED);
             }
             owner=new Owner(owner.connection,owner.session,owner.generation,selectionRevision);
