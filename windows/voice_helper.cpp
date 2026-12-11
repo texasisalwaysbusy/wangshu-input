@@ -153,6 +153,8 @@ class PreviewReporter {
    auto text=std::move(*pending);
    pending.reset();
    lock.unlock();
+   // An earlier write can block while release or cancel invalidates the queue.
+   if(recordingEnded())return;
    output<<"PREVIEW "<<text<<"\n"<<std::flush;
   }
  }
@@ -200,6 +202,8 @@ struct Microphone {
  bool resetConfirmed=false,releaseFailed=false;
  bool closeInput() noexcept{
   if(!handle)return !releaseFailed;
+  // A failed read may unwind directly to close without reaching the normal stop.
+  finishRecording=true;
   if(!resetConfirmed)resetConfirmed=waveInReset(handle)==MMSYSERR_NOERROR;
   bool returned=resetConfirmed;
   if(resetConfirmed){
@@ -279,6 +283,9 @@ struct Microphone {
    }
    if(!available)Sleep(10);
   }
+  // Expire queued previews on a local timeout before any blocking driver calls.
+  // The final PCM drain still depends on cancellation alone.
+  finishRecording=true;
   const bool stopped=waveInStop(handle)==MMSYSERR_NOERROR;
   resetConfirmed=waveInReset(handle)==MMSYSERR_NOERROR;
   if(!stopped||!resetConfirmed)throw std::runtime_error("microphone stop or buffer return not confirmed");

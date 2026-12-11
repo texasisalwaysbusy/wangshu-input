@@ -122,7 +122,9 @@ bool checkProvisionalTonePreview() {
     return !guard.previewBlocked() && decoder.capturedPreview() == "temporary";
 }
 
-bool checkSlowPreviewOutput() {
+enum class EndRequest { None, Finish, Cancel };
+
+bool checkSlowPreviewOutput(EndRequest request) {
     Asr decoder;
     decoder.pSherpaOnnxGetOnlineStreamResult = previewResult;
     decoder.pSherpaOnnxDestroyOnlineRecognizerResult = destroy;
@@ -138,9 +140,15 @@ bool checkSlowPreviewOutput() {
         reporter.afterAudio(decoder, 4000, 16000);
         previewValue.text = "latest";
         reporter.afterAudio(decoder, 4000, 16000);
+        // The first line is already in flight. The second still belongs to the queue.
+        if (request == EndRequest::Finish) finishRecording = true;
+        if (request == EndRequest::Cancel) cancelled = true;
         target.resume();
     }
-    return waiting && target.str() == "PREVIEW first\nPREVIEW latest\n";
+    finishRecording = cancelled = false;
+    const auto expected = request == EndRequest::None ? "PREVIEW first\nPREVIEW latest\n"
+                                                      : "PREVIEW first\n";
+    return waiting && target.str() == expected;
 }
 }
 
@@ -167,7 +175,11 @@ int main() {
     std::cout << "PASS provisional tone hides the first preview and broadband input releases it\n";
     if (!checkFirstPreview()) return 1;
     std::cout << "PASS early preview respects cadence, release and cancellation\n";
-    if (!checkSlowPreviewOutput()) return 1;
+    if (!checkSlowPreviewOutput(EndRequest::None)) return 1;
     std::cout << "PASS blocked preview consumer does not block producer and only latest pending update is retained\n";
-    return 0;
+    const bool finishOk = checkSlowPreviewOutput(EndRequest::Finish);
+    const bool cancelOk = checkSlowPreviewOutput(EndRequest::Cancel);
+    std::cout << (finishOk ? "PASS" : "FAIL") << " finish discards queued preview\n";
+    std::cout << (cancelOk ? "PASS" : "FAIL") << " cancel discards queued preview\n";
+    return finishOk && cancelOk ? 0 : 1;
 }

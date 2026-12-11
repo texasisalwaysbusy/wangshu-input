@@ -7,12 +7,13 @@
 #include <stdexcept>
 #include <array>
 #include <algorithm>
+#include <chrono>
 
 enum class Scenario {
     Normal, StopError, ResetError, UnprepareError, CloseError, PrepareError,
     Cancel, CancelDuringClose, InvalidTailLength, FinishDuringDecode, CancelDuringDecode,
     InvalidLiveLength, EmptyLiveBuffer, CancelDuringOpen, FinishDuringPrepare,
-    CancelDuringQueue, CancelDuringStart, FinishWithoutAudio
+    CancelDuringQueue, CancelDuringStart, FinishWithoutAudio, TimedOut
 };
 static Scenario scenario;
 static std::vector<LPWAVEHDR> queued;
@@ -73,6 +74,12 @@ static MMRESULT WINAPI syntheticClose(HWAVEIN){
     if(scenario==Scenario::CancelDuringClose)cancelDuringClose();
     return MMSYSERR_NOERROR;
 }
+static unsigned clockReads = 0;
+static ULONGLONG WINAPI captureTick() {
+    if (scenario == Scenario::TimedOut) return ++clockReads == 1 ? 100 : 30101;
+    return GetTickCount64();
+}
+#define GetTickCount64 captureTick
 #define waveInOpen syntheticOpen
 #define waveInPrepareHeader syntheticPrepare
 #define waveInAddBuffer syntheticAdd
@@ -84,6 +91,7 @@ static MMRESULT WINAPI syntheticClose(HWAVEIN){
 #define wmain unused_voice_helper_entry
 #include "voice_helper.cpp"
 #undef wmain
+#undef GetTickCount64
 #undef waveInOpen
 #undef waveInPrepareHeader
 #undef waveInAddBuffer
@@ -174,6 +182,71 @@ static bool finishWithoutAudio(){
             decoded.empty()&&buffer.str()=="READY\n";
     }catch(const std::runtime_error&){return false;}
 }
+// Keep the first preview write in progress while capture ends. A pending
+// second line must expire before the returned driver buffers are processed.
+class DelayedPreview : public std::stringbuf {
+    std::mutex lock;
+    std::condition_variable condition;
+    bool waiting = false;
+    bool resumed = false;
+    std::streamsize xsputn(const char* data, std::streamsize count) override {
+        std::unique_lock<std::mutex> guard(lock);
+        waiting = true;
+        condition.notify_one();
+        condition.wait(guard, [this]{return resumed;});
+        guard.unlock();
+        return std::stringbuf::xsputn(data,count);
+    }
+public:
+    bool waitForFirst() {
+        std::unique_lock<std::mutex> guard(lock);
+        return condition.wait_for(guard,std::chrono::seconds(3),[this]{return waiting;});
+    }
+    void resume() {
+        std::lock_guard<std::mutex> guard(lock);
+        resumed = true;
+        condition.notify_one();
+    }
+};
+
+static SherpaOnnxOnlineRecognizerResult previewResult{};
+static bool endWithQueuedPreview(Scenario mode) {
+    reset(mode);
+    clockReads=0;
+    Asr decoder;
+    decoder.pSherpaOnnxOnlineStreamAcceptWaveform=acceptSynthetic;
+    decoder.pSherpaOnnxIsOnlineStreamReady=notReady;
+    decoder.pSherpaOnnxGetOnlineStreamResult=[](const SherpaOnnxOnlineRecognizer*, const SherpaOnnxOnlineStream*)
+        -> const SherpaOnnxOnlineRecognizerResult* {return &previewResult;};
+    decoder.pSherpaOnnxDestroyOnlineRecognizerResult=[](const SherpaOnnxOnlineRecognizerResult*){};
+    DelayedPreview sink;
+    std::ostream output(&sink);
+    bool failed=false,ready=false;
+    {
+        PreviewReporter preview(output);
+        try {
+            Microphone mic;
+            mic.start();
+            previewResult.text="first";
+            preview.afterAudio(decoder,4000,16000);
+            ready=sink.waitForFirst();
+            previewResult.text="pending";
+            preview.afterAudio(decoder,4000,16000);
+            if(mode==Scenario::InvalidLiveLength)completeLiveBuffers();
+            mic.record(decoder,preview);
+        } catch(const std::runtime_error&) {
+            failed=true;
+        }
+        sink.resume();
+    }
+    const bool timeout=mode==Scenario::TimedOut;
+    if (!ready || !captureClosed || closes!=1 || failed==timeout) return false;
+    if (timeout && (stops!=1 || decoded!=std::vector<int>{1,2,3,4})) return false;
+    if (!timeout && !decoded.empty()) return false;
+    std::cout<<"PREVIEW-OBS "<<(timeout?"timeout":"error")<<" queued_sent="
+             <<(sink.str().find("PREVIEW pending\n")!=std::string::npos)<<"\n";
+    return sink.str()=="PREVIEW first\n";
+}
 int main(){
     std::cout<<std::unitbuf;
     int passed=0,failed=0;
@@ -240,6 +313,8 @@ int main(){
         try{mic.closeConfirmed();}catch(const std::runtime_error&){second=true;}
         check(first&&second&&closes==1,"unconfirmed close cannot become success on repeated confirmation");
     }
+    check(endWithQueuedPreview(Scenario::TimedOut),"automatic deadline drops queued preview and preserves final PCM");
+    check(endWithQueuedPreview(Scenario::InvalidLiveLength),"driver input failure discards queued preview on close");
     std::cout<<"TOTAL "<<passed<<" PASS "<<failed<<" FAIL; synthetic WinMM; microphone NOT_RUN\n";
     return failed?1:0;
 }
