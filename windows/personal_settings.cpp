@@ -48,6 +48,8 @@ struct App {
     std::unique_ptr<wangshu::ClipboardStore> clipboard;
     wangshu::ClipboardHistory clipboardHistory;
     std::uint64_t viewGeneration=0;
+    // A row can be left and reselected without changing its index or store revision.
+    std::uint64_t editGeneration=0;
     std::vector<HWND> children;
     int px(int n)const{return MulDiv(n,dpi,96);}
     HWND item(int id)const{return GetDlgItem(window,id);}
@@ -57,7 +59,7 @@ struct App {
     bool favoritesMode()const{return SendMessageW(item(Tab),CB_GETCURSEL,0,0)==4;}
     HWND create(const wchar_t* type,const wchar_t* label,DWORD style,int id){HWND control=CreateWindowExW(type==std::wstring(L"EDIT")?WS_EX_CLIENTEDGE:0,type,label,WS_CHILD|WS_VISIBLE|(std::wstring(type)==L"STATIC"?0:WS_TABSTOP)|style,0,0,1,1,window,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),GetModuleHandleW(nullptr),nullptr);if(!control)throw std::runtime_error("Cannot create native management control");children.push_back(control);return control;}
     void error(const std::exception& e){auto text=wide(e.what());MessageBoxW(window,(text+L"\n\n请刷新核对实际结果；失败不会自动清空个人词库。").c_str(),L"操作未完成",MB_OK|MB_ICONWARNING);}
-    void newEntry(){if(clipboardMode()){saveClipboard();return;}SendMessageW(item(Key),EM_SETREADONLY,FALSE,0);SendMessageW(item(Text),EM_SETREADONLY,FALSE,0);if(ranking())SetWindowTextW(item(Save),L"固定候选");selected=-1;SendMessageW(item(List),LB_SETCURSEL,static_cast<WPARAM>(-1),0);SetWindowTextW(item(Key),L"");SetWindowTextW(item(Text),L"");SetFocus(item(Key));}
+    void newEntry(){if(clipboardMode()){saveClipboard();return;}++editGeneration;SendMessageW(item(Key),EM_SETREADONLY,FALSE,0);SendMessageW(item(Text),EM_SETREADONLY,FALSE,0);if(ranking())SetWindowTextW(item(Save),L"固定候选");selected=-1;SendMessageW(item(List),LB_SETCURSEL,static_cast<WPARAM>(-1),0);SetWindowTextW(item(Key),L"");SetWindowTextW(item(Text),L"");SetFocus(item(Key));}
     void configureMode(){
         for(int id:{ClipboardEnabled,ClipboardRetention,ClipboardClearAll})
             ShowWindow(item(id),clipboardMode()?SW_SHOW:SW_HIDE);
@@ -358,6 +360,7 @@ struct App {
         if(readError||loading||learningReadError||learningSnapshot.fromBackup)
             throw std::runtime_error("Refresh ranking before editing");
         const int index=selected;
+        const auto edit=editGeneration;
         const auto revision=learningSnapshot.revision;
         std::string key,text;
         bool fixed=true;
@@ -372,7 +375,7 @@ struct App {
             key=narrow(controlText(item(Key)));
             text=narrow(controlText(item(Text)));
         }
-        if(!ranking()||selected!=index||readError||loading||learningReadError||
+        if(!ranking()||editGeneration!=edit||selected!=index||readError||loading||learningReadError||
            learningSnapshot.revision!=revision)
             throw std::runtime_error("Ranking entry changed while reading the edit; select it again");
         learningSnapshot=store->modifyLearning(revision,[&](wangshu::LearningData& data){
@@ -413,9 +416,10 @@ struct App {
             }
         }
     }
-    void select(){if(loading)return;LRESULT index=SendMessageW(item(List),LB_GETCURSEL,0,0);if(index==LB_ERR)return;selected=static_cast<int>(index);if(favoritesMode()){selectFavorite();return;}if(clipboardMode()){selectClipboard();return;}if(ranking()){if(static_cast<size_t>(selected)>=learningSnapshot.data.entries.size())return;const auto& value=learningSnapshot.data.entries[selected];SetWindowTextW(item(Key),wide(value.key).c_str());SetWindowTextW(item(Text),wide(value.text).c_str());SendMessageW(item(Key),EM_SETREADONLY,TRUE,0);SendMessageW(item(Text),EM_SETREADONLY,TRUE,0);SetWindowTextW(item(Save),value.pinned?L"取消固定":L"固定候选");return;}if(phrases()){if(static_cast<size_t>(selected)>=snapshot.data.phrases.size())return;const auto& p=snapshot.data.phrases[selected];SetWindowTextW(item(Key),wide(p.shortcut).c_str());SetWindowTextW(item(Text),wide(p.text).c_str());}else{if(static_cast<size_t>(selected)>=snapshot.data.words.size())return;const auto& w=snapshot.data.words[selected];SetWindowTextW(item(Key),wide(w.pinyin).c_str());SetWindowTextW(item(Text),wide(w.text).c_str());}}
+    void select(){if(loading)return;++editGeneration;LRESULT index=SendMessageW(item(List),LB_GETCURSEL,0,0);if(index==LB_ERR)return;selected=static_cast<int>(index);if(favoritesMode()){selectFavorite();return;}if(clipboardMode()){selectClipboard();return;}if(ranking()){if(static_cast<size_t>(selected)>=learningSnapshot.data.entries.size())return;const auto& value=learningSnapshot.data.entries[selected];SetWindowTextW(item(Key),wide(value.key).c_str());SetWindowTextW(item(Text),wide(value.text).c_str());SendMessageW(item(Key),EM_SETREADONLY,TRUE,0);SendMessageW(item(Text),EM_SETREADONLY,TRUE,0);SetWindowTextW(item(Save),value.pinned?L"取消固定":L"固定候选");return;}if(phrases()){if(static_cast<size_t>(selected)>=snapshot.data.phrases.size())return;const auto& p=snapshot.data.phrases[selected];SetWindowTextW(item(Key),wide(p.shortcut).c_str());SetWindowTextW(item(Text),wide(p.text).c_str());}else{if(static_cast<size_t>(selected)>=snapshot.data.words.size())return;const auto& w=snapshot.data.words[selected];SetWindowTextW(item(Key),wide(w.pinyin).c_str());SetWindowTextW(item(Text),wide(w.text).c_str());}}
     void reload(){
         ++viewGeneration;
+        ++editGeneration;
         configureMode();
         if(favoritesMode()){reloadFavorites();return;}
         if(clipboardMode()){reloadClipboard();return;}
@@ -479,13 +483,13 @@ struct App {
         if(clipboardMode()){pinClipboard();return;}
         if(ranking()){saveLearning();return;}
         if(readError||loading||snapshot.fromBackup)throw std::runtime_error("Refresh personal data before editing");
-        const auto view=viewGeneration;
+        const auto edit=editGeneration;
         const int index=selected;
         const bool phrase=phrases();
         const auto revision=snapshot.revision;
         const auto key=narrow(controlText(item(Key)));
         const auto text=narrow(controlText(item(Text)));
-        if(SendMessageW(item(Tab),CB_GETCURSEL,0,0)!=(phrase?1:0)||viewGeneration!=view||
+        if(SendMessageW(item(Tab),CB_GETCURSEL,0,0)!=(phrase?1:0)||editGeneration!=edit||
            selected!=index||readError||loading||snapshot.revision!=revision)
             throw std::runtime_error("Personal entry changed while reading the edit; select it again");
         snapshot=store->modify(revision,[&](wangshu::PersonalData& data){

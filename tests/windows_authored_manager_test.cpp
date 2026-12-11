@@ -131,7 +131,7 @@ int wmain(int argc,wchar_t** argv){
     unsigned failures=0,cases=0;
     for(int tab=0;tab<=1;++tab){
         for(const std::string name:{"confirm","cancel","reselect","switch","view-roundtrip","replace","list-failure",
-                                   "direct-reload","save","save-reselect","save-roundtrip","add"}){
+                                   "direct-reload","save","save-reselect","save-roundtrip","save-row-return","add"}){
             ++cases;
             const auto dir=root/(std::to_string(tab)+"-"+name);
             std::filesystem::create_directory(dir);
@@ -163,13 +163,16 @@ int wmain(int argc,wchar_t** argv){
                     try{app.remove();}catch(const std::exception&){}
                     app.loadSafely();
                     if(app.readError||fixture::rows.size()!=3)throw std::runtime_error("refresh did not recover");
-                }else if(name=="save-reselect"||name=="save-roundtrip"){
-                    fixture::labels[app.item(Key)]=L"edited";
+                }else if(name=="save-reselect"||name=="save-roundtrip"||name=="save-row-return"){
+                    fixture::labels[app.item(Key)]=tab?L"abc":L"test";
                     fixture::labels[app.item(Text)]=L"edited text";
                     fixture::onRead=[&](){
                         if(name=="save-roundtrip"){
                             fixture::tab=1-tab;app.loadSafely();
                             fixture::tab=tab;app.loadSafely();choose(0);
+                        }else if(name=="save-row-return"){
+                            choose(1);
+                            choose(0);
                         }else choose(1);
                         fixture::labels[app.item(Text)]=L"unconfirmed";
                     };
@@ -212,6 +215,29 @@ int wmain(int argc,wchar_t** argv){
             }catch(const std::exception& e){++failures;std::cout<<"FAIL "<<e.what()<<" ";}
             std::cout<<(tab?"phrase ":"word ")<<name<<"\n";
         }
+    }
+    for(bool reopen:{false,true}){
+        ++cases;
+        try{
+            const auto dir=root/(reopen?"ranking-reopen":"ranking-add");
+            std::filesystem::create_directory(dir);
+            fixture::tab=2;fixture::onRead={};fixture::onConfirm={};
+            App app;
+            app.store=std::make_unique<wangshu::WindowsPersonalStore>((dir/L"personal.json").wstring());
+            app.loadSafely();app.newEntry();
+            fixture::labels[app.item(Key)]=L"test";fixture::labels[app.item(Text)]=L"first";
+            if(reopen)fixture::onRead=[&](){
+                app.newEntry();
+                fixture::labels[app.item(Key)]=L"test";fixture::labels[app.item(Text)]=L"other";
+            };
+            try{app.save();}catch(const std::exception&){if(!reopen)throw;}
+            const auto fresh=app.store->readLearningFresh();
+            if(reopen?!fresh.data.entries.empty():
+                (fresh.data.entries.size()!=1||fresh.data.entries[0].text!="first"))
+                throw std::runtime_error("unexpected persisted ranking entry");
+            std::cout<<"PASS ";
+        }catch(const std::exception& e){++failures;std::cout<<"FAIL "<<e.what()<<" ";}
+        std::cout<<(reopen?"ranking retired new entry":"ranking current new entry")<<"\n";
     }
     for(const std::string scenario:{"enable","shorten","retention-only","cancel","view-switch","view-roundtrip",
                                    "enable-other-days","shorten-other-off"}){
