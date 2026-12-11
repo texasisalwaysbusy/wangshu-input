@@ -14,6 +14,7 @@ public final class ToolbarVoiceChecks {
     private int inputSession = 42, reviewSession = -1;
     private boolean password, reviewCanInsert, shown = true;
     private long voiceReviewRevision, voiceEditEpoch;
+    private long voiceCaptureSequence;
     private String voiceReview, voiceReviewReason = "", voiceState = "", notice = "", displayedStatus = "";
     private final View voiceReviewPanel = new View();
     private final ClipboardManager clipboardManager = new ClipboardManager();
@@ -55,6 +56,7 @@ public final class ToolbarVoiceChecks {
         interface Listener {
             void state(String text);
             default void partial(String text) {}
+            default void captureWarning() {}
             void result(String text);
             void failure(String text);
         }
@@ -178,7 +180,7 @@ public final class ToolbarVoiceChecks {
         h.startVoice();
         task.listener.state("结束后状态迟到");
         task.listener.partial("结束后迟到");
-        check(task.finishes == 1 && "识别中…".equals(h.displayedStatus) && h.voiceReview == null,
+        check(task.finishes == 1 && "已请求停止录音，等待结果…".equals(h.displayedStatus) && h.voiceReview == null,
               "manual finish clears preview once and blocks later partials");
         task.listener.result("最终文字");
         task.listener.partial("最终后迟到");
@@ -199,10 +201,16 @@ public final class ToolbarVoiceChecks {
         h.startVoice();
         task = h.offlineTask;
         h.cancelVoice();
+        task.listener.captureWarning();
+        check(h.notice.contains("麦克风指示") && h.voiceReview == null && h.displayedStatus.isEmpty(),
+              "cancelled toolbar warns about uncertain capture cleanup without restoring content");
+        h.notice = "";
         h.startVoice();
         var owned = h.offlineTask;
         owned.listener.partial("新录音");
         task.listener.partial("已取消录音");
+        task.listener.captureWarning();
+        check(h.notice.isEmpty(), "old cleanup cannot interrupt a newer toolbar capture");
         check(h.offlineTask == owned && "新录音".equals(h.displayedStatus),
               "revoked partial neither updates nor cancels a new recording");
 
@@ -210,6 +218,12 @@ public final class ToolbarVoiceChecks {
         owned.listener.partial("私密范围");
         check(h.offlineTask == null && owned.cancels == 1 && h.displayedStatus.isEmpty(),
               "a switch to a password field clears the preview and cancels capture");
+        owned.listener.captureWarning();
+        check(h.notice.isEmpty(), "old voice warning stays out of a password field");
+        h.password = false;
+        h.inputSession++;
+        owned.listener.captureWarning();
+        check(h.notice.isEmpty(), "revoked warning stays out of a new input session");
 
         h = setup(true);
         h.startVoice();

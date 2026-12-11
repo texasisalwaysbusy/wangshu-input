@@ -34,7 +34,7 @@ public final class WangshuIme extends VoiceContext {
     static class VoiceModels {static boolean available(Object c){return true;}}
     enum VoiceResultPolicy {RAW}
     static class OfflineVoice {
-        interface Listener {void state(String text);default void partial(String text){}void result(String text);void failure(String text);}
+        interface Listener {void state(String text);default void partial(String text){}default void captureWarning(){}void result(String text);void failure(String text);}
         static class Task {final Listener listener;int starts,finishes,cancels;Runnable onCancel;Task(Object c,Listener l){listener=l;}void start(){starts++;}void finish(){finishes++;}void cancel(){cancels++;if(onCancel!=null){Runnable r=onCancel;onCancel=null;r.run();}}}
     }
     static class SpeechRecognizer {int cancels,destroys;void cancel(){cancels++;}void destroy(){destroys++;}}
@@ -43,6 +43,7 @@ public final class WangshuIme extends VoiceContext {
     private int composingSession;
     private boolean hostComposing,voiceCommitInFlight;
     private long voiceReviewRevision,emojiSelectionRevision;
+    private long voiceCaptureSequence;
     private VoiceCommitUndo voiceUndo;
     private InputConnection connection=new Editor(),reviewConnection;private Runnable onConnection;
     private View root=new View(),voiceOverlay,voiceReviewPanel;private ImageButton voiceButton=new ImageButton();
@@ -68,6 +69,17 @@ public final class WangshuIme extends VoiceContext {
         WangshuIme h=subject();h.voiceButton=null;h.cancelVoice();check(h.statusRefreshes==1,"null toolbar cancellation safe");
     }
     static void gestures(){
+        WangshuIme warning=subject();
+        VoiceHoldController.Token held=hold(warning,VoiceHoldController.RightAction.KEEP_TEXT);
+        OfflineVoice.Task retired=warning.heldVoice.task;
+        warning.voiceHold.up(held,1,20,20,700);
+        retired.listener.captureWarning();
+        check(warning.lastToast.contains("麦克风指示")&&warning.voiceReview==null&&warning.heldVoice==null,
+              "discarded hold can warn about driver cleanup without restoring content");
+        warning.lastToast="";
+        hold(warning,VoiceHoldController.RightAction.KEEP_TEXT);
+        retired.listener.captureWarning();
+        check(warning.lastToast.isEmpty()&&warning.heldVoice!=null,"retired warning cannot interrupt a new hold");
         for(VoiceHoldController.RightAction a:new VoiceHoldController.RightAction[]{VoiceHoldController.RightAction.KEEP_TEXT,VoiceHoldController.RightAction.NEWLINE})for(boolean chromium:new boolean[]{false,true}){WangshuIme h=subject();Editor e=(Editor)h.connection;if(chromium)e.partialEnd=e.text.length();VoiceHoldController.Token t=hold(h,a);release(h,t,"synthetic");String expected="old|synthetic"+(a==VoiceHoldController.RightAction.NEWLINE?"\n":"");check(e.writes==1&&e.text.equals(expected),"actual adapter exact-once "+a+" "+(chromium?"Chromium-style":"legacy")+" complete snapshot");h.voiceHold.result(t,"late");check(e.writes==1,"duplicate engine result ignored");}
         for(String reason:new String[]{"unavailable","partial","selected","moved","content","composition","sticky-move"}){WangshuIme h=subject();Editor e=(Editor)h.connection;if(reason.equals("unavailable"))e.nullSnapshot=true;if(reason.equals("partial"))e.partialStart=0;if(reason.equals("selected"))e.start=1;if(reason.equals("composition"))h.buffer.append("ni");VoiceHoldController.Token t=hold(h,VoiceHoldController.RightAction.KEEP_TEXT);if(reason.equals("moved"))e.start=e.end=1;if(reason.equals("content"))e.text="new|";if(reason.equals("sticky-move"))h.heldVoice.contextChanged=true;String before=e.text;release(h,t,"synthetic");check(e.writes==0&&before.equals(e.text)&&"synthetic".equals(h.voiceReview),"safety review without writing: "+reason);}
         WangshuIme h=subject();Editor a=(Editor)h.connection,b=new Editor();VoiceHoldController.Token t=hold(h,VoiceHoldController.RightAction.KEEP_TEXT);h.connection=b;release(h,t,"stale");check(a.writes==0&&b.writes==0&&h.voiceReview==null,"different InputConnection cannot receive held result");

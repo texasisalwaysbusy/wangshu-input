@@ -106,7 +106,8 @@ public class VoiceStreamChecks {
   }
  }
  static class Events implements OfflineVoice.Listener {
-  Source source;int partials,results,failures;
+  Source source;int partials,results,failures,warnings;
+  public void captureWarning(){warnings++;}
   String transcript;
   final java.util.List<String> states=new java.util.ArrayList<>();
   public void state(String s){states.add(s);}
@@ -155,6 +156,60 @@ public class VoiceStreamChecks {
   require(events.results==1&&events.failures==0&&events.partials==0,
           "Deadline clears queued preview and delivers one final callback after cleanup");
  }
+ enum DriverStall { START, STOP, CLOSE }
+ static void endWithStalledDriver(Context context,DriverStall stall,boolean cancel)throws Exception {
+  CountDownLatch blocked=new CountDownLatch(1),resume=new CountDownLatch(1);
+  CountDownLatch inRead=new CountDownLatch(1),readStopped=new CountDownLatch(1);
+  Source source=new Source(){
+   void waitFor(CountDownLatch gate){
+    try{require(gate.await(5,TimeUnit.SECONDS),"Stalled driver test timed out");}
+    catch(InterruptedException e){throw new AssertionError(e);}
+   }
+   void stallAt(DriverStall stage){
+    if(stall==stage){blocked.countDown();waitFor(resume);}
+   }
+   @Override public void start(){super.start();stallAt(DriverStall.START);}
+   @Override public int read(short[] samples){
+    if(reads++==0)return samples.length;
+    inRead.countDown();
+    if(stall!=DriverStall.CLOSE)waitFor(readStopped);
+    return -3;
+   }
+   @Override public void stop(){stallAt(DriverStall.STOP);super.stop();readStopped.countDown();}
+   @Override public void close(){stallAt(DriverStall.CLOSE);super.close();}
+  };
+  Events events=new Events();events.source=source;
+  OfflineVoice.Task task=new OfflineVoice.Task(context,events,()->source);
+  java.util.concurrent.FutureTask<Void> request=new java.util.concurrent.FutureTask<>(()->{
+   if(cancel)task.cancel();else task.finish();
+   task.finish();
+   return null;
+  });
+  task.start();
+  boolean returned;
+  try{
+   CountDownLatch ready=stall==DriverStall.STOP?inRead:blocked;
+   require(ready.await(2,TimeUnit.SECONDS),"Driver did not reach "+stall);
+   new Thread(request,"synthetic-ui").start();
+   require(blocked.await(2,TimeUnit.SECONDS),"Stop must interrupt a blocked read");
+   try{request.get(500,TimeUnit.MILLISECONDS);returned=true;}
+   catch(java.util.concurrent.TimeoutException timeout){returned=false;}
+   Handler.drain();
+   require(events.partials==0&&events.results==0&&events.failures==0,
+           "No pending preview or terminal callback while the recorder is still held");
+  }finally{
+   resume.countDown();
+   require(task.awaitStopped(3000),"Worker did not exit after releasing "+stall);
+   Handler.drain();
+  }
+  request.get(2,TimeUnit.SECONDS);
+  require(source.starts==1&&source.stops==1&&source.closes==1&&source.closed,
+          "Exactly one stop and close after "+stall);
+  require(source.reads==(stall==DriverStall.START?0:2),"No extra read after end request");
+  require(events.results==(cancel?0:1)&&events.partials==0&&events.failures==0,
+          "Only finish delivers a single result after release");
+  require(returned,"UI end request waited for stalled "+stall);
+ }
  static void endDuringStreamCreation(Context context,boolean cancel)throws Exception {
   Source source=new Source();Events events=new Events();events.source=source;
   OfflineVoice.Task task=new OfflineVoice.Task(context,events,()->source);
@@ -177,6 +232,30 @@ public class VoiceStreamChecks {
   require(leaked==null,"Capture stop error escaped onto the UI caller");
   require(source.closed&&source.closes==1&&source.stops==1,"One close attempt after the stop error");
   require(events.results==0&&events.failures==(cancel?0:1),"Stop error must suppress final transcript");
+  task.cancel();Handler.drain();
+  require(events.warnings==(cancel?1:0),"Cancelled stop fault needs one resource warning, active failure needs no duplicate");
+ }
+ static void cancelledCleanup(Context context,boolean failClose)throws Exception {
+  Source source=new Source();source.failStop=!failClose;source.failClose=failClose;
+  source.closeEntered=new CountDownLatch(1);source.allowClose=new CountDownLatch(1);
+  Events events=new Events();events.source=source;
+  OfflineVoice.Task task=new OfflineVoice.Task(context,events,()->source);
+  task.start();preview(events);
+  task.finish();
+  try{
+   require(source.closeEntered.await(3,TimeUnit.SECONDS),"Driver entered release");
+   task.cancel();task.cancel();Handler.drain();
+   require(events.warnings==(failClose?0:1),"A known stop fault must be reported even during a blocked release");
+  }finally{
+   source.allowClose.countDown();
+   require(task.awaitStopped(3000),"Release completed");
+   Handler.drain();
+  }
+  task.cancel();Handler.drain();
+  require(events.warnings==1&&events.results==0&&events.failures==0,
+          "Cancelled cleanup needs a resource warning only, exactly once");
+  require(source.stops==1&&source.closes==1,"Cancellation cannot retry the driver");
+  System.out.println("PASS cancelled cleanup warning once: "+(failClose?"release":"stop"));
  }
  static void finishedSilencesQueuedRecordingStates(Context context,boolean failRead)throws Exception {
   Source source=new Source();source.fail=failRead;
@@ -403,7 +482,9 @@ public class VoiceStreamChecks {
   System.out.println("PASS first nonempty capture block and cancellation");
  }
  public static void main(String[] args)throws Exception {
-  Context context=new Context();if(args.length==0)firstNonempty(context);endDuringStreamCreation(context,true);endDuringStreamCreation(context,false);
+  Context context=new Context();
+  if(args.length==1&&args[0].equals("cancel-close")){cancelledCleanup(context,true);return;}
+  if(args.length==0)firstNonempty(context);endDuringStreamCreation(context,true);endDuringStreamCreation(context,false);
   Source source=new Source();Events events=new Events();events.source=source;
   OfflineVoice.Task task=new OfflineVoice.Task(context,events,()->source);task.start();preview(events);
   require(events.results==0,"Partial must not finalize");task.finish();require(task.awaitStopped(3000),"Finish stopped worker");Handler.drain();
@@ -412,18 +493,25 @@ public class VoiceStreamChecks {
   OfflineVoice.Task cancellation=new OfflineVoice.Task(context,ce,()->cancelled);cancellation.start();preview(ce);
   cancellation.cancel();require(cancellation.awaitStopped(3000),"Cancel stopped worker");Handler.drain();
   require(cancelled.closed&&cancelled.stops==1&&ce.results==0&&ce.failures==0,"Cancel releases capture once and suppresses terminal result");
+  require(ce.warnings==0,"Successful cancellation stays quiet");
   Source broken=new Source();broken.fail=true;Events be=new Events();be.source=broken;
   OfflineVoice.Task bad=new OfflineVoice.Task(context,be,()->broken);bad.start();require(bad.awaitStopped(3000),"Read failure stopped worker");Handler.drain();
   require(be.failures==1&&be.results==0&&broken.closed,"Read failure has one failure and cleanup");
   int failures=checkCleanup("release before next recording",()->releaseOrdersTheNextCapture(context));
   failures+=checkCleanup("stop error during finish",()->stopFailure(context,false));
   failures+=checkCleanup("stop error during cancel",()->stopFailure(context,true));
+  failures+=checkCleanup("cancel after stop fault while release is pending",()->cancelledCleanup(context,false));
   failures+=checkCleanup("capture release before decoder finalization",()->releaseBeforeFinalDecode(context));
   failures+=checkCleanup("failed start still stops and closes",()->startsWithError(context));
   failures+=checkCleanup("queued states after finish",()->finishedSilencesQueuedRecordingStates(context,false));
   failures+=checkCleanup("queued states after capture failure",()->finishedSilencesQueuedRecordingStates(context,true));
   failures+=checkCleanup("active finalization remains visible",()->finalizingStateStillAppears(context));
   failures+=checkCleanup("recording deadline while the capture read is stalled",()->captureDeadlineWhileReadIsBlocked(context));
+  failures+=checkCleanup("cancel during stalled start",()->endWithStalledDriver(context,DriverStall.START,true));
+  failures+=checkCleanup("finish during stalled start",()->endWithStalledDriver(context,DriverStall.START,false));
+  failures+=checkCleanup("cancel during stalled stop",()->endWithStalledDriver(context,DriverStall.STOP,true));
+  failures+=checkCleanup("finish during stalled stop",()->endWithStalledDriver(context,DriverStall.STOP,false));
+  failures+=checkCleanup("cancel during stalled close",()->endWithStalledDriver(context,DriverStall.CLOSE,true));
   if(args.length>0){
    failures+=checkCleanup("pure tone never emits tentative or final hypothesis",()->toneCapture(context,0,8,false));
    failures+=checkCleanup("bounded leading-tone restart",()->toneCapture(context,0,4,false));
@@ -468,9 +556,16 @@ classes.mkdir()
 subprocess.run(['java', '-XX:-UsePerfData', 'com.sun.tools.javac.Main', '-encoding', 'UTF-8',
                 '-d', str(classes), *java_sources, *map(str, inputs)], check=True)
 jni_options = ["-Xcheck:jni", f"-Djava.library.path={jni_directory}"] if jni_directory is not None else []
-for name in ['VoicePreviewDeliveryChecks', 'VoiceStreamChecks']:
-    extra = ["jni"] if jni_directory is not None and name == "VoiceStreamChecks" else []
-    subprocess.run(['java', '-XX:-UsePerfData', *jni_options, '-cp', str(classes), 'org.wangshu.ime.' + name, *extra], check=True)
+# An unconfirmed release permanently blocks the next capture in this process.
+checks = [('VoicePreviewDeliveryChecks', []), ('VoiceStreamChecks', ['cancel-close']),
+          ('VoiceStreamChecks', ['jni'] if jni_directory is not None else [])]
+failed = []
+for name, extra in checks:
+    run = subprocess.run(['java', '-XX:-UsePerfData', *jni_options, '-cp', str(classes), 'org.wangshu.ime.' + name, *extra])
+    if run.returncode:
+        failed.append((name, extra, run.returncode))
+if failed:
+    raise SystemExit(f"Voice checks failed: {failed}")
 (out / 'RESULT.json').write_text(json.dumps(dict(
     status='PASS', scope='Production Task with synthetic Android/decoder/capture; not voice quality or phone acceptance',
     tone_guard='real JNI' if jni_directory is not None else 'double',

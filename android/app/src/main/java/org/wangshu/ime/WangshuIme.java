@@ -78,6 +78,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     private SpeechRecognizer recognizer;
     private ToolbarVoice toolbarVoice;
     private OfflineVoice.Task offlineTask;
+    private long voiceCaptureSequence;
     private String voiceReview=null,voiceState="";
     private ImageButton voiceButton,hideButton;
     private Button candidateToggle;
@@ -1369,6 +1370,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     }
     /** One engine object belongs to one immutable gesture, independently of the legacy click-to-review path. */
     private final class HeldVoice implements OfflineVoice.Listener {
+        final long captureSequence=++voiceCaptureSequence;
         final VoiceHoldController.Token token;final OfflineVoice.Task task;final InputConnection connection;
         final SplitSelection.Snapshot before;final String composing;final VoiceResultPolicy resultPolicy;boolean contextChanged;
         HeldVoice(VoiceHoldController.Token owned,InputConnection editor){token=owned;connection=editor;before=voiceSnapshot(editor);composing=buffer.toString();resultPolicy=captureVoiceResultPolicy();task=new OfflineVoice.Task(WangshuIme.this,this);}
@@ -1377,6 +1379,10 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         public void partial(String text){if(owns())voiceHold.partial(token,text);}
         public void result(String text){if(owns())voiceHold.result(token,formatVoiceResult(resultPolicy,text));}
         public void failure(String text){if(owns())voiceHold.failure(token,text);}
+        public void captureWarning(){
+            if(captureSequence==voiceCaptureSequence&&token.inputSession==inputSession&&!password)
+                toast("录音停止或资源释放未确认，请核对麦克风指示");
+        }
     }
     private HeldVoice ownedVoice(VoiceHoldController.Token token){return heldVoice!=null&&heldVoice.token.equals(token)?heldVoice:null;}
     private void loadVoiceHoldSettings(){
@@ -1645,11 +1651,11 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             if(!acceptToolbarVoice(capture)||capture.finishing)return;
             capture.finishing=true;
             capture.preview="";
-            voiceState="识别中…";
+            voiceState="已请求停止录音，等待结果…";
             try{offlineTask.finish();}
             catch(RuntimeException unavailable){failToolbarVoice(capture,"无法确认本地录音结束，请核对麦克风指示");return;}
             if(toolbarVoice==capture){
-                voiceToolState("识别中…",ToolbarIcon.Kind.BUSY);
+                voiceToolState("等待结果…",ToolbarIcon.Kind.BUSY);
                 refreshCompositionStatus();
             }
             return;
@@ -1680,12 +1686,14 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         if(toolbarVoice!=null||!voiceWriteCurrent(epoch,session,editor)||toolbarVoice!=null)return;
 
         ToolbarVoice capture=new ToolbarVoice(editor,session,policy);
+        voiceCaptureSequence++;
         toolbarVoice=capture;
         if(bundled)startBundledVoice(capture);
         else startDeviceVoice(capture);
     }
 
     private void startBundledVoice(ToolbarVoice capture){
+        final long captureSequence=voiceCaptureSequence;
         voiceState="正在准备本地语音…";
         capture.status=voiceState;
         try{
@@ -1705,6 +1713,10 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 }
                 public void result(String text){completeToolbarVoice(capture,text);}
                 public void failure(String text){failToolbarVoice(capture,text);}
+                public void captureWarning(){
+                    if(captureSequence==voiceCaptureSequence&&capture.session==inputSession&&!password)
+                        toast("录音停止或资源释放未确认，请核对麦克风指示");
+                }
             });
             if(!acceptToolbarVoice(capture))return;
             offlineTask=created;

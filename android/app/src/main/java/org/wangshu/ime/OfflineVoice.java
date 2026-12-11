@@ -15,6 +15,8 @@ final class OfflineVoice {
     interface Listener {
         void state(String text);
         default void partial(String text) { }
+        // A cancelled session may warn about recorder cleanup, never about its transcript.
+        default void captureWarning() { }
         void result(String text);
         void failure(String text);
     }
@@ -86,9 +88,10 @@ final class OfflineVoice {
         private volatile String currentStatus;
         private final Object captureLock = new Object();
         private Capture recording;
-        private ScheduledFuture<?> captureDeadline;
+        private volatile ScheduledFuture<?> captureDeadline;
         private boolean captureStarted;
-        private String captureFailure;
+        private volatile String captureFailure;
+        private boolean captureFaultReported; // Main thread only.
         private static final String RELEASE_NOT_CONFIRMED="本地录音释放未确认，请核对系统麦克风指示";
         private final VoicePreviewDelivery preview;
         private final long captureLimitMs;
@@ -114,8 +117,16 @@ final class OfflineVoice {
         void start(){thread=new Thread(this::run,"ime-offline-voice");thread.start();}
         boolean awaitStopped(long milliseconds)throws InterruptedException{Thread t=thread;if(t==null)return true;t.join(milliseconds);return !t.isAlive();}
         void finish(){
-            stopRecording();
+            requestStop();
             preview.close();
+        }
+        // UI callers must not wait for a driver holding captureLock during start, stop or release.
+        private synchronized void requestStop(){
+            if(finish)return;
+            finish=true;
+            // The worker publishes the deadline before its last finish check preceding read.
+            // Only an armed capture can need an independent stop to unblock that read.
+            if(captureDeadline!=null)captureClock.execute(this::stopRecording);
         }
         private void stopRecording(){
             finish=true;
@@ -123,13 +134,29 @@ final class OfflineVoice {
                 if(!stopCaptureLocked())closeCaptureLocked();
             }
         }
-        void cancel(){cancelled=true;finish();}
+        void cancel(){
+            if(cancelled)return;
+            cancelled=true;
+            finish();
+            // Cancellation may arrive after stop failed but before close returns.
+            if(captureFailure!=null)ui.post(this::warnCancelledCapture);
+        }
+        private void captureFault(String message){
+            captureFailure=message;
+            if(cancelled)ui.post(this::warnCancelledCapture);
+        }
+        private void warnCancelledCapture(){
+            if(captureFaultReported)return;
+            captureFaultReported=true;
+            listener.captureWarning();
+        }
         private boolean startCapture(){
             synchronized(captureLock){
                 if(cancelled||finish)return false;
                 // A failed start can still leave native state requiring cleanup.
                 captureStarted=true;
                 recording.start();
+                if(cancelled||finish)return false;
                 // The capture worker can be blocked inside AudioRecord.read at the deadline.
                 captureDeadline = captureClock.schedule(this::stopRecording, captureLimitMs, TimeUnit.MILLISECONDS);
                 return true;
@@ -146,7 +173,7 @@ final class OfflineVoice {
                 recording.stop();
                 return true;
             }catch(RuntimeException|LinkageError unconfirmed){
-                captureFailure="本地录音停止未确认，请核对系统麦克风指示";
+                captureFault("本地录音停止未确认，请核对系统麦克风指示");
                 return false;
             }
         }
@@ -156,8 +183,8 @@ final class OfflineVoice {
             recording=null;
             try{audio.close();}
             catch(RuntimeException|LinkageError unconfirmed){
-                captureFailure=RELEASE_NOT_CONFIRMED;
                 captureReleaseUnconfirmed=true;
+                captureFault(RELEASE_NOT_CONFIRMED);
             }
         }
         private void releaseCapture(){
@@ -191,7 +218,15 @@ final class OfflineVoice {
             String unconfirmed=captureFailure();
             if(unconfirmed!=null)failure=unconfirmed;
             // A final UI callback is enqueued only after capture cleanup completes.
-            if(failure!=null){String message=failure;ui.post(()->{if(!cancelled)listener.failure(message);});}
+            if(failure!=null){
+                String message=failure;
+                ui.post(()->{
+                    if(cancelled)return;
+                    // The failure callback can synchronously detach and cancel this task.
+                    if(unconfirmed!=null)captureFaultReported=true;
+                    listener.failure(message);
+                });
+            }
             else if(transcript!=null)result(transcript);
         }
 
