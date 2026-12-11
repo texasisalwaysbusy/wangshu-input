@@ -84,9 +84,12 @@
             const auto result = runSynchronousEdit(context, panel ? TF_ES_READWRITE : TF_ES_READ,
                 [&](TfEditCookie cookie) -> HRESULT {
                     VoiceGuard guard(context, true);
-                    if (!current() || guard.DoEditSession(cookie) != S_OK || !current()) return E_ABORT;
-                    auto before = capture(context, cookie);
-                    if (!before || (panel && !(*before == panel->expected)) || !current()) return E_ABORT;
+                    auto allowed = [&] {
+                        return current() && guard.DoEditSession(cookie) == S_OK && owned();
+                    };
+                    if (!allowed()) return E_ABORT;
+                    auto before = capture(context, cookie, allowed);
+                    if (!before || (panel && !(*before == panel->expected)) || !owned()) return E_ABORT;
                     const auto units = std::u16string(before->text.begin(), before->text.end());
                     const auto boundaries = wangshu::grapheme::boundaries(units);
                     if (!boundaries || !std::binary_search(boundaries->begin(), boundaries->end(), before->position.start) ||
@@ -98,16 +101,15 @@
                     }
                     const auto next = destination(*boundaries, before->position, key, !toggle && panel->selecting);
                     if (!(next == before->position)) {
-                        if (guard.DoEditSession(cookie) != S_OK || !current()) return E_ABORT;
+                        if (!allowed()) return E_ABORT;
                         auto range = makeRange(context, cookie, next);
                         if (!range || !owned()) return E_ABORT;
                         // Cursor boundaries come from the text, even when the host kept the same offsets.
-                        const auto fresh = capture(context, cookie);
+                        const auto fresh = capture(context, cookie, allowed);
                         if (!fresh || !(*fresh == *before) || !owned()) return E_ABORT;
                         const TF_SELECTION request{range.get(), {next.active, FALSE}};
-                        if (context->SetSelection(cookie, 1, &request) != S_OK || !current() ||
-                            guard.DoEditSession(cookie) != S_OK || !current()) return E_ABORT;
-                        auto after = capture(context, cookie);
+                        if (context->SetSelection(cookie, 1, &request) != S_OK || !allowed()) return E_ABORT;
+                        auto after = capture(context, cookie, allowed);
                         if (!after || !(after->position == next) || after->text != before->text || !current())
                             return E_ABORT;
                         confirmed = std::move(after);

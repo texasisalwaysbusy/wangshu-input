@@ -41,7 +41,8 @@ inline bool sameSelection(ITfContext* context, TfEditCookie cookie, ITfRange* ex
         SUCCEEDED(current->CompareEnd(cookie, expected, TF_ANCHOR_END, &right)) && !right;
 }
 
-inline std::optional<Snapshot> capture(ITfContext* context, TfEditCookie cookie) {
+template<class Allowed>
+inline std::optional<Snapshot> capture(ITfContext* context, TfEditCookie cookie, Allowed allowed) {
     TF_SELECTIONSTYLE style{};
     auto selected = selection(context, cookie, style);
     if (!selected) return {};
@@ -49,25 +50,30 @@ inline std::optional<Snapshot> capture(ITfContext* context, TfEditCookie cookie)
     const auto startResult = context->GetStart(cookie, &raw);
     voice_position::Range start(raw), full;
     if (FAILED(startResult) || !start || FAILED(voice_position::clone(start.get(), full))) return {};
+    LONG before = 0;
+    if (FAILED(selected->CompareStart(cookie, start.get(), TF_ANCHOR_START, &before)) || before < 0 ||
+        FAILED(start->ShiftEndToRange(cookie, selected.get(), TF_ANCHOR_START))) return {};
+    Snapshot value;
+    std::wstring prefix, highlighted;
+    if (FAILED(voice_position::readChecked(cookie, start.get(), prefix, false, allowed)) ||
+        FAILED(voice_position::readChecked(cookie, selected.get(), highlighted, false, allowed))) return {};
+
+    // Prefix and selection reads may reenter the host and change the suffix.
+    // Obtain the current end and read the full text last, including that suffix.
     raw = nullptr;
     const auto endResult = context->GetEnd(cookie, &raw);
     voice_position::Range end(raw);
-    if (FAILED(endResult) || !end || FAILED(full->ShiftEndToRange(cookie, end.get(), TF_ANCHOR_END))) return {};
-    LONG before = 0, after = 0;
-    if (FAILED(selected->CompareStart(cookie, start.get(), TF_ANCHOR_START, &before)) || before < 0 ||
-        FAILED(selected->CompareEnd(cookie, end.get(), TF_ANCHOR_END, &after)) || after > 0) return {};
-    if (FAILED(start->ShiftEndToRange(cookie, selected.get(), TF_ANCHOR_START))) return {};
-    Snapshot value;
-    std::wstring prefix, highlighted;
-    if (FAILED(voice_position::read(cookie, full.get(), value.text)) ||
-        FAILED(voice_position::read(cookie, start.get(), prefix)) ||
-        FAILED(voice_position::read(cookie, selected.get(), highlighted))) return {};
+    LONG after = 0;
+    if (FAILED(endResult) || !end ||
+        FAILED(selected->CompareEnd(cookie, end.get(), TF_ANCHOR_END, &after)) || after > 0 ||
+        FAILED(full->ShiftEndToRange(cookie, end.get(), TF_ANCHOR_END)) ||
+        FAILED(voice_position::readChecked(cookie, full.get(), value.text, false, allowed))) return {};
     const size_t right = prefix.size() + highlighted.size();
     if (right > value.text.size() || value.text.compare(0, prefix.size(), prefix) != 0 ||
         value.text.compare(prefix.size(), highlighted.size(), highlighted) != 0) return {};
     if (!highlighted.empty() && style.ase != TF_AE_START && style.ase != TF_AE_END) return {};
     value.position = {prefix.size(), right, highlighted.empty() ? TF_AE_NONE : style.ase};
-    if (!sameSelection(context, cookie, selected.get(), value.position)) return {};
+    if (!allowed() || !sameSelection(context, cookie, selected.get(), value.position)) return {};
     return value;
 }
 

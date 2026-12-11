@@ -195,6 +195,57 @@ int main() {
             require(f.context->flush() == std::vector<HRESULT>{E_ABORT} && f.context->selections == 0,
                     "late callback after refusal");
         });
+        scenario("late scope or suffix changes invalidate the editor panel", []{
+            bool safe = true;
+            for (const auto phase : {"open", "prefix", "highlight", "body", "readback", "suffix"}) {
+                Fixture f;
+                auto& doc = f.context->doc;
+                const std::string step(phase);
+                if (step == "open") doc.value.assign(4102, L'x');
+                if (step == "highlight") {
+                    doc.selectionEnd = 8;
+                    f.context->selectionStyle.ase = TF_AE_END;
+                }
+                if (step != "open") require(f.open(), "open before late callback");
+                const auto endBefore = doc.selectionEnd;
+                const auto activeBefore = f.context->selectionStyle.ase;
+                int bodyReads = 0, prefixReads = 0, highlightReads = 0, extraReads = 0;
+                bool changed = false;
+                doc.onRangeRead = [&](LONG start, LONG end) {
+                    if (changed) {
+                        if (step != "suffix") ++extraReads;
+                        return;
+                    }
+                    if (start == 0 && end == 11) ++bodyReads;
+                    if (start == 0 && end == 6) ++prefixReads;
+                    if (start == 6 && end == 8) ++highlightReads;
+                    if (step == "suffix" && prefixReads == 2) {
+                        doc.value[7] = L'\x0301'; // The old destination now splits a grapheme.
+                    } else if (step == "open" || (step == "prefix" && prefixReads == 2) ||
+                               (step == "highlight" && highlightReads == 2) ||
+                               (step == "body" && bodyReads == 2) ||
+                               (step == "readback" && f.context->selections == 1)) {
+                        f.context->scope = step == "highlight" ? IS_PRIVATE : IS_PASSWORD;
+                    } else return;
+                    changed = true;
+                };
+                const bool consumed = step == "open" ? f.open() : f.key(VK_RIGHT);
+                doc.onRangeRead = {};
+                f.context->scope = IS_DEFAULT;
+                const auto writes = f.context->selections;
+                const bool closed = !f.key(VK_RIGHT);
+                std::cout << "OBS editor " << step << " reached=" << changed
+                          << " protected_reads=" << extraReads << " selection_writes=" << writes
+                          << " closed=" << closed << "\n";
+                const bool moved = step == "readback";
+                safe &= consumed && changed && !extraReads && closed && !doc.textWrites &&
+                    writes == (moved ? 1 : 0) && f.context->selections == writes &&
+                    doc.cursor == (moved ? 7 : 6) && doc.selectionEnd == endBefore &&
+                    f.context->selectionStyle.ase == activeBefore &&
+                    (step != "suffix" || doc.value[7] == L'\x0301');
+            }
+            require(safe, "late changes must stop protected reads and stale selection writes");
+        });
         std::cout << passed << " selection panel scenarios passed\n";
         return 0;
     } catch (const std::exception& error) {
