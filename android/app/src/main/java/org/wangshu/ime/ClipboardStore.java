@@ -38,6 +38,8 @@ final class ClipboardStore {
         baseline = readBase();
         if (baseline != null) {
             String decoded = decodeUtf8(baseline);
+            // Only the parser skips a legacy UTF-8 marker. Keep the original bytes for stale-write checks.
+            if (decoded.startsWith("\uFEFF")) decoded = decoded.substring(1);
             new PersonalStore.JsonSyntax(decoded).validate();
             try {
                 JSONObject source = new JSONObject(decoded);

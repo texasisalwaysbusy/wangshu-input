@@ -10,8 +10,39 @@ final class ClipboardStoreChecks {
     private static int count;private static StringBuilder log;
     private static void check(boolean value,String label){if(!value)throw new AssertionError(label);count++;log.append("PASS ").append(label).append('\n');}
     private static boolean findText(ClipboardStore store,long now,String value)throws Exception {JSONArray rows=store.list(now,7);for(int i=0;i<rows.length();i++)if(value.equals(rows.getJSONObject(i).getString("text")))return true;return false;}
+    private static void readLegacyHistory(File parent) throws Exception {
+        File path = new File(parent, "clipboard-legacy-" + UUID.randomUUID() + ".json");
+        String id = "00000000-0000-0000-0000-000000000001";
+        String text = "数学\uFEFFα";
+        String history = "{\"version\":1,\"items\":[{\"id\":\"" + id + "\",\"text\":\"" +
+                text + "\",\"at\":100,\"pinned\":true}]}";
+        byte[] marked = ("\uFEFF" + history).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        java.nio.file.Files.write(path.toPath(), marked, java.nio.file.StandardOpenOption.CREATE_NEW);
+        ClipboardStore opened = new ClipboardStore(path);
+        check(findText(opened, 200, text), "legacy marker permits exact clipboard text");
+        check(Arrays.equals(marked, java.nio.file.Files.readAllBytes(path.toPath())),
+                "reading legacy clipboard history preserves the original bytes");
+        ClipboardStore older = new ClipboardStore(path);
+        opened.edit(id, text, "已编辑");
+        byte[] edited = java.nio.file.Files.readAllBytes(path.toPath());
+        JSONArray rows = new ClipboardStore(path).list(200, 7);
+        check(rows.length() == 1 && rows.getJSONObject(0).getBoolean("pinned") &&
+                rows.getJSONObject(0).getString("text").equals("已编辑") && edited[0] == '{',
+                "explicit edit of marked clipboard history reopens with pin and canonical encoding");
+        try {
+            older.edit(id, text, "过期");
+            throw new AssertionError("stale clipboard edit accepted");
+        } catch (IOException expected) {
+            check(Arrays.equals(edited, java.nio.file.Files.readAllBytes(path.toPath())),
+                    "old clipboard instance cannot replace an edit after marker removal");
+        }
+    }
     private static void rejectAmbiguousFile(File parent) throws Exception {
         String[] bad = {
+            "\uFEFF\uFEFF{\"version\":1,\"items\":[]}",
+            " \uFEFF{\"version\":1,\"items\":[]}",
+            "\uFEFF{\"version\":1,\"items\":[],\"\\u0069tems\":[]}",
+            "\uFEFF{\"version\":1,\"items\":[]}" + (char) 0,
             "{\"version\":1,\"items\":[],\"\\u0069tems\":[]}",
             "{\"version\":1,\"items\":[]}" + (char) 0 + "{}"
         };
@@ -31,6 +62,7 @@ final class ClipboardStoreChecks {
     static String run(Instrumentation test)throws Exception {
         count=0;log=new StringBuilder();File path=new File(test.getTargetContext().getFilesDir(),"clipboard-checks-"+UUID.randomUUID()+".json");ClipboardStore store=new ClipboardStore(path);long now=100*ClipboardStore.DAY;
         rejectAmbiguousFile(test.getTargetContext().getCacheDir());
+        readLegacyHistory(test.getTargetContext().getCacheDir());
         ClipData plain=ClipData.newPlainText("synthetic clipboard check","数学 α\nEnglish 👩‍🔬");check(ClipboardStore.allowedText(plain,false,false)==null,"recording disabled refuses clipboard text");check(ClipboardStore.allowedText(plain,true,true)==null,"password or private editor refuses history");check(ClipboardStore.allowedText(plain,true,false).equals("数学 α\nEnglish 👩‍🔬"),"enabled normal editor accepts exact multiline Unicode text");
         ClipData sensitive=ClipData.newPlainText("synthetic sensitive flag","TEST-SECRET");PersistableBundle extras=new PersistableBundle();extras.putBoolean("android.content.extra.IS_SENSITIVE",true);sensitive.getDescription().setExtras(extras);check(ClipboardStore.allowedText(sensitive,true,false)==null,"official sensitive-content flag never enters history");
         ClipData uri=new ClipData(new ClipDescription("synthetic URI",new String[]{"text/plain"}),new ClipData.Item(android.net.Uri.parse("content://example.invalid/not-opened")));check(ClipboardStore.allowedText(uri,true,false)==null,"URI reference refused without resolving content provider");
