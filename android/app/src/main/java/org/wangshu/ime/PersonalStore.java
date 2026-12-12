@@ -420,9 +420,74 @@ final class PersonalStore {
         save(parse(preview.payload));
     }
     synchronized byte[] export()throws IOException {return bytes(snapshot());}
+    static final class LegacyWordException extends IOException {
+        LegacyWordException() { super("词条包含旧版 Windows 无法导入的字符，请改用完整 V2 备份。"); }
+    }
+
+    static final class BackupPlan {
+        private final PersonalStore owner;
+        private final long revision;
+        private final boolean legacy;
+        private final byte[] payload;
+
+        private BackupPlan(PersonalStore owner, boolean legacy, byte[] payload) {
+            this.owner = owner;
+            this.revision = owner.revision;
+            this.legacy = legacy;
+            this.payload = payload;
+        }
+    }
+
+    private void verifyBackupSource() throws IOException {
+        ensureReadable();
+        try (PersonalRecoveryFiles.Lock ignored = PersonalRecoveryFiles.lock(path)) {
+            ensureReadable();
+            byte[] source = PersonalRecoveryFiles.readForExport(path);
+            JSONObject disk = source == null ? empty() : parse(source);
+            if (!Arrays.equals(bytes(disk), bytes(data))) throw new StaleDataException();
+        }
+    }
+
+    synchronized BackupPlan prepareBackup(boolean legacy) throws IOException {
+        verifyBackupSource();
+        if (legacy) return new BackupPlan(this, true, exportLegacy());
+        try {
+            // A full backup must distinguish an empty list from an omitted legacy collection.
+            JSONObject full = snapshot();
+            full.put("version", 2);
+            if (!full.has("favorites")) full.put("favorites", new JSONArray());
+            byte[] payload = bytes(full);
+            parse(payload);
+            return new BackupPlan(this, false, payload);
+        } catch (JSONException invalid) {
+            throw new IOException("无法生成完整 V2 备份", invalid);
+        }
+    }
+
+    synchronized byte[] confirmBackup(BackupPlan plan, boolean legacy) throws IOException {
+        if (plan == null || plan.owner != this || plan.revision != revision || plan.legacy != legacy)
+            throw new StaleDataException();
+        verifyBackupSource();
+        return plan.payload.clone();
+    }
+
+    private static void checkLegacyWords(JSONArray words) throws JSONException, IOException {
+        for (int i = 0; i < words.length(); i++) {
+            String value = words.getJSONObject(i).getString("text");
+            for (int offset = 0; offset < value.length();) {
+                int point = value.codePointAt(offset);
+                // The legacy Windows word normalizer rejects all 66 Unicode noncharacters.
+                if ((point >= 0xFDD0 && point <= 0xFDEF) || (point & 0xFFFF) >= 0xFFFE)
+                    throw new LegacyWordException();
+                offset += Character.charCount(point);
+            }
+        }
+    }
+
     synchronized byte[] exportLegacy()throws IOException {
         try{
             JSONObject copy=snapshot();
+            checkLegacyWords(copy.getJSONArray("words"));
             writeFavorites(copy,Collections.emptySet());
             return bytes(copy);
         }catch(JSONException invalid){throw new IOException("无法导出旧版词库",invalid);}

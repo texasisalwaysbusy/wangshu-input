@@ -108,13 +108,47 @@ public final class PersonalActivity extends Activity {
         }});
         button(panel,"备份个人数据",()->exportFile(false));
         button(panel,"导出词库与常用语（旧版兼容）",()->exportFile(true));
-        panel.addView(label("备份上限为 1 MiB，含至多 2000 个词条、1000 条常用语和 64 项收藏。旧版兼容导出只含词库与常用语。TSV 接受拼音和词条两列。",12));button(panel,"返回",this::finish);
+        panel.addView(label("备份上限为 1 MiB，含至多 2000 个词条、1000 条常用语和 64 项收藏。完整 V2 备份包含收藏列表，即使当前没有收藏。旧版兼容导出只含词库与常用语。TSV 接受拼音和词条两列。",12));button(panel,"返回",this::finish);
     }
-    private void exportFile(boolean legacy){
-        if(busy)return;
-        startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-                .setType("application/json").putExtra(Intent.EXTRA_TITLE,
-                        legacy?"wangshu-personal-v1.json":"wangshu-personal.json"),legacy?EXPORT_LEGACY:EXPORT);
+    private PersonalStore.BackupPlan pendingExport;
+
+    private void exportFile(boolean legacy) {
+        if (busy || !foreground || store == null) return;
+        closeDataPreview();
+        pendingExport = null;
+        busy = true;
+        status("正在核对备份内容…");
+        io.execute(() -> {
+            try {
+                PersonalStore.BackupPlan plan = store.prepareBackup(legacy);
+                runOnUiThread(() -> {
+                    busy = false;
+                    if (!foreground || isFinishing() || isDestroyed()) return;
+                    pendingExport = plan;
+                    try {
+                        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                                .addCategory(Intent.CATEGORY_OPENABLE)
+                                .setType("application/json")
+                                .putExtra(Intent.EXTRA_TITLE,
+                                        legacy ? "wangshu-personal-v1.json" : "wangshu-personal.json");
+                        startActivityForResult(intent, legacy ? EXPORT_LEGACY : EXPORT);
+                    } catch (RuntimeException unavailable) {
+                        pendingExport = null;
+                        status("无法打开保存位置，未导出。");
+                    }
+                });
+            } catch (IOException | RuntimeException failure) {
+                runOnUiThread(() -> {
+                    busy = false;
+                    if (isFinishing() || isDestroyed()) return;
+                    status("备份检查未通过，未写入文件。");
+                    if (failure instanceof PersonalStore.LegacyWordException) error(failure.getMessage());
+                    else if (failure instanceof PersonalStore.StaleDataException)
+                        error("本机词库已变化，请重新打开并核对。");
+                    else error("请检查个人数据、未完成的保存及 1 MiB 大小限制。");
+                });
+            }
+        });
     }
     private void showFavorites(PersonalStore.FavoriteSnapshot favorites){
         button(panel,"添加收藏",()->chooseFavorite(favorites));
@@ -411,7 +445,24 @@ public final class PersonalActivity extends Activity {
             catch(PersonalStore.StaleDataException stale){runOnUiThread(()->{busy=false;if(isFinishing()||isDestroyed())return;status("本机个人数据已变化，本次导入未写入。请重新选择并预览文件。");show();});}
             catch(IOException e){runOnUiThread(()->{busy=false;status(e instanceof PersonalStore.UnconfirmedSaveException?e.getMessage():"合并未完成，请检查本机存储。");error(e instanceof PersonalStore.UnconfirmedSaveException?e.getMessage():"未能完成合并，请检查容量或本机存储空间。");});}});
     }
-    @Override protected void onActivityResult(int request,int result,Intent intent){super.onActivityResult(request,result,intent);if(result!=RESULT_OK||intent==null||intent.getData()==null||busy)return;android.net.Uri uri=intent.getData();if(request==RECOVER){prepareRecovery(uri);return;}if(request!=IMPORT&&request!=EXPORT&&request!=EXPORT_LEGACY)return;busy=true;status(request==IMPORT?"正在验证导入文件，尚未写入…":"正在写入所选备份文件…");
+    @Override protected void onActivityResult(int request, int result, Intent intent) {
+        super.onActivityResult(request, result, intent);
+        boolean exporting = request == EXPORT || request == EXPORT_LEGACY;
+        PersonalStore.BackupPlan selected = exporting ? pendingExport : null;
+        if (exporting) pendingExport = null;
+        if (result != RESULT_OK || intent == null || intent.getData() == null || busy) {
+            if (exporting && !busy) status("已取消备份。");
+            return;
+        }
+        android.net.Uri uri = intent.getData();
+        if (request == RECOVER) { prepareRecovery(uri); return; }
+        if (request != IMPORT && !exporting) return;
+        if (exporting && selected == null) {
+            status("原备份请求已失效，请重新选择。");
+            return;
+        }
+        busy = true;
+        status(request == IMPORT ? "正在验证导入文件，尚未写入…" : "正在写入所选备份文件…");
         io.execute(()->{try{
             if(request==IMPORT){
                 PersonalStore.ImportData parsed=PersonalStore.importFile(importBytes(uri));
@@ -419,19 +470,22 @@ public final class PersonalActivity extends Activity {
                 runOnUiThread(()->{if(isFinishing()||isDestroyed()){busy=false;return;}importPreview(parsed.format,plan);});
             }
             else {
-                byte[] bytes=request==EXPORT_LEGACY?store.exportLegacy():store.export();
+                byte[] bytes = store.confirmBackup(selected, request == EXPORT_LEGACY);
                 VerifiedBackup.write(getContentResolver(),uri,bytes);
                 runOnUiThread(()->{busy=false;if(!isFinishing()&&!isDestroyed()){status("备份已写入并读回核对。");Toast.makeText(this,"备份文件已核对",Toast.LENGTH_LONG).show();}});
             }
         }catch(Exception e){runOnUiThread(()->{
             busy=false;
             status("文件操作未完成，个人数据未替换。");
-            if(request!=IMPORT) error("导出结果未确认，请保留原备份并核对所选文件。");
+            if (request != IMPORT && e instanceof PersonalStore.StaleDataException)
+                error("所选备份内容已变化，未写入个人数据。请重新核对并选择文件。");
+            else if(request!=IMPORT) error("导出结果未确认，请保留原备份并核对所选文件。");
             else if(e instanceof IOException) error("导入未写入。\n"+e.getMessage());
             else error("文件操作未完成，个人词库未替换。请检查所选文件权限或本机存储空间。");
         });}});
     }
     @Override protected void onDestroy() {
+        pendingExport = null;
         foreground = false;
         pausedEntryDraft = null;
         closeEntryEditor();

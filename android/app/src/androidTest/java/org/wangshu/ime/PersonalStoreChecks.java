@@ -18,7 +18,42 @@ final class PersonalStoreChecks {
     private static byte[] utf8(String value){return value.getBytes(StandardCharsets.UTF_8);}
     private static void rejectsLine(Action action,int line,String label)throws Exception {String reason=null;try{action.run();}catch(IOException expected){reason=expected.getMessage();}check(reason!=null&&reason.contains("第 "+line+" 行"),label);}
     private static void rejectsReason(Action action,String reason,String label)throws Exception {String actual=null;try{action.run();}catch(IOException expected){actual=expected.getMessage();}check(actual!=null&&actual.contains(reason),label);}
+    private static void portableBackups(File parent) throws Exception {
+        File path = new File(parent, "backup-" + java.util.UUID.randomUUID() + ".json");
+        PersonalStore current = new PersonalStore(path);
+        current.putWord(-1, "wan", "晚");
+        PersonalStore.BackupPlan full = current.prepareBackup(false);
+        byte[] before = java.nio.file.Files.readAllBytes(path.toPath());
+        byte[] payload = current.confirmBackup(full, false);
+        org.json.JSONObject selected = new org.json.JSONObject(new String(payload, StandardCharsets.UTF_8));
+        check(selected.getInt("version") == 2 && selected.getJSONArray("favorites").length() == 0,
+                "full V2 export includes an explicit empty favorites list");
+        check(java.util.Arrays.equals(before, java.nio.file.Files.readAllBytes(path.toPath())),
+                "full backup leaves local encoding untouched");
+        PersonalStore.BackupPlan compat = current.prepareBackup(true);
+        org.json.JSONObject legacy = new org.json.JSONObject(
+                new String(current.confirmBackup(compat, true), StandardCharsets.UTF_8));
+        check(legacy.getInt("version") == 1 && !legacy.has("favorites"),
+                "legacy backup preserves the V1 contract");
+        rejects(() -> current.confirmBackup(full, true), "cannot change backup format after choosing a file");
+        PersonalStore other = new PersonalStore(path);
+        rejects(() -> other.confirmBackup(full, false), "cannot transfer a backup request between stores");
+        current.putWord(-1, "xin", "新");
+        rejects(() -> current.confirmBackup(full, false), "local edit invalidates the pending export");
+        PersonalStore.BackupPlan changed = current.prepareBackup(false);
+        new PersonalStore(path).putWord(-1, "wai", "外");
+        rejects(() -> current.confirmBackup(changed, false), "another writer invalidates the pending export");
+        rejects(() -> current.prepareBackup(false), "stale in-memory data cannot start an export");
+        PersonalStore reopened = new PersonalStore(path);
+        reopened.putWord(-1, "zi", "字\uFDD0段");
+        rejects(() -> reopened.prepareBackup(true), "no incompatible legacy word file is published");
+        byte[] special = reopened.confirmBackup(reopened.prepareBackup(false), false);
+        check(PersonalStore.parseImport(special).getJSONArray("words").length() == 4,
+                "full backup retains noncharacters without dropping any terms");
+    }
+
     private static void extended(File folder)throws Exception {
+        portableBackups(folder);
         String start = "{\"kind\":\"wangshu-personal\",\"version\":1,\"phrases\":[],\"words\":";
         String word = "{\"pinyin\":\"nihao\",\"text\":\"你好\"}";
         String duplicate = start + "[" + word + "],\"\\u0077ords\":[]}";

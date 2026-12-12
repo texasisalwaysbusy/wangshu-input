@@ -130,6 +130,15 @@ final class PersonalRecoveryFiles {
         }
     }
 
+    // Read the same committed version as PersonalStore without promoting a backup.
+    static byte[] readForExport(File target) throws IOException {
+        Path path = target.toPath();
+        if (readOriginal(sidecar(path, ".new"), PersonalStore.MAX_BYTES) != null)
+            throw new PersonalStore.UnconfirmedSaveException();
+        byte[] backup = readOriginal(sidecar(path, ".bak"), PersonalStore.MAX_BYTES);
+        return backup != null ? backup : readOriginal(path, PersonalStore.MAX_BYTES);
+    }
+
     private static byte[][] originals(Path file) throws IOException {
         int remaining = MAX_EVIDENCE_BYTES;
         byte[][] result = new byte[SUFFIXES.length][];
