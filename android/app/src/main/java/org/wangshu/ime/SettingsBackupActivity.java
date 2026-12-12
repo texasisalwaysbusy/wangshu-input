@@ -15,13 +15,16 @@ public final class SettingsBackupActivity extends Activity {
     private TextView status;
     private boolean busy;
     private int pickerRequest;
-    private long generation;
+    private int pickerKind;
+    private volatile long generation;
+    private volatile boolean closed;
     private AlertDialog previewDialog;
     private boolean foreground;
     private Runnable pendingPreview;
     private int dp(int value){return Math.round(value*getResources().getDisplayMetrics().density);}
     @Override public void onCreate(Bundle saved){
         super.onCreate(saved);
+        if (saved != null) DocumentPickerRequests.restore(saved.getInt(DocumentPickerRequests.STATE_KEY, 0x100));
         LinearLayout panel=new LinearLayout(this);panel.setOrientation(LinearLayout.VERTICAL);panel.setPadding(dp(20),dp(20),dp(20),dp(24));panel.setBackgroundColor(getColor(R.color.paper));
         ScrollView scroll=new ScrollView(this);scroll.addView(panel);setContentView(scroll);
         if(Build.VERSION.SDK_INT>=30)scroll.setOnApplyWindowInsetsListener((view,insets)->{android.graphics.Insets bars=insets.getInsets(android.view.WindowInsets.Type.systemBars()|android.view.WindowInsets.Type.displayCutout());view.setPadding(bars.left,bars.top,bars.right,bars.bottom);return insets;});
@@ -37,35 +40,55 @@ public final class SettingsBackupActivity extends Activity {
         add(panel,"返回",this::finish);ThemeBars.navigation(this,getWindow());
     }
     private void add(LinearLayout panel,String label,Runnable action){Button button=new Button(this);button.setText(label);button.setAllCaps(false);button.setMinHeight(dp(48));KeyboardSkin.key(this,button,false);button.setOnClickListener(view->action.run());panel.addView(button,new LinearLayout.LayoutParams(-1,-2));}
-    private boolean live(){return !isFinishing()&&!isDestroyed();}
+    private boolean live(){return !closed && !isFinishing() && !isDestroyed();}
     private boolean available(){return foreground&&live()&&!busy&&pickerRequest==0&&previewDialog==null;}
     private void failed(long operation,String message){if(operation!=generation||!live())return;busy=false;status.setText(message);new AlertDialog.Builder(this).setTitle("操作未完成").setMessage(message).setPositiveButton("知道了",null).show();}
     private void chooseFile(int request){
         if(!available())return;
         boolean output=request==31||request==33;
         if(output&&!AppPreferences.writable(this)){status.setText("设置已暂停，不能导出安全默认值冒充现有配置。请先预览修复。");return;}
-        pickerRequest=request;generation++;
+        int code = DocumentPickerRequests.claim();
+        if (code < 0) {
+            status.setText("文件选择次数已达上限，未打开文件选择器。");
+            return;
+        }
+        pickerRequest = code;
+        pickerKind = request;
+        generation++;
         Intent intent=output?new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("text/tab-separated-values").putExtra(Intent.EXTRA_TITLE,request==33?"wangshu-portable-settings.tsv":"wangshu-settings-v5.tsv"):
             new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").putExtra(Intent.EXTRA_MIME_TYPES,new String[]{"text/tab-separated-values","text/plain","application/octet-stream"});
-        try{startActivityForResult(intent,request);}catch(RuntimeException unavailable){pickerRequest=0;status.setText("无法打开文件选择器，尚未修改设置。");}
+        try{startActivityForResult(intent,code);}catch(RuntimeException unavailable){pickerRequest=0;pickerKind=0;status.setText("无法打开文件选择器，尚未修改设置。");}
     }
-    @Override protected void onActivityResult(int request,int result,Intent intent){
-        super.onActivityResult(request,result,intent);
-        // Recreated/old activities never reuse an unconfirmed picker or preview.
-        if(request!=pickerRequest||pickerRequest==0||!live())return;
-        pickerRequest=0;
+    @Override protected void onActivityResult(int code, int result, Intent intent) {
+        super.onActivityResult(code, result, intent);
+        if (code != pickerRequest || pickerRequest == 0 || !live()) return;
+        final int request = pickerKind;
+        pickerRequest = 0;
+        pickerKind = 0;
         if(result!=RESULT_OK||intent==null||intent.getData()==null){status.setText("已取消选择，设置未修改。");return;}
-        android.net.Uri uri=intent.getData();busy=true;long operation=++generation;
+        android.net.Uri uri = intent.getData();
+        if (!"content".equals(uri.getScheme()) || uri.getAuthority() == null || uri.getAuthority().isEmpty()) {
+            status.setText("文件位置无效，未读写文件。");
+            return;
+        }
+        busy = true;
+        long operation = ++generation;
         boolean output=request==31||request==33;
         status.setText(output?"正在写入所选设置文件…":"正在验证，尚未修改设置…");
         io.execute(()->{try{
+            if (!live() || operation != generation) return;
             if(output){
                 byte[] current=AppPreferences.snapshot(this);
                 byte[] bytes=request==33?SettingsBackup.encodePortable(current):current;
-                VerifiedBackup.write(getContentResolver(),uri,bytes);
+                ContentResolver provider = getContentResolver();
+                // Opening in truncate mode can already change a document. Finish a claimed write.
+                if (!live() || operation != generation) return;
+                VerifiedBackup.write(provider, uri, bytes);
                 runOnUiThread(()->{if(operation==generation&&live()){busy=false;status.setText(request==33?"已导出并核对共用设置，包括语音格式、补全与下一词、光标和数字面板联想。":"设置备份已写入并读回核对；词库与常用语需另行备份。");}});
             }else{
-                byte[] bytes;try(InputStream stream=getContentResolver().openInputStream(uri)){bytes=SettingsBackup.read(stream);}
+                ContentResolver provider = getContentResolver();
+                if (!live() || operation != generation) return;
+                byte[] bytes;try(InputStream stream=provider.openInputStream(uri)){bytes=SettingsBackup.read(stream);}
                 preparePreview(bytes,operation);
             }
         }catch(Exception error){runOnUiThread(()->failed(operation,"文件操作未完成："+(error instanceof IOException?error.getMessage():"请检查文件权限或存储空间")));}});
@@ -169,6 +192,11 @@ public final class SettingsBackupActivity extends Activity {
                 "修复已保存并在本次进程读回一致。故障副本留在本应用私有目录："+evidence.getName()+"。本次进程继续暂停，请自行重启应用及输入法后核对；设备持久性仍需实际核对。自动学习及剪贴板记录已关闭，须分别重新确认开启。");}});
         }catch(Exception error){runOnUiThread(()->failed(operation,error instanceof IOException?error.getMessage():"保存结果未确认，请保留现场并核对；未自动重试。"));}});
     }
+    @Override protected void onSaveInstanceState(Bundle out) {
+        out.putInt(DocumentPickerRequests.STATE_KEY, DocumentPickerRequests.nextCode());
+        super.onSaveInstanceState(out);
+    }
+
     @Override protected void onResume() {
         super.onResume();
         foreground = true;
@@ -187,6 +215,7 @@ public final class SettingsBackupActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        closed = true;
         generation++;
         foreground = false;
         pendingPreview = null;

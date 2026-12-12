@@ -52,6 +52,7 @@ public abstract class ContentResolver {
 }''', encoding='utf-8')
     files += [uri, src / 'VerifiedBackup.java', here / 'VerifiedBackupChecks.java']
     files += sorted(stub.glob('*.java'))
+    files += [src / 'DocumentPickerRequests.java', here / 'DocumentPickerRequestsChecks.java']
     tracked = files + [here / 'HostDirectorySyncModel.java']
     result = {'scope': 'Host-only production codec, adapter and recovery files with synthetic SharedPreferences. Separate labelled directory-sync model when needed. No Android acceptance.',
               'Android': 'NOT_RUN', 'power_loss_durability': 'NOT_RUN',
@@ -93,6 +94,7 @@ public abstract class ContentResolver {
         classes = compile_lane('classes', files)
         java('checks', classes, 'SettingsBackupChecks')
         java('backup-export', classes, 'VerifiedBackupChecks')
+        java('document-requests', classes, 'DocumentPickerRequestsChecks')
         probe = java('filesystem-probe', classes, 'SettingsHostFilesystemProbe', out / 'filesystem-probe-fixtures')
         if 'HOST_DIRECTORY_SYNC=AVAILABLE\n' in probe:
             result['host_directory_sync'] = 'AVAILABLE_API_CALL_RETURNED'

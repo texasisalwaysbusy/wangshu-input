@@ -10,7 +10,7 @@ import java.io.*;
 
 /** Local authored dictionary and phrases, including backup and blocked-store recovery. */
 public final class PersonalActivity extends Activity {
-    private static final int IMPORT = 21, EXPORT = 22, RECOVER = 23, EXPORT_LEGACY = 24;
+    private static final int IMPORT = 21, RECOVER = 23;
     @Override public android.content.SharedPreferences getSharedPreferences(String name,int mode){return AppPreferences.managed(name)?AppPreferences.open(this,name):super.getSharedPreferences(name,mode);}
 
     private String tab="words";
@@ -58,7 +58,7 @@ public final class PersonalActivity extends Activity {
 
 
     private String operationMessage="导入只在预览确认后写入；备份不包含剪贴板或录音。";
-    @Override public void onCreate(Bundle saved){super.onCreate(saved);tab=saved!=null?saved.getString("tab","words"):getIntent().getBooleanExtra("favorites",false)?"favorites":getIntent().getBooleanExtra("phrases",false)?"phrases":"words";openStore();}
+    @Override public void onCreate(Bundle saved){super.onCreate(saved);if (saved != null) DocumentPickerRequests.restore(saved.getInt(DocumentPickerRequests.STATE_KEY, 0x100));tab=saved!=null?saved.getString("tab","words"):getIntent().getBooleanExtra("favorites",false)?"favorites":getIntent().getBooleanExtra("phrases",false)?"phrases":"words";openStore();}
     private int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
     private TextView label(String text,int size){TextView v=new TextView(this);v.setText(text);v.setTextSize(size);v.setTextColor(getColor(R.color.ink));v.setPadding(0,dp(8),0,dp(8));return v;}
     private void button(LinearLayout target,String text,Runnable action){Button b=new Button(this);b.setText(text);b.setAllCaps(false);b.setMinHeight(dp(48));KeyboardSkin.key(this,b,false);b.setOnClickListener(v->action.run());target.addView(b,new LinearLayout.LayoutParams(-1,-2));}
@@ -104,26 +104,62 @@ public final class PersonalActivity extends Activity {
         }
         button(panel,"从 JSON / TSV 文件合并导入",()->{if(!busy){
             closeDataPreview();
-            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").putExtra(Intent.EXTRA_MIME_TYPES,new String[]{"application/json","text/tab-separated-values","text/plain","application/octet-stream"}),IMPORT);
+            selectDocument(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").putExtra(Intent.EXTRA_MIME_TYPES,new String[]{"application/json","text/tab-separated-values","text/plain","application/octet-stream"}),IMPORT);
         }});
         button(panel,"备份个人数据",()->exportFile(false));
         button(panel,"导出词库与常用语（旧版兼容）",()->exportFile(true));
         panel.addView(label("备份上限为 1 MiB，含至多 2000 个词条、1000 条常用语和 64 项收藏。完整 V2 备份包含收藏列表，即使当前没有收藏。旧版兼容导出只含词库与常用语。TSV 接受拼音和词条两列。",12));button(panel,"返回",this::finish);
     }
     private PersonalStore.BackupPlan pendingExport;
+    private int pendingExportRequest;
+    private boolean pendingExportLegacy;
+    private int preparationGeneration;
+    private volatile boolean exportClosed;
+
+    private int pendingReadRequest;
+    private int pendingReadKind;
+
+    private void selectDocument(Intent intent, int kind) {
+        if (busy || !foreground || exportClosed || pendingExport != null || pendingReadKind != 0) return;
+        int code = DocumentPickerRequests.claim();
+        if (code < 0) {
+            status("文件选择次数已达上限，未打开文件选择器。");
+            return;
+        }
+        pendingReadRequest = code;
+        pendingReadKind = kind;
+        try {
+            startActivityForResult(intent, code);
+        } catch (RuntimeException unavailable) {
+            pendingReadKind = 0;
+            status("无法打开文件选择器，未读取文件。");
+        }
+    }
 
     private void exportFile(boolean legacy) {
-        if (busy || !foreground || store == null) return;
+        if (busy || !foreground || store == null || pendingExport != null || pendingReadKind != 0 || exportClosed) return;
         closeDataPreview();
-        pendingExport = null;
+        final int generation = preparationGeneration;
+        final PersonalStore source = store;
         busy = true;
         status("正在核对备份内容…");
         io.execute(() -> {
             try {
-                PersonalStore.BackupPlan plan = store.prepareBackup(legacy);
+                PersonalStore.BackupPlan plan = source.prepareBackup(legacy);
                 runOnUiThread(() -> {
                     busy = false;
-                    if (!foreground || isFinishing() || isDestroyed()) return;
+                    if (exportClosed || isFinishing() || isDestroyed()) return;
+                    if (!foreground || generation != preparationGeneration || store != source) {
+                        status("备份检查已失效，请重新选择。");
+                        return;
+                    }
+                    int request = DocumentPickerRequests.claim();
+                    if (request < 0) {
+                        status("备份请求编号已用尽，未打开文件选择器。");
+                        return;
+                    }
+                    pendingExportRequest = request;
+                    pendingExportLegacy = legacy;
                     pendingExport = plan;
                     try {
                         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT)
@@ -131,7 +167,7 @@ public final class PersonalActivity extends Activity {
                                 .setType("application/json")
                                 .putExtra(Intent.EXTRA_TITLE,
                                         legacy ? "wangshu-personal-v1.json" : "wangshu-personal.json");
-                        startActivityForResult(intent, legacy ? EXPORT_LEGACY : EXPORT);
+                        startActivityForResult(intent, request);
                     } catch (RuntimeException unavailable) {
                         pendingExport = null;
                         status("无法打开保存位置，未导出。");
@@ -140,7 +176,8 @@ public final class PersonalActivity extends Activity {
             } catch (IOException | RuntimeException failure) {
                 runOnUiThread(() -> {
                     busy = false;
-                    if (isFinishing() || isDestroyed()) return;
+                    if (exportClosed || isFinishing() || isDestroyed() || !foreground ||
+                            generation != preparationGeneration || store != source) return;
                     status("备份检查未通过，未写入文件。");
                     if (failure instanceof PersonalStore.LegacyWordException) error(failure.getMessage());
                     else if (failure instanceof PersonalStore.StaleDataException)
@@ -205,7 +242,7 @@ public final class PersonalActivity extends Activity {
         button(panel,"选择 JSON 备份",()->{
             if(busy)return;
             closeDataPreview();
-            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+            selectDocument(new Intent(Intent.ACTION_OPEN_DOCUMENT)
                     .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
                     .putExtra(Intent.EXTRA_MIME_TYPES,new String[]{"application/json","text/plain","application/octet-stream"}),RECOVER);
         });
@@ -400,6 +437,7 @@ public final class PersonalActivity extends Activity {
     }
 
     @Override protected void onPause() {
+        ++preparationGeneration;
         foreground = false;
         EntryEditor editor = activeEntryEditor;
         if (editor != null && editor.dialog.isShowing()) {
@@ -419,7 +457,7 @@ public final class PersonalActivity extends Activity {
         if (draft != null && !isFinishing() && !isDestroyed()) openEntryEditor(draft);
     }
 
-    @Override protected void onSaveInstanceState(Bundle out){out.putString("tab",tab);super.onSaveInstanceState(out);}
+    @Override protected void onSaveInstanceState(Bundle out){out.putInt(DocumentPickerRequests.STATE_KEY, DocumentPickerRequests.nextCode());out.putString("tab",tab);super.onSaveInstanceState(out);}
     private void error(String message){if(!isFinishing()&&!isDestroyed())new AlertDialog.Builder(this).setTitle("未完成").setMessage(message).setPositiveButton("知道了",null).show();}
     private void status(String message){operationMessage=message;if(operationStatus!=null)operationStatus.setText(message);}
     private byte[] importBytes(android.net.Uri uri)throws IOException {
@@ -445,10 +483,15 @@ public final class PersonalActivity extends Activity {
             catch(PersonalStore.StaleDataException stale){runOnUiThread(()->{busy=false;if(isFinishing()||isDestroyed())return;status("本机个人数据已变化，本次导入未写入。请重新选择并预览文件。");show();});}
             catch(IOException e){runOnUiThread(()->{busy=false;status(e instanceof PersonalStore.UnconfirmedSaveException?e.getMessage():"合并未完成，请检查本机存储。");error(e instanceof PersonalStore.UnconfirmedSaveException?e.getMessage():"未能完成合并，请检查容量或本机存储空间。");});}});
     }
-    @Override protected void onActivityResult(int request, int result, Intent intent) {
-        super.onActivityResult(request, result, intent);
-        boolean exporting = request == EXPORT || request == EXPORT_LEGACY;
+    @Override protected void onActivityResult(int code, int result, Intent intent) {
+        super.onActivityResult(code, result, intent);
+        if (exportClosed || isFinishing() || isDestroyed()) return;
+        boolean exporting = pendingExport != null && code == pendingExportRequest;
+        if (!exporting && (pendingReadKind == 0 || code != pendingReadRequest)) return;
+        final int request = exporting ? 0 : pendingReadKind;
+        if (!exporting) pendingReadKind = 0;
         PersonalStore.BackupPlan selected = exporting ? pendingExport : null;
+        final boolean legacy = pendingExportLegacy;
         if (exporting) pendingExport = null;
         if (result != RESULT_OK || intent == null || intent.getData() == null || busy) {
             if (exporting && !busy) status("已取消备份。");
@@ -456,9 +499,10 @@ public final class PersonalActivity extends Activity {
         }
         android.net.Uri uri = intent.getData();
         if (request == RECOVER) { prepareRecovery(uri); return; }
-        if (request != IMPORT && !exporting) return;
-        if (exporting && selected == null) {
-            status("原备份请求已失效，请重新选择。");
+        if (exporting && (exportClosed || isFinishing() || isDestroyed())) return;
+        if (exporting && (!"content".equals(uri.getScheme()) || uri.getAuthority() == null ||
+                uri.getAuthority().isEmpty())) {
+            status("保存位置无效，未写入文件。");
             return;
         }
         busy = true;
@@ -470,8 +514,12 @@ public final class PersonalActivity extends Activity {
                 runOnUiThread(()->{if(isFinishing()||isDestroyed()){busy=false;return;}importPreview(parsed.format,plan);});
             }
             else {
-                byte[] bytes = store.confirmBackup(selected, request == EXPORT_LEGACY);
-                VerifiedBackup.write(getContentResolver(),uri,bytes);
+                if (exportClosed || isFinishing() || isDestroyed()) return;
+                byte[] bytes = store.confirmBackup(selected, legacy);
+                ContentResolver resolver = getContentResolver();
+                // Opening with "wt" can truncate. Finish a claimed write and its readback.
+                if (exportClosed || isFinishing() || isDestroyed()) return;
+                VerifiedBackup.write(resolver, uri, bytes);
                 runOnUiThread(()->{busy=false;if(!isFinishing()&&!isDestroyed()){status("备份已写入并读回核对。");Toast.makeText(this,"备份文件已核对",Toast.LENGTH_LONG).show();}});
             }
         }catch(Exception e){runOnUiThread(()->{
@@ -485,6 +533,8 @@ public final class PersonalActivity extends Activity {
         });}});
     }
     @Override protected void onDestroy() {
+        exportClosed = true;
+        pendingReadKind = 0;
         pendingExport = null;
         foreground = false;
         pausedEntryDraft = null;
