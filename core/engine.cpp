@@ -14,6 +14,8 @@
 #include <filesystem>
 #include <stdexcept>
 #include <queue>
+#include <iterator>
+#include <unordered_set>
 
 namespace wangshu {
 static std::vector<std::string> fields(const std::string& line){std::vector<std::string> f;size_t start=0;while(start<line.size()){size_t end=line.find('\t',start);if(end==std::string::npos){f.push_back(line.substr(start));break;}f.push_back(line.substr(start,end-start));start=end+1;}return f;}
@@ -104,6 +106,48 @@ static void composeBest(const std::vector<Candidate>& prefixes,const std::vector
     }
     trim(destination,pinyin::kBeamWidth);
 }
+// Every full-spelling path to a given offset has the same annotation.
+// Rank lightweight references first. Once the beam is full, lower scores
+// cannot enter it, but equal scores must still compete in byte order.
+struct FullSpellingPath {
+    const std::string* prefix;
+    const std::string* suffix;
+    int score;
+};
+
+static void selectFullSpellings(std::vector<FullSpellingPath>& paths,
+                                std::vector<Candidate>& destination,
+                                const std::string& key, bool finalOffset) {
+    for (const auto& old : destination)
+        paths.push_back({&old.text, nullptr, old.score});
+    std::sort(paths.begin(), paths.end(), [](const auto& a, const auto& b) {
+        return a.score > b.score;
+    });
+    std::vector<Candidate> selected;
+    // Keep references to selected texts stable throughout deduplication.
+    selected.reserve(paths.size());
+    {
+        std::unordered_set<std::string_view> seen;
+        seen.reserve(std::min(paths.size(), pinyin::kBeamWidth));
+        for (const auto& path : paths) {
+            if (selected.size() >= pinyin::kBeamWidth && path.score < selected.back().score)
+                break;
+            std::string text;
+            text.reserve(path.prefix->size() + (path.suffix ? path.suffix->size() : 0));
+            text += *path.prefix;
+            if (path.suffix) text += *path.suffix;
+            selected.push_back({std::move(text), {}, path.score});
+            if (!seen.insert(selected.back().text).second) selected.pop_back();
+        }
+    }
+    std::sort(selected.begin(), selected.end(), better);
+    if (selected.size() > pinyin::kBeamWidth) selected.resize(pinyin::kBeamWidth);
+    if (finalOffset)
+        for (auto& candidate : selected) candidate.annotation = key;
+    destination.assign(std::make_move_iterator(selected.begin()),
+                       std::make_move_iterator(selected.end()));
+}
+
 bool Engine::load(const std::string& directory){
     auto path=std::filesystem::u8path(directory);
     std::ifstream dictionary(path/"pinyin.tsv"),symbols(path/"symbols.tsv");if(!dictionary||!symbols)return false;
@@ -265,6 +309,7 @@ std::vector<Candidate> Engine::lookupImpl(const std::string& raw, size_t limit, 
                     char16_t first = 0;
                     int internalBonus = 0;
                 };
+                std::vector<FullSpellingPath> paths;
                 size_t abbreviatedTail = 0;
                 bool ordinaryEnding = false;
                 std::vector<std::vector<Candidate>> dp(key.size()+1);dp[0].push_back({"","",0});
@@ -289,6 +334,8 @@ std::vector<Candidate> Engine::lookupImpl(const std::string& raw, size_t limit, 
                         for (size_t j = 1; j < text.size(); ++j)
                             context[k].internalBonus += pinyin::adjacentCharacterBonus(text[j-1], text[j]);
                     }
+                    paths.clear();
+                    paths.reserve(dp[i+len].size() + dp[i].size() * count);
                     for (const auto& prefix : dp[i]) {
                         const auto text = utf16(prefix.text);
                         for (size_t k = 0; k < count; ++k) {
@@ -299,10 +346,10 @@ std::vector<Candidate> Engine::lookupImpl(const std::string& raw, size_t limit, 
                             const int score = clampScore(static_cast<int64_t>(prefix.score) +
                                 word.score/100 - pinyin::kLexicalNormalizer +
                                 static_cast<int64_t>(len*len*20) + boundary + context[k].internalBonus);
-                            dp[i+len].push_back({prefix.text+word.text,key,score});
+                            paths.push_back({&prefix.text, &word.text, score});
                         }
                     }
-                    trim(dp[i+len],pinyin::kBeamWidth);
+                    selectFullSpellings(paths, dp[i+len], key, i + len == key.size());
                 }
                 // A vowel-less reading such as m or hm would otherwise prevent
                 // the abbreviation pass altogether. Reuse the best full prefix
