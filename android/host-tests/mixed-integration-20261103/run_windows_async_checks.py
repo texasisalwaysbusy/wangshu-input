@@ -2,28 +2,40 @@ from pathlib import Path
 import subprocess,sys,json,hashlib
 r=Path(__file__).resolve().parents[1];source=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else r/'source';out=Path(sys.argv[2]).resolve();out.mkdir(exist_ok=False,parents=True)
 helper=(Path(__file__).resolve().parent/'run_render_checks.py').read_text();ns={};exec(helper[helper.index('def take('):helper.index('fragments=')],ns);take=ns['take'];s=(source/'windows/text_service.cpp').read_text()
-parts={n:take(s,sig) for n,sig in {'session':'HRESULT EditSession::DoEditSession(', 'candidate':'    bool sameCandidateComposition(', 'complete':'    void completeAsync(', 'accepts':'    bool acceptsAsync(', 'commit':'    bool commit('}.items()}
+parts={n:take(s,sig) for n,sig in {'input':'    static std::string compositionInput(', 'session':'HRESULT EditSession::DoEditSession(', 'candidate':'    bool sameCandidateComposition(', 'complete':'    void completeAsync(', 'accepts':'    bool acceptsAsync(', 'commit':'    bool commit('}.items()}
 code=r'''
 #include <string>
 #include <memory>
 #include <iostream>
 #include <stdexcept>
 #include "mixed_composition.h"
+#include "../windows/symbol_panel.h"
+#include <cstdlib>
 using HRESULT=int;using TfEditCookie=int;constexpr HRESULT S_OK=0,E_ABORT=-1,E_FAIL=-2,E_ACCESSDENIED=-3,E_OUTOFMEMORY=-4,TF_S_ASYNC=1;
 #define SUCCEEDED(x) ((x)>=0)
 #define FAILED(x) ((x)<0)
 std::wstring wide(const std::string& s){return std::wstring(s.begin(),s.end());}
-struct ITfRange{void Release(){}};struct ITfContext{};struct Composition{ITfRange range;HRESULT GetRange(ITfRange** p){*p=&range;return S_OK;}};
+struct ITfRange{void Release(){}};struct ITfContext{};
+struct SelectedPreedit {std::unique_ptr<ITfRange> range;};struct Composition{ITfRange range;HRESULT GetRange(ITfRange** p){*p=&range;return S_OK;}};
 struct CandidateProof{std::string input;bool ranking=false,autoLearn=false;};
 struct VoiceGuard{VoiceGuard(ITfContext*){}HRESULT DoEditSession(int){return S_OK;}};
 struct TextService {
+ // The mixed text tests never start a speech or selected-range operation.
+ bool voiceWriteStarted=false,voiceUndo=false,voicePosition=false;ITfContext* voiceTarget=nullptr;
+ static constexpr auto VoiceUndoHint=L"undo",VoiceWriteUnconfirmedHint=L"unconfirmed";
+ bool confirmVoiceWrite(ITfContext*,TfEditCookie,const std::wstring&,unsigned long long,unsigned long long,bool){std::abort();}
+ void clearSelectedPreedit(){selectedPreedit.reset();compositionText.clear();}
+ void invalidatePending(){++revision;pendingRevision=0;}
  unsigned long long revision=11,pendingRevision=11,voiceGeneration=1;bool learningWriteFailed=false;int requests=0;bool manager=true,loaded=true,privateInput=false,allowed=true,focus=true;std::string buffer="nihao`OpenAI`",voiceReview,voiceRecovery;std::wstring document=L"nihaoOpenAI",status;size_t page=2;int writes=0,updates=0;HRESULT writeResult=S_OK;Composition owned;Composition* composition=&owned;ITfContext context;ITfContext* composingContext=&context;
  HRESULT request(ITfContext*,const std::wstring& value,bool,bool,bool,const CandidateProof*){requests++;writes++;document=value;return S_OK;}
+ std::shared_ptr<SelectedPreedit> selectedPreedit;
+ std::wstring compositionText;
+ bool selectedPreeditMatches(ITfContext*,TfEditCookie,ITfRange*,const std::shared_ptr<SelectedPreedit>&){std::abort();}
  bool sameCompositionRange(ITfContext*,int,ITfRange*,const std::wstring& expected){return document==expected;}
  bool validCandidate(ITfContext* c,const CandidateProof& p){return focus&&c==&context&&buffer==p.input;}
  bool personalizationAllowed(ITfContext*,int){return allowed;}void updateInputPrivacy(bool b){privateInput=b;}void stopVoice(){voiceReview.clear();}void retainVoice(){}HRESULT checkVoicePosition(ITfContext*,int,unsigned long long){return S_OK;}void recordConfirmedSelection(ITfContext*,const CandidateProof&,unsigned long long){}void finishLearningStatus(){}void update(){updates++;}
  HRESULT edit(ITfContext*,int,const std::wstring& text,bool,bool*,unsigned long long*){if(!allowed)return E_ACCESSDENIED;if(FAILED(writeResult))return writeResult;writes++;document=text;return S_OK;}
-'''+ '\n'.join(parts[n] for n in ['candidate','complete','accepts','commit'])+r'''
+'''+ '\n'.join(parts[n] for n in ['input','candidate','complete','accepts','commit'])+r'''
 };
 struct EditSession {
  TextService* service;ITfContext* context;bool executed=false,notify=true,speech=false,guarded=true,finish=true;unsigned long long expectedRevision=11,voiceGeneration=1;CandidateProof proof;std::wstring text=L"chosen OpenAI";

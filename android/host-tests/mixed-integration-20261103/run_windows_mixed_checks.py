@@ -3,7 +3,7 @@ import subprocess,sys,json,hashlib
 r=Path(__file__).resolve().parents[1];source=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else r/'source';out=Path(sys.argv[2]).resolve();out.mkdir(exist_ok=False,parents=True)
 # Reuse just the extractor definition, without importing a runner with side effects.
 helper=(Path(__file__).resolve().parent/'run_render_checks.py').read_text();ns={};exec(helper[helper.index('def take('):helper.index('fragments=')],ns);take=ns['take']
-s=(source/'windows/text_service.cpp').read_text();parts={n:take(s,sig) for n,sig in {'eats':'    bool eats(', 'key':'    HRESULT keyDownImpl(', 'candidate':'    bool sameCandidateComposition('}.items()}
+s=(source/'windows/text_service.cpp').read_text();parts={n:take(s,sig) for n,sig in {'input':'    static std::string compositionInput(', 'eats':'    bool eats(', 'preedit':'    bool acceptPreeditKey(', 'key':'    HRESULT keyDownImpl(', 'candidate':'    bool sameCandidateComposition('}.items()}
 code=r'''
 #include <string>
 #include <vector>
@@ -11,6 +11,8 @@ code=r'''
 #include <cstring>
 #include <iostream>
 #include "mixed_composition.h"
+#include "../windows/symbol_panel.h"
+#include <cstdlib>
 using HRESULT=int;using BOOL=int;using WPARAM=unsigned;using LPARAM=long;using TfEditCookie=int;
 constexpr HRESULT S_OK=0,E_POINTER=-1,E_FAIL=-2;constexpr BOOL TRUE=1,FALSE=0;
 #define FAILED(x) ((x)<0)
@@ -20,15 +22,29 @@ int GetKeyState(unsigned){return 0;}
 std::wstring wide(const std::string& s){return std::wstring(s.begin(),s.end());}
 struct ITfRange{void Release(){}};
 struct ITfContext{};
+struct SelectedPreedit {std::unique_ptr<ITfRange> range;};
 struct Composition{ITfRange range;HRESULT GetRange(ITfRange** p){*p=&range;return S_OK;}};
-struct CandidateProof{std::string input;};
+struct CandidateProof{std::string input;ITfContext* context=nullptr;bool fuzzyShortcut=false;};
+// Only the command token is needed here. Never enter the clipboard or voice paths.
+namespace wangshu::clipboard_edit {inline constexpr char Command[]="\\\\clip";}
+constexpr LPARAM PreviousKeyDown=0x40000000;
+constexpr size_t QuickFuzzyPage=static_cast<size_t>(-1);
+constexpr auto VoiceStopPendingHint=L"pending";
 struct Candidate{std::string text;};
 struct Dictionary{std::vector<Candidate> lookup(const std::string& s){return s=="\\alpha"?std::vector<Candidate>{{"alpha"}}:std::vector<Candidate>{};}std::string punctuation(char c,bool){return std::string(1,c);}};
 struct UI{size_t selection(){return 0;}};
 struct Host {
+ bool voiceSapiStarting=false,predictionRequest=false;
+ unsigned long long revision=0,focusEpoch=0;
+ CandidateProof displayed;
+ void startClipboard(ITfContext*){std::abort();}
+ bool commit(ITfContext*,const std::string&,bool,const CandidateProof*){std::abort();}
  bool loaded=true,chinese=true,math=false,listening=false,reject=false;std::string buffer,calculation,voiceReview,voiceRecovery;std::wstring status,document;size_t page=0;std::vector<Candidate> candidates;UI* uiCandidates=nullptr;int selects=0,requests=0;Composition owned;Composition* composition=&owned;ITfContext context;ITfContext* composingContext=&context;
- static bool ctrl(){return false;}static bool shift(){return false;}static char character(WPARAM k){return k>=1000?char(k-1000):k==VK_SPACE?' ':0;}bool disabled(ITfContext*){return false;}Dictionary& dictionary(){static Dictionary d;return d;}void clearCalculation(){calculation.clear();}void invalidatePending(){}void update(){}void startVoice(ITfContext*){}void stopVoice(bool=false){}std::vector<Candidate> personalLookup(const std::string&,size_t){return {};}
+ static bool ctrl(){return false;}static bool shift(){return false;}static char character(WPARAM k){return k>=1000?char(k-1000):k==VK_SPACE?' ':0;}bool disabled(ITfContext*){return false;}Dictionary& dictionary(){static Dictionary d;return d;}void clearCalculation(){calculation.clear();}void invalidatePending(){++revision;}void update(){}void startVoice(ITfContext*){std::abort();}bool stopVoice(bool=false){std::abort();}std::vector<Candidate> personalLookup(const std::string&,size_t){return {};}
  HRESULT request(ITfContext*,const std::wstring& text,bool){requests++;if(reject)return E_FAIL;document=text;return S_OK;}bool commit(ITfContext*,const std::string& value){document=wide(value);buffer.clear();return true;}bool selectCandidate(ITfContext*,size_t,bool=false,const std::string& suffix=""){selects++;document=L"chosen"+wide(suffix);buffer.clear();return true;}
+ std::shared_ptr<SelectedPreedit> selectedPreedit;
+ std::wstring compositionText;
+ bool selectedPreeditMatches(ITfContext*,TfEditCookie,ITfRange*,const std::shared_ptr<SelectedPreedit>&){std::abort();}
  bool sameCompositionRange(ITfContext*,TfEditCookie,ITfRange*,const std::wstring& expected){return expected==document;}
 '''+ '\n'.join(parts.values())+r'''
  void type(char c){BOOL eaten=FALSE;keyDownImpl(&context,1000+static_cast<unsigned char>(c),0,&eaten);}
