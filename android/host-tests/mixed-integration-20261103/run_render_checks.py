@@ -29,6 +29,7 @@ if 'private void updateComposition()' in s:signatures['normal']='private void up
 if 'private void discardPreedit()' in s:signatures['discard']='private void discardPreedit()'
 if 'private boolean insertEditorText(' in s:signatures['commit']='private boolean insertEditorText('
 signatures['reconcile']='private boolean reconcilePreeditSelection('
+signatures['composing']='private boolean hostReportsComposing('
 fragments={n:take(s,sig) for n,sig in signatures.items()}
 code='''package org.wangshu.ime;
 class Base {static class Panel{boolean splitSelectionChanged(){return false;}} Panel personalPanel;public void onUpdateSelection(int a,int b,int c,int d,int e,int f){}}
@@ -41,7 +42,11 @@ public class RenderChecks extends Base {
  static final class TextWrite {TextWrite(RenderChecks host){this(host.owner,host.buffer.toString());}Connection owner;String raw;TextWrite(Connection c,String s){owner=c;raw=s;}}
  SplitSelection.Snapshot snapshotFrom(Connection c){return hostSnapshot;}
  static boolean sameVoiceSnapshot(SplitSelection.Snapshot a,SplitSelection.Snapshot b){return a!=null&&b!=null&&a.start==b.start&&a.end==b.end&&a.text.equals(b.text);}
- static final class Association {void request(){}void selectionChanged(int a,int b,boolean composing,boolean moved){}} Association mathAssociation,phraseAssociation;
+ static final class Association {
+     int requests;
+     void request(){requests++;}
+     void selectionChanged(int a,int b,boolean composing,boolean moved){}
+ } Association mathAssociation,phraseAssociation;
  static final class VoiceUndo {boolean atCaret(int a,int b){return false;}}VoiceUndo voiceUndo;void clearVoiceUndo(){}
  static final class Undo {boolean hasUndo(){return false;}void invalidate(){}}Undo beforeCaret=new Undo();boolean hasVoiceWork(){return false;}void cancelVoice(){}
  static final class BackspaceGesture {static final class DeleteResult {DeleteResult(boolean a,boolean b){}}enum Phase {BULK_PREVIEW,IDLE}Phase phase(){return Phase.IDLE;}}BackspaceGesture backspaceGesture;
@@ -51,6 +56,23 @@ public class RenderChecks extends Base {
 '''+ '\n'.join(fragments.values()).replace('InputConnection c=getCurrentInputConnection()','Connection c=getCurrentInputConnection()').replace('InputConnection connection=getCurrentInputConnection()','Connection connection=getCurrentInputConnection()').replace('InputConnection owner,','Connection owner,')+'''
  static int failures,n;static void check(boolean value,String label){n++;if(!value)failures++;System.out.println((value?"PASS ":"FAIL ")+label);}
  public static void main(String[]args){
+ RenderChecks still=new RenderChecks();
+ still.mathAssociation=new Association();
+ still.onUpdateSelection(4,4,4,4,-1,-1);
+ check(still.mathAssociation.requests==0,"unchanged caret does not restart arithmetic");
+ still.onUpdateSelection(4,4,4,4,1,4);
+ check(still.hostReportsComposing() && still.mathAssociation.requests==1,
+       "stationary composition cancels the old arithmetic request");
+ still.onUpdateSelection(4,4,4,4,0,4);
+ check(still.mathAssociation.requests==1,"continuing composition does not restart arithmetic");
+ still.onUpdateSelection(4,4,4,4,-1,-1);
+ check(!still.hostReportsComposing() && still.mathAssociation.requests==2,
+       "stationary composition end requests a fresh calculation");
+ still.onUpdateSelection(4,4,5,5,0,5);
+ check(still.mathAssociation.requests==3,"simultaneous movement and composition transition notify only once");
+ still.inputSession++;
+ still.onUpdateSelection(5,5,5,5,-1,-1);
+ check(still.mathAssociation.requests==3,"a stale composing session is not a transition");
  RenderChecks f=new RenderChecks();f.buffer.append("nihao`OpenAI`zhongwen");f.updateEntryComposition(new TextWrite(f.owner,f.buffer.toString()));check(f.owner.document.equals("ORIGINAL")&&f.owner.writes==0,"mixed preedit is visible only in the keyboard");check(f.buffer.toString().equals("nihao`OpenAI`zhongwen"),"internal grammar remains exact");f.onUpdateSelection(19,19,0,0,0,19);check(f.buffer.length()==0,"caret-away production callback clears internal composition");check(f.owner.document.equals("ORIGINAL")&&f.owner.finishes==0,"caret-away leaves the document and composition untouched");
  f=new RenderChecks();f.buffer.append("`");f.owner.document="SELECTED";f.backspaceStep();check(f.buffer.length()==0&&f.owner.document.equals("SELECTED")&&f.owner.writes==0,"marker-only Backspace does not clear selected host text");
  f=new RenderChecks();f.buffer.append("`A");f.backspaceStep();check(f.buffer.toString().equals("`")&&f.owner.document.equals("ORIGINAL")&&f.owner.writes==0,"literal backspace edits only pending input");

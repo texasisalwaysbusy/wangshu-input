@@ -1274,6 +1274,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         super.onUpdateSelection(oldStart,oldEnd,newStart,newEnd,candidatesStart,candidatesEnd);
         boolean moved=oldStart!=newStart||oldEnd!=newEnd;
         boolean composing=candidatesStart>=0&&candidatesEnd>candidatesStart;
+        boolean compositionChanged = composing != hostReportsComposing();
         composingSession = inputSession;
         hostComposing = composing;
         boolean cleared=preeditSelection.externalMove(oldStart,oldEnd,newStart,newEnd)
@@ -1281,8 +1282,10 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         if(moved){
             emojiSelectionRevision++;
             if(voiceUndo!=null&&!voiceUndo.atCaret(newStart,newEnd))clearVoiceUndo();
-            if(mathAssociation!=null)mathAssociation.request();
         }
+        // A host can start or finish composing without moving the caret.
+        // request() clears the previous generation before checking eligibility.
+        if (mathAssociation != null && (moved || compositionChanged)) mathAssociation.request();
         if(phraseAssociation!=null)phraseAssociation.selectionChanged(newStart,newEnd,composing,moved);
         editorActions.selection(newStart,newEnd);
         if(moved&&backspaceGesture!=null&&backspaceGesture.phase()==BackspaceGesture.Phase.BULK_PREVIEW)cancelBackspace();
