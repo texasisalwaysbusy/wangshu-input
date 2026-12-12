@@ -18,7 +18,26 @@ static std::wstring guid(){GUID id{};CoCreateGuid(&id);wchar_t out[40];StringFro
 static constexpr unsigned long long Now=1600000000000ULL;
 int wmain(int argc,wchar_t** argv){if(argc!=2&&argc!=3)return 2;auto directory=std::filesystem::path(argv[1])/guid();std::filesystem::create_directories(directory);auto path=[&](const wchar_t* label){return (directory/label).wstring();};
     test("default ranking is disabled and read creates no file",[&]{WindowsPersonalStore store(path(L"missing.json"));auto read=store.readLearningFresh();expect(!read.data.enabled&&read.data.entries.empty()&&!std::filesystem::exists(store.learningPath()),"Missing overlay enabled learning or wrote file");});
-    test("selected terms NFC normalize without compatibility folding",[]{LearningData data;data.record("NI'HAO","e\xcc\x81",Now);data.record("nihao","\xc3\xa9",Now);data.pin("symbol","𝕏",true,Now);data.pin("symbol","X",true,Now);expect(data.entries.size()==3&&data.entries[0].count==2&&data.entries[0].text=="\xc3\xa9","Learning identity normalization changed symbol or duplicated equivalent term");});
+    test("selected terms NFC normalize without compatibility folding",[]{
+        LearningData data;
+        data.record("NI'HAO","e\xcc\x81",Now);
+        data.record("ni'hao","\xc3\xa9",Now);
+        data.pin("symbol","𝕏",true,Now);
+        data.pin("symbol","X",true,Now);
+        expect(data.entries.size()==3&&data.entries[0].count==2&&data.entries[0].text=="\xc3\xa9"&&
+               data.pinned("symbol","𝕏")&&data.pinned("symbol","X"),
+               "Learning identity normalization changed symbol or duplicated equivalent term");
+    });
+    test("NFC does not merge segmented and plain ranking keys",[]{
+        LearningData data;
+        data.record("NI'HAO","e\xcc\x81",Now);
+        data.record("nihao","\xc3\xa9",Now);
+        const auto saved=LearningData::parse(data.serialize());
+        expect(saved.entries.size()==2&&saved.entries[0].key=="ni'hao"&&saved.entries[1].key=="nihao"&&
+               saved.entries[0].text=="\xc3\xa9"&&saved.entries[1].text==saved.entries[0].text&&
+               saved.entries[0].count==1&&saved.entries[1].count==1,
+               "Segmented and plain keys must retain independent counts for the same NFC text");
+    });
     test("codec persists opt-in and Unicode without surrounding input",[]{LearningData data;data.enabled=true;data.record("nihao","你好 👩‍🔬",Now);auto bytes=data.serialize();auto decoded=LearningData::parse(bytes);expect(decoded.enabled&&decoded.entries.size()==1&&decoded.entries[0].text=="你好 👩‍🔬"&&decoded.entries[0].count==1,"Codec lost confirmed term");});
     test("multiline controls invisible direction and whitespace-only terms rejected",[]{for(auto text:{"a\nb","a\tb","a\rb","\xe2\x80\xae" "evil","\xc2\xa0"})expect(rejects([&]{LearningData data;data.record("test",text,Now);}),"Unsupported term retained");});
     test("malformed UTF8 and too-long terms rejected",[]{for(auto text:std::vector<std::string>{"\xff",std::string(65,'a')})expect(rejects([&]{LearningData data;data.record("test",text,Now);}),"Malformed/oversized word accepted");});
