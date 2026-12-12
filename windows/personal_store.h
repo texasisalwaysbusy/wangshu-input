@@ -18,6 +18,7 @@ struct PersonalSnapshot {
     PersonalData data;
     std::string revision; // Exact canonical bytes, not a collision-prone revision hash.
     bool fromBackup=false;
+    bool legacyFallback=false;
 };
 struct PersonalFileState {
     std::string content;
@@ -31,7 +32,7 @@ class PersonalImportPreview {
     std::optional<PersonalFileState> main_,backup_;
     PersonalData data_;
     size_t addedWords_=0,addedPhrases_=0,addedFavorites_=0;
-    bool repair_=false,fromBackup_=false;
+    bool repair_=false,fromBackup_=false,legacyFallback_=false;
 public:
     const PersonalData& data()const{return data_;}
     size_t addedWords()const{return addedWords_;}
@@ -39,7 +40,28 @@ public:
     size_t addedFavorites()const{return addedFavorites_;}
     bool repair()const{return repair_;}
     bool usesLocalBackup()const{return fromBackup_;}
+    bool legacyFallback()const{return legacyFallback_;}
 };
+// An exact restore owns its decoded contents and is never a merge preview.
+class PersonalRestorePreview {
+    friend class WindowsPersonalStore;
+    PersonalRestorePreview() = default;
+    std::wstring path_;
+    std::string stamp_, prior_;
+    std::optional<PersonalFileState> main_, backup_, proof_;
+    PersonalData data_;
+    size_t wordsIn_ = 0, wordsOut_ = 0, phrasesIn_ = 0, phrasesOut_ = 0;
+    size_t favoritesIn_ = 0, favoritesOut_ = 0;
+public:
+    const PersonalData& data() const { return data_; }
+    size_t addedWords() const { return wordsIn_; }
+    size_t removedWords() const { return wordsOut_; }
+    size_t addedPhrases() const { return phrasesIn_; }
+    size_t removedPhrases() const { return phrasesOut_; }
+    size_t addedFavorites() const { return favoritesIn_; }
+    size_t removedFavorites() const { return favoritesOut_; }
+};
+
 class BackupRecoveryPreview {
     friend class WindowsPersonalStore;
     std::wstring path_;
@@ -105,6 +127,7 @@ class WindowsPersonalStore {
     std::string stamp_;
     PersonalSnapshot cache_;
     bool haveCache_=false;
+    bool watchProof_=false;
     PersonalSnapshot readUncached()const;
     static std::optional<PersonalFileState> inspectFile(const std::wstring& path);
     static BackupRecoveryPreview inspectRecovery(const std::wstring& path);
@@ -135,6 +158,10 @@ public:
     PersonalSnapshot modify(const std::string& expected,const std::function<void(PersonalData&)>& action);
     PersonalSnapshot merge(const PersonalData& incoming);
     PersonalImportPreview previewImport(const PersonalData& incoming);
+    PersonalRestorePreview previewExact(const std::string& selectedBytes);
+    PersonalSnapshot confirmExact(const PersonalRestorePreview& preview);
+    static void exportLegacyNew(const std::wstring& path, const PersonalData& data);
+    static void exportFullNew(const std::wstring& path, const PersonalData& data);
     BackupRecoveryPreview previewBackup(const std::string& expected) const;
     PersonalSnapshot restoreBackup(const BackupRecoveryPreview& preview);
     // Confirm exactly the displayed merge or repair while the original files match.

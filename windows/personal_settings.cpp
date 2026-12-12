@@ -67,7 +67,7 @@ struct App {
             ShowWindow(item(id),clipboardMode()||favoritesMode()?SW_HIDE:SW_SHOW);
         for(int id:{New,Delete})ShowWindow(item(id),favoritesMode()?SW_HIDE:SW_SHOW);
         ShowWindow(item(Import),ranking()?SW_HIDE:SW_SHOW);
-        SetWindowTextW(item(Import),clipboardMode()?L"预览恢复…":L"导入合并…");
+        SetWindowTextW(item(Import),clipboardMode()?L"预览恢复…":L"导入或恢复…");
         SetWindowTextW(item(Export),ranking()?L"准备回退到旧版…":clipboardMode()?L"备份历史…":L"备份到新文件…");
         SetWindowTextW(item(New),ranking()?L"新增固定项":L"新增");SetWindowTextW(item(Save),ranking()?L"固定候选":L"保存");SetWindowTextW(item(Delete),ranking()?L"忘记个人权重":L"删除");SetWindowTextW(item(Recover),ranking()?L"恢复排序备份":L"恢复有效备份");
         SendMessageW(item(Key),EM_SETREADONLY,FALSE,0);SendMessageW(item(Text),EM_SETREADONLY,FALSE,0);
@@ -410,7 +410,10 @@ struct App {
             }
         }else{
             auto preview=store->previewBackup(snapshot.revision);
-            if(MessageBoxW(window,L"将有效备份恢复为当前数据？损坏原文件将另行保留。",L"恢复确认",MB_OKCANCEL|MB_ICONQUESTION)==IDOK){
+            const auto question = snapshot.legacyFallback
+                ? L"主文件含旧版无法读取的词条。恢复将继续使用当前备份，主文件原文会另存为 .invalid。要恢复吗？"
+                : L"将有效备份恢复为当前数据？损坏原文件将另行保留。";
+            if(MessageBoxW(window,question,L"恢复确认",MB_OKCANCEL|MB_ICONQUESTION|MB_DEFBUTTON2)==IDOK){
                 snapshot=store->restoreBackup(preview);
                 reload();
             }
@@ -463,7 +466,8 @@ struct App {
         EnableWindow(item(Recover),snapshot.fromBackup);
         auto status=L"本地 · "+std::to_wstring(snapshot.data.words.size())+L" 个词条 / "+
             std::to_wstring(snapshot.data.phrases.size())+L" 条常用语";
-        status+=snapshot.fromBackup?L" · 正在使用有效备份，确认恢复后可编辑。":
+        status+=snapshot.legacyFallback?L" · 旧版词库。请先确认恢复或导入主文件。":
+            snapshot.fromBackup?L" · 正在使用有效备份，确认恢复后可编辑。":
             L" · 不记录按键、剪贴板或录音";
         SetWindowTextW(item(Status),status.c_str());
     }
@@ -596,10 +600,45 @@ struct App {
     }
     void importFile(){
         if(clipboardMode()){importClipboard();return;}
-        if(ranking())return;
-        auto path=choose(false);
-        if(path.empty())return;
-        auto incoming=wangshu::WindowsPersonalStore::parseImport(wangshu::WindowsPersonalStore::readExternal(path));
+        if (ranking() || loading || !store) return;
+        const auto view = viewGeneration;
+        const auto edit = editGeneration;
+        const auto currentTab = SendMessageW(item(Tab), CB_GETCURSEL, 0, 0);
+        const auto owner = store.get();
+        const auto hadError = readError;
+        const auto stillCurrent = [&] {
+            return !loading && readError == hadError && owner == store.get() &&
+                   view == viewGeneration && edit == editGeneration &&
+                   currentTab == SendMessageW(item(Tab), CB_GETCURSEL, 0, 0);
+        };
+        auto path = choose(false);
+        if (path.empty() || !stillCurrent()) return;
+        const auto selectedBytes = wangshu::WindowsPersonalStore::readExternal(path);
+        const int mode = MessageBoxW(window,
+            L"是　合并导入，保留本机已有条目。\n否　按完整 V2 备份精确恢复，将移除备份中没有的条目。\n下一步可预览并取消。",
+            L"选择导入方式", MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON1);
+        if (!stillCurrent()) return;
+        if (mode == IDNO) {
+            if (hadError) throw std::runtime_error("请先恢复可读的本机词库");
+            const auto plan = store->previewExact(selectedBytes);
+            const auto row = [](const wchar_t* kind, size_t add, size_t remove, size_t total) {
+                return std::wstring(kind) + L"　新增 " + std::to_wstring(add) + L"，移除 " +
+                       std::to_wstring(remove) + L"，恢复后 " + std::to_wstring(total) + L"\n";
+            };
+            const auto text = row(L"词条", plan.addedWords(), plan.removedWords(), plan.data().words.size()) +
+                row(L"常用语", plan.addedPhrases(), plan.removedPhrases(), plan.data().phrases.size()) +
+                row(L"收藏", plan.addedFavorites(), plan.removedFavorites(), plan.data().favorites.size()) +
+                L"\n将按备份顺序替换这三类数据。若已有本机词库，先在原目录另存完整副本。学习排序、设置和剪贴板保持不变。";
+            if (MessageBoxW(window, text.c_str(), L"确认精确恢复",
+                            MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK) return;
+            if (!stillCurrent()) return;
+            snapshot = store->confirmExact(plan);
+            reload();
+            SetWindowTextW(item(Status), L"已按完整备份恢复。有原词库时，恢复前副本位于同目录的 .before-restore.json 文件。");
+            return;
+        }
+        if (mode != IDYES) return;
+        auto incoming=wangshu::WindowsPersonalStore::parseImport(selectedBytes);
         auto preview=store->previewImport(incoming);
         auto& merged=preview.data();
         const bool repair=preview.repair();
@@ -611,10 +650,12 @@ struct App {
             std::to_wstring(merged.phrases.size())+L" 条常用语、"+
             std::to_wstring(merged.favorites.size())+L" 项收藏。\n";
         if(repair)message+=L"将以所选备份修复，损坏文件另存保留。";
+        else if(preview.legacyFallback())message+=L"主文件含旧版无法读取的词条。将按旧版选择合并本机备份与所选文件，另存主文件原文为 .invalid。需要合并主文件时，请取消并选择该文件。";
         else if(preview.usesLocalBackup())message+=L"将有效本机备份与所选文件合并，损坏主文件另存保留。";
         else message+=L"保留已有内容。拼音忽略大小写和单引号，同音不同词保留，重复记录只保留一份。";
         message+=L"\n本机文件变化后，请重新预览。";
         if(MessageBoxW(window,message.c_str(),repair?L"备份修复预览":L"导入预览",MB_OKCANCEL|MB_ICONQUESTION)!=IDOK)return;
+        if (!stillCurrent()) return;
         snapshot=store->confirmImport(preview);
         reload();
     }
@@ -633,16 +674,30 @@ struct App {
             SetWindowTextW(item(Status),L"旧版兼容排序已就绪，完整副本已保留。现在可按已确认的方案回退。");
             return;
         }
-        auto current=store->read();
-        if(!current.data.favorites.empty()){
-            int mode=MessageBoxW(window,L"备份是否包含收藏？\n是：完整备份。\n否：导出旧版兼容词库和常用语。",
-                                 L"个人数据备份",MB_YESNOCANCEL|MB_ICONQUESTION);
-            if(mode==IDNO)current.data.favorites.clear();
-            else if(mode!=IDYES)return;
-        }
-        auto path=choose(true);
-        if(path.empty())return;
-        wangshu::WindowsPersonalStore::exportNew(path,current.data);
+        if (loading || readError || !store) return;
+        const auto view = viewGeneration;
+        const auto edit = editGeneration;
+        const auto owner = store.get();
+        const auto tab = SendMessageW(item(Tab), CB_GETCURSEL, 0, 0);
+        const auto stillCurrent = [&] {
+            if (tab != SendMessageW(item(Tab), CB_GETCURSEL, 0, 0) || loading || readError ||
+                    view != viewGeneration || edit != editGeneration || owner != store.get())
+                return false;
+            const auto fresh = store->readFresh();
+            if (fresh.revision != snapshot.revision || fresh.fromBackup != snapshot.fromBackup ||
+                    fresh.legacyFallback != snapshot.legacyFallback)
+                throw std::runtime_error("本机词库已变化，请刷新后重新选择备份。");
+            return true;
+        };
+        if (!stillCurrent()) return;
+        const int mode = MessageBoxW(window,
+            L"是　完整 V2 备份，包含收藏列表，可用于精确恢复。若大于 1 MiB，请改用旧版兼容导出。\n否　旧版兼容备份，只包含词库与常用语。",
+            L"个人数据备份", MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON1);
+        if ((mode != IDYES && mode != IDNO) || !stillCurrent()) return;
+        auto path = choose(true);
+        if (path.empty() || !stillCurrent()) return;
+        if (mode == IDYES) wangshu::WindowsPersonalStore::exportFullNew(path, snapshot.data);
+        else wangshu::WindowsPersonalStore::exportLegacyNew(path, snapshot.data);
         MessageBoxW(window,L"备份已写入所选文件。",L"备份完成",MB_OK|MB_ICONINFORMATION);
     }
     void resize(){

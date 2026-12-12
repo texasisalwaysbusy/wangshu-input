@@ -199,7 +199,160 @@ static int checkStorageSchemas(const std::filesystem::path& parent) {
     return 0;
 }
 
+static int checkPersonalUpgrade(const std::filesystem::path& parent) {
+    const auto folder = parent / guid();
+    std::filesystem::create_directories(folder);
+    const auto path = (folder / L"terms.json").wstring();
+    const auto backup = path + L".bak";
+    const auto receipt = path + L".nfc-v1";
+    const auto bytes = WindowsPersonalStore::readExternal;
+    const auto legacy = one("earlier");
+    const auto special = one(u8"A\U0010FFFFe\u0301");
+    const auto foreign = special.serialize();
+    const auto good = legacy.serialize();
+    const auto rejected = [](const auto& action) {
+        try { action(); } catch (const std::runtime_error&) { return true; }
+        return false;
+    };
+    writeOwned(path, foreign);
+    writeOwned(backup, good);
+    WindowsPersonalStore store(path);
+    const auto loaded = store.read();
+    check(loaded.legacyFallback && loaded.fromBackup && loaded.revision == good,
+          "first load preserves old backup selection");
+    check(rejected([&] { store.merge(one("new")); }) &&
+          rejected([&] { store.modify(loaded.revision, [](PersonalData&) {}); }),
+          "no silent writes before confirmation");
+    const auto preview = store.previewImport(one("append"));
+    check(preview.legacyFallback() && preview.usesLocalBackup() &&
+          preview.addedWords() == 1 && bytes(path) == foreign && bytes(backup) == good &&
+          !std::filesystem::exists(receipt), "preview without confirmation has no side effects");
+    writeOwned(backup, one("changed").serialize());
+    check(rejected([&] { store.confirmImport(preview); }) && bytes(path) == foreign,
+          "edited local backup invalidates a pending merge");
+    writeOwned(backup, good);
+    const auto selected = store.previewImport(WindowsPersonalStore::parseImport(foreign));
+    const auto saved = store.confirmImport(selected);
+    auto current = WindowsPersonalStore(path).readFresh();
+    check(!current.fromBackup && current.data.words.size() == 2 &&
+          current.data.words.front().text == "earlier" &&
+          current.data.words.back().text == u8"A\U0010FFFF\u00e9" &&
+          saved.revision == current.revision && bytes(backup) == good,
+          "confirmed selection merges both generations and normalizes only ordinary spans");
+    bool kept = false;
+    for (const auto& f : std::filesystem::directory_iterator(folder))
+        if (f.path().extension() == L".invalid") kept |= bytes(f.path().wstring()) == foreign;
+    check(kept, "original unnormalized primary is retained intact");
+    const auto validReceipt = bytes(receipt);
+    const auto before = bytes(path);
+    const auto pending = store.previewImport(one("new"));
+    writeOwned(receipt, std::string(validReceipt.size(), 'X'));
+    check(rejected([&] { store.confirmImport(pending); }) && bytes(path) == before &&
+          bytes(backup) == good && store.readFresh().fromBackup,
+          "malformed proof never authorizes an older preview");
+    writeOwned(receipt, validReceipt);
+    {
+        wangshu::local_store_io::Handle lock(CreateFileW(path.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        check(lock.value != INVALID_HANDLE_VALUE && rejected([&] { store.merge(one("busy")); }) &&
+              bytes(path) == before && bytes(backup) == good, "interrupted publication preserves both inputs");
+    }
+    check(!WindowsPersonalStore(path).readFresh().fromBackup && bytes(path) == before,
+          "old proof remains valid after the failed rename");
+    const auto after = store.merge(one("again"));
+    check(!after.fromBackup && after.data.words.size() == 3 && bytes(backup) == before,
+          "retry writes the next generation once");
+    size_t archives = 0;
+    for (const auto& f : std::filesystem::directory_iterator(folder))
+        if (f.path().filename().wstring().find(L".legacy-") != std::wstring::npos) {
+            ++archives;
+            check(bytes(f.path().wstring()) == good, "retained backup reads back byte for byte");
+        }
+    check(archives == 1, "failed publication and retry retain a single copy");
+    const auto copy = (folder / L"copied.json").wstring();
+    writeOwned(copy, bytes(path));
+    writeOwned(copy + L".bak", good);
+    writeOwned(copy + L".nfc-v1", bytes(receipt));
+    check(WindowsPersonalStore(copy).readFresh().fromBackup,
+          "copying even identical bytes and proof cannot switch a different file");
+    const auto cold = (folder / L"cold.json").wstring();
+    writeOwned(cold, good);
+    WindowsPersonalStore normal(cold);
+    normal.merge(one("normal"));
+    check(!std::filesystem::exists(cold + L".nfc-v1") && bytes(cold + L".bak") == good,
+          "ordinary files use their existing backup protocol");
+    std::cout << "UPGRADE " << count << " PASS" << std::endl;
+    return 0;
+}
+
+static int checkPersonalExact(const std::filesystem::path& parent) {
+    const auto folder = parent / guid();
+    std::filesystem::create_directories(folder);
+    const auto path = (folder / L"local.json").wstring();
+    const auto selected = (folder / L"full.json").wstring();
+    const auto legacy = (folder / L"compat.json").wstring();
+    const auto read = WindowsPersonalStore::readExternal;
+    const auto rejected = [](const auto& action) {
+        try { action(); } catch (const std::runtime_error&) { return true; }
+        return false;
+    };
+    WindowsPersonalStore store(path);
+    auto earlier = one("removed");
+    earlier.phrases.push_back({"old", "earlier"});
+    earlier.favorites.push_back(u8"😀");
+    const auto current = store.merge(earlier);
+    const auto original = read(path);
+    const auto incoming = one("kept");
+    WindowsPersonalStore::exportLegacyNew(legacy, incoming);
+    WindowsPersonalStore::exportFullNew(selected, incoming);
+    check(rejected([&] { store.previewExact(read(legacy)); }),
+          "V1 missing favorites cannot clear a local favorites list");
+    check(rejected([&] { WindowsPersonalStore::exportFullNew(legacy, incoming); }) &&
+          WindowsPersonalStore::parseImport(read(legacy)).words.size() == 1,
+          "export cannot overwrite a previous backup");
+    const auto specialPath = (folder / L"unsupported.json").wstring();
+    check(rejected([&] { WindowsPersonalStore::exportLegacyNew(specialPath, one(u8"字\uFDD0段")); }) &&
+          !std::filesystem::exists(specialPath), "legacy export refuses noncharacters without publishing");
+    const auto preview = store.previewExact(read(selected));
+    check(preview.addedWords() == 1 && preview.removedWords() == 1 &&
+          preview.removedPhrases() == 1 && preview.removedFavorites() == 1 &&
+          preview.data().favorites.empty() && read(path) == original,
+          "empty V2 lists preview all removals without changing the main file");
+    const auto otherPath = (folder / L"other.json").wstring();
+    check(rejected([&] { WindowsPersonalStore(otherPath).confirmExact(preview); }) &&
+          !std::filesystem::exists(otherPath), "exact restore cannot change destinations");
+    const auto updated = store.merge(one("concurrent"));
+    const auto before = read(path);
+    const auto previous = read(path + L".bak");
+    check(rejected([&] { store.confirmExact(preview); }) && read(path) == before &&
+          read(path + L".bak") == previous, "an intervening save invalidates exact restore");
+    const auto accepted = store.previewExact(read(selected));
+    const auto restored = store.confirmExact(accepted);
+    check(restored.revision == incoming.serialize() &&
+          WindowsPersonalStore(path).readFresh().revision == incoming.serialize(),
+          "exact restoration removes stale terms, phrases and favorites on reopen");
+    check(rejected([&] { store.confirmExact(accepted); }), "a confirmation cannot be replayed");
+    bool savedMain = false, savedBackup = false;
+    for (const auto& entry : std::filesystem::directory_iterator(folder)) {
+        const auto name = entry.path().wstring();
+        if (name.find(L".before-restore.json") != std::wstring::npos)
+            savedMain |= store.previewExact(read(name)).data().serialize() == updated.revision;
+        if (name.find(L".before-restore.bak") != std::wstring::npos)
+            savedBackup |= read(name) == previous;
+    }
+    check(savedMain && savedBackup && read(path + L".bak") == before,
+          "explicit recovery keeps the displaced main and the older backup");
+    check(current.revision == earlier.serialize() && store.previewImport(earlier).data().words.size() == 2,
+          "merge still preserves existing entries after an exact restore");
+    std::cout << "EXACT " << count << " PASS" << std::endl;
+    return 0;
+}
+
 int wmain(int argc,wchar_t** argv){try{
+    if (argc == 3 && std::wstring(argv[1]) == L"--personal-exact")
+        return checkPersonalExact(std::filesystem::path(argv[2]));
+    if (argc == 3 && std::wstring(argv[1]) == L"--personal-upgrade")
+        return checkPersonalUpgrade(std::filesystem::path(argv[2]));
     if (argc == 3 && std::wstring(argv[1]) == L"--storage-schemas")
         return checkStorageSchemas(std::filesystem::path(argv[2]));
     if(argc==3&&std::wstring(argv[1])==L"--recovery-faults"){

@@ -27,10 +27,39 @@ std::wstring normalizedNfc(const std::wstring& input){
     throw std::runtime_error("Unicode normalization did not complete");
 }
 
+bool noncharacter(unsigned point) {
+    return (point >= 0xfdd0 && point <= 0xfdef) || (point & 0xffff) >= 0xfffe;
+}
+
+// Win32 NFC rejects Unicode noncharacters. In a personal word they
+// separate normalization runs, and must round-trip as complete scalars.
+std::wstring personalWordNfc(const std::wstring& input) {
+    std::wstring out;
+    size_t run = 0;
+    for (size_t i = 0; i < input.size();) {
+        const size_t start = i;
+        unsigned point = input[i++];
+        if (point >= 0xd800 && point <= 0xdfff) {
+            if (point > 0xdbff || i == input.size() || input[i] < 0xdc00 || input[i] > 0xdfff)
+                throw std::runtime_error("Invalid UTF16 word");
+            point = 0x10000 + ((point - 0xd800) << 10) + (input[i++] - 0xdc00);
+        }
+        if (!noncharacter(point)) continue;
+        if (start > run) out += normalizedNfc(input.substr(run, start - run));
+        out.append(input, start, i - start);
+        // A finalized prefix above 400 UTF-16 units cannot fit a 200-scalar word.
+        if (out.size() > 400) throw std::runtime_error("Text exceeds limit");
+        run = i;
+    }
+    if (!run) return normalizedNfc(input);
+    if (run < input.size()) out += normalizedNfc(input.substr(run));
+    return out;
+}
+
 std::string normalizedWord(const std::string& word) {
     PersonalData::validateText(word,1024*1024,false);
     auto units=wangshu::utf16(word);
-    auto nfc=normalizedNfc(std::wstring(units.begin(),units.end()));
+    auto nfc=personalWordNfc(std::wstring(units.begin(),units.end()));
     return wangshu::utf8(std::u16string(nfc.begin(),nfc.end()));
 }
 
@@ -46,12 +75,26 @@ bool equalAsciiFold(std::string_view value,std::string_view lowercase) {
         return (actual>='A'&&actual<='Z'?actual+('a'-'A'):actual)==expected;
     });
 }
-std::string hashImportFile(const std::wstring& path){
-    // Oversized damaged files remain eligible for repair. Hash in chunks
-    // instead of storing unbounded contents in a preview.
-    Handle source(CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
-                             FILE_FLAG_SEQUENTIAL_SCAN,nullptr));
-    if(source.value==INVALID_HANDLE_VALUE)throw std::runtime_error("无法核对故障文件");
+// Only word values require Win32 normalization. The input has already passed
+// strict UTF-8 validation. Phrases and emoji do not change recovery selection.
+bool hasSpecialWord(const PersonalData& data) {
+    for (const auto& word : data.words) {
+        if (word.text.find_first_of("\xef\xf0\xf1\xf2\xf3\xf4") == std::string::npos) continue;
+        const auto units = wangshu::utf16(word.text);
+        for (size_t i = 0; i < units.size(); ++i) {
+            unsigned point = units[i];
+            if (point >= 0xd800 && point <= 0xdbff) {
+                if (i + 1 == units.size()) throw std::runtime_error("Invalid word");
+                point = 0x10000 + ((point - 0xd800) << 10) + (units[++i] - 0xdc00);
+            }
+            if (noncharacter(point)) return true;
+        }
+    }
+    return false;
+}
+
+template<class Feed>
+std::string sha256(Feed feed) {
     struct Digest {
         HCRYPTPROV provider=0;
         HCRYPTHASH hash=0;
@@ -60,13 +103,7 @@ std::string hashImportFile(const std::wstring& path){
     if(!CryptAcquireContextW(&digest.provider,nullptr,nullptr,PROV_RSA_AES,CRYPT_VERIFYCONTEXT)||
             !CryptCreateHash(digest.provider,CALG_SHA_256,0,0,&digest.hash))
         throw std::runtime_error("无法核对故障文件指纹");
-    BYTE buffer[16384];
-    DWORD read=0;
-    do{
-        if(!ReadFile(source.value,buffer,sizeof(buffer),&read,nullptr)||
-                (read&&!CryptHashData(digest.hash,buffer,read,0)))
-            throw std::runtime_error("无法读取完整的故障文件");
-    }while(read);
+    feed(digest.hash);
     BYTE result[32];
     DWORD length=sizeof(result);
     if(!CryptGetHashParam(digest.hash,HP_HASHVAL,result,&length,0)||length!=sizeof(result))
@@ -74,10 +111,159 @@ std::string hashImportFile(const std::wstring& path){
     return std::string(reinterpret_cast<const char*>(result),length);
 }
 
+std::string digestBytes(const std::string& bytes) {
+    return sha256([&](HCRYPTHASH hash) {
+        if (bytes.size() > 1024 * 1024 + 128 ||
+                !CryptHashData(hash, reinterpret_cast<const BYTE*>(bytes.data()),
+                               static_cast<DWORD>(bytes.size()), 0))
+            throw std::runtime_error("无法核对词库内容");
+    });
+}
+
+std::string hashImportFile(const std::wstring& path){
+    // Oversized damaged files remain eligible for repair. Hash in chunks
+    // instead of storing unbounded contents in a preview.
+    Handle source(CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
+                             FILE_FLAG_SEQUENTIAL_SCAN,nullptr));
+    if(source.value==INVALID_HANDLE_VALUE)throw std::runtime_error("无法核对故障文件");
+    return sha256([&](HCRYPTHASH hash) {
+        BYTE buffer[16384];
+        DWORD read = 0;
+        do {
+            if (!ReadFile(source.value, buffer, sizeof(buffer), &read, nullptr) ||
+                    (read && !CryptHashData(hash, buffer, read, 0)))
+                throw std::runtime_error("无法读取完整的故障文件");
+        } while (read);
+    });
+}
+
 std::optional<PersonalData> decodeImportBase(const std::string& bytes){
     try{return PersonalData::parse(bytes,normalizedWord);}
     catch(const std::bad_alloc&){throw;}
     catch(const std::exception&){return std::nullopt;}
+}
+
+// An unmarked word file rejected by old Windows clients must not silently
+// displace their working backup. Bind new writes to the exact file (including
+// its identity across rename), not to the word values, timestamp or path.
+const std::string proofHeader = "Wangshu-personal-NFC-1\n";
+std::wstring proofPath(const std::wstring& path) { return path + L".nfc-v1"; }
+
+std::string wordFileId(const BY_HANDLE_FILE_INFORMATION& id, const std::string& bytes) {
+    if (!id.nFileIndexLow && !id.nFileIndexHigh)
+        throw std::runtime_error("无法核对个人词库文件身份");
+    std::string key;
+    for (DWORD part : {id.dwVolumeSerialNumber, id.nFileIndexHigh, id.nFileIndexLow,
+                       id.ftCreationTime.dwHighDateTime, id.ftCreationTime.dwLowDateTime}) {
+        key += std::to_string(part);
+        key += ':';
+    }
+    return digestBytes(key + bytes);
+}
+
+std::string readProof(const std::wstring& file) {
+    const auto name = proofPath(file);
+    if (!metadata(name).exists) return {};
+    auto proof = readBytes(name);
+    if (proof.size() != proofHeader.size() + 64 || proof.compare(0, proofHeader.size(), proofHeader))
+        throw std::runtime_error("词库版本标记异常，请保留全部文件后核对");
+    return proof.substr(proofHeader.size());
+}
+
+bool includesProof(const std::string& proof, const std::string& id) {
+    return proof.size() == 64 && (proof.compare(0, 32, id) == 0 || proof.compare(32, 32, id) == 0);
+}
+
+bool verifiedWordFile(const std::wstring& file, const std::string& bytes) {
+    auto proof = readProof(file);
+    if (proof.empty()) return false;
+    BY_HANDLE_FILE_INFORMATION id{};
+    if (readBytes(file, &id) != bytes) throw std::runtime_error("个人词库已变化，请刷新");
+    return includesProof(proof, wordFileId(id, bytes));
+}
+
+bool chooseLegacyBackup(const std::wstring& file, const PersonalData& main, const std::string& bytes,
+                        const std::optional<PersonalFileState>& backup) {
+    if (!backup || backup->hashed || !hasSpecialWord(main)) return false;
+    const auto previous = decodeImportBase(backup->content);
+    if (!previous || hasSpecialWord(*previous)) return false;
+    return !verifiedWordFile(file, bytes);
+}
+
+// Only a user-confirmed new special-word write needs a receipt. Preserve
+// authority for the currently published file if the next rename fails.
+void stageWordProof(const std::wstring& file, const OwnedTemporary& next, const std::string& bytes) {
+    const auto proof = readProof(file);
+    std::string previous(32, '\0');
+    if (!proof.empty() && metadata(file).exists && metadata(file).size <= 1024 * 1024) {
+        BY_HANDLE_FILE_INFORMATION id{};
+        const auto original = readBytes(file, &id);
+        const auto current = wordFileId(id, original);
+        if (includesProof(proof, current)) previous = current;
+    }
+    BY_HANDLE_FILE_INFORMATION id{};
+    if (!GetFileInformationByHandle(next.handle.value, &id))
+        throw std::runtime_error("无法核对新词库身份，保存已取消");
+    const auto value = previous + wordFileId(id, bytes);
+    const auto name = proofPath(file);
+    OwnedTemporary staged(name + L"." + uniqueSuffix() + L".tmp");
+    staged.write(proofHeader + value);
+    staged.publish(name, !proof.empty());
+    if (readProof(file) != value) throw std::runtime_error("无法核对新词库版本，保存已取消");
+}
+
+// Before a newly supported main file rotates a legacy readable backup,
+// retain the exact previous bytes. Existing archives are never overwritten.
+void retainLegacyBackup(const std::wstring& file) {
+    const auto backup = file + L".bak";
+    if (!metadata(backup).exists) return;
+    const auto bytes = readBytes(backup);
+    auto data = decodeImportBase(bytes);
+    if (data && hasSpecialWord(*data)) return;
+    const auto hash = digestBytes(bytes);
+    std::wstring name = file + L".legacy-";
+    for (unsigned char c : hash) {
+        name += L"0123456789abcdef"[c >> 4];
+        name += L"0123456789abcdef"[c & 15];
+    }
+    name += L".json";
+    if (!metadata(name).exists) {
+        OwnedTemporary retained(file + L"." + uniqueSuffix() + L".tmp");
+        retained.write(bytes);
+        retained.publish(name, false);
+    }
+    if (readBytes(name) != bytes || readBytes(backup) != bytes)
+        throw std::runtime_error("旧版词库备份未能核实，保存已取消");
+}
+
+// A replacement or in-place edit can retain both length and LastWriteTime.
+// A missing change clock disables reuse; commits still re-read the exact bytes.
+std::string personalGeneration(const std::wstring& path) {
+    Handle file(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (file.value == INVALID_HANDLE_VALUE) {
+        const auto error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? "-" : "";
+    }
+    BY_HANDLE_FILE_INFORMATION id{};
+    FILE_BASIC_INFO basic{};
+    if (!GetFileInformationByHandle(file.value, &id) ||
+        (!id.nFileIndexHigh && !id.nFileIndexLow) ||
+        !GetFileInformationByHandleEx(file.value, FileBasicInfo, &basic, sizeof(basic)) ||
+        !basic.ChangeTime.QuadPart) return {};
+    return std::to_string(id.dwVolumeSerialNumber) + ":" + std::to_string(id.nFileIndexHigh) +
+           ":" + std::to_string(id.nFileIndexLow) + ":" + std::to_string(basic.ChangeTime.QuadPart) +
+           ":" + std::to_string(basic.LastWriteTime.QuadPart) + ":" +
+           std::to_string(id.nFileSizeHigh) + ":" + std::to_string(id.nFileSizeLow);
+}
+
+std::string personalStamp(const std::wstring& path, bool watchProof) {
+    const auto main = personalGeneration(path);
+    const auto backup = personalGeneration(path + L".bak");
+    const auto proof = watchProof ? personalGeneration(proofPath(path)) : "-";
+    if (main.empty() || backup.empty() || proof.empty()) return {};
+    return main + "/" + backup + "/" + proof;
 }
 
 // Keep the previous backup in place until the new canonical file is published.
@@ -91,8 +277,9 @@ public:
         if(!metadata(canonical).exists)return;
         if(preserveInvalid){
             const auto archive=canonical+L"."+uniqueSuffix()+L".invalid";
-            if(!CopyFileW(canonical.c_str(),archive.c_str(),TRUE))
-                throw std::runtime_error("Cannot retain damaged file; restore cancelled");
+            if (!CopyFileW(canonical.c_str(), archive.c_str(), TRUE) ||
+                    hashImportFile(archive) != hashImportFile(canonical))
+                throw std::runtime_error("Cannot verify retained original; restore cancelled");
             return;
         }
         if(metadata(backup_).exists){
@@ -125,24 +312,64 @@ PersonalData WindowsPersonalStore::normalizeWords(PersonalData data){
     return PersonalData::parse(data.serialize());
 }
 PersonalSnapshot WindowsPersonalStore::readUncached()const{
-    const bool main=metadata(file_).exists,backup=metadata(file_+L".bak").exists;
-    if(main){try{auto data=PersonalData::parse(readBytes(file_),normalizedWord);return {data,data.serialize(),false};}catch(const std::exception&){if(!backup)throw;}}
-    if(backup){auto data=PersonalData::parse(readBytes(file_+L".bak"),normalizedWord);return {data,data.serialize(),true};}
-    PersonalData empty;return {empty,empty.serialize(),false};
+    const bool main = metadata(file_).exists;
+    const bool backup = metadata(file_ + L".bak").exists;
+    if (main) {
+        try {
+            const auto bytes = readBytes(file_);
+            auto data = PersonalData::parse(bytes, normalizedWord);
+            if (backup && hasSpecialWord(data)) {
+                const auto previous = inspectFile(file_ + L".bak");
+                if (chooseLegacyBackup(file_, data, bytes, previous)) {
+                    auto safe = PersonalData::parse(previous->content, normalizedWord);
+                    return {safe, safe.serialize(), true, true};
+                }
+            }
+            return {data, data.serialize(), false};
+        } catch (const std::bad_alloc&) {
+            throw;
+        } catch (const std::exception&) {
+            if (!backup) throw;
+        }
+    }
+    if (backup) {
+        auto data = PersonalData::parse(readBytes(file_ + L".bak"), normalizedWord);
+        return {data, data.serialize(), true};
+    }
+    PersonalData empty;
+    return {empty, empty.serialize(), false};
 }
-PersonalSnapshot WindowsPersonalStore::read(){std::lock_guard<std::mutex> guard(cacheGate_);auto stamp=signature(file_);if(haveCache_&&stamp==stamp_)return cache_;auto fresh=readUncached();cache_=fresh;stamp_=stamp;haveCache_=true;return fresh;}
+PersonalSnapshot WindowsPersonalStore::read() {
+    std::lock_guard<std::mutex> guard(cacheGate_);
+    const bool watchProof = watchProof_;
+    const auto stamp = personalStamp(file_, watchProof);
+    if (haveCache_ && !stamp.empty() && stamp == stamp_) return cache_;
+    haveCache_ = false;
+    auto fresh = readUncached();
+    watchProof_ = fresh.fromBackup || hasSpecialWord(fresh.data);
+    // Don't associate an older snapshot with a newer file generation.
+    if (watchProof == watchProof_ && !stamp.empty() && stamp == personalStamp(file_, watchProof_)) {
+        cache_ = fresh;
+        stamp_ = stamp;
+        haveCache_ = true;
+    }
+    return fresh;
+}
 PersonalSnapshot WindowsPersonalStore::readFresh(){auto fresh=readUncached();std::lock_guard<std::mutex> guard(cacheGate_);haveCache_=false;return fresh;}
 void WindowsPersonalStore::writeAtomic(const PersonalSnapshot& old,const PersonalData& input){
     auto data=normalizeWords(input);auto bytes=data.serialize();auto parent=std::filesystem::path(file_).parent_path();if(!parent.empty())std::filesystem::create_directories(parent);
     OwnedTemporary temporary(file_+L"."+uniqueSuffix()+L".tmp");
     temporary.write(bytes);
     PendingBackup backup(file_,old.fromBackup);
+    if (!old.fromBackup && hasSpecialWord(old.data)) retainLegacyBackup(file_);
+    const bool special = hasSpecialWord(data);
+    if (special) stageWordProof(file_, temporary, bytes);
     temporary.publish(file_);
     {
         std::lock_guard<std::mutex> guard(cacheGate_);
         haveCache_=false;
     }
-    if(readBytes(file_)!=bytes)
+    if(readBytes(file_)!=bytes || (special && !verifiedWordFile(file_, bytes)))
         throw std::runtime_error("Personal-data save outcome not confirmed; refresh without retrying");
     backup.publish();
 }
@@ -213,6 +440,10 @@ PersonalImportPreview WindowsPersonalStore::previewImport(const PersonalData& in
         return file&&!file->hashed?decodeImportBase(file->content):std::nullopt;
     };
     auto current=decode(preview.main_);
+    if (current && chooseLegacyBackup(file_, *current, preview.main_->content, preview.backup_)) {
+        preview.legacyFallback_ = true;
+        current.reset();
+    }
     if(!current){
         current=decode(preview.backup_);
         preview.fromBackup_=current.has_value();
@@ -238,6 +469,14 @@ PersonalSnapshot WindowsPersonalStore::confirmImport(const PersonalImportPreview
             throw std::runtime_error("无法保留损坏的备份，修复未写入");
     }
     PersonalSnapshot prior;
+    if (preview.main_ && !preview.main_->hashed) {
+        auto data = decodeImportBase(preview.main_->content);
+        if (data) {
+            if (preview.legacyFallback_ != chooseLegacyBackup(file_, *data, preview.main_->content, preview.backup_))
+                throw std::runtime_error("词库版本在预览后已变化，请重新确认");
+            prior.data = std::move(*data);
+        }
+    }
     prior.fromBackup=preview.fromBackup_||preview.repair_;
     writeAtomic(prior,preview.data_);
     auto confirmed=readUncached();
@@ -245,6 +484,107 @@ PersonalSnapshot WindowsPersonalStore::confirmImport(const PersonalImportPreview
         throw std::runtime_error("导入结果未确认，请重新打开词库核对");
     return confirmed;
 }
+namespace {
+std::string fullPersonalBackup(const PersonalData& data) {
+    // A portable v1 file cannot express the difference between "no favorites"
+    // and "favorites were never included". A full backup always says which.
+    auto value = checked_json::parse(WindowsPersonalStore::normalizeWords(data).serialize(), 16);
+    value["version"] = 2;
+    value["favorites"] = data.favorites;
+    auto encoded = value.dump();
+    PersonalData::parse(encoded, normalizedWord);
+    return encoded;
+}
+
+using RestoreKeys = std::set<std::pair<std::string, std::string>>;
+template<class Collection, class Identify>
+void countDelta(const Collection& oldItems, const Collection& selected, Identify key,
+                size_t& added, size_t& removed) {
+    RestoreKeys before;
+    for (const auto& item : oldItems) before.insert(key(item));
+    for (const auto& item : selected) if (!before.erase(key(item))) ++added;
+    removed = before.size();
+}
+
+void retainForRestore(const std::wstring& path, const std::string& bytes) {
+    OwnedTemporary tmp(path + L"." + uniqueSuffix() + L".tmp");
+    tmp.write(bytes);
+    tmp.publish(path, false);
+    if (readBytes(path) != bytes)
+        throw std::runtime_error("无法确认恢复前副本，未替换当前词库");
+}
+}
+
+void WindowsPersonalStore::exportLegacyNew(const std::wstring& path, const PersonalData& data) {
+    auto legacy = data;
+    legacy.favorites.clear();
+    legacy = normalizeWords(std::move(legacy));
+    // Legacy Win32 readers applied NormalizeString to the entire word.
+    // Do not label the file compatible if one word would reject the import.
+    if (hasSpecialWord(legacy))
+        throw std::runtime_error("词条包含旧版 Windows 无法导入的字符。未写入文件，请改用完整 V2 备份。");
+    retainForRestore(path, legacy.serialize());
+}
+
+void WindowsPersonalStore::exportFullNew(const std::wstring& path, const PersonalData& data) {
+    retainForRestore(path, fullPersonalBackup(data));
+}
+
+PersonalRestorePreview WindowsPersonalStore::previewExact(const std::string& selectedBytes) {
+    if (selectedBytes.size() > 1024 * 1024) throw std::runtime_error("备份超过 1 MiB");
+    PersonalRestorePreview plan;
+    plan.data_ = PersonalData::parse(selectedBytes, normalizedWord);
+    const auto raw = checked_json::parse(selectedBytes, 16);
+    if (raw.at("version") != 2 || !raw.contains("favorites") || !raw.at("favorites").is_array())
+        throw std::runtime_error("精确恢复需要含收藏列表的完整 V2 JSON。旧版文件请使用合并导入。");
+    fullPersonalBackup(plan.data_);
+    WriteLock guard(file_);
+    plan.path_ = file_;
+    plan.stamp_ = personalStamp(file_, true);
+    plan.main_ = inspectFile(file_);
+    plan.backup_ = inspectFile(file_ + L".bak");
+    plan.proof_ = inspectFile(proofPath(file_));
+    const auto current = readUncached();
+    if (current.fromBackup || plan.stamp_.empty() || plan.stamp_ != personalStamp(file_, true))
+        throw std::runtime_error("请先核对本机词库，必要时恢复有效备份后再试");
+    if (plan.backup_ && plan.backup_->hashed)
+        throw std::runtime_error("现有本机备份超限，请先保留原件并核对");
+    plan.prior_ = fullPersonalBackup(current.data);
+    countDelta(current.data.words, plan.data_.words,
+        [](const auto& w) { return std::make_pair(w.pinyin, w.text); }, plan.wordsIn_, plan.wordsOut_);
+    countDelta(current.data.phrases, plan.data_.phrases,
+        [](const auto& p) { return std::make_pair(p.shortcut, p.text); }, plan.phrasesIn_, plan.phrasesOut_);
+    countDelta(current.data.favorites, plan.data_.favorites,
+        [](const auto& f) { return std::make_pair(std::string{}, f); }, plan.favoritesIn_, plan.favoritesOut_);
+    return plan;
+}
+
+PersonalSnapshot WindowsPersonalStore::confirmExact(const PersonalRestorePreview& plan) {
+    if (file_ != plan.path_) throw std::runtime_error("恢复目标已变化，请重新预览");
+    WriteLock guard(file_);
+    const auto verify = [&] {
+        if (personalStamp(file_, true) != plan.stamp_ || inspectFile(file_) != plan.main_ ||
+                inspectFile(file_ + L".bak") != plan.backup_ ||
+                inspectFile(proofPath(file_)) != plan.proof_)
+            throw std::runtime_error("预览后词库或备份已变化，请重新预览");
+    };
+    verify();
+    auto current = readUncached();
+    if (current.fromBackup || fullPersonalBackup(current.data) != plan.prior_)
+        throw std::runtime_error("恢复来源已变化，请重新预览");
+    if (plan.main_) {
+        const auto saved = file_ + L"." + uniqueSuffix() + L".before-restore";
+        retainForRestore(saved + L".json", plan.prior_);
+        if (plan.backup_) retainForRestore(saved + L".bak", plan.backup_->content);
+    }
+    verify();
+    writeAtomic(current, plan.data_);
+    auto confirmed = readUncached();
+    if (confirmed.fromBackup || confirmed.revision != plan.data_.serialize())
+        throw std::runtime_error("恢复写入后读回不一致，请保留全部文件并停止重试");
+    return confirmed;
+}
+
 PersonalData WindowsPersonalStore::parseImport(const std::string& bytes){
     if(bytes.size()>1024*1024)throw std::runtime_error("Personal import exceeds 1MiB");
     std::string input=bytes;
