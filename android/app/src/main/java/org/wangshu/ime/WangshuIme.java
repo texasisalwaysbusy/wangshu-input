@@ -160,7 +160,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     private LinearLayout row(){LinearLayout l=new LinearLayout(this);l.setGravity(Gravity.CENTER);return l;}
     private boolean mathAssociationsEnabled(){try{return getSharedPreferences("associations",0).getBoolean("math",true);}catch(ClassCastException invalid){return false;}}
     private void createMathAssociation(){mathAssociation=new MathAssociation(new MathAssociation.Host(){
-        public boolean allowed(){return phraseEditorAllowed()&&buffer.length()==0&&!phrasesOpen&&!emojiPanelActive()&&!hasVoiceWork()&&isInputViewShown()&&mathAssociationsEnabled()&&(backspaceGesture==null||backspaceGesture.phase()==BackspaceGesture.Phase.IDLE)&&(voiceHold==null||voiceHold.state().phase==VoiceHoldController.Phase.IDLE);}
+        public boolean allowed(){return phraseEditorAllowed()&&!hostReportsComposing()&&buffer.length()==0&&!phrasesOpen&&!emojiPanelActive()&&!hasVoiceWork()&&isInputViewShown()&&mathAssociationsEnabled()&&(backspaceGesture==null||backspaceGesture.phase()==BackspaceGesture.Phase.IDLE)&&(voiceHold==null||voiceHold.state().phase==VoiceHoldController.Phase.IDLE);}
         public int session(){return inputSession;}
         public InputConnection connection(){return getCurrentInputConnection();}
         public SplitSelection.Snapshot read(InputConnection owner){return connectionSnapshot(owner,true);}
