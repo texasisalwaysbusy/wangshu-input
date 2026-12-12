@@ -137,6 +137,66 @@ std::vector<Candidate> Engine::lookup(const std::string& raw,size_t limit,size_t
     return lookupImpl(raw, limit, page, true);
 }
 
+// A concatenated key may hide a shifted syllable boundary: ban/ge/ren
+// and bang/e/ren spell the same letters. Keep ambiguous paths until we
+// know whether at least one matches both the typed keys and the word.
+enum class ReadingMatch { Unknown, Conflict, Aligned };
+
+static ReadingMatch mixedReading(const Candidate& word, size_t start, size_t stop,
+        const std::vector<std::vector<pinyin::Spelling>>& choices,
+        const std::map<std::string, std::vector<Candidate>>& dictionary) {
+    // An unmatched path can still prove the word has a complete known
+    // reading. Missing single-character evidence must not veto a word.
+    using Position = std::pair<size_t, size_t>; // dictionary and input byte offsets
+    const auto& key = word.annotation;
+    if (word.text.size() <= 4 && pinyin::hasHanCount(utf16(word.text), 1) &&
+        pinyin::syllableShape(key)) {
+        const auto& options = choices[start];
+        return std::any_of(options.begin(), options.end(), [&](const auto& option) {
+            return option.consumed == stop - start && option.text == key;
+        }) ? ReadingMatch::Aligned : ReadingMatch::Conflict;
+    }
+    std::set<Position> active{{0, start}}, next;
+    for (size_t begin = 0; begin < word.text.size();) {
+        size_t end = begin + 1;
+        while (end < word.text.size() && (word.text[end] & 0xc0) == 0x80) ++end;
+        const auto character = std::string_view(word.text).substr(begin, end - begin);
+        next.clear();
+        for (auto [expanded, typed] : active) {
+            if (expanded == key.size()) continue;
+            // The last character must consume all remaining dictionary letters.
+            const size_t first = end == word.text.size() ? key.size() - expanded : 1;
+            const size_t limit = key.size() - expanded - (end != word.text.size());
+            for (size_t n = first; n <= 6 && n <= limit; ++n) {
+                const auto syllable = key.substr(expanded, n);
+                if (!pinyin::syllableShape(syllable)) continue;
+                const auto it = dictionary.find(syllable);
+                if (it == dictionary.end() ||
+                    std::none_of(it->second.begin(), it->second.end(),
+                        [&](const Candidate& entry) { return entry.text == character; }))
+                    continue;
+                bool matched = false;
+                if (typed < stop) {
+                    for (const auto& reading : choices[typed]) {
+                        if (reading.consumed <= stop - typed && reading.text == syllable) {
+                            next.emplace(expanded + n, typed + reading.consumed);
+                            matched = true;
+                        }
+                    }
+                }
+                if (!matched) next.emplace(expanded + n, std::string::npos);
+            }
+        }
+        if (next.empty()) return ReadingMatch::Unknown;
+        active.swap(next);
+        begin = end;
+    }
+    if (active.count({key.size(), stop})) return ReadingMatch::Aligned;
+    for (const auto& pos : active)
+        if (pos.first == key.size()) return ReadingMatch::Conflict;
+    return ReadingMatch::Unknown;
+}
+
 std::vector<Candidate> Engine::lookupImpl(const std::string& raw, size_t limit, size_t page,
                                           bool allowCompletion) const {
     if(raw.empty()||raw.size()>128||limit==0||limit>50||page>100)return {};
@@ -205,9 +265,21 @@ std::vector<Candidate> Engine::lookupImpl(const std::string& raw, size_t limit, 
                     char16_t first = 0;
                     int internalBonus = 0;
                 };
+                size_t abbreviatedTail = 0;
+                bool ordinaryEnding = false;
                 std::vector<std::vector<Candidate>> dp(key.size()+1);dp[0].push_back({"","",0});
                 for(size_t i=0;i<key.size();i++)if(!dp[i].empty())for(size_t len=1;len<=24&&i+len<=key.size();len++){
                     auto it=words_.find(key.substr(i,len));if(it==words_.end())continue;
+                    if (i + len == key.size() && allowCompletion &&
+                        key.size() <= pinyin::kMaxAbbreviatedLetters) {
+                        // Some syllabic interjections and unknown readings are also
+                        // valid initials. An ordinary ending or erhua takes priority.
+                        if (len <= 3 && it->first != "r" &&
+                            it->first.find_first_not_of("bpmfdtnlgkhjqxrzcswy") == std::string::npos)
+                            abbreviatedTail = std::max(abbreviatedTail, len);
+                        else
+                            ordinaryEnding = true;
+                    }
                     const auto count = std::min(maxFullSpellingWords, it->second.size());
                     std::array<FullSpellingWord,maxFullSpellingWords> context{};
                     for (size_t k = 0; k < count; ++k) {
@@ -232,6 +304,43 @@ std::vector<Candidate> Engine::lookupImpl(const std::string& raw, size_t limit, 
                     }
                     trim(dp[i+len],pinyin::kBeamWidth);
                 }
+                // A vowel-less reading such as m or hm would otherwise prevent
+                // the abbreviation pass altogether. Reuse the best full prefix
+                // and search only the final initials for a single dictionary word.
+                if (abbreviatedTail && !ordinaryEnding && !dp.back().empty() &&
+                    key.find_first_of("aeiouv") != std::string::npos) {
+                    const size_t split = key.size() - abbreviatedTail;
+                    const auto& prefix = dp[split].front();
+                    std::vector<std::vector<pinyin::Spelling>> choices(key.size());
+                    for (size_t i = split; i < key.size(); ++i)
+                        choices[i] = pinyin::spellings(key, i, pinyinSyllables_);
+                    size_t budget = pinyin::kMaxExpandedStates;
+                    const auto matches = pinyin::abbreviatedWords(key, split, words_, choices, budget, true);
+                    const auto left = utf16(prefix.text);
+                    std::vector<Candidate> alternatives;
+                    for (const auto& match : matches) {
+                        if (match.end != key.size() || !match.omitted) continue;
+                        const auto& words = *match.words;
+                        for (size_t i = 0; i < std::min<size_t>(3, words.size()); ++i) {
+                            const auto& word = words[i];
+                            if (prefix.text.size() + word.text.size() > 512) continue;
+                            const auto right = utf16(word.text);
+                            if (!pinyin::hasHanCount(right, match.initialCount)) continue;
+                            if (mixedReading(word, split, key.size(), choices, words_) == ReadingMatch::Conflict)
+                                continue;
+                            const int boundary = left.empty() || right.empty() ? 0 :
+                                pinyin::adjacentCharacterBonus(left.back(), right.front());
+                            const int score = clampScore(static_cast<int64_t>(prefix.score) +
+                                word.score / 100 - pinyin::kLexicalNormalizer + boundary +
+                                static_cast<int64_t>(abbreviatedTail * abbreviatedTail * 20));
+                            alternatives.push_back({prefix.text + word.text, key + " · 简拼", score});
+                        }
+                    }
+                    // Limit additions independently of the requested page width.
+                    trim(alternatives, 9);
+                    dp.back().insert(dp.back().end(), alternatives.begin(), alternatives.end());
+                    trim(dp.back(), pinyin::kBeamWidth);
+                }
                 // Literal completions keep their original positions. Only fill a sparse
                 // list when full spelling cannot already explain the entire input.
                 if (dp.back().empty() && !out.empty() && key.size() >= 4 &&
@@ -250,7 +359,8 @@ std::vector<Candidate> Engine::lookupImpl(const std::string& raw, size_t limit, 
                         for (const auto& match : matches) {
                             if (match.end != key.size() || match.initialCount < 3 || !match.omitted) continue;
                             for (const auto& word : *match.words) {
-                                if (!literal.count(word.text) && pinyin::hasHanCount(utf16(word.text), match.initialCount))
+                                if (!literal.count(word.text) && pinyin::hasHanCount(utf16(word.text), match.initialCount) &&
+                                    (!allowCompletion || mixedReading(word, 0, key.size(), choices, words_) != ReadingMatch::Conflict))
                                     mixedWords.push_back({word.text, key + " · 简拼", word.score});
                             }
                         }
@@ -268,21 +378,36 @@ std::vector<Candidate> Engine::lookupImpl(const std::string& raw, size_t limit, 
                     for(size_t i=0;i<key.size();++i)choices[i]=pinyin::spellings(key,i,pinyinSyllables_);
                     std::vector<std::vector<Candidate>> abbreviated(key.size()+1);
                     abbreviated[0].push_back({"","",0});
+                    const bool rankMixed = allowCompletion && !pureInitials && key.size() >= 4;
+                    std::set<std::string_view> completeWords;
                     size_t budget=pinyin::kMaxExpandedStates;
                     for(size_t i=0;i<key.size()&&budget;++i)if(!abbreviated[i].empty()) {
-                        auto matches=pinyin::abbreviatedWords(key,i,words_,choices,budget,pureInitials && i == 0);
+                        // Count syllables for a mixed full / abbreviated word too.
+                        // Keep fuzzy variants and explicit language segments unchanged.
+                        const bool trackWord = i == 0 && (pureInitials || rankMixed);
+                        auto matches=pinyin::abbreviatedWords(key,i,words_,choices,budget,trackWord);
                         std::vector<std::vector<Candidate>> parts(key.size()+1);
                         for(const auto& match:matches) {
                             for(size_t k=0;k<std::min<size_t>(3,match.words->size());++k) {
                                 const auto& word=(*match.words)[k];
                                 int score=clampScore(static_cast<int64_t>(word.score)/100-pinyin::kLexicalNormalizer+
                                     static_cast<int64_t>(match.letters*match.letters*20)-static_cast<int64_t>(match.omitted*pinyin::kOmittedLetterCost));
+                                ReadingMatch reading = ReadingMatch::Unknown;
+                                if (allowCompletion && !pureInitials && match.omitted) {
+                                    reading = mixedReading(word, i, match.end, choices, words_);
+                                    if (reading == ReadingMatch::Conflict) continue;
+                                }
                                 if(match.initialCount >= 3 && match.end == key.size()) {
                                     const auto text=utf16(word.text);
-                                    // One Han character per initial supports the complete word.
-                                    // Its ranking uses lexical frequency without an omitted-final penalty.
-                                    if(pinyin::hasHanCount(text, match.initialCount))
-                                        score=word.score/100;
+                                    // Only a verified mixed reading earns the full word score.
+                                    // Conventional all-initial queries keep their original ranking.
+                                    if (pinyin::hasHanCount(text, match.initialCount)) {
+                                        if (!rankMixed || reading == ReadingMatch::Aligned)
+                                            score = word.score / 100;
+                                        // A dictionary word with uncertain boundaries should
+                                        // not collect a composition bonus instead.
+                                        if (rankMixed) completeWords.insert(word.text);
+                                    }
                                 }
                                 parts[match.end].push_back({word.text,"",score});
                             }
@@ -291,6 +416,24 @@ std::vector<Candidate> Engine::lookupImpl(const std::string& raw, size_t limit, 
                             trim(parts[end],pinyin::kBeamWidth);
                             composeBest(abbreviated[i],parts[end],abbreviated[end],key+" · 简拼");
                         }
+                    }
+                    // Rank only the final bounded beam, so inter-word context never
+                    // alters the monotonic scores used by composeBest. Averaging the
+                    // adjacent pairs avoids rewarding a longer, less likely split.
+                    if (rankMixed) {
+                        for (auto& candidate : abbreviated.back()) {
+                            // A pair's frequency is weaker evidence than an entire
+                            // word. Keep direct word scores on their lexical scale.
+                            if (completeWords.count(candidate.text)) continue;
+                            const auto text = utf16(candidate.text);
+                            if (text.size() < 2 || !pinyin::hasHanCount(text, text.size())) continue;
+                            int64_t bonus = 0;
+                            for (size_t j = 1; j < text.size(); ++j)
+                                bonus += pinyin::adjacentCharacterBonus(text[j - 1], text[j]);
+                            const int64_t pairs = static_cast<int64_t>(text.size() - 1);
+                            candidate.score = clampScore(static_cast<int64_t>(candidate.score) + bonus / pairs);
+                        }
+                        std::sort(abbreviated.back().begin(), abbreviated.back().end(), better);
                     }
                     dp.back()=std::move(abbreviated.back());
                 }

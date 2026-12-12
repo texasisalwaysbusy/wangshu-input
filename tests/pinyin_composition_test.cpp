@@ -31,6 +31,18 @@ static size_t rank(const std::vector<std::string>& values,const std::string& exp
 int main(int argc,char**argv) {
  try {
     wangshu::Engine e;check(argc==3&&e.load(argv[1]),"load frozen real dictionary");
+    for (const auto& [key, unsupported] : std::vector<std::pair<std::string, std::string>>{
+            {"beren", "半个人"}, {"wnaike", "万艾可"}, {"baoxang", "保险杠"}, {"baoxang", "保险柜"},
+            {"baoxang", "表现工"}, {"shnai", "深爱"}, {"lenba", "了那边"}, {"tnan", "童年"}, {"jehao", "间隔号"}}) {
+        const auto page = e.lookup(key);
+        check(!page.empty() && page.front().text != unsupported,
+              "cross-syllable split cannot promote a mismatched whole word " + key);
+    }
+    for (const auto& [key, expected] : std::vector<std::pair<std::string, std::string>>{
+            {"bukefe", "不可分割"}, {"tuxiangfe", "图像分割"}, {"wnaike", "无奈可"}}) {
+        const auto page = e.lookup(key);
+        check(!page.empty() && page.front().text == expected, "preserve spelling or legitimate prefix " + key);
+    }
     const auto originalCount=e.entries();
     auto cesh=collect(e,"cesh"),shortened=collect(e,"ceshy"),full=collect(e,"ceshiye");
     check(!cesh.empty()&&cesh.front()=="测试","existing cesh prefix stays usable");
@@ -97,6 +109,48 @@ int main(int argc,char**argv) {
     const auto glassOfWater = collect(e,"niyaohebeishui");
     check(rank(glassOfWater,"你要喝杯水")==1,"full spelling ranks an independently composed phrase first");
     check(collect(e,"niyaohebeishui",50)==glassOfWater,"contextual composition is independent of page size");
+    // A rare syllabic interjection must not consume the entire abbreviation.
+    for (const auto& entry : std::vector<std::pair<std::string, std::string>>{
+            {"nihaom", "你好吗"}, {"keyim", "可以吗"}, {"dianhuahm", "电话号码"},
+            {"shoujihm", "手机号码"}, {"kaishixx", "开始学习"}, {"haom", "好吗"}}) {
+        const auto words = collect(e, entry.first, 9);
+        const auto place = rank(words, entry.second);
+        check(place && place <= 9, "terminal initials coexist with a syllabic reading " + entry.first);
+        check(words == collect(e, entry.first, 50) && words == collect(e, entry.first, 3),
+              "abbreviation ranking is page independent " + entry.first);
+        check(std::set<std::string>(words.begin(), words.end()).size() == words.size(),
+              "terminal initials have no duplicate pages " + entry.first);
+    }
+    check(rank(collect(e, "nihaom"), "你好姆") != 0 && rank(collect(e, "haom"), "号码") != 0,
+          "retain the unusual full reading and literal completion");
+    check(rank(collect(e, "wom"), "我们") == 1, "common literal completion retains priority");
+    const auto exactM = e.lookup("m");
+    check(!exactM.empty() && exactM.front().text == "姆", "exact consonant entry is still literal");
+    const auto sparsePrefix = e.lookup("ruany");
+    check(!sparsePrefix.empty() && sparsePrefix.front().text == "软硬件" &&
+          std::none_of(sparsePrefix.begin(), sparsePrefix.end(), [](const auto& c){return c.text == "软腭音";}),
+          "sparse prefix keeps literal completions without cross-syllable filler");
+    const auto fuzzyTail = e.lookupFuzzyVariant("nihaom");
+    check(!fuzzyTail.empty() && fuzzyTail.front().text == "你好姆" &&
+          std::none_of(fuzzyTail.begin(), fuzzyTail.end(), [](const auto& c){return c.text == "你好吗";}),
+          "fuzzy variant expansion is unchanged");
+    const auto literalTail = e.lookup("nihaom`ABC`");
+    check(!literalTail.empty() && literalTail.front().text == "你好姆ABC",
+          "explicit English segment keeps its previous spelling options");
+    for (const auto& entry : std::vector<std::pair<std::string, std::string>>{
+            {"sbux", "四不像"}, {"gxianz", "贡献者"}, {"dshuiy", "淡水鱼"}}) {
+        const auto page = e.lookup(entry.first);
+        check(!page.empty() && page.front().text == entry.second,
+              "whole dictionary word outranks fragments for mixed spelling " + entry.first);
+    }
+    for (const auto& entry : std::vector<std::pair<std::string, std::string>>{
+            {"woxh", "我喜欢"}, {"shoujhm", "手机号码"}, {"kandying", "看电影"}}) {
+        const auto page = e.lookup(entry.first);
+        check(!page.empty() && page.front().text == entry.second,
+              "attested mixed-spelling pair strengthens a phrase " + entry.first);
+        check(collect(e, entry.first, 3) == collect(e, entry.first, 50),
+              "context ranking does not depend on the visible page " + entry.first);
+    }
     auto mixed=e.lookup("ceshiye`test`shrf");
     check(!mixed.empty()&&mixed.front().text.find("test")!=std::string::npos,"explicit mixed literal segment remains exact");
     check(e.lookup("\\alpha").front().text=="α"&&e.lookup("\\X").front().text=="𝕏","symbol and non-BMP aliases unchanged");
@@ -117,7 +171,7 @@ int main(int argc,char**argv) {
         }
     }
     check(true,"96 fixed-seed random queries obey output bounds, Unicode and uniqueness");
-    std::cout<<"METRIC random96_ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()<<"; Linux host only\n";
+    std::cout<<"METRIC random96_ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()<<"; portable C++ host only\n";
     const auto fixture=std::filesystem::u8path(argv[2]);
     check(!std::filesystem::exists(fixture),"synthetic fixture destination is new");
     std::filesystem::create_directories(fixture);
