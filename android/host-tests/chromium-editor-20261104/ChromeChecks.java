@@ -33,7 +33,98 @@ public final class ChromeChecks {
   check(editor.commits==0&&editor.text.equals(expected)&&editor.start==start&&editor.end==end
         &&service.buffer.toString().equals("ni"),label);
  }
+ static long repeat(WangshuIme ime) {
+  long token=ime.backspaceGesture.down(0,10,100);
+  ime.keyHandler.tick();
+  if(token<0 || ime.backspaceGesture.phase()!=BackspaceGesture.Phase.REPEATING)
+   throw new AssertionError("repeat did not start");
+  return token;
+ }
+ static void bulkPreviewChecks() {
+  for(String mode:new String[]{"move","switch","missing","replace","release","resume","changed","newRepeat","replaceOnReturn"}) {
+   Connection editor=new Connection("abcdefZ",6);
+   Connection other=new Connection("other",5);
+   WangshuIme ime=new WangshuIme(editor);
+   BackspaceGesture gesture=ime.backspaceGesture;
+   long token=repeat(ime);
+   long[] next={-1};
+   BeforeCaretEditor.Preview[] retained={null};
+   Runnable replace=()->{
+    gesture.cancel();
+    next[0]=repeat(ime);
+    gesture.move(next[0],0,10,0);
+    retained[0]=ime.prefixPreview;
+   };
+   switch(mode) {
+    case "move":
+     editor.extractHook=()->{
+      editor.setSelection(4,4);
+      ime.onUpdateSelection(5,5,4,4,-1,-1);
+     };
+     break;
+    case "switch":
+     editor.extractHook=()->{
+      ime.onFinishInput();
+      ime.connection=other;
+      ime.onStartInput(new EditorInfo(),false);
+     };
+     break;
+    case "missing": editor.omit=true;break;
+    case "replace": editor.extractHook=replace;break;
+   }
+   gesture.move(token,0,10,0);
+   if(mode.equals("release")) {
+    check(ime.hintVisible && ime.prefixPreview!=null,"valid snapshot arms bulk preview");
+    gesture.up(token,0,10,0);
+    check(editor.text.equals("Z") && !ime.hintVisible && ime.prefixPreview==null,
+          "bulk release removes only the prefix and retires its hint");
+    continue;
+   }
+   if(mode.equals("resume") || mode.equals("changed") || mode.equals("newRepeat") || mode.equals("replaceOnReturn")) {
+    if(mode.equals("changed"))editor.text="abcdeQ";
+    if(mode.equals("replaceOnReturn"))editor.extractHook=replace;
+    if(mode.equals("newRepeat"))editor.extractHook=()->{
+     gesture.cancel();
+     next[0]=repeat(ime);
+    };
+    gesture.move(token,0,10,100);
+    if(mode.equals("resume")) {
+     check(gesture.phase()==BackspaceGesture.Phase.REPEATING && !ime.hintVisible && ime.prefixPreview==null,
+           "returning to key resumes repeat without stale preview");
+     ime.keyHandler.tick();
+     gesture.up(token,0,10,100);
+     check(editor.text.equals("abcdZ"),"resumed repeat removes one grapheme");
+     continue;
+    }
+   }
+   if(next[0]<0) {
+    check(gesture.phase()==BackspaceGesture.Phase.IDLE && !ime.hintVisible && ime.prefixPreview==null,
+          mode+" invalid preview is disarmed before release");
+   }
+   String before=editor.text;
+   int writes=editor.deletes+editor.commits;
+   gesture.up(token,0,10,0);
+   check(editor.text.equals(before) && writes==editor.deletes+editor.commits &&
+         other.deletes==0 && other.commits==0,mode+" old release cannot write");
+   if(mode.equals("newRepeat")) {
+    check(gesture.phase()==BackspaceGesture.Phase.REPEATING && !ime.hintVisible && ime.prefixPreview==null,
+          "stale preview exit must not cancel a newer repeat");
+    ime.keyHandler.tick();
+    check(editor.text.equals("abcZ"),"replacement repeat retains its own timer");
+    gesture.cancel();
+   } else if(next[0]>=0) {
+    check(gesture.phase()==BackspaceGesture.Phase.BULK_PREVIEW && ime.hintVisible &&
+          retained[0]!=null && ime.prefixPreview==retained[0],mode+" preserve newer preview identity");
+    gesture.up(next[0],0,10,0);
+    check(editor.text.equals("Z") && !ime.hintVisible,mode+" only the replacement may delete");
+   } else {
+    check(gesture.phase()==BackspaceGesture.Phase.IDLE && !ime.hintVisible && ime.prefixPreview==null,
+          mode+" obsolete or unavailable preview stays hidden");
+   }
+  }
+ }
  public static void main(String[] args){
+  bulkPreviewChecks();
   Connection nearLimit=new Connection("a".repeat(32768),1);
   nearLimit.honorExtractionHints=true;
   WangshuIme bounded=new WangshuIme(nearLimit);

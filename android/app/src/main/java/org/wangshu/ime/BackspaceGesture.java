@@ -31,6 +31,8 @@ public final class BackspaceGesture {
     }
     private void thread(){if(Thread.currentThread()!=owner)throw new IllegalStateException("Owner thread required");}
     private static boolean finite(float f){return !Float.isNaN(f)&&!Float.isInfinite(f);}
+    // A host read may synchronously start a different gesture in the same phase.
+    long currentToken(){thread();return generation;}
     public Phase phase(){thread();return phase;}
     public void bind(long value){thread();if(bound&&session==value)return;session=value;bound=true;cancel();}
     public void unbind(){thread();bound=false;cancel();}

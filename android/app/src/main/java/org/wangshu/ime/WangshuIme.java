@@ -264,7 +264,31 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 if(result.state==BeforeCaretEditor.State.NO_OP){toast("光标已经在开头");return true;}
                 toast(result.state==BeforeCaretEditor.State.UNCERTAIN?"编辑器结果不明，请核对原文；未自动重试":"当前输入位置不支持安全批量删除，原文未主动重试");return false;
             }
-            public void preview(boolean visible){if(!visible&&backspaceGesture.phase()==BackspaceGesture.Phase.REPEATING&&!beforeCaret.matchesPreview(prefixPreview)){prefixPreview=null;showDeleteHint(false);backspaceGesture.cancel();return;}prefixPreview=visible?beforeCaret.prepareDelete():null;showDeleteHint(visible);}
+            private long previewRevision;
+            public void preview(boolean visible) {
+                long revision = ++previewRevision;
+                BackspaceGesture gesture = backspaceGesture;
+                long token = gesture.currentToken();
+                if (visible) {
+                    BeforeCaretEditor.Preview prepared = beforeCaret.prepareDelete();
+                    if (revision != previewRevision || gesture != backspaceGesture ||
+                            gesture.currentToken() != token || gesture.phase() != BackspaceGesture.Phase.BULK_PREVIEW) return;
+                    if (prepared == null) {
+                        gesture.cancel(token);
+                        return;
+                    }
+                    prefixPreview = prepared;
+                    showDeleteHint(true);
+                    return;
+                }
+                boolean repeating = gesture.phase() == BackspaceGesture.Phase.REPEATING;
+                boolean stop = repeating && !beforeCaret.matchesPreview(prefixPreview);
+                if (revision != previewRevision || gesture != backspaceGesture) return;
+                prefixPreview = null;
+                showDeleteHint(false);
+                if (stop && revision == previewRevision && gesture == backspaceGesture &&
+                        gesture.phase() == BackspaceGesture.Phase.REPEATING) gesture.cancel(token);
+            }
         },(delay,action)->{keyHandler.postDelayed(action,delay);return ()->keyHandler.removeCallbacks(action);},ViewConfiguration.getLongPressTimeout(),dp(64),dp(64),ViewConfiguration.get(this).getScaledTouchSlop());
     }
     private void cancelBackspace(){if(backspaceGesture!=null)backspaceGesture.cancel();prefixPreview=null;showDeleteHint(false);}
