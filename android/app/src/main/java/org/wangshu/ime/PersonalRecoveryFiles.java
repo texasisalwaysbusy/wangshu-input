@@ -158,14 +158,47 @@ final class PersonalRecoveryFiles {
         }
     }
 
+    // Byte comparison alone misses a replacement by a distinct file with identical bytes.
+    private static Object[][] identity(Path file) throws IOException {
+        Object[][] result = new Object[SUFFIXES.length][];
+        for (int i = 0; i < SUFFIXES.length; i++) {
+            try {
+                BasicFileAttributes a = Files.readAttributes(sidecar(file, SUFFIXES[i]),
+                        BasicFileAttributes.class, NOFOLLOW_LINKS);
+                if (!a.isRegularFile())
+                    throw new IOException("无法核对本机数据文件身份，已停止替换。");
+                // Some providers expose no file key. In that case identical metadata is not proof of identity.
+                result[i] = new Object[]{a.fileKey(), a.creationTime(), a.lastModifiedTime(), a.size()};
+            } catch (NoSuchFileException absent) {
+                result[i] = null;
+            }
+        }
+        return result;
+    }
+
     static final class Plan {
         private final Path file;
         private final byte[][] originals;
         private final byte[] payload;
         final String source;
+        private final Object[][] binding;
+        final boolean exact;
+
+        private void validate(Path target) throws IOException {
+            if (!Arrays.deepEquals(originals, originals(target))
+                    || (exact && !Arrays.deepEquals(binding, identity(target))))
+                throw new PersonalStore.StaleDataException();
+        }
         final int words, phrases, favorites;
 
         private Plan(Path file, byte[][] originals, JSONObject selected, String source) throws IOException {
+            this(file, originals, selected, source, null);
+        }
+
+        private Plan(Path file, byte[][] originals, JSONObject selected, String source,
+                     Object[][] binding) throws IOException {
+            this.binding = binding;
+            this.exact = binding != null;
             this.file = file;
             this.originals = originals;
             this.payload = PersonalStore.bytes(selected);
@@ -177,6 +210,22 @@ final class PersonalRecoveryFiles {
 
         JSONObject data() throws IOException {
             return PersonalStore.parse(payload);
+        }
+    }
+
+    static Plan prepareExact(File target, byte[] current, byte[] external) throws IOException {
+        JSONObject selected = PersonalStore.parseExact(external);
+        Path file = target.toPath().toAbsolutePath().normalize();
+        try (Lock ignored = lock(target)) {
+            Object[][] binding = identity(file);
+            byte[][] snapshot = originals(file);
+            if (!Arrays.deepEquals(binding, identity(file))) throw new PersonalStore.StaleDataException();
+            if (snapshot[PENDING] != null || snapshot[STAGED] != null)
+                throw new PersonalStore.UnconfirmedSaveException();
+            byte[] committed = snapshot[BACKUP] != null ? snapshot[BACKUP] : snapshot[BASE];
+            JSONObject disk = committed == null ? PersonalStore.empty() : PersonalStore.parse(committed);
+            if (!Arrays.equals(PersonalStore.bytes(disk), current)) throw new PersonalStore.StaleDataException();
+            return new Plan(file, snapshot, selected, "完整 V2 备份", binding);
         }
     }
 
@@ -205,10 +254,10 @@ final class PersonalRecoveryFiles {
         if (plan == null || !file.equals(plan.file)) throw new PersonalStore.StaleDataException();
         Path parent = file.getParent();
         try (Lock ignored = lock(target)) {
-            if (!Arrays.deepEquals(plan.originals, originals(file))) throw new PersonalStore.StaleDataException();
+            plan.validate(file);
 
             // Preserve every exact original before changing any live file.
-            Path archive = Files.createTempDirectory(parent, "personal-fault-");
+            Path archive = Files.createTempDirectory(parent, plan.exact ? "personal-before-" : "personal-fault-");
             for (int i = 0; i < SUFFIXES.length; i++) {
                 if (plan.originals[i] != null) {
                     Path copy = archive.resolve(sidecar(file, SUFFIXES[i]).getFileName());
@@ -222,7 +271,7 @@ final class PersonalRecoveryFiles {
             SettingsRecoveryFiles.writeNew(replacement, plan.payload);
             SettingsRecoveryFiles.forceDirectory(archive);
             SettingsRecoveryFiles.forceDirectory(parent);
-            if (!Arrays.deepEquals(plan.originals, originals(file))) throw new PersonalStore.StaleDataException();
+            plan.validate(file);
 
             Path pending = sidecar(file, SUFFIXES[PENDING]);
             if (plan.originals[PENDING] == null) SettingsRecoveryFiles.writeNew(pending, new byte[]{1});

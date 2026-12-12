@@ -39,9 +39,16 @@ final class PersonalStore {
         return loaded==null?PersonalRecoveryFiles.restore(target(context),plan):loaded.restore(plan);
     }
     File restore(PersonalRecoveryFiles.Plan plan)throws IOException {
-        if(plan==null)throw new StaleDataException();
+        return restore(plan, -1);
+    }
+    private File restore(PersonalRecoveryFiles.Plan plan, long expected) throws IOException {
+        if (plan == null || plan.exact != (expected >= 0)) throw new StaleDataException();
         JSONObject replacement=plan.data();
         synchronized(this){
+            if (plan.exact) {
+                ensureReadable();
+                if (revision != expected) throw new StaleDataException();
+            }
             if(recovering)throw new UnconfirmedSaveException();
             recovering=true;
         }
@@ -170,12 +177,21 @@ final class PersonalStore {
     }
     static JSONObject parse(byte[] bytes)throws IOException {return parseJson(decode(bytes));}
     private static JSONObject parseJson(String decoded)throws IOException {
+        return parseJson(decoded, false);
+    }
+    static JSONObject parseExact(byte[] source) throws IOException {
+        return parseJson(decode(source), true);
+    }
+    private static JSONObject parseJson(String decoded, boolean exact) throws IOException {
         new JsonSyntax(decoded).validate();
         try{
             JSONTokener tokens=new JSONTokener(decoded);Object value=tokens.nextValue();
             if(!(value instanceof JSONObject)||tokens.nextClean()!=0)throw new IOException("需要单个 JSON 对象");JSONObject input=(JSONObject)value;
             if(!"wangshu-personal".equals(input.getString("kind"))||!(input.get("version") instanceof Integer))throw new IOException("不支持的个人词库格式或版本");
             int version=input.getInt("version");
+            // Normalizing an empty favorites array to local V1 loses its explicit presence.
+            if (exact && (version != 2 || input.optJSONArray("favorites") == null))
+                throw new IOException("替换需要明确包含收藏列表的完整 V2 备份。旧版请使用合并导入。");
             if(version==2)fields(input,"kind","version","words","phrases","favorites");
             else if(version==1)fields(input,"kind","version","words","phrases");
             else throw new IOException("不支持的个人词库格式或版本");
@@ -192,6 +208,10 @@ final class PersonalStore {
                 if(seen.add(s+"\u0000"+t))clean.getJSONArray("phrases").put(new JSONObject().put("text",t).put("shortcut",s));
             }
             if(version==2)writeFavorites(clean,readFavorites(input.getJSONArray("favorites")));
+            if (exact && (clean.getJSONArray("words").length() != words.length()
+                    || clean.getJSONArray("phrases").length() != phrases.length()
+                    || favoriteCount(clean) != input.getJSONArray("favorites").length()))
+                throw new IOException("完整备份包含重复条目，请先核对，未替换。");
             return clean;
         }catch(JSONException e){throw new IOException("个人词库文件不完整或格式不正确",e);}
     }
@@ -419,6 +439,58 @@ final class PersonalStore {
         if(preview==null||preview.owner!=this||preview.revision!=revision)throw new StaleDataException();
         save(parse(preview.payload));
     }
+    static final class ExactPreview {
+        private final PersonalStore owner;
+        private final long revision;
+        private final byte[] selected;
+        private final PersonalRecoveryFiles.Plan plan;
+        final int words, phrases, favorites;
+        final int removedWords, removedPhrases, removedFavorites;
+
+        private static int removed(JSONObject old, JSONObject next, String key) {
+            Set<String> keep = new HashSet<>();
+            JSONArray before = old.optJSONArray(key), after = next.optJSONArray(key);
+            if (after != null) for (int i = 0; i < after.length(); i++) keep.add(after.opt(i).toString());
+            int removed = 0;
+            if (before != null) for (int i = 0; i < before.length(); i++)
+                if (!keep.contains(before.opt(i).toString())) removed++;
+            return removed;
+        }
+
+        private ExactPreview(PersonalStore owner, long revision, byte[] selected,
+                             JSONObject current) throws IOException {
+            this.owner = owner;
+            this.revision = revision;
+            this.selected = selected;
+            plan = PersonalRecoveryFiles.prepareExact(owner.path, bytes(current), selected);
+            JSONObject next = plan.data();
+            words = plan.words;
+            phrases = plan.phrases;
+            favorites = plan.favorites;
+            removedWords = removed(current, next, "words");
+            removedPhrases = removed(current, next, "phrases");
+            removedFavorites = removed(current, next, "favorites");
+        }
+    }
+
+    ExactPreview prepareExact(byte[] external) throws IOException {
+        if (external == null || external.length > MAX_BYTES) throw new IOException("备份为空或过大");
+        byte[] source = external.clone();
+        long expected;
+        JSONObject current;
+        synchronized (this) {
+            current = snapshot();
+            expected = revision;
+        }
+        return new ExactPreview(this, expected, source, current);
+    }
+
+    File confirmExact(ExactPreview preview, byte[] selectedAgain) throws IOException {
+        if (preview == null || preview.owner != this || !Arrays.equals(preview.selected, selectedAgain))
+            throw new StaleDataException();
+        return restore(preview.plan, preview.revision);
+    }
+
     synchronized byte[] export()throws IOException {return bytes(snapshot());}
     static final class LegacyWordException extends IOException {
         LegacyWordException() { super("词条包含旧版 Windows 无法导入的字符，请改用完整 V2 备份。"); }

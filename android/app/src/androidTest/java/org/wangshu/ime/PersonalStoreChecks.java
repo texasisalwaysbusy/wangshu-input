@@ -18,6 +18,40 @@ final class PersonalStoreChecks {
     private static byte[] utf8(String value){return value.getBytes(StandardCharsets.UTF_8);}
     private static void rejectsLine(Action action,int line,String label)throws Exception {String reason=null;try{action.run();}catch(IOException expected){reason=expected.getMessage();}check(reason!=null&&reason.contains("第 "+line+" 行"),label);}
     private static void rejectsReason(Action action,String reason,String label)throws Exception {String actual=null;try{action.run();}catch(IOException expected){actual=expected.getMessage();}check(actual!=null&&actual.contains(reason),label);}
+    private static void exactBackups(File parent) throws Exception {
+        File folder = new File(parent, "exact-" + UUID.randomUUID());
+        if (!folder.mkdir()) throw new IOException("Cannot create test directory");
+        File path = new File(folder, "test.json");
+        PersonalStore current = new PersonalStore(path);
+        current.putWord(-1, "wan", "晚");
+        current.putPhrase(-1, "晚安", "wa");
+        current.setFavorite("😀", true, current.revision());
+        PersonalStore empty = new PersonalStore(new File(folder, "empty.json"));
+        byte[] blank = empty.confirmBackup(empty.prepareBackup(false), false);
+        current.confirmImport(current.prepareImport(PersonalStore.parseImport(blank)));
+        byte[] old = current.export();
+        check(Arrays.equals(new PersonalStore(path).export(), old) && current.words("wan").length == 1,
+                "ordinary import retains existing entries");
+        rejects(() -> current.prepareExact(empty.export()), "V1 cannot clear a healthy dictionary");
+        PersonalStore.ExactPreview preview = current.prepareExact(blank);
+        check(preview.removedWords == 1 && preview.removedPhrases == 1 && preview.removedFavorites == 1
+                && preview.words == 0 && preview.phrases == 0 && preview.favorites == 0,
+                "exact restore previews all removals");
+        rejects(() -> current.confirmExact(preview, utf8("{}")), "source changed after exact preview");
+        rejects(() -> new PersonalStore(path).confirmExact(preview, blank), "wrong restore owner");
+        check(Arrays.equals(old, Files.readAllBytes(path.toPath())), "preview cannot publish changes");
+        current.putWord(-1, "xin", "新");
+        rejects(() -> current.confirmExact(preview, blank), "edits invalidate exact restore");
+        byte[] original = Files.readAllBytes(path.toPath());
+        PersonalStore.ExactPreview accepted = current.prepareExact(blank);
+        File archive = current.confirmExact(accepted, blank);
+        check(Arrays.equals(original, Files.readAllBytes(new File(archive, path.getName()).toPath())),
+                "confirmed replacement keeps original bytes");
+        check(Arrays.equals(empty.export(), new PersonalStore(path).export()),
+                "confirmed complete V2 survives reopening");
+        rejects(() -> current.confirmExact(accepted, blank), "duplicate restore confirmation");
+    }
+
     private static void portableBackups(File parent) throws Exception {
         File path = new File(parent, "backup-" + java.util.UUID.randomUUID() + ".json");
         PersonalStore current = new PersonalStore(path);
@@ -54,6 +88,7 @@ final class PersonalStoreChecks {
 
     private static void extended(File folder)throws Exception {
         portableBackups(folder);
+        exactBackups(folder);
         String start = "{\"kind\":\"wangshu-personal\",\"version\":1,\"phrases\":[],\"words\":";
         String word = "{\"pinyin\":\"nihao\",\"text\":\"你好\"}";
         String duplicate = start + "[" + word + "],\"\\u0077ords\":[]}";
