@@ -33,6 +33,34 @@ const SherpaOnnxOnlineRecognizerResult* result(
 }
 void destroy(const SherpaOnnxOnlineRecognizerResult*) {}
 
+void cancelAtFinish(const SherpaOnnxOnlineStream* stream) {
+    finish(stream);
+    cancelled = true;
+}
+
+bool checkFinalCancellation() {
+    Asr decoder;
+    observed = {};
+    observed.rate = 16000;
+    decoder.pSherpaOnnxOnlineStreamAcceptWaveform = accept;
+    decoder.pSherpaOnnxIsOnlineStreamReady = ready;
+    decoder.pSherpaOnnxOnlineStreamInputFinished = cancelAtFinish;
+    decoder.pSherpaOnnxGetOnlineStreamResult = result;
+    decoder.pSherpaOnnxDestroyOnlineRecognizerResult = destroy;
+    std::ostringstream output;
+    const int status = publishFinalResult(decoder, true, 16000, output);
+    cancelled = false;
+    if (status != 3 || !observed.finished || !output.str().empty()) return false;
+
+    decoder.pSherpaOnnxOnlineStreamInputFinished = finish;
+    observed = {};
+    observed.rate = 16000;
+    finishRecording = true;
+    const int normal = publishFinalResult(decoder, true, 16000, output);
+    finishRecording = false;
+    return normal == 0 && output.str() == "RESULT synthetic\n";
+}
+
 class PausedOutput : public std::stringbuf {
     std::mutex mutex;
     std::condition_variable changed;
@@ -153,6 +181,11 @@ bool checkSlowPreviewOutput(EndRequest request) {
 }
 
 int main() {
+    if (!checkFinalCancellation()) {
+        std::cerr << "FAIL cancellation during final decode or normal finish\n";
+        return 1;
+    }
+    std::cout << "PASS cancellation during final decode suppresses output, finish preserves it\n";
     for (int rate : {8000, 16000}) {
         observed = {};
         observed.rate = rate;

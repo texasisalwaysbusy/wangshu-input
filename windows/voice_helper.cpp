@@ -323,6 +323,17 @@ static bool recordMicrophone(Asr& asr,std::ostream& output=std::cout){
  output<<"READY\n"<<std::flush;
  return mic.record(asr,preview);
 }
+static int publishFinalResult(Asr& asr, bool hasAudio, int sampleRate, std::ostream& output) {
+ if (cancelled) return 3;
+ auto text = hasAudio ? asr.capturedResult(sampleRate) : std::string{};
+ if (text.size() > 16384) throw std::runtime_error("result too large");
+ for (char& c : text) if (c == '\r' || c == '\n') c = ' ';
+ // Final decoding may outlive a cancellation from the control pipe.
+ if (cancelled) return 3;
+ output << "RESULT " << text << "\n" << std::flush;
+ return cancelled ? 3 : 0;
+}
+
 int wmain(int argc,wchar_t** argv){
  try{
   auto base=std::filesystem::path(executableDirectory());
@@ -375,12 +386,6 @@ int wmain(int argc,wchar_t** argv){
    capture.holdUntilProcessExit();
    if(!recordingEnded())hasAudio=recordMicrophone(asr);
   }
-  if(!cancelled){
-   auto text=hasAudio?asr.capturedResult(sampleRate):std::string{};
-   if(text.size()>16384)throw std::runtime_error("result too large");
-   for(char& c:text)if(c=='\r'||c=='\n')c=' ';
-   std::cout<<"RESULT "<<text<<"\n"<<std::flush;
-  }
-  return cancelled?3:0;
+  return publishFinalResult(asr,hasAudio,sampleRate,std::cout);
  }catch(const std::exception& e){std::cout<<"ERROR "<<e.what()<<"\n"<<std::flush;return 1;}catch(...){std::cout<<"ERROR local recognition failed\n"<<std::flush;return 1;}
 }
