@@ -6,6 +6,7 @@
 #endif
 #define NOMINMAX
 #include "../windows/personal_store.h"
+#include "../windows/clipboard_store.h"
 #include "../windows/local_store_io.h"
 #include <filesystem>
 #include <fstream>
@@ -152,7 +153,55 @@ static int checkRecoveryFaults(const std::filesystem::path& folder) {
     return failures ? 1 : 0;
 }
 
+static int checkStorageSchemas(const std::filesystem::path& parent) {
+    auto folder = parent / guid();
+    std::filesystem::create_directories(folder);
+    auto rejected = [](const auto& action) {
+        try { action(); } catch (const std::runtime_error&) { return true; }
+        return false;
+    };
+    const auto data = one("preserve").serialize();
+    auto duplicate = data;
+    duplicate.pop_back();
+    duplicate += R"(,"\u0077ords":[]})";
+    check(rejected([&] { WindowsPersonalStore::parseImport(duplicate); }), "escaped repeated collection");
+    check(rejected([&] { PersonalData::parse(data + '\0' + data); }), "zero byte before another document");
+    auto normal = one("one");
+    normal.words.push_back({"sync","two"});
+    check(PersonalData::parse(normal.serialize()).words.size() == 2, "separate objects can share fields");
+    LearningData learning;
+    learning.pin("xi'an","西安",true,1);
+    auto ranking = learning.serialize();
+    check(rejected([&] { LearningData::parse(ranking + '\0'); }), "zero byte in ranking");
+    ranking.pop_back();
+    ranking += R"(,"entries":[]})";
+    check(rejected([&] { LearningData::parse(ranking); }), "duplicate ranking cannot erase segmented pins");
+    auto erasePin = learning.serialize();
+    erasePin.insert(erasePin.find("\"pinned\":"), R"("\u0070inned":false,)");
+    check(rejected([&] { LearningData::parse(erasePin); }), "repeated nested pin");
+
+    auto path = (folder / L"synthetic-history.json").wstring();
+    auto plain = [](const std::string& bytes) { return bytes; };
+    ClipboardStore history(path, {plain, plain});
+    history.configure(history.read(100).revision, false, 7, 100);
+    auto valid = WindowsPersonalStore::readExternal(path);
+    check(!history.read(100).recording, "normal disabled history");
+    valid.pop_back();
+    valid += R"(,"\u0072ecording":true})";
+    writeOwned(path, valid);
+    int accesses = 0;
+    bool refused = rejected([&] {
+        history.record([&] { ++accesses; return std::optional<std::string>{"fixture"}; }, 101);
+    });
+    check(refused && accesses == 0 && WindowsPersonalStore::readExternal(path) == valid,
+          "ambiguous capture flag stops before read and preserves bytes");
+    std::cout << "SCHEMA " << count << " PASS" << std::endl;
+    return 0;
+}
+
 int wmain(int argc,wchar_t** argv){try{
+    if (argc == 3 && std::wstring(argv[1]) == L"--storage-schemas")
+        return checkStorageSchemas(std::filesystem::path(argv[2]));
     if(argc==3&&std::wstring(argv[1])==L"--recovery-faults"){
         auto output=std::filesystem::path(argv[2])/guid();
         std::filesystem::create_directories(output);

@@ -1,7 +1,7 @@
 #include "clipboard_store.h"
 #include "local_store_io.h"
 #include "personal_store.h"
-#include "../third_party/nlohmann/json.hpp"
+#include "../staging/personal-native/checked_json.h"
 
 #include <wincrypt.h>
 #include <filesystem>
@@ -81,10 +81,7 @@ Json toJson(const ClipboardHistory& data,bool backup) {
 ClipboardHistory parse(const std::string& bytes,bool backup) {
     if (bytes.size()>MaxPlainBytes) throw std::runtime_error("Clipboard data exceeds its limit");
     try {
-        const auto json=Json::parse(bytes,[](int depth,Json::parse_event_t,Json&) {
-            if (depth>5) throw std::runtime_error("Clipboard data is not a supported file");
-            return true;
-        });
+        const auto json = checked_json::parse(bytes, 5);
         if (!json.is_object()||json.size()!=(backup?3:6)||
             json.at("kind")!=(backup?"wangshu-clipboard-backup":"wangshu-clipboard")||
             !json.at("version").is_number_integer()||json.at("version")!=1||

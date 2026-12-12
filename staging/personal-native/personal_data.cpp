@@ -1,6 +1,6 @@
 #include "personal_data.h"
 #include "../../core/emoji_catalog.h"
-#include "../../third_party/nlohmann/json.hpp"
+#include "checked_json.h"
 #include <algorithm>
 #include <set>
 #include <limits>
@@ -14,10 +14,7 @@ PersonalData PersonalData::parse(const std::string& bytes, WordNormalizer normal
     if(bytes.size()>1024*1024)throw std::runtime_error("Personal file exceeds 1MiB");
     Json root;
     try {
-        root=Json::parse(bytes,[](int depth,Json::parse_event_t,Json&){
-            if(depth>16)throw std::runtime_error("Nested JSON exceeds schema limit");
-            return true;
-        });
+        root = checked_json::parse(bytes, 16);
     }catch(const Json::exception&){throw std::runtime_error("Malformed personal JSON");}
     if(field(root,"kind")!="wangshu-personal"||!root.contains("version")||
             !root["version"].is_number_integer()||(root["version"]!=1&&root["version"]!=2))

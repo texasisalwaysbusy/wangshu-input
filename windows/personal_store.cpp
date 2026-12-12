@@ -7,7 +7,7 @@
 #include <limits>
 #include <string_view>
 #include <wincrypt.h>
-#include "../third_party/nlohmann/json.hpp"
+#include "../staging/personal-native/checked_json.h"
 
 namespace wangshu {
 namespace {
@@ -354,7 +354,11 @@ bool LearningData::forget(const std::string& input,const std::string& text){auto
 bool LearningData::pinned(const std::string& input,const std::string& text)const{auto key=candidateKey(input),word=candidateText(text);for(const auto& value:entries)if(value.key==key&&value.text==word)return value.pinned;return false;}
 LearningData LearningData::parse(const std::string& bytes,bool* version8){
     if(bytes.empty()||bytes.size()>MaxBytes)throw std::runtime_error("Learning file size is invalid");LearningJson root;
-    try{root=LearningJson::parse(bytes,[](int depth,LearningJson::parse_event_t,LearningJson&){if(depth>8)throw std::runtime_error("Learning JSON depth exceeds schema");return true;});}catch(const LearningJson::exception&){throw std::runtime_error("Malformed learning JSON");}
+    try {
+        root = checked_json::parse(bytes, 8);
+    } catch (const LearningJson::exception&) {
+        throw std::runtime_error("Malformed learning JSON");
+    }
     auto version=root.contains("version")?learningNumber(root["version"],8):0;
     if(version>=7)learningFields(root,{"kind","version","enabled","entries","phraseAssociations","builtinPredictions","cursorPredictions","speechFormat","fuzzyMask","numericPredictions"});
     else if(version==6)learningFields(root,{"kind","version","enabled","entries","phraseAssociations","builtinPredictions","cursorPredictions","speechFormat","fuzzyMask"});
