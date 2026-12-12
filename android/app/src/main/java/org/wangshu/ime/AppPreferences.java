@@ -30,21 +30,53 @@ final class AppPreferences {
                 // Only the corresponding atomic settings transaction can acknowledge it.
                 String fence=SettingsRecoveryFiles.currentFence(files);
                 if(!Objects.equals(fence,file.getString(RECOVERY_FENCE,null)))throw new IOException("Unconfirmed settings recovery");
+                Map<String,Object> migrated=null;
+                List<SettingsRecoveryFiles.CaptureChange> pending = new ArrayList<>();
                 if(file.getBoolean(MIGRATED,false)){
                     if(!marker.exists())markAttempt(marker);ok=true;
                 }else if(!existing&&!marker.exists()){
                     // Persist the attempt before copying. A crash, corrupt/absent XML,
                     // or failed commit must never re-import old capture consent later.
-                    markAttempt(marker);SharedPreferences.Editor edit=file.edit();
-                    for(String group:LEGACY)for(Map.Entry<String,?> entry:context.getSharedPreferences(group,0).getAll().entrySet())put(edit,group+':'+entry.getKey(),entry.getValue());
-                    ok=edit.putBoolean(MIGRATED,true).commit();
+                    markAttempt(marker);
+                    // No unified XML exists. Never merge residual cached entries
+                    // into the newly imported consent settings.
+                    if (!memory(this).isEmpty()) throw new IOException("Unexpected cached settings");
+                    migrated=new HashMap<>();
+                    for(String group:LEGACY)for(Map.Entry<String,?> entry:context.getSharedPreferences(group,0).getAll().entrySet())
+                        migrated.put(group+':'+entry.getKey(),entry.getValue());
+                    migrated.put(MIGRATED,true);
+                    validateLoaded(migrated);
+                    // A failed or interrupted migration may already have written
+                    // preferences. Keep capture paused across process restarts
+                    // until the complete settings image has been read back.
+                    for (String group : CAPTURE_GROUPS) {
+                        if (!SettingsRecoveryFiles.captureBlocked(files, group))
+                            pending.add(SettingsRecoveryFiles.beginCaptureChange(files, group));
+                    }
+                    SharedPreferences.Editor edit=file.edit();
+                    for(Map.Entry<String,Object> entry:migrated.entrySet())put(edit,entry.getKey(),entry.getValue());
+                    ok=edit.commit();
                 }
                 if(ok){
-                    confirmed=memory(this);
+                    Map<String,Object> loaded=memory(this);
+                    if(migrated==null)validateLoaded(loaded);
+                    else if(!migrated.equals(loaded))throw new IOException("Unconfirmed settings migration");
+                    // Only acknowledge markers created for this migration.
+                    for (SettingsRecoveryFiles.CaptureChange change : pending) change.confirm();
+                    confirmed=loaded;
                     for(String group:CAPTURE_GROUPS)
                         if(SettingsRecoveryFiles.captureBlocked(files,group))capturePaused.add(group);
                 }
             }catch(IOException|RuntimeException unavailable){ok=false;}ready=ok;
+        }
+        private static void validateLoaded(Map<String,Object> values)throws IOException {
+            // Validate once on open, before exposing any group. Missing keys use the
+            // codec defaults without materializing them or discarding future fields.
+            if(values.size()==1&&Boolean.TRUE.equals(values.get(MIGRATED)))return;
+            for(String group:CAPTURE_GROUPS)
+                if(!(values.getOrDefault(group+":enabled",Boolean.FALSE) instanceof Boolean))
+                    throw new IOException("Invalid recording or learning preference");
+            SettingsBackup.encode(key->values.getOrDefault(key.group+':'+key.name,key.fallback));
         }
         boolean writable(){return ready&&!publishing&&!writeUnconfirmed;}
         void changed(Runnable callback){

@@ -19,6 +19,14 @@ final class PersonalStoreChecks {
     private static void rejectsLine(Action action,int line,String label)throws Exception {String reason=null;try{action.run();}catch(IOException expected){reason=expected.getMessage();}check(reason!=null&&reason.contains("第 "+line+" 行"),label);}
     private static void rejectsReason(Action action,String reason,String label)throws Exception {String actual=null;try{action.run();}catch(IOException expected){actual=expected.getMessage();}check(actual!=null&&actual.contains(reason),label);}
     private static void extended(File folder)throws Exception {
+        String start = "{\"kind\":\"wangshu-personal\",\"version\":1,\"phrases\":[],\"words\":";
+        String word = "{\"pinyin\":\"nihao\",\"text\":\"你好\"}";
+        String duplicate = start + "[" + word + "],\"\\u0077ords\":[]}";
+        rejects(() -> PersonalStore.importFile(utf8(duplicate)), "escaped duplicate collection rejected before merge");
+        rejects(() -> PersonalStore.parse(utf8(start + "[{\"pinyin\":\"nihao\",\"text\":\"甲\",\"text\":\"乙\"}]}")),
+                "duplicate word field rejected on local read");
+        check(PersonalStore.parse(utf8(start + "[" + word + "," + word + "]}"))
+                .getJSONArray("words").length() == 1, "independent rows may reuse names and deduplicate words");
         PersonalStore unicode=new PersonalStore(new File(folder,"unicode.json"));unicode.putWord(-1,"cafe","Cafe\u0301");unicode.putWord(-1,"CAFE","Café");
         check(unicode.snapshot().getJSONArray("words").length()==1&&unicode.words("cafe")[0].equals("Café"),"dictionary words canonicalize NFC before deduplicating");
         unicode.putWord(-1,"math","𝕏");unicode.putWord(-1,"math","X");check(Arrays.equals(unicode.words("math"),new String[]{"𝕏","X"}),"NFC preserves distinct mathematical compatibility characters instead of NFKC folding");

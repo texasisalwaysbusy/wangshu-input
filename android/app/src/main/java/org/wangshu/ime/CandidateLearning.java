@@ -143,10 +143,23 @@ public final class CandidateLearning {
     }
     /** Validates the entire value before returning. No partial model is exposed or saved. */
     public static CandidateLearning decode(byte[] bytes)throws IOException {
+        return decode(bytes, true);
+    }
+
+    static CandidateLearning decodeLegacy(byte[] bytes) throws IOException {
+        return decode(bytes, false);
+    }
+
+    private static CandidateLearning decode(byte[] bytes, boolean allowSegmented) throws IOException {
         if(bytes==null||bytes.length==0||bytes.length>MAX_BYTES)throw new IOException("Invalid personal overlay byte size");String value=utf8(bytes);
         if(!value.endsWith("\n"))throw new IOException("Personal overlay must end with a newline");
         int lineCount=0;for(int i=0;i<value.length();i++)if(value.charAt(i)=='\n'&&++lineCount>MAX_ENTRIES+1)throw new IOException("Personal overlay exceeds entry bound");
-        String[] lines=value.split("\n",-1);boolean segmented=line(lines[0]).equals(SEGMENTED_HEADER);if(!segmented && !line(lines[0]).equals(HEADER))throw new IOException("Unsupported personal overlay kind or version");CandidateLearning result=new CandidateLearning();
+        String[] lines = value.split("\n", -1);
+        String header = line(lines[0]);
+        boolean segmented = header.equals(SEGMENTED_HEADER);
+        if (!header.equals(HEADER) && !(segmented && allowSegmented))
+            throw new IOException("Unsupported personal overlay kind or version");
+        CandidateLearning result = new CandidateLearning();
         for(int i=1;i<lines.length-1;i++){
             String[] fields=line(lines[i]).split("\t",-1);if(fields.length!=6||!fields[0].equals("e"))throw invalid(i+1,"Unknown or missing fields");
             try{

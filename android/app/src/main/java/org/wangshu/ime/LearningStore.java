@@ -99,11 +99,18 @@ final class LearningStore {
         File target = new File(directory, "candidate-learning-v2.tsv");
         File legacy = new File(directory, "candidate-learning-v1.tsv");
         File baseline = new File(directory, "candidate-learning-migration-base.tsv");
+        // AtomicFile.openRead() may replace the primary with .bak or discard
+        // .new before the decoder sees either. Check all three roles first.
+        inspectPending(legacy, true);
+        inspectPending(baseline, true);
+        inspectPending(target, false);
         boolean hasBase = hasFile(baseline);
         boolean hasTarget = hasFile(target);
         if (hasTarget && !hasBase) throw new IOException("Missing learning migration baseline");
-        LearningStore previous = new LearningStore(legacy);
-        LearningStore snapshot = new LearningStore(baseline);
+        // Old builds cannot express segmented identities. A v2 file in either
+        // legacy slot could turn a misplaced backup into an apparent deletion.
+        LearningStore previous = new LearningStore(legacy, true);
+        LearningStore snapshot = new LearningStore(baseline, true);
         // A missing mirror is not evidence that the old version removed every word.
         if (hasBase && snapshot.size() > 0 && !hasFile(legacy)) {
             throw new IOException("Missing learning rollback mirror");
@@ -129,19 +136,57 @@ final class LearningStore {
         return path.exists() || new File(path + ".bak").exists();
     }
 
-    LearningStore(File target) throws IOException {
-        this(target, null);
+    private static byte[] readBounded(InputStream input) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        byte[] block = new byte[4096];
+        int count;
+        while ((count = input.read(block)) != -1) {
+            if (bytes.size() + count > CandidateLearning.MAX_BYTES)
+                throw new IOException("个人排序文件超过格式限制，未覆盖");
+            bytes.write(block, 0, count);
+        }
+        return bytes.toByteArray();
     }
 
-    private LearningStore(File target, File legacy) throws IOException {
-        file=new AtomicFile(target);
-        File source = target;
-        if (!target.exists() && !new File(target + ".bak").exists() && legacy != null) source = legacy;
-        if(source.exists()||new File(source+".bak").exists()){
-            try(InputStream input=new AtomicFile(source).openRead();ByteArrayOutputStream bytes=new ByteArrayOutputStream()){
-                byte[] block=new byte[4096];int length;
-                while((length=input.read(block))!=-1){if(bytes.size()+length>CandidateLearning.MAX_BYTES)throw new IOException("个人排序文件超过格式限制，未覆盖");bytes.write(block,0,length);}
-                model=CandidateLearning.decode(bytes.toByteArray());
+    private static byte[] readExisting(File path) throws IOException {
+        try (InputStream input = java.nio.file.Files.newInputStream(path.toPath(),
+                java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            return readBounded(input);
+        }
+    }
+
+    private static void inspectPending(File target, boolean legacyOnly) throws IOException {
+        File backup = new File(target + ".bak");
+        File pending = new File(target + ".new");
+        if (!backup.exists() && !pending.exists()) return;
+        // A valid backup by itself can still be recovered normally. A staging
+        // file by itself has never been committed. Keep ambiguous bytes intact.
+        byte[] committed = readExisting(backup.exists() ? backup : target);
+        if (legacyOnly) CandidateLearning.decodeLegacy(committed);
+        else CandidateLearning.decode(committed);
+        if (backup.exists() && target.exists() && !Arrays.equals(committed, readExisting(target)))
+            throw new IOException("个人排序文件与备份不一致，已保留原件");
+        if (java.nio.file.Files.isDirectory(pending.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            // A write blocked before creating a staging file leaves no bytes
+            // to reconcile. Preserve normal recovery from the committed copy.
+            String[] entries = pending.list();
+            if (entries == null || entries.length != 0)
+                throw new IOException("个人排序暂存目录异常，已保留原件");
+        } else if (pending.exists() && !Arrays.equals(committed, readExisting(pending))) {
+            throw new IOException("个人排序存在未确认的写入，已保留原件");
+        }
+    }
+
+    LearningStore(File target) throws IOException {
+        this(target, false);
+    }
+
+    private LearningStore(File target, boolean legacyOnly) throws IOException {
+        file = new AtomicFile(target);
+        if (hasFile(target)) {
+            try (InputStream input = file.openRead()) {
+                byte[] data = readBounded(input);
+                model = legacyOnly ? CandidateLearning.decodeLegacy(data) : CandidateLearning.decode(data);
             }
         }else model=new CandidateLearning();
     }

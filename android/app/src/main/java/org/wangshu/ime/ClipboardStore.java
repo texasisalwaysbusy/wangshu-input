@@ -30,7 +30,25 @@ final class ClipboardStore {
     }
     static synchronized ClipboardStore get(Context context)throws IOException {if(startupFailure!=null)throw startupFailure;if(instance==null)try{instance=new ClipboardStore(new File(context.getFilesDir(),"clipboard-v1.json"));}catch(IOException e){startupFailure=new UnconfirmedSaveException(e);throw startupFailure;}instance.ensureReady();return instance;}
     ClipboardStore(File target)throws IOException {
-        path=target;marker=new File(target+".pending");file=new AtomicFile(target);rows=new JSONArray();ensureReady();baseline=readBase();if(baseline!=null)try{JSONObject source=new JSONObject(decodeUtf8(baseline));if(!(source.get("version") instanceof Integer)||source.getInt("version")!=1)throw new IOException("不支持的剪贴板版本");rows=validate(source.getJSONArray("items"));}catch(JSONException e){throw new IOException("剪贴板历史不可读，原文件保留",e);}initialized=true;
+        path = target;
+        marker = new File(target + ".pending");
+        file = new AtomicFile(target);
+        rows = new JSONArray();
+        ensureReady();
+        baseline = readBase();
+        if (baseline != null) {
+            String decoded = decodeUtf8(baseline);
+            new PersonalStore.JsonSyntax(decoded).validate();
+            try {
+                JSONObject source = new JSONObject(decoded);
+                if (!(source.get("version") instanceof Integer) || source.getInt("version") != 1)
+                    throw new IOException("不支持的剪贴板版本");
+                rows = validate(source.getJSONArray("items"));
+            } catch (JSONException e) {
+                throw new IOException("剪贴板历史不可读，原文件保留", e);
+            }
+        }
+        initialized = true;
     }
     private static String decodeUtf8(byte[] bytes)throws IOException {try{return StandardCharsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT).onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT).decode(java.nio.ByteBuffer.wrap(bytes)).toString();}catch(java.nio.charset.CharacterCodingException e){throw new IOException("剪贴板历史编码无效，原文件保留",e);}}
     private static boolean regularFileExists(File candidate)throws IOException {try{BasicFileAttributes a=Files.readAttributes(candidate.toPath(),BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS);if(!a.isRegularFile())throw new UnconfirmedSaveException();return true;}catch(NoSuchFileException absent){return false;}catch(RuntimeException denied){throw new UnconfirmedSaveException(denied);}}

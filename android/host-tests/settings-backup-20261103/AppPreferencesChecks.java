@@ -20,7 +20,91 @@ public final class AppPreferencesChecks {
   if(key.name.equals("phraseEnglish")||key.name.endsWith("Predictions"))return true;
   return key.fallback;
  }));}
+ static void invalidLoadedSettings(boolean legacy,String key,Object invalid)throws Exception {
+  Owner owner=new Owner();
+  Memory unified=owner.getSharedPreferences(AppPreferences.FILE,0);
+  Memory keyboard=legacy?owner.getSharedPreferences("keyboard",0):unified;
+  Memory clipboard=legacy?owner.getSharedPreferences("clipboard",0):unified;
+  Memory learning=legacy?owner.getSharedPreferences("candidate-learning",0):unified;
+  if(!legacy)unified.edit().putBoolean(AppPreferences.MIGRATED,true).commit();
+  keyboard.edit().putString(legacy?"future":"keyboard:future","kept").commit();
+  clipboard.edit().putBoolean(legacy?"enabled":"clipboard:enabled",true).commit();
+  learning.edit().putBoolean(legacy?"enabled":"candidate-learning:enabled",true).commit();
+  String[] path=key.split(":");
+  Memory damaged=legacy?owner.getSharedPreferences(path[0],0):unified;
+  String field=legacy?path[1]:key;
+  if(invalid instanceof Integer)damaged.edit().putInt(field,(Integer)invalid).commit();
+  else damaged.edit().putString(field,(String)invalid).commit();
+  Map<String,?> original=damaged.getAll();int editors=unified.editors;
+  String label=(legacy?"legacy ":"unified ")+key;
+  require(!AppPreferences.writable(owner),label+" invalid stored value pauses settings");
+  require(AppPreferences.open(owner,"keyboard").getInt("cursorStepDp",16)==16,label+" safe default");
+  for(String group:AppPreferences.CAPTURE_GROUPS)
+   require(!AppPreferences.open(owner,group).getBoolean("enabled",true),label+" forces both permissions off");
+  try{AppPreferences.snapshot(owner);throw new AssertionError(label+" exported");}catch(IOException expected){assertions++;}
+  byte[] defaults=SettingsBackup.encode(k->k.fallback);
+  AppPreferences.RecoveryPreview preview=AppPreferences.previewRecovery(owner,defaults);
+  require(unified.editors==editors&&original.equals(damaged.getAll()),label+" no write before confirmation");
+  File evidence=AppPreferences.recover(owner,preview);
+  require(!AppPreferences.writable(owner)&&new File(evidence,"manifest.tsv").isFile(),label+" evidence and paused old view");
+  Owner reopened=new Owner(owner.disk);
+  require(Arrays.equals(defaults,AppPreferences.snapshot(reopened)),label+" valid repaired settings");
+  for(String group:AppPreferences.CAPTURE_GROUPS)
+   require(!AppPreferences.open(reopened,group).getBoolean("enabled",true),label+" repair keeps both permissions off");
+  require(legacy?original.equals(damaged.getAll()):"kept".equals(AppPreferences.open(reopened,"keyboard").getString("future",null)),label+" preserves original legacy group or unknown field");
+ }
+ static void loadedSettingsChecks()throws Exception {
+  for(boolean legacy:new boolean[]{false,true}){
+   invalidLoadedSettings(legacy,"keyboard:cursorStepDp",0);
+   invalidLoadedSettings(legacy,"keyboard:cursorStepDp","16");
+   invalidLoadedSettings(legacy,"clipboard:days",2);
+   invalidLoadedSettings(legacy,"clipboard:enabled","true");
+   invalidLoadedSettings(legacy,"candidate-learning:enabled",1);
+   invalidLoadedSettings(legacy,"keyboard:numberSymbols"," ");
+   Owner valid=new Owner();
+   Memory raw=valid.getSharedPreferences(legacy?"keyboard":AppPreferences.FILE,0);
+   if(!legacy)raw.edit().putBoolean(AppPreferences.MIGRATED,true).commit();
+   String prefix=legacy?"":"keyboard:";
+   raw.edit().putInt(prefix+"cursorStepDp",48).putString(prefix+"numberSymbols","+\n=")
+       .putStringSet(prefix+"unknown",Collections.singleton("unchanged")).commit();
+   for(Owner opened:new Owner[]{valid,new Owner(valid.disk)}){
+    SharedPreferences settings=AppPreferences.open(opened,"keyboard");
+    require(AppPreferences.writable(opened)&&settings.getInt("cursorStepDp",16)==48&&"+\n=".equals(settings.getString("numberSymbols",null))
+        &&Collections.singleton("unchanged").equals(settings.getStringSet("unknown",null)),"valid sparse settings and unknown fields survive opening");
+    for(String group:AppPreferences.CAPTURE_GROUPS)
+     require(!AppPreferences.open(opened,group).getBoolean("enabled",false),"missing consent defaults off");
+   }
+  }
+ }
+ static void migrationConsentChecks()throws Exception {
+  for(String fault:new String[]{"off","on","stale","mismatch","interrupted","pending"}){
+   Owner owner=new Owner();
+   Memory target=owner.getSharedPreferences(AppPreferences.FILE,0);
+   boolean enabled=fault.equals("on")||fault.equals("pending")||fault.equals("interrupted");
+   for(String group:AppPreferences.CAPTURE_GROUPS){
+    if(fault.equals("stale"))target.values.put(group+":enabled",true);
+    else owner.getSharedPreferences(group,0).edit().putBoolean("enabled",enabled).commit();
+   }
+   if(fault.equals("mismatch"))target.afterCommit=()->{
+    for(String group:AppPreferences.CAPTURE_GROUPS)target.values.put(group+":enabled",true);
+    target.disk.putAll(target.values);
+   };
+   if(fault.equals("interrupted"))target.throwCommit=true;
+   if(fault.equals("pending"))SettingsRecoveryFiles.beginCaptureChange(owner.getFilesDir(),"clipboard");
+   for(int i=0;i<3;i++){
+    Owner current=i==0?owner:new Owner(owner.disk);
+    for(String group:AppPreferences.CAPTURE_GROUPS){
+     boolean expected=fault.equals("on")||(fault.equals("pending")&&group.equals("candidate-learning"));
+     require(AppPreferences.open(current,group).getBoolean("enabled",false)==expected,
+          "migration consent "+fault+" "+group+" open "+i);
+    }
+   }
+   if(fault.equals("stale"))require(target.commits==0,"no merge with cached settings");
+  }
+ }
  public static void main(String[] args)throws Exception{
+  migrationConsentChecks();
+  loadedSettingsChecks();
   Owner c=new Owner();Memory oldKeyboard=c.getSharedPreferences("keyboard",0),oldClipboard=c.getSharedPreferences("clipboard",0),oldLearning=c.getSharedPreferences("candidate-learning",0);
   oldKeyboard.edit().putInt("cursorStepDp",23).putString("customFutureKey","kept").commit();oldClipboard.edit().putBoolean("enabled",true).putInt("days",30).commit();oldLearning.edit().putBoolean("enabled",true).commit();
   Map<String,?> oldK=oldKeyboard.getAll(),oldC=oldClipboard.getAll();SharedPreferences keyboard=AppPreferences.open(c,"keyboard"),clipboard=AppPreferences.open(c,"clipboard");

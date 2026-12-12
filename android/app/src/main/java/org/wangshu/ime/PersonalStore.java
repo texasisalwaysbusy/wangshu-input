@@ -118,9 +118,51 @@ final class PersonalStore {
             if(take('e')||take('E')){if(!take('+'))take('-');if(!digit())fail();while(digit())at++;}
         }
         private void comma()throws IOException {expect(',');if(++separators>MAX_JSON_SEPARATORS)throw new IOException("JSON 项目数量超过格式限制");}
+        private String memberName() throws IOException {
+            int start = at;
+            string();
+            String name = input.substring(start + 1, at - 1);
+            if (name.indexOf('\\') < 0) return name;
+            // Compare escaped names as the Android parser will see them.
+            try {
+                Object decoded = new JSONTokener(input.substring(start, at)).nextValue();
+                if (decoded instanceof String) return (String) decoded;
+            } catch (JSONException invalid) {
+                throw new IOException("JSON 字段名格式错误", invalid);
+            }
+            throw new IOException("JSON 字段名格式错误");
+        }
+
         private void value(int depth)throws IOException {
             space();if(at==input.length())fail();char first=input.charAt(at);
-            if(first=='{'||first=='['){if(depth>=MAX_JSON_DEPTH||++containers>MAX_JSON_CONTAINERS)throw new IOException("JSON 层级或项目数量超过格式限制");at++;space();if(first=='{'){if(take('}'))return;while(true){string();space();expect(':');value(depth+1);space();if(take('}'))return;comma();space();}}else{if(take(']'))return;while(true){value(depth+1);space();if(take(']'))return;comma();}}}
+            if (first == '{' || first == '[') {
+                if (depth >= MAX_JSON_DEPTH || ++containers > MAX_JSON_CONTAINERS)
+                    throw new IOException("JSON 层级或项目数量超过格式限制");
+                at++;
+                space();
+                if (first == '{') {
+                    if (take('}')) return;
+                    Set<String> keys = new HashSet<>();
+                    while (true) {
+                        if (!keys.add(memberName())) throw new IOException("JSON 对象包含重复字段");
+                        space();
+                        expect(':');
+                        value(depth + 1);
+                        space();
+                        if (take('}')) return;
+                        comma();
+                        space();
+                    }
+                } else {
+                    if (take(']')) return;
+                    while (true) {
+                        value(depth + 1);
+                        space();
+                        if (take(']')) return;
+                        comma();
+                    }
+                }
+            }
             else if(first=='"')string();else if(first=='-'||(first>='0'&&first<='9'))number();
             else {for(String literal:new String[]{"true","false","null"})if(input.startsWith(literal,at)){at+=literal.length();return;}fail();}
         }

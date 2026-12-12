@@ -10,8 +10,27 @@ final class ClipboardStoreChecks {
     private static int count;private static StringBuilder log;
     private static void check(boolean value,String label){if(!value)throw new AssertionError(label);count++;log.append("PASS ").append(label).append('\n');}
     private static boolean findText(ClipboardStore store,long now,String value)throws Exception {JSONArray rows=store.list(now,7);for(int i=0;i<rows.length();i++)if(value.equals(rows.getJSONObject(i).getString("text")))return true;return false;}
+    private static void rejectAmbiguousFile(File parent) throws Exception {
+        String[] bad = {
+            "{\"version\":1,\"items\":[],\"\\u0069tems\":[]}",
+            "{\"version\":1,\"items\":[]}" + (char) 0 + "{}"
+        };
+        for (String value : bad) {
+            File path = new File(parent, "clipboard-format-" + UUID.randomUUID() + ".json");
+            byte[] original = value.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            java.nio.file.Files.write(path.toPath(), original, java.nio.file.StandardOpenOption.CREATE_NEW);
+            try {
+                new ClipboardStore(path);
+                throw new AssertionError("ambiguous clipboard history accepted");
+            } catch (IOException expected) {
+                check(Arrays.equals(original, java.nio.file.Files.readAllBytes(path.toPath())),
+                        "ambiguous clipboard history rejected without rewriting");
+            }
+        }
+    }
     static String run(Instrumentation test)throws Exception {
         count=0;log=new StringBuilder();File path=new File(test.getTargetContext().getFilesDir(),"clipboard-checks-"+UUID.randomUUID()+".json");ClipboardStore store=new ClipboardStore(path);long now=100*ClipboardStore.DAY;
+        rejectAmbiguousFile(test.getTargetContext().getCacheDir());
         ClipData plain=ClipData.newPlainText("synthetic clipboard check","数学 α\nEnglish 👩‍🔬");check(ClipboardStore.allowedText(plain,false,false)==null,"recording disabled refuses clipboard text");check(ClipboardStore.allowedText(plain,true,true)==null,"password or private editor refuses history");check(ClipboardStore.allowedText(plain,true,false).equals("数学 α\nEnglish 👩‍🔬"),"enabled normal editor accepts exact multiline Unicode text");
         ClipData sensitive=ClipData.newPlainText("synthetic sensitive flag","TEST-SECRET");PersistableBundle extras=new PersistableBundle();extras.putBoolean("android.content.extra.IS_SENSITIVE",true);sensitive.getDescription().setExtras(extras);check(ClipboardStore.allowedText(sensitive,true,false)==null,"official sensitive-content flag never enters history");
         ClipData uri=new ClipData(new ClipDescription("synthetic URI",new String[]{"text/plain"}),new ClipData.Item(android.net.Uri.parse("content://example.invalid/not-opened")));check(ClipboardStore.allowedText(uri,true,false)==null,"URI reference refused without resolving content provider");

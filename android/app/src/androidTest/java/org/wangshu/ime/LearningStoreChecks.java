@@ -45,6 +45,83 @@ final class LearningStoreChecks {
                 "restoring the matching mirror recovers plain and segmented pins");
     }
 
+    private static void checkPendingFiles(File parent, long now) throws IOException {
+        CandidateLearning data = new CandidateLearning();
+        data.pin("xian", "先", now);
+        byte[] plain = data.encode();
+        data.pin("xi'an", "西安", now);
+        byte[] full = data.encode();
+        String[] names = {"candidate-learning-v1.tsv", "candidate-learning-migration-base.tsv",
+                "candidate-learning-v2.tsv"};
+        for (int slot = 0; slot < names.length; slot++) {
+            for (String mode : new String[]{"bad-backup", "unfinished", "orphan", "different", "backup-only"}) {
+                File folder = new File(parent, "pending-" + slot + "-" + mode);
+                if (!folder.mkdir()) throw new IOException("fixture");
+                boolean absent = mode.equals("orphan") || mode.equals("backup-only");
+                for (int i = 0; i < names.length; i++)
+                    if (i != slot || !absent) write(new File(folder, names[i]), i == 2 ? full : plain);
+                File primary = new File(folder, names[slot]);
+                File side = new File(primary + (mode.equals("orphan") || mode.equals("unfinished") ? ".new" : ".bak"));
+                byte[] original = slot == 2 ? full : plain;
+                byte[] other = mode.equals("bad-backup") ? (slot == 2 ? new byte[]{0} : full)
+                        : mode.equals("different") ? new CandidateLearning().encode()
+                        : mode.equals("unfinished") ? new byte[]{0} : original;
+                write(side, other);
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    if (mode.equals("backup-only")) {
+                        LearningStore restored = LearningStore.openVersioned(folder);
+                        check(restored.pinned("xi'an", "西安") && restored.pinned("xian", "先"),
+                              "valid backup-only recovery " + slot + "/" + attempt);
+                        continue;
+                    }
+                    try {
+                        LearningStore.openVersioned(folder);
+                        throw new AssertionError("ambiguous pending file accepted");
+                    } catch (IOException expected) {
+                        check(Arrays.equals(other, bytes(side)) && (absent ? !primary.exists()
+                                : Arrays.equals(original, bytes(primary))), "retained " + slot + "/" + mode + "/" + attempt);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void checkMigrationRoles(File parent, long now) throws IOException {
+        CandidateLearning data = new CandidateLearning();
+        data.pin("xian", "先", now);
+        byte[] plain = data.encode();
+        data.pin("xi'an", "西安", now);
+        byte[] full = data.encode();
+        byte[] emptyV2 = "wangshu-candidate-learning\t2\n".getBytes(StandardCharsets.UTF_8);
+        for (int index = 0; index < 3; index++) {
+            File dir = new File(parent, "role-" + index);
+            check(dir.mkdir(), "isolated migration role " + index);
+            File active = new File(dir, "candidate-learning-v2.tsv");
+            File mirror = new File(dir, "candidate-learning-v1.tsv");
+            File base = new File(dir, "candidate-learning-migration-base.tsv");
+            byte[] oldMirror = index == 0 ? plain : index == 1 ? full : emptyV2;
+            byte[] oldBase = index == 0 ? full : plain;
+            write(active, full);
+            write(mirror, oldMirror);
+            write(base, oldBase);
+            try {
+                LearningStore.openVersioned(dir);
+                throw new AssertionError("wrong migration file accepted");
+            } catch (IOException expected) {
+                check(Arrays.equals(full, bytes(active)) && Arrays.equals(oldMirror, bytes(mirror))
+                        && Arrays.equals(oldBase, bytes(base)), "reject wrong migration role before merge " + index);
+            }
+            write(index == 0 ? base : mirror, plain);
+            LearningStore restored = LearningStore.openVersioned(dir);
+            check(restored.pinned("xian", "先") && restored.pinned("xi'an", "西安"),
+                    "both pins readable after matching role restored " + index);
+            write(mirror, new CandidateLearning().encode());
+            LearningStore cleared = LearningStore.openVersioned(dir);
+            check(cleared.size() == 1 && cleared.pinned("xi'an", "西安"),
+                    "an intentional v1 clear keeps segmented pins " + index);
+        }
+    }
+
     static String run(Instrumentation test)throws Exception{
         checks=0;log=new StringBuilder();Context context=test.getTargetContext();File folder=new File(context.getCacheDir(),"learning-check-"+UUID.randomUUID());check(folder.mkdirs(),"isolated test directory created without replacing existing data");
         File file=new File(folder,"model.tsv");LearningStore store=new LearningStore(file);check(store.size()==0&&store.revision()==0&&!file.exists(),"opening an absent model does not create or record anything");long now=35L*24*60*60*1000;
@@ -60,6 +137,8 @@ final class LearningStoreChecks {
         File corrupt=new File(folder,"corrupt.tsv");write(corrupt,new byte[]{(byte)0xff,0,1});before=bytes(corrupt);refused=false;try{new LearningStore(corrupt);}catch(IOException expected){refused=true;}
         check(refused&&Arrays.equals(before,bytes(corrupt)),"corrupt existing data is rejected without replacement");
         checkMigration(folder, now);
+        checkMigrationRoles(folder, now);
+        checkPendingFiles(folder, now);
         String name = "learning-policy-check-" + UUID.randomUUID();
         File isolatedFiles = new File(folder, name + "-preferences");
         if (!isolatedFiles.mkdir()) throw new AssertionError("settings fixture folder");
