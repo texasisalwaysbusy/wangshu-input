@@ -278,6 +278,8 @@ final class PersonalPhraseAssociation implements AutoCloseable {
         }
         Display next=new Display(base.generation,base.revision,base.session,base.owner,base.snapshot,
                 base.language,values,base.numericPanel,base.fromMovement,true);
+        // Eligibility checks can cross the budget after the main callback starts.
+        if (SystemClock.elapsedRealtime() >= job.deadline) return;
         visible=next;
         host.show(next);
     }

@@ -23,7 +23,7 @@ public final class Looper {
 public final class SystemClock {
  private static volatile long now;
  public static long elapsedRealtime(){return now;}
- static void advance(long delta){now+=delta;}
+ public static void advance(long delta){now+=delta;}
 }''',
     'android/os/Handler.java': '''package android.os;
 import java.util.*;
@@ -66,19 +66,22 @@ for name, value in files.items():
     path.write_text(value)
     paths.append(path)
 sources = [src / name for name in ['PersonalPhraseAssociation.java', 'PersonalPhraseSuggestions.java', 'MathAssociation.java', 'ContextMathCandidates.java', 'SplitSelection.java']]
-test = root / 'AssociationCancellationChecks.java'
+tests = [root / 'AssociationCancellationChecks.java', root / 'DeadlineCheck.java']
 receipt = {'scope': 'Actual controllers and pure providers; synthetic Looper/Handler, clock and editor. Android NOT_RUN',
            'variant': variant,
-           'sha256': {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in sources + [src / 'WangshuIme.java', test, Path(__file__)]}}
+           'sha256': {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in sources + [src / 'WangshuIme.java', *tests, Path(__file__)]}}
 snapshots = out / 'source-snapshots'
 snapshots.mkdir()
-for p in sources + [src / 'WangshuIme.java', test, Path(__file__)]:
+for p in sources + [src / 'WangshuIme.java', *tests, Path(__file__)]:
     (snapshots / p.name).write_bytes(p.read_bytes())
 receipt['frozen_source_sha256'] = {str(p.relative_to(out)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(snapshots.iterdir())}
 (out / 'source-receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
 classes = out / 'classes'
 classes.mkdir()
-r = subprocess.run(['java', '-XX:-UsePerfData', 'com.sun.tools.javac.Main', '-proc:none', '-d', str(classes)] + [str(p) for p in sources + paths + [test]])
+r = subprocess.run(['java', '-XX:-UsePerfData', 'com.sun.tools.javac.Main', '-proc:none', '-d', str(classes)] + [str(p) for p in sources + paths + tests])
 if r.returncode:
     sys.exit(r.returncode)
-sys.exit(subprocess.run(['java', '-XX:-UsePerfData', '-cp', str(classes), 'org.wangshu.ime.AssociationCancellationChecks']).returncode)
+for test in tests:
+    result = subprocess.run(['java', '-XX:-UsePerfData', '-cp', str(classes), 'org.wangshu.ime.' + test.stem])
+    if result.returncode:
+        sys.exit(result.returncode)
