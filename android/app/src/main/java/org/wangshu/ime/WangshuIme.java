@@ -186,7 +186,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     private boolean builtinPredictionsEnabled(){try{return getSharedPreferences("associations",0).getBoolean("builtinPredictions",false);}catch(ClassCastException invalid){return false;}}
     private boolean numericPredictionsEnabled(){try{return getSharedPreferences("associations",0).getBoolean("numericPredictions",false);}catch(ClassCastException invalid){return false;}}
     private void createPhraseAssociation(){phraseAssociation=new PersonalPhraseAssociation(new PersonalPhraseAssociation.Host(){
-        public boolean allowed(){return phraseEditorAllowed()&&!math&&!editing&&buffer.length()==0&&!phrasesOpen&&!emojiPanelActive()&&!hasVoiceWork()&&isInputViewShown()&&(savedEnabled()||localEnabled())&&(backspaceGesture==null||backspaceGesture.phase()==BackspaceGesture.Phase.IDLE)&&(voiceHold==null||voiceHold.state().phase==VoiceHoldController.Phase.IDLE);}
+        public boolean allowed(){return phraseEditorAllowed()&&!hostReportsComposing()&&!math&&!editing&&buffer.length()==0&&!phrasesOpen&&!emojiPanelActive()&&!hasVoiceWork()&&isInputViewShown()&&(savedEnabled()||localEnabled())&&(backspaceGesture==null||backspaceGesture.phase()==BackspaceGesture.Phase.IDLE)&&(voiceHold==null||voiceHold.state().phase==VoiceHoldController.Phase.IDLE);}
         public int session(){return inputSession;}public InputConnection connection(){return getCurrentInputConnection();}
         public PersonalPhraseSuggestions.Language language(){return english?PersonalPhraseSuggestions.Language.ENGLISH:PersonalPhraseSuggestions.Language.CHINESE;}
         public SplitSelection.Snapshot read(InputConnection owner){return connectionSnapshot(owner,true);}
