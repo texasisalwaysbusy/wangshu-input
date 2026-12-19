@@ -196,6 +196,19 @@ ClipboardHistory ClipboardStore::read(std::uint64_t now) const {
     return data;
 }
 
+bool ClipboardStore::currentForEdit(const ClipboardItem& item,std::uint64_t now) const noexcept {
+    try {
+        WriteLock lock(path,0);
+        auto data=decode(storedBytes());
+        expire(data,now);
+        return std::any_of(data.items.begin(),data.items.end(),[&](const auto& row){
+            return row.id==item.id&&row.text==item.text;
+        });
+    } catch (...) {
+        return false;
+    }
+}
+
 void ClipboardStore::change(const std::string& revision,std::uint64_t now,
                             const std::function<void(ClipboardHistory&)>& action) const {
     WriteLock lock(path,ClipboardLockTimeout);

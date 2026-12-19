@@ -9,17 +9,22 @@ import android.view.WindowInsets;
 import android.widget.FrameLayout;
 import android.widget.ScrollView;
 
-/** A bounded surface for landscape and short portrait windows. */
+/** Bound the IME window independently of the key size and the active panel. */
 final class LandscapeKeyboardViewport extends FrameLayout {
     // Six regular rows and a 96 dp editor need about 390 dp before optional content.
     private static final int COMPACT_HEIGHT_DP = 400;
     private final ScrollView keyboard;
     private int verticalSystemInsets;
     private View voiceLayer;
+    private int voiceContentHeight;
 
     LandscapeKeyboardViewport(Context context) {
         super(context);
-        keyboard = new ScrollView(context);
+        keyboard = new ScrollView(context) {
+            @Override public boolean shouldDelayChildPressedState() {
+                return canScrollVertically(-1) || canScrollVertically(1);
+            }
+        };
         keyboard.setOverScrollMode(OVER_SCROLL_NEVER);
         keyboard.setVerticalScrollBarEnabled(true);
         addView(keyboard, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
@@ -32,6 +37,11 @@ final class LandscapeKeyboardViewport extends FrameLayout {
     void setVoiceLayer(View layer) {
         if (layer == voiceLayer) return;
         if (voiceLayer != null) removeView(voiceLayer);
+        if (layer != null && voiceLayer == null) {
+            // Holding space must not expand a regular keyboard to fill a tall window.
+            float density = getResources().getDisplayMetrics().density;
+            voiceContentHeight = Math.max(keyboard.getHeight(), Math.round(226 * density));
+        }
         voiceLayer = layer;
         keyboard.setVisibility(layer == null ? VISIBLE : GONE);
         if (layer != null) addView(layer, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
@@ -82,7 +92,13 @@ final class LandscapeKeyboardViewport extends FrameLayout {
         int usable = usableHeight(Math.round(screenDp * density), getResources().getDisplayMetrics().heightPixels,
                 verticalSystemInsets, configurationIncludesInsets(Build.VERSION.SDK_INT,
                 getContext().getApplicationInfo().targetSdkVersion));
-        int limit = maximumHeight(usable, Math.round(96 * density));
+        int minimumEditor = Math.round(96 * density);
+        boolean compact = usesCompactLayout(getResources().getConfiguration());
+        int limit = compact ? maximumHeight(usable, minimumEditor)
+                : usable - Math.min(minimumEditor, usable / 2);
+        if (voiceLayer != null && !compact) limit = Math.min(limit, voiceContentHeight);
+        // The bottom padding sits outside the available content height.
+        limit += Math.min(getPaddingBottom(), verticalSystemInsets);
         if (MeasureSpec.getMode(heightSpec) != MeasureSpec.UNSPECIFIED) {
             limit = Math.min(limit, MeasureSpec.getSize(heightSpec));
         }

@@ -55,7 +55,23 @@ final class ClipboardStore {
     private static String decodeUtf8(byte[] bytes)throws IOException {try{return StandardCharsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT).onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT).decode(java.nio.ByteBuffer.wrap(bytes)).toString();}catch(java.nio.charset.CharacterCodingException e){throw new IOException("剪贴板历史编码无效，原文件保留",e);}}
     private static boolean regularFileExists(File candidate)throws IOException {try{BasicFileAttributes a=Files.readAttributes(candidate.toPath(),BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS);if(!a.isRegularFile())throw new UnconfirmedSaveException();return true;}catch(NoSuchFileException absent){return false;}catch(RuntimeException denied){throw new UnconfirmedSaveException(denied);}}
     private byte[] readBase()throws IOException {if(!regularFileExists(path))return null;try(InputStream in=Files.newInputStream(path.toPath(),StandardOpenOption.READ,LinkOption.NOFOLLOW_LINKS)){return PersonalStore.read(in);}catch(RuntimeException e){throw new UnconfirmedSaveException(e);}}
-    private synchronized void ensureReady()throws IOException {if(frozen)throw new UnconfirmedSaveException();try{if(regularFileExists(marker)||regularFileExists(new File(path+".new"))||regularFileExists(new File(path+".bak"))||(initialized&&!Arrays.equals(baseline,readBase())))throw new UnconfirmedSaveException();}catch(IOException e){frozen=true;throw new UnconfirmedSaveException(e);}}
+    // Compare the original bytes, including any legacy marker, without copying the whole file.
+    private boolean baselineMatches()throws IOException {
+        if(!regularFileExists(path))return baseline==null;
+        if(baseline==null)return false;
+        try(InputStream in=Files.newInputStream(path.toPath(),StandardOpenOption.READ,LinkOption.NOFOLLOW_LINKS)){
+            byte[] block=new byte[Math.min(32768,Math.max(1,baseline.length))];
+            int offset=0;
+            for(int count;(count=in.read(block))!=-1;){
+                if(count<=0||count>baseline.length-offset)return false;
+                if(!java.nio.ByteBuffer.wrap(baseline,offset,count).equals(
+                        java.nio.ByteBuffer.wrap(block,0,count)))return false;
+                offset+=count;
+            }
+            return offset==baseline.length;
+        }catch(RuntimeException error){throw new UnconfirmedSaveException(error);}
+    }
+    private synchronized void ensureReady()throws IOException {if(frozen)throw new UnconfirmedSaveException();try{if(regularFileExists(marker)||regularFileExists(new File(path+".new"))||regularFileExists(new File(path+".bak"))||(initialized&&!baselineMatches()))throw new UnconfirmedSaveException();}catch(IOException e){frozen=true;throw new UnconfirmedSaveException(e);}}
     static String allowedText(ClipData clip,boolean enabled,boolean privateEditor){
         if(!enabled||privateEditor||clip==null||clip.getItemCount()!=1)return null;
         ClipDescription description=clip.getDescription();PersistableBundle extras=description.getExtras();if(extras!=null&&extras.getBoolean("android.content.extra.IS_SENSITIVE",false))return null;
@@ -83,6 +99,26 @@ final class ClipboardStore {
     private static long window(int days)throws IOException {if(days!=1&&days!=7&&days!=30)throw new IOException("无效保存期限");return days*DAY;}
     private JSONArray visible(long now,int days)throws IOException {
         long age=window(days);JSONArray result=new JSONArray();try{for(int pinned=1;pinned>=0;pinned--)for(int i=0;i<rows.length();i++){JSONObject item=rows.getJSONObject(i);boolean pin=item.getBoolean("pinned");if(pin!=(pinned==1))continue;if(pin||now-item.getLong("at")<=age)result.put(new JSONObject(item.toString()));}}catch(JSONException e){throw new IOException("历史读取失败",e);}return result;
+    }
+    // Check the exact displayed entry without expiring or rewriting unrelated rows.
+    synchronized void requireVisible(String id,String expected,long now,int days)throws IOException {
+        ensureReady();
+        checkLive(id,expected,now,days);
+    }
+    // Called immediately before a host commit. No disk I/O or lock held across the host call.
+    synchronized void checkLive(String id,String expected,long now,int days)throws IOException {
+        if(frozen)throw new UnconfirmedSaveException();
+        long age=window(days);
+        try {
+            for(int i=0;i<rows.length();i++){
+                JSONObject row=rows.getJSONObject(i);
+                if(!id.equals(row.getString("id")))continue;
+                if(expected.equals(row.getString("text")) &&
+                        (row.getBoolean("pinned") || now-row.getLong("at")<=age))return;
+                break;
+            }
+        }catch(JSONException error){throw new IOException("历史读取失败",error);}
+        throw new StaleEntryException();
     }
     synchronized JSONArray list(long now,int days)throws IOException {ensureReady();JSONArray current=visible(now,days);if(current.length()!=rows.length())save(current);return current;}
     synchronized boolean add(String value,long now,int days)throws IOException {

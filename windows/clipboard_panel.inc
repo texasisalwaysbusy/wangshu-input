@@ -13,6 +13,13 @@ std::string clipboardLabel(std::wstring text) {
     return narrow(text);
 }
 
+bool clipboardItemCurrent(const wangshu::ClipboardStore& store,const wangshu::ClipboardItem& item) {
+    const auto latest=store.read(wangshu::WindowsPersonalStore::learningNow());
+    return std::any_of(latest.items.begin(),latest.items.end(),[&](const auto& row){
+        return row.id==item.id&&row.text==item.text;
+    });
+}
+
 HWND clipboardForeground(ITfContext* context) {
     ITfContextView* view=nullptr;
     if (FAILED(context->GetActiveView(&view))||!view) {drop(view);return nullptr;}
@@ -25,30 +32,30 @@ HWND clipboardForeground(ITfContext* context) {
 }
 }
 
+bool TextService::clipboardState(ITfContext* context,std::uint64_t epoch) const {
+    return !editNotificationDepth&&context&&manager&&loaded&&focusEpoch==epoch&&!composition&&buffer.empty()&&
+        !privateInput&&!listening&&voiceReview.empty()&&
+        !(activationFlags&(TF_TMAE_SECUREMODE|TF_TMAE_COMLESS|TF_TMAE_CONSOLE));
+}
+
 bool TextService::clipboardContext(ITfContext* context,std::uint64_t epoch) {
-    auto state=[&] {
-        return context&&manager&&loaded&&focusEpoch==epoch&&!composition&&buffer.empty()&&
-            !privateInput&&!listening&&voiceReview.empty()&&
-            !(activationFlags&(TF_TMAE_SECUREMODE|TF_TMAE_COMLESS|TF_TMAE_CONSOLE));
-    };
-    if (!state()||disabled(context)) return false;
+    if (!clipboardState(context,epoch)||disabled(context,StatusCheck::RequireSuccess)) return false;
     auto* target=focused();
     const bool same=target==context;
     drop(target);
-    return same&&state();
+    return same&&clipboardState(context,epoch);
 }
 
 bool TextService::clipboardCurrent(const std::shared_ptr<ClipboardPanel>& panel,std::uint64_t generation) {
-    return panel&&clipboardPanel==panel&&panel->generation==generation&&
-        clipboardContext(panel->owner.get(),panel->epoch)&&clipboardPanel==panel&&panel->generation==generation;
+    auto ownsPanel=[&] {
+        return panel&&clipboardPanel==panel&&panel->generation==generation&&panel->observedEdit==hostEditRevision;
+    };
+    return ownsPanel()&&clipboardContext(panel->owner.get(),panel->epoch)&&ownsPanel();
 }
 
 HRESULT TextService::clipboardScope(ITfContext* context,TfEditCookie cookie,bool requireExplicit) {
-    TF_SELECTION selection{};
-    ULONG count=0;
-    const auto result=context->GetSelection(cookie,TF_DEFAULT_SELECTION,1,&selection,&count);
-    wangshu::voice_position::Range range(selection.range);
-    if (FAILED(result)||count!=1||!range||selection.style.fInterimChar) return E_ABORT;
+    auto range=wangshu::voice_position::singleSelection(context,cookie);
+    if (!range) return E_ABORT;
     return inputScopeAllows(context,cookie,range.get(),true,nullptr,true,requireExplicit);
 }
 
@@ -57,7 +64,11 @@ bool TextService::verifyClipboard(const std::shared_ptr<ClipboardPanel>& panel,s
     if (!current()) return false;
     auto* context=panel->owner.get();
     const auto result=runSynchronousEdit(context,TF_ES_READ,[&](TfEditCookie cookie) {
-        auto allowed=[&]{return current()&&SUCCEEDED(clipboardScope(context,cookie))&&current();};
+        auto allowed=[&]{
+            return current()&&clipboardScope(context,cookie)==S_OK&&current()&&clipboardScope(context,cookie)==S_OK&&
+                clipboardState(context,panel->epoch)&&clipboardPanel==panel&&panel->generation==generation&&
+                panel->observedEdit==hostEditRevision;
+        };
         if (!allowed()) return E_ABORT;
         wangshu::voice_position::Snapshot fresh;
         if (FAILED(wangshu::voice_position::captureChecked(context,cookie,fresh,false,allowed))||
@@ -68,8 +79,9 @@ bool TextService::verifyClipboard(const std::shared_ptr<ClipboardPanel>& panel,s
 }
 
 void TextService::startClipboard(ITfContext* context) {
-    const auto epoch=focusEpoch,stamp=revision;
-    auto current=[&]{return revision==stamp&&clipboardContext(context,epoch)&&revision==stamp;};
+    const auto epoch=focusEpoch,stamp=revision,observedEdit=hostEditRevision;
+    auto owned=[&]{return clipboardState(context,epoch)&&revision==stamp&&observedEdit==hostEditRevision;};
+    auto current=[&]{return owned()&&clipboardContext(context,epoch)&&owned();};
     auto report=[&](const wchar_t* message){
         if(current()){status=message;update();}
     };
@@ -78,8 +90,12 @@ void TextService::startClipboard(ITfContext* context) {
     context->AddRef();
     panel->owner=std::shared_ptr<ITfContext>(context,[](ITfContext* value){value->Release();});
     panel->epoch=epoch;
+    panel->observedEdit=observedEdit;
     if (runSynchronousEdit(context,TF_ES_READ,[&](TfEditCookie cookie) {
-            auto allowed=[&]{return current()&&SUCCEEDED(clipboardScope(context,cookie))&&current();};
+            auto allowed=[&]{
+                return current()&&clipboardScope(context,cookie)==S_OK&&current()&&
+                    clipboardScope(context,cookie)==S_OK&&owned();
+            };
             if (!allowed()||
                 FAILED(wangshu::voice_position::captureChecked(context,cookie,panel->expected,false,allowed))||!allowed()||
                 !wangshu::clipboard_edit::boundary(panel->expected)) return E_ABORT;
@@ -151,20 +167,25 @@ void TextService::clipboardCandidates() {
 }
 
 bool TextService::applyClipboard(const std::shared_ptr<ClipboardPanel>& panel,std::uint64_t generation,
-                                const wangshu::clipboard_edit::Edit& edit,bool& attempted) {
+                                const wangshu::ClipboardItem& item,const wangshu::clipboard_edit::Edit& edit,bool& attempted) {
+    const auto store=clipboardStore;
     auto current=[&]{return clipboardCurrent(panel,generation);};
-    if (!current()) return false;
-    const auto stamp=revision;
+    if (!store||!current()) return false;
+    const auto stamp=revision,notifications=backspaceEditRevision;
     // This check must not call the host after the final text/range verification.
     auto owned=[&] {
-        return clipboardPanel==panel&&panel->generation==generation&&focusEpoch==panel->epoch&&
-            revision==stamp&&manager&&loaded&&!composition&&buffer.empty()&&!privateInput&&
-            !listening&&voiceReview.empty()&&
-            !(activationFlags&(TF_TMAE_SECUREMODE|TF_TMAE_COMLESS|TF_TMAE_CONSOLE));
+        return clipboardState(panel->owner.get(),panel->epoch)&&notifications==backspaceEditRevision&&
+            panel->observedEdit==hostEditRevision&&store==clipboardStore&&clipboardPanel==panel&&
+            panel->generation==generation&&revision==stamp;
     };
     auto* context=panel->owner.get();
     const auto result=runSynchronousEdit(context,TF_ES_READWRITE,[&](TfEditCookie cookie) {
-        auto allowed=[&]{return owned()&&current()&&SUCCEEDED(clipboardScope(context,cookie))&&current()&&owned();};
+        // Host status, lock and scope queries can re-enter one another. A
+        // private transition must not be followed by another text read.
+        auto authorized=[&]{
+            return owned()&&current()&&holdsWriteLock(context)&&owned()&&clipboardScope(context,cookie)==S_OK&&owned();
+        };
+        auto allowed=[&]{return authorized()&&authorized();};
         if (!allowed()) return E_ABORT;
         const auto caret=wangshu::grapheme_backspace::collapsedCaret(context,cookie);
         wangshu::voice_position::Snapshot before;
@@ -175,17 +196,21 @@ bool TextService::applyClipboard(const std::shared_ptr<ClipboardPanel>& panel,st
         // A prefix read or scope callback may replace the suffix without moving
         // the caret. Check the edit range first, then the prefix and full body.
         const auto checked=wangshu::clipboard_edit::editRangeChecked(caret.get(),cookie,before,edit,allowed);
-        LONG start=1,end=1;
-        if (!checked||FAILED(range->CompareStart(cookie,checked.get(),TF_ANCHOR_START,&start))||start||
-            FAILED(range->CompareEnd(cookie,checked.get(),TF_ANCHOR_END,&end))||end||
+        if (!checked||!wangshu::grapheme_backspace::sameBounds(cookie,range.get(),checked.get())||
             !wangshu::grapheme_backspace::confirmTarget(context,cookie,caret.get(),before,allowed)||!owned()) return E_ABORT;
+        // Two live ranges cloned from the same caret may drift together. Rebuild
+        // the intended offsets from the document start before mutating anything.
+        const auto target=wangshu::grapheme_backspace::plannedRange(context,cookie,edit.begin,edit.end);
+        if (!target||!wangshu::grapheme_backspace::confirmTarget(context,cookie,caret.get(),before,allowed)||
+            !wangshu::grapheme_backspace::sameBounds(cookie,range.get(),target.get())||!owned()) return E_ABORT;
+        // Re-entry may have removed or replaced the chosen item. Pinning or
+        // reordering an unchanged item is harmless.
+        if (!store->currentForEdit(item,wangshu::WindowsPersonalStore::learningNow())||!owned()) return E_ABORT;
         attempted=true;
         if (FAILED(range->SetText(cookie,0,edit.replacement.c_str(),static_cast<LONG>(edit.replacement.size())))||
             !allowed()) return E_ABORT;
-        const auto placed=wangshu::clipboard_edit::expectedCaretChecked(context,cookie,edit.after,allowed);
-        if (!placed||!allowed()) return E_ABORT;
-        TF_SELECTION selection{placed.get(),{TF_AE_NONE,FALSE}};
-        if (FAILED(context->SetSelection(cookie,1,&selection))||!allowed()) return E_ABORT;
+        if (!wangshu::clipboard_edit::finishPlacement(context,cookie,caret.get(),edit.after,allowed,owned))
+            return E_ABORT;
         wangshu::voice_position::Snapshot after;
         if (FAILED(wangshu::voice_position::captureChecked(context,cookie,after,false,allowed))||
             !(after==edit.after)||!allowed()) return E_ABORT;
@@ -213,19 +238,13 @@ bool TextService::selectClipboard(const CandidateProof& expected,size_t index) {
         }
         const auto itemIndex=panel->page*wangshu::clipboard_edit::HistoryPage+index/2;
         if (!panel->splitEntry&&itemIndex>=panel->history.items.size()) return false;
-        const auto& item=panel->splitEntry?*panel->splitEntry:panel->history.items[itemIndex];
-        const auto store=clipboardStore;
-        if (!store) return false;
-        const auto latest=store->read(wangshu::WindowsPersonalStore::learningNow());
-        if (!clipboardCurrent(panel,generation)) return false;
-        const auto found=std::find_if(latest.items.begin(),latest.items.end(),[&](const auto& entry) {
-            return entry.id==item.id&&entry.text==item.text;
-        });
-        if (found==latest.items.end()) {
-            close(L"剪贴板条目已变化，请重新打开");
-            return false;
-        }
+        const auto item=panel->splitEntry?*panel->splitEntry:panel->history.items[itemIndex];
         if (!panel->splitEntry&&index%2) {
+            const auto store=clipboardStore;
+            if (!store||!clipboardItemCurrent(*store,item)||!clipboardCurrent(panel,generation)) {
+                close(L"剪贴板条目已变化，请重新打开");
+                return false;
+            }
             auto text=wide(item.text);
             auto tokens=wangshu::clipboard_edit::split(text);
             if (tokens.empty()||!wangshu::voice_position::textValid(text)) return false;
@@ -240,7 +259,7 @@ bool TextService::selectClipboard(const CandidateProof& expected,size_t index) {
             ?next.toggle(panel->page*wangshu::clipboard_edit::SplitPage+index,panel->expected)
             :wangshu::clipboard_edit::insert(panel->expected,wide(item.text));
         bool attempted=false;
-        if (!edit||!applyClipboard(panel,generation,*edit,attempted)) {
+        if (!edit||!applyClipboard(panel,generation,item,*edit,attempted)) {
             close(attempted?L"剪贴板写入结果未确认，请核对正文":L"编辑器无法确认剪贴板操作");
             return false;
         }

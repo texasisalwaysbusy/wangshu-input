@@ -1,5 +1,7 @@
 #pragma once
 #include <algorithm>
+#include <cstdint>
+#include <utility>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -50,11 +52,96 @@ inline bool duplicate(std::u16string_view suffix,std::u16string_view after,bool 
  while(start<after.size()&&(separator(after[start])||sentencePeriod(after,start)))++start;
  if(start==after.size())return false;
  const auto count=std::min(suffix.size(),after.size()-start);
- // A completion tail such as "er" is not the following word "error".
- if(completingWord&&count&&count==suffix.size()&&start+count<after.size()&&
+ // A separated word can share its start with a different candidate:
+ // "to" before "tomorrow", or a completion tail "er" before "error".
+ if((completingWord||start!=0)&&count&&count==suffix.size()&&start+count<after.size()&&
     letter(after[start+count])&&std::all_of(suffix.begin(),suffix.end(),letter))return false;
  return count&&equalFold(suffix.substr(0,count),after.substr(start,count));
 }
+inline bool punctuationAtCaret(std::u16string_view after) {
+    const auto start = after.find_first_not_of(u" \t");
+    return start != std::u16string_view::npos &&
+           std::u16string_view(u".,!?;，。！？；、…").find(after[start]) != std::u16string_view::npos;
+}
+// A caret may precede the last units of a fixed phrase. Offer only the gap.
+// Match at unit boundaries, without consuming any host text or crossing lines.
+inline bool matchesFollowingUnits(std::u16string_view tail, std::u16string_view after) {
+    size_t pos = 0;
+    for (char16_t unit : tail) {
+        if (pos == after.size()) return false;
+        if (unit == u' ') {
+            const auto start = pos;
+            while (pos < after.size() && (after[pos] == u' ' || after[pos] == u'\t')) ++pos;
+            if (pos == start) return false;
+        } else if (fold(unit) != fold(after[pos++])) return false;
+    }
+    return pos == after.size() || separator(after[pos]) || sentencePeriod(after, pos);
+}
+
+inline void keepMissingUnits(std::u16string& insertion, size_t origin,
+                             const std::vector<size_t>& offsets, std::u16string_view after) {
+    if (after.empty() || insertion.empty()) return;
+    const auto start = after.find_first_not_of(u" \t");
+    if (start == std::u16string_view::npos) return;
+    after.remove_prefix(start);
+    if (after.front() == u'\r' || after.front() == u'\n') return;
+    auto body = std::u16string_view(insertion);
+    if (std::u16string_view(u".!?。！？").find(body.back()) != std::u16string_view::npos)
+        body.remove_suffix(1);
+    for (const auto boundary : offsets) {
+        if (boundary <= origin || boundary - origin >= body.size()) continue;
+        const auto split = boundary - origin;
+        if (!matchesFollowingUnits(body.substr(split), after)) continue;
+        auto prefix = body.substr(0, split);
+        while (!prefix.empty() && (prefix.back() == u' ' || prefix.back() == u'，' ||
+                                   prefix.back() == u',')) prefix.remove_suffix(1);
+        insertion.resize(prefix.size());
+        return;
+    }
+}
+
+// Every accepted match ends with at least two folded UTF-16 units.
+// Use that necessary condition only to find rows. Keep all language,
+// boundary, partial-word and caret checks in the original matcher.
+inline uint32_t endingKey(char16_t first, char16_t second) {
+    return (static_cast<uint32_t>(fold(first)) << 16) | fold(second);
+}
+
+struct PreparedExample {
+    std::u16string text;
+    std::vector<size_t> offsets;
+};
+
+struct ExampleIndex {
+    std::vector<PreparedExample> rows;
+    std::vector<std::pair<uint32_t, size_t>> endings;
+
+    ExampleIndex() {
+        rows.reserve(examples().size());
+        for (const auto& example : examples()) {
+            auto& row = rows.emplace_back();
+            row.offsets.reserve(example.units.size() + 1);
+            row.offsets.push_back(0);
+            for (const auto& unit : example.units) {
+                row.text += unit;
+                row.offsets.push_back(row.text.size());
+            }
+            for (size_t end = 2; end < row.text.size(); ++end) {
+                const auto key = endingKey(row.text[end - 2], row.text[end - 1]);
+                endings.emplace_back(key, rows.size() - 1);
+            }
+        }
+        // Preserve corpus order and visit each row once, even for repeated pairs.
+        std::sort(endings.begin(), endings.end());
+        endings.erase(std::unique(endings.begin(), endings.end()), endings.end());
+    }
+};
+
+inline const ExampleIndex& exampleIndex() {
+    static const ExampleIndex index;
+    return index;
+}
+
 inline std::u16string_view eligibleLine(std::u16string_view before,std::u16string_view after,size_t limit){
  if(before.empty()||before.size()>32768||after.size()>32768||!limit||limit>8||!valid(before)||!valid(after))return {};
  auto lineStart=before.find_last_of(u"\r\n");auto line=before.substr(lineStart==std::u16string_view::npos?0:lineStart+1);
@@ -69,12 +156,22 @@ inline std::u16string_view eligibleLine(std::u16string_view before,std::u16strin
  return line;
 }
 inline std::vector<Result> suggest(std::u16string_view before,std::u16string_view after,bool english,size_t limit=4,bool* matched=nullptr){
- auto line=eligibleLine(before,after,limit);
- if(line.empty())return {};
- std::vector<Result> out;size_t row=0,bestMatched=0;
- for(const auto& example:examples()){
-  ++row;if(example.language!=2&&example.language!=(english?1:0))continue;
-  std::u16string sentence;std::vector<size_t> offsets{0};for(const auto& unit:example.units){sentence+=unit;offsets.push_back(sentence.size());}
+    const auto line = eligibleLine(before, after, limit);
+    if (line.size() < 2) return {};
+    const auto key = endingKey(line[line.size() - 2], line.back());
+    const auto& index = exampleIndex();
+    const auto& endings = index.endings;
+    auto it = std::lower_bound(endings.begin(), endings.end(), key,
+        [](const auto& item, uint32_t value) { return item.first < value; });
+    std::vector<Result> out;
+    size_t bestMatched = 0;
+    for (; it != endings.end() && it->first == key; ++it) {
+        const auto id = it->second;
+        const auto& example = examples()[id];
+        if (example.language != 2 && example.language != (english ? 1 : 0)) continue;
+        const auto row = id + 1;
+        const auto& sentence = index.rows[id].text;
+        const auto& offsets = index.rows[id].offsets;
   for(size_t token=0;token<example.units.size();++token){
    // Use no more than three preceding units plus a partial current unit.
    for(size_t startToken=token>3?token-3:0;startToken<=token;++startToken){
@@ -104,8 +201,15 @@ inline std::vector<Result> suggest(std::u16string_view before,std::u16string_vie
      bool upper=true;size_t letters=0;auto caseTyped=typed;while(!caseTyped.empty()&&caseTyped.back()==u' ')caseTyped.remove_suffix(1);
      size_t at=caseTyped.size();while(at&&letter(caseTyped[at-1]))--at;for(auto c:caseTyped.substr(at)){if(c>=u'a'&&c<=u'z')upper=false;letters+=letter(c);}
      if(upper&&letters>=2){for(auto& c:word)if(c>=u'a'&&c<=u'z')c-=32;for(auto& c:full)if(c>=u'a'&&c<=u'z')c-=32;}
-     if(!word.empty()&&word.size()<=64&&!duplicate(word,after,english&&partial))out.push_back({word,row,count,false});
-     if(full.size()<=128&&!full.empty()&&full!=word&&!duplicate(full,after))out.push_back({full,row,count,true});
+     // A longer choice must not reintroduce a first unit already on the right.
+     if (!word.empty() && duplicate(word, after, english && partial)) continue;
+     if (!word.empty() && word.size() <= 64) out.push_back({word, row, count, false});
+     keepMissingUnits(full, end, offsets, after);
+     // Keep the host's punctuation untouched. Adjust only the proposed insertion.
+     if (!full.empty() && std::u16string_view(u".!?。！？").find(full.back()) != std::u16string_view::npos &&
+         punctuationAtCaret(after)) full.pop_back();
+     if (!full.empty() && full != word && full.size() <= 128 && !duplicate(full, after))
+         out.push_back({full, row, count, true});
     }
    }
   }

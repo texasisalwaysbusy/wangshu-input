@@ -216,6 +216,9 @@
                 auto target = wangshu::grapheme_backspace::plannedRange(context, cookie, edit.begin, edit.end);
                 if (!range || !target ||
                     !wangshu::grapheme_backspace::confirmTarget(context, cookie, caret.get(), before, anchored) ||
+                    !wangshu::grapheme_backspace::sameDocumentExtent(context, cookie, before.text.size()) ||
+                    !wangshu::grapheme_backspace::stillAtOffsets(context, cookie, target.get(), edit.begin, edit.end) ||
+                    !wangshu::grapheme_backspace::sameCaret(context, cookie, caret.get()) ||
                     !wangshu::grapheme_backspace::sameBounds(cookie, range.get(), target.get()) || !owned())
                     return E_ABORT;
                 attempted = true;

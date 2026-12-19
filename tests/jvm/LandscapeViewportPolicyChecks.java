@@ -13,7 +13,8 @@ public final class LandscapeViewportPolicyChecks {
     }
 
     private static void expect(int screenHeight, int systemInsets, int editorMinimum, int expected) {
-        int actual = LandscapeKeyboardViewport.maximumHeight(screenHeight, systemInsets, editorMinimum);
+        int usable = LandscapeKeyboardViewport.usableHeight(screenHeight, screenHeight, systemInsets, true);
+        int actual = LandscapeKeyboardViewport.maximumHeight(usable, editorMinimum);
         if (actual != expected) {
             throw new AssertionError("Height " + screenHeight + " with insets " + systemInsets
                     + " expected " + expected + " but was " + actual);

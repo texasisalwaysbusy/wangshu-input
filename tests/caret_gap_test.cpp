@@ -1,0 +1,87 @@
+#include "../core/engine.h"
+#include "../core/local_predictions.h"
+#include "../core/numeric_suffix.h"
+#include <iostream>
+#include <vector>
+#include <string>
+#include <algorithm>
+
+int main(int argc, char** argv) {
+#ifndef WANGSHU_UNIT_ONLY
+    wangshu::Engine engine;
+    if (argc != 2 || !engine.load(argv[1])) return 2;
+#else
+    (void)argc;
+    (void)argv;
+#endif
+    unsigned count = 0, failures = 0;
+    auto probe = [&](bool english, const std::u16string& left, const std::u16string& right,
+                     const std::u16string& need, const std::u16string& ban, bool numeric = false) {
+        std::vector<std::u16string> visible;
+        if (numeric) {
+            const auto word = wangshu::numeric_suffix::suggest(left, right);
+            if (!word.empty()) visible.emplace_back(word);
+        } else {
+            for (const auto& row : wangshu::local_prediction::suggest(left, right, english, 4))
+                visible.push_back(row.suffix);
+        }
+        const auto id = ++count;
+        auto check = [&](const char* path, const auto& list) {
+            auto has = [&](const auto& text) {
+                return std::find(list.begin(), list.end(), text) != list.end();
+            };
+            const bool ok = (need.empty() || has(need)) &&
+                            (ban.empty() || (ban == u"*" ? list.empty() : !has(ban)));
+            if (!ok) ++failures;
+            std::cout << path << ' ' << id << ' ' << (ok ? "PASS" : "FAIL");
+            for (const auto& row : list) {
+                std::cout << " [";
+                for (const auto unit : row) std::cout << std::hex << unsigned(unit) << ',';
+                std::cout << std::dec << ']';
+            }
+            std::cout << '\n';
+        };
+        check("unit", visible);
+#ifndef WANGSHU_UNIT_ONLY
+        visible.clear();
+        for (auto& row : engine.predictForDisplay(wangshu::utf8(left), wangshu::utf8(right), english, numeric))
+            visible.push_back(wangshu::utf16(row.text));
+        check("engine", visible);
+#endif
+    };
+    probe(true,u"Thanks ",u" me know.",u"for letting",u"for letting me know.");
+    probe(true,u"THANKS ",u"\t Me  KNOW!",u"FOR LETTING",u"FOR LETTING ME KNOW.");
+    probe(true,u"Thanks ",u" know",u"for letting me",u"for letting me know.");
+    probe(true,u"Thanks ",u" letting me know.",u"for",u"for letting me know.");
+    probe(true,u"Thank you ",u" your help.",u"for",u"for your help.");
+    probe(true,u"Thank you ",u" HELP!",u"for your",u"for your help.");
+    probe(true,u"I would ",u" the project.",u"like to discuss",u"like to discuss the project.");
+    probe(true,u"I would li",u" the project!",u"ke to discuss",u"ke to discuss the project.");
+    probe(true,u"Could you ",u" this.",u"please check",u"please check this?");
+    probe(true,u"Please check ",u" file.",u"the attached",u"the attached file.");
+    probe(false,u"今天",u"，适合散步。",u"天气很好",u"天气很好，适合散步");
+    probe(false,u"今天",u" 适合散步。",u"天气很好",u"天气很好，适合散步。");
+    probe(false,u"今天",u" 一起讨论项目。",u"下午我们",u"下午我们一起讨论项目。");
+    probe(false,u"明天",u" 我们开会。",u"上午",u"上午我们开会。");
+    probe(false,u"今天的 ",u" 在下午。",u"meeting 安排",u"meeting 安排在下午。");
+    probe(true,u"Thanks ",u" knowledge.",u"for letting me know.",u"for letting me");
+    probe(true,u"Thanks ",u" know-how",u"for letting me know.",u"for letting me");
+    probe(true,u"Thanks ",u"\nme know.",u"for letting me know.",u"for letting");
+    probe(true,u"Thank you ",u" helpful",u"for your help.",u"for your");
+    probe(true,u"Thank you ",u" forever",u"for",u"");
+    probe(true,u"Thank you ",u"\tFOR!",u"",u"*");
+    probe(true,u"Good mor",u".",u"ning",u"ning.");
+    probe(true,u"Thank you ",u"your help.",u"",u"*");
+    probe(true,u"Thank you ",u".com",u"",u"*");
+    probe(false,u"今天",u"天气很好。",u"",u"*");
+    probe(false,u"今天",u"，天气很好",u"下午",u"天气很好，适合散步");
+    probe(false,u"今天",u"\n适合散步。",u"天气很好，适合散步。",u"天气很好");
+    probe(false,u"日期：2026",u"，年",u"",u"*",true);
+    probe(false,u"日期：2026年12",u"，开会",u"月",u"",true);
+    probe(true,u"Time: 15",u" :",u"",u"*",true);
+    probe(true,u"Time: 15",u" ready",u":",u"",true);
+    probe(true,u"ISO date: 2026",u" -12",u"",u"*",true);
+    probe(true,u"ISO date: 2026",u" ",u"-",u"",true);
+    std::cout << "contexts " << count << " failures " << failures << '\n';
+    return failures ? 1 : 0;
+}

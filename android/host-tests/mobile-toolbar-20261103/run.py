@@ -78,6 +78,11 @@ else:
     toolbar_end = source.index('root.addView(toolbar);', toolbar_start) + len('root.addView(toolbar);')
     toolbar_body = source[toolbar_start:toolbar_end]
 parts = {
+    'TOOL': method(source, 'private ImageButton tool('),
+    'SCOPE': '\n'.join(method(source, signature) for signature in (
+        'private static final class EntryField', 'private final class KeyTarget',
+        'private Runnable boundKeyAction('
+    ) if signature in source),
     'STRIP': balanced(source, source.index(strip_signature)),
     'EXPANDED': method(source, 'private void expandedKeys()'),
     'ALTERNATIVES': '\n'.join(method(source, signature) for signature in (

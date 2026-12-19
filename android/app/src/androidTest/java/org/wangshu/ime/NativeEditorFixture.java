@@ -33,6 +33,7 @@ public final class NativeEditorFixture extends Activity {
     private boolean destroyed;
     private boolean pending;
     private long revision;
+    private long operationSequence;
 
     @Override public void onCreate(Bundle saved) {
         setTheme(android.R.style.Theme_Material_Light_NoActionBar);
@@ -137,6 +138,7 @@ public final class NativeEditorFixture extends Activity {
                 fields.put(field);
             }
             result.put("fields", fields);
+            result.put("droppedOperations", operationSequence - operations.length());
             result.put("operations", new JSONArray(operations.toString()));
             return result;
         } catch (JSONException malformed) {
@@ -166,10 +168,25 @@ public final class NativeEditorFixture extends Activity {
     }
 
     private void observed(int field, int generation, String operation, boolean accepted) {
+        observed(field, generation, operation, accepted, null);
+    }
+
+    // Sequence numbers reflect the editor-side completion order. Do not copy
+    // query results, typed payloads or EditorInfo into the operation history.
+    private void observed(int field, int generation, String operation, boolean accepted, int[] window) {
+        ProbeEditor editor = editors[field];
+        if (destroyed || editor == null) return;
         try {
+            JSONObject row = new JSONObject().put("field", field).put("generation", generation)
+                    .put("operation", operation).put("accepted", accepted)
+                    .put("currentGeneration", editor.generation).put("focused", editor.hasFocus())
+                    .put("selectionStart", editor.getSelectionStart()).put("selectionEnd", editor.getSelectionEnd())
+                    .put("sequence", ++operationSequence);
+            if (window != null) {
+                row.put("offset", window[0]).put("relativeStart", window[1]).put("relativeEnd", window[2]);
+            }
             if (operations.length() == 64) operations.remove(0);
-            operations.put(new JSONObject().put("field", field).put("generation", generation)
-                    .put("operation", operation).put("accepted", accepted));
+            operations.put(row);
             changed();
         } catch (JSONException malformed) {
             throw new IllegalStateException(malformed);
@@ -188,7 +205,8 @@ public final class NativeEditorFixture extends Activity {
         ProbeEditor(int index) {
             super(NativeEditorFixture.this);
             this.index = index;
-            setOnFocusChangeListener((view, focused) -> changed());
+            setOnFocusChangeListener((view, focused) ->
+                    observed(index, generation, focused ? "focusGained" : "focusLost", true));
             addTextChangedListener(new TextWatcher() {
                 public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
                 public void onTextChanged(CharSequence s, int start, int before, int count) { changed(); }
@@ -198,15 +216,35 @@ public final class NativeEditorFixture extends Activity {
 
         @Override protected void onSelectionChanged(int start, int end) {
             super.onSelectionChanged(start, end);
-            changed();
+            if (generation == 0) changed();
+            else observed(index, generation, "selectionChanged", true);
         }
 
         @Override public InputConnection onCreateInputConnection(EditorInfo info) {
             InputConnection connection = super.onCreateInputConnection(info);
             if (connection == null) return null;
             final int owner = ++generation;
-            changed();
-            return new InputConnectionWrapper(connection, false) {
+            observed(index, owner, "openConnection", true);
+            InputConnection traced = new InputConnectionWrapper(connection, false) {
+                @Override public CharSequence getTextBeforeCursor(int length, int flags) {
+                    CharSequence result = super.getTextBeforeCursor(length, flags);
+                    observed(index, owner, "getTextBeforeCursor", result != null);
+                    return result;
+                }
+                @Override public CharSequence getTextAfterCursor(int length, int flags) {
+                    CharSequence result = super.getTextAfterCursor(length, flags);
+                    observed(index, owner, "getTextAfterCursor", result != null);
+                    return result;
+                }
+                @Override public CharSequence getSelectedText(int flags) {
+                    CharSequence result = super.getSelectedText(flags);
+                    observed(index, owner, "getSelectedText", result != null);
+                    return result;
+                }
+                @Override public void closeConnection() {
+                    super.closeConnection();
+                    observed(index, owner, "closeConnection", true);
+                }
                 @Override public ExtractedText getExtractedText(ExtractedTextRequest request, int flags) {
                     ExtractedText value = super.getExtractedText(request, flags);
                     observed(index, owner, "getExtractedText", value != null);
@@ -238,6 +276,43 @@ public final class NativeEditorFixture extends Activity {
                     return accepted;
                 }
             };
+            if (Build.VERSION.SDK_INT >= 33) return new AttributeProbe(traced, owner);
+            if (Build.VERSION.SDK_INT >= 31) return new WindowProbe(traced, owner);
+            return traced;
+        }
+
+        @android.annotation.TargetApi(31)
+        private class WindowProbe extends InputConnectionWrapper {
+            final int owner;
+
+            WindowProbe(InputConnection target, int owner) {
+                super(target, false);
+                this.owner = owner;
+            }
+
+            @Override public android.view.inputmethod.SurroundingText getSurroundingText(
+                    int before, int after, int flags) {
+                android.view.inputmethod.SurroundingText result = super.getSurroundingText(before, after, flags);
+                int[] window = result == null ? null : new int[] {
+                    result.getOffset(), result.getSelectionStart(), result.getSelectionEnd()
+                };
+                observed(index, owner, "getSurroundingText", result != null, window);
+                return result;
+            }
+        }
+
+        @android.annotation.TargetApi(33)
+        private final class AttributeProbe extends WindowProbe {
+            AttributeProbe(InputConnection target, int owner) {
+                super(target, owner);
+            }
+
+            @Override public boolean commitText(CharSequence text, int position,
+                    android.view.inputmethod.TextAttribute attributes) {
+                boolean accepted = super.commitText(text, position, attributes);
+                observed(index, owner, "commitTextWithAttributes", accepted);
+                return accepted;
+            }
         }
     }
 }

@@ -14,7 +14,7 @@ final class PersonalStore {
     private static final int MAX_JSON_DEPTH=16, MAX_JSON_CONTAINERS=4096, MAX_JSON_SEPARATORS=32000;
     private static PersonalStore instance;
     private final AtomicFile file;
-    private final File path,pendingMarker;
+    private final File path,pendingMarker,staged;
     static final class UnconfirmedSaveException extends IOException {UnconfirmedSaveException(){super("保存结果未确认，个人数据已暂停修改；请保留文件并检查");}UnconfirmedSaveException(Throwable cause){super("保存结果未确认，个人数据已暂停修改；请保留文件并检查",cause);}}
     static final class StaleDataException extends IOException {
         StaleDataException(){super("本机个人数据已更新，请重新打开或预览后再确认。");}
@@ -22,7 +22,12 @@ final class PersonalStore {
     private JSONObject data;
     private long revision;
     private boolean recovering;
-    private boolean blocked(){return recovering||pendingMarker.exists();}
+    // A prior AtomicFile write can leave its staging file beside a readable base.
+    // Only explicit recovery may archive it and unblock normal writes.
+    private boolean hasStage(){
+        return !java.nio.file.Files.notExists(staged.toPath(),java.nio.file.LinkOption.NOFOLLOW_LINKS);
+    }
+    private boolean blocked(){return recovering||pendingMarker.exists()||hasStage();}
     private void ensureReadable()throws IOException {if(blocked())throw new UnconfirmedSaveException();}
     synchronized long revision(){return blocked()?-1:revision;}
     private static File target(Context context){return new File(context.getFilesDir(),"personal-v1.json");}
@@ -63,19 +68,19 @@ final class PersonalStore {
     }
     PersonalStore(File path)throws IOException {
         this.path=path;pendingMarker=new File(path.getPath()+".pending");file=new AtomicFile(path);
-        File backup=new File(path+".bak"),staged=new File(path+".new");
-        if(!path.exists()&&!backup.exists()&&!pendingMarker.exists()&&!staged.exists()){
+        File backup=new File(path+".bak");
+        staged=new File(path+".new");
+        if(!path.exists()&&!backup.exists()&&!blocked()){
             data=empty();
             return;
         }
         try(PersonalRecoveryFiles.Lock ignored=PersonalRecoveryFiles.lock(path)){
-            if(pendingMarker.exists())throw new UnconfirmedSaveException();
+            ensureReadable();
             File effective=backup.exists()?backup:path;
             if(effective.exists()){
                 // Opening a blocked store must preserve AtomicFile's backup and staging evidence.
                 try(InputStream in=new FileInputStream(effective)){data=parse(read(in));}
-            }else if(staged.exists())throw new UnconfirmedSaveException();
-            else data=empty();
+            }else data=empty();
         }
     }
     static JSONObject empty(){try{return new JSONObject().put("kind","wangshu-personal").put("version",1).put("words",new JSONArray()).put("phrases",new JSONArray());}catch(JSONException e){throw new AssertionError(e);}}
@@ -303,6 +308,7 @@ final class PersonalStore {
     private void save(JSONObject next)throws IOException {
         ensureReadable();
         try(PersonalRecoveryFiles.Lock ignored=PersonalRecoveryFiles.lock(path)){
+            ensureReadable();
             saveLocked(next);
         }
     }
@@ -318,7 +324,6 @@ final class PersonalStore {
             File effective=backup.exists()?backup:path;
             JSONObject disk;
             if(effective.exists()){try(InputStream current=new FileInputStream(effective)){disk=parse(read(current));}}
-            else if(new File(path+".new").exists())throw new UnconfirmedSaveException();
             else disk=empty();
             if(!Arrays.equals(bytes(disk),bytes(data))){
                 if(!pendingMarker.delete())throw new UnconfirmedSaveException();
@@ -327,6 +332,7 @@ final class PersonalStore {
                 revision++;
                 throw new StaleDataException();
             }
+            if(hasStage())throw new UnconfirmedSaveException();
             started=true;out=file.startWrite();out.write(payload);out.getFD().sync();finishInvoked=true;file.finishWrite(out);out=null;
             try(InputStream confirmed=file.openRead()){if(!Arrays.equals(payload,read(confirmed)))throw new IOException("个人词库保存结果未确认");}
             if(!pendingMarker.delete())throw new UnconfirmedSaveException();reserved=false;data=checked;revision++;

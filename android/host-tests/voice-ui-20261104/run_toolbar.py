@@ -16,6 +16,7 @@ exec(entry[entry.index("def take("):entry.index("fragments=")], scope)
 take = scope["take"]
 original = source.read_text(encoding="utf-8")
 methods = [
+    "private static final class EntryField",
     "private boolean voiceScope(", "private boolean voiceWriteCurrent(",
     "private boolean voiceResultCurrent(", "private void showVoiceReview(",
     "private void startVoice(", "private void cancelVoice()", "private void copyVoiceReview(",

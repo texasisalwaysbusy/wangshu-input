@@ -4,7 +4,10 @@
 #include <iostream>
 #include <stdexcept>
 #include <functional>
+class Range;
 struct Document{
+    // Optional live-anchor tracking for synthetic host edits.
+    std::shared_ptr<std::vector<Range*>> tracked;
     std::function<void(LONG&,LONG&)> afterClone,afterCollapse;
     std::function<void(LONG,LONG,LONG,LONG)> onEndpoint;
     int textAttempts=0,selectionAttempts=0;
@@ -12,7 +15,13 @@ struct Document{
 class Range final:public RangeStub {
 public:
     Document& doc;LONG start,end;
-    Range(Document& d,LONG a,LONG b):doc(d),start(a),end(b){}
+    const std::shared_ptr<std::vector<Range*>> tracked;
+    Range(Document& d,LONG a,LONG b):doc(d),start(a),end(b),tracked(d.tracked){
+        if (tracked) tracked->push_back(this);
+    }
+    ~Range() override {
+        if (tracked) tracked->erase(std::remove(tracked->begin(), tracked->end(), this), tracked->end());
+    }
     HRESULT STDMETHODCALLTYPE SetText(TfEditCookie,DWORD,const WCHAR* text,LONG n) override{
         ++doc.textAttempts;
         if(doc.denyText)return E_ACCESSDENIED;if(n<0)return E_INVALIDARG;doc.value.replace(start,end-start,text,n);doc.textWrites++;end=start+n;if(doc.afterWrite){auto fn=std::move(doc.afterWrite);doc.afterWrite={};fn();}return doc.writeThenFail?E_FAIL:S_OK;}

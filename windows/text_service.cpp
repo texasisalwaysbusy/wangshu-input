@@ -496,7 +496,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         wangshu::ClipboardHistory history;
         std::optional<wangshu::ClipboardItem> splitEntry;
         wangshu::clipboard_edit::SplitSelection split;
-        std::uint64_t generation=0,epoch=0;
+        std::uint64_t generation=0,epoch=0,observedEdit=0;
         size_t page=0;
     };
     struct ClipboardKeyClaim {
@@ -512,6 +512,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     size_t clipboardMouseRow=0;
     bool clipboardListening=false;
     DWORD clipboardSequence=0;
+    bool clipboardState(ITfContext* context,std::uint64_t epoch) const;
     bool clipboardContext(ITfContext* context,std::uint64_t epoch);
     bool clipboardCurrent(const std::shared_ptr<ClipboardPanel>& panel,std::uint64_t generation);
     HRESULT clipboardScope(ITfContext* context,TfEditCookie cookie,bool requireExplicit=false);
@@ -522,7 +523,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     void clipboardCandidates();
     bool selectClipboard(const CandidateProof& expected,size_t index);
     bool applyClipboard(const std::shared_ptr<ClipboardPanel>& panel,std::uint64_t generation,
-                        const wangshu::clipboard_edit::Edit& edit,bool& attempted);
+                        const wangshu::ClipboardItem& item,const wangshu::clipboard_edit::Edit& edit,bool& attempted);
     void syncClipboardListener() noexcept;
     void clipboardChanged() noexcept;
     static bool clipboardKey(WPARAM key);
@@ -1736,7 +1737,10 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 if(!wangshu::grapheme_backspace::matchesBoundary(cookie,range.get(),plan,allowed))return E_ABORT;
                 auto target=wangshu::grapheme_backspace::plannedRange(context,cookie,plan.begin,before.caret);
                 LONG relation=1;
-                if(!target||!allowed()||!wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get())||
+                if(!target||!allowed()||
+                    !wangshu::grapheme_backspace::sameDocumentExtent(context,cookie,before.text.size())||
+                    !wangshu::grapheme_backspace::stillAtOffsets(context,cookie,target.get(),plan.begin,before.caret)||
+                    !wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get())||
                     range->CompareEnd(cookie,caret.get(),TF_ANCHOR_END,&relation)!=S_OK||relation||
                     !wangshu::grapheme_backspace::sameBounds(cookie,range.get(),target.get())||
                     !ownsDeletion(claim))return E_ABORT;
@@ -3014,8 +3018,12 @@ public:
         if(clipboardClaim&&clipboardClaim->key==k&&clipboardClaim->message==l){
             *eat=TRUE;
             try{
-                if(auto panel=clipboardClaim->panel.lock())
+                if(auto panel=clipboardClaim->panel.lock()){
                     if(c==panel->owner.get()&&clipboardCurrent(panel,clipboardClaim->generation))clipboardKeyDown(panel,k);
+                    else if(clipboardPanel==panel&&panel->generation==clipboardClaim->generation){
+                        clearClipboard();status.clear();update();
+                    }
+                }
             }catch(...){clearClipboard();status=L"剪贴板操作已停止，请核对正文";update();}
             return S_OK;
         }

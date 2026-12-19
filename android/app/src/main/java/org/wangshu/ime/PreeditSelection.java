@@ -10,6 +10,26 @@ final class PreeditSelection {
     private long externalRevision;
     long externalRevision() { return externalRevision; }
 
+    private long latestNotice;
+    long beginNotice() { return ++latestNotice; }
+    boolean isLatestNotice(long notice) { return latestNotice == notice; }
+
+    private boolean publishing;
+
+    boolean publishing() {
+        return publishing;
+    }
+
+    boolean publish(java.util.function.BooleanSupplier write) {
+        if (publishing) return false;
+        publishing = true;
+        try {
+            return write.getAsBoolean();
+        } finally {
+            publishing = false;
+        }
+    }
+
     static final class Insertion {
         final int caret;
         Insertion(int caret) { this.caret = caret; }
@@ -35,20 +55,37 @@ final class PreeditSelection {
         if (insertion != null) pending.removeLastOccurrence(insertion);
     }
 
-    boolean externalMove(int oldStart, int oldEnd, int newStart, int newEnd) {
+    Insertion expectedInsertion(int newStart, int newEnd) {
+        if (newStart != newEnd) return null;
+        for (Insertion insertion : pending) {
+            if (insertion.caret == newStart) return insertion;
+        }
+        return null;
+    }
+
+    boolean externalMove(int oldStart, int oldEnd, int newStart, int newEnd, boolean compareRemembered) {
         // Android may coalesce multiple notifications into the latest caret.
-        Insertion matching = null;
-        if (newStart == newEnd) {
-            for (Insertion insertion : pending) {
-                if (insertion.caret == newStart) {
-                    matching = insertion;
+        Insertion matching = expectedInsertion(newStart, newEnd);
+        // An endpoint alone cannot identify the insertion. If there is no
+        // snapshot, a reported origin outside the pending path contradicts it.
+        // Coalesced notifications can start at any earlier insertion boundary.
+        if (matching != null && compareRemembered && oldStart >= 0 && oldEnd >= 0
+                && (oldStart != newStart || oldEnd != newEnd)) {
+            boolean known = oldStart == start && oldEnd == end;
+            for (Insertion earlier : pending) {
+                if (earlier == matching) break;
+                if (oldStart == oldEnd && oldStart == earlier.caret) {
+                    known = true;
                     break;
                 }
             }
+            if (!known) matching = null;
         }
         if (matching != null) {
             while (pending.removeFirst() != matching) { /* Consume through the acknowledged caret. */ }
-        } else if (oldStart != newStart || oldEnd != newEnd) {
+        } else if (oldStart != newStart || oldEnd != newEnd ||
+                   (compareRemembered && start >= 0 && end >= 0 && newStart >= 0 && newEnd >= 0 &&
+                    (start != newStart || end != newEnd))) {
             ++externalRevision;
             reset(newStart, newEnd);
             return true;

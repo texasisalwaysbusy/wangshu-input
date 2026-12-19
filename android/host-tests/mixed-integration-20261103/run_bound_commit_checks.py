@@ -1,14 +1,15 @@
 from pathlib import Path
 import subprocess,sys,json,hashlib
 r=Path(__file__).resolve().parents[1];source=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else r/'source';out=Path(sys.argv[2]).resolve();out.mkdir(exist_ok=False,parents=True)
-helper=(Path(__file__).resolve().parent/'run_render_checks.py').read_text();ns={};exec(helper[helper.index('def take('):helper.index('fragments=')],ns);take=ns['take'];java=source/'android/app/src/main/java/org/wangshu/ime';s=(java/'WangshuIme.java').read_text();sigs=['private static final class TextWrite','private boolean textWriteFields(','private boolean textWriteCurrent(','private boolean prepareTextWrite(','private void retireAcceptedEntry(', 'private static final class EntryField', 'private void bindEntrySuffix(', 'private PendingTextCommit.Result writeBound(','private boolean commitText(','private boolean commitPending(','private boolean finishRaw(','private boolean commitCandidate(','private boolean insertEditorText(','static boolean verifiedCandidateInsertion(','private boolean pendingTargetMatches(','static boolean sameVoiceSnapshot('];parts={sig:take(s,sig) for sig in sigs}
+helper=(Path(__file__).resolve().parent/'run_render_checks.py').read_text();ns={};exec(helper[helper.index('def take('):helper.index('fragments=')],ns);take=ns['take'];java=source/'android/app/src/main/java/org/wangshu/ime';s=(java/'WangshuIme.java').read_text();sigs=['private final class KeyTarget','private static final class TextWrite','private boolean textWriteFields(','private boolean textWriteCurrent(','private boolean prepareTextWrite(','private void retireAcceptedEntry(', 'private static final class EntryField', 'private void bindEntrySuffix(', 'private PendingTextCommit.Result writeBound(','private boolean commitText(','private boolean commitPending(','private boolean finishRaw(','private boolean commitCandidate(','private boolean insertEditorText(','static boolean verifiedCandidateInsertion(','private boolean pendingTargetMatches(','static boolean sameVoiceSnapshot('];parts={sig:take(s,sig) for sig in sigs}
 code='''package org.wangshu.ime;
 import java.util.function.BooleanSupplier;
 public class BoundCommitChecks {
+ KeyTarget activeKeyTarget; long emojiViewGeneration; boolean isInputViewShown(){return true;}
  interface InputConnection {boolean commitText(String text,int c);}
  String document="SELECTED";int writes,inputSession,page;long shownGeneration;boolean reject,pendingCommitInFlight,candidateChoiceInFlight,inputEntryInFlight;StringBuilder buffer=new StringBuilder();InputConnection owner=(text,c)->{writes++;if(reject)return false;document=text;return true;};Runnable onOwner=()->{};
  EntryField preeditField;InputConnection preeditOwner;SplitSelection.Snapshot preeditSnapshot;final PreeditSelection preeditSelection=new PreeditSelection();long emojiSelectionRevision;
- static class EditorInfo {int fieldId,inputType,imeOptions;String fieldName,packageName;}
+ static class EditorInfo {int actionId,fieldId,inputType,imeOptions;String fieldName,packageName;}
  EditorInfo getCurrentInputEditorInfo(){return new EditorInfo();}
  boolean hostReportsComposing(){return false;}
  boolean privateInput(){return false;}

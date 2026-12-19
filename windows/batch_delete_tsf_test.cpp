@@ -614,6 +614,128 @@ int main() {
         test("ambiguous notifications cannot authorize a later deletion or undo", [] {
             check(observedSuite() == 0, "preserve batch notification boundary");
         });
+        test("late extent changes cancel batch deletion and undo without another text read", []{
+            bool safe = true;
+            for (bool undo : {false, true}) {
+                for (const std::string event : {"lock", "status", "scope"}) {
+                    int last = 0;
+                    for (const std::string mode : {"control", "append", "shorten", "prepend"}) {
+                        Fixture f;
+                        check(f.press() && (!undo || f.release()), "prepare batch extent check");
+                        auto* context = f.context;
+                        auto& doc = context->doc;
+                        const int attempts = doc.textAttempts, moves = doc.selectionAttempts;
+                        std::wstring expected = doc.value;
+                        bool fired = false;
+                        int hits = 0, reads = 0;
+                        auto change = [&] {
+                            if (doc.textAttempts != attempts || fired || ++hits != last) return;
+                            fired = true;
+                            if (mode == "append") expected += L"\u0301";
+                            if (mode == "shorten") expected.pop_back();
+                            if (mode == "prepend") expected.insert(0, L"x");
+                            doc.value = expected;
+                        };
+                        std::function<void()> status;
+                        status = [&] { change(); context->onStatus = status; };
+                        if (event == "status") context->onStatus = status;
+                        if (event == "lock") context->onLockQuery = change;
+                        if (event == "scope") context->onInputScope = change;
+                        doc.onRangeRead = [&](LONG, LONG) { if (fired) ++reads; };
+                        const bool consumed = undo ? f.press('Z') : f.release();
+                        context->onStatus = {};
+                        context->onLockQuery = {};
+                        context->onInputScope = {};
+                        doc.onRangeRead = {};
+                        if (mode == "control") last = hits;
+                        const bool ok = consumed && (mode == "control"
+                            ? last > 0 && doc.textAttempts == attempts + 1 &&
+                              doc.value == (undo ? L"beforeafter" : L"after")
+                            : fired && !reads && doc.textAttempts == attempts &&
+                              doc.selectionAttempts == moves && doc.value == expected);
+                        std::cout << "BATCH_EXTENT undo=" << undo << " at=" << event << " mode=" << mode
+                                  << " fired=" << fired << " reads=" << reads << " writes="
+                                  << doc.textAttempts - attempts << " ok=" << ok << "\n";
+                        safe &= ok;
+                    }
+                }
+            }
+            check(safe, "changed document extent invalidates the batch snapshot");
+        });
+        test("same-length edits can move the caret and both live ranges", []{
+            bool safe = true;
+            for (const std::string action : {"delete", "undo", "cluster"}) {
+                const bool cluster = action == "cluster";
+                const bool undo = action == "undo";
+                for (const std::string event : {"lock", "status", "scope"}) {
+                    int last = 0;
+                    for (LONG shift : {0L, 1L, 2L}) {
+                        Fixture f;
+                        auto* context = f.context;
+                        auto& doc = context->doc;
+                        doc.tracked = std::make_shared<std::vector<Range*>>();
+                        if (cluster) {
+                            doc.value = L"Ae\u0301XYZ";
+                            doc.cursor = 3;
+                            Keyboard plain(false);
+                            check(f.preflight(VK_BACK), "claim a combining backspace");
+                        } else {
+                            check(f.press() && (!undo || f.release()), "prepare live batch ranges");
+                        }
+                        const int attempts = doc.textAttempts, moves = doc.selectionAttempts;
+                        const auto initialCaret = doc.cursor;
+                        auto expected = doc.value;
+                        int hits = 0, reads = 0;
+                        bool fired = false;
+                        auto change = [&] {
+                            if (doc.textAttempts != attempts || fired || ++hits != last) return;
+                            fired = true;
+                            // Insert at the front and remove the same number of UTF-16
+                            // units at the tail. All existing ranges follow the edit.
+                            expected = std::wstring(shift, L'_') + expected.substr(0, expected.size() - shift);
+                            doc.value = expected;
+                            doc.cursor += shift;
+                            for (auto* live : *doc.tracked) {
+                                const LONG end = static_cast<LONG>(expected.size());
+                                live->start = std::min(end, live->start + shift);
+                                live->end = std::min(end, live->end + shift);
+                            }
+                        };
+                        std::function<void()> status;
+                        status = [&] { change(); context->onStatus = status; };
+                        if (event == "status") context->onStatus = status;
+                        if (event == "lock") context->onLockQuery = change;
+                        if (event == "scope") context->onInputScope = change;
+                        doc.onRangeRead = [&](LONG, LONG) { if (fired) ++reads; };
+                        bool consumed = false;
+                        if (cluster) {
+                            Keyboard plain(false);
+                            consumed = f.dispatch(VK_BACK);
+                        } else {
+                            consumed = undo ? f.press('Z') : f.release();
+                        }
+                        context->onStatus = {};
+                        context->onLockQuery = {};
+                        context->onInputScope = {};
+                        doc.onRangeRead = {};
+                        if (!shift) last = hits;
+                        const bool ok = consumed && (!shift
+                            ? last > 0 && doc.textAttempts == attempts + 1 &&
+                              doc.value == (cluster ? L"AXYZ" : undo ? L"beforeafter" : L"after") &&
+                              doc.cursor == (cluster ? 1 : undo ? 6 : 0)
+                            : fired && !reads && doc.textAttempts == attempts &&
+                              doc.selectionAttempts == moves && doc.value == expected &&
+                              doc.cursor == initialCaret + shift);
+                        std::cout << "LIVE action=" << action << " event=" << event << " shift=" << shift
+                                  << " last=" << last << " fired=" << fired << " reads=" << reads
+                                  << " writes=" << doc.textAttempts - attempts << " moves=" << doc.selectionAttempts - moves
+                                  << " changed=" << (doc.value != expected) << " ok=" << ok << "\n";
+                        safe &= ok;
+                    }
+                }
+            }
+            check(safe, "co-moving ranges cannot transfer an old edit");
+        });
         std::cout << passed << " scoped batch deletion checks passed\n";
         return failed?1:0;
     } catch (const std::exception& error) {

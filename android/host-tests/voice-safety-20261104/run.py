@@ -12,8 +12,9 @@ def take(text,prefix):
   depth+=(text[end]=='{')-(text[end]=='}');end+=1
  return text[start:end]
 signatures=[
- 'private boolean showVoiceUndo(', 'private void undoVoiceInsertion(', 'private void refreshCompositionStatus(',
- '@Override public void onUpdateSelection(',
+    "private static final class EntryField",
+ 'private boolean verifyVoiceTarget(', 'private boolean showVoiceUndo(', 'private void undoVoiceInsertion(', 'private void refreshCompositionStatus(',
+ '@Override public void onUpdateSelection(', 'private void discardPreedit()',
  'private final class HeldVoice', 'private static final class ToolbarVoice', 'private HeldVoice ownedVoice(',
  'private void createVoiceHold()', 'private String heldVoiceReviewReason(', 'private boolean hasVoiceWork()',
  'private void cancelHoldForOtherInput()', 'private void clearVoiceUndo(',

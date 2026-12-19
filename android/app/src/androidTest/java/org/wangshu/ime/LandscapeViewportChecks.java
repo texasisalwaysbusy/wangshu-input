@@ -16,6 +16,8 @@ final class LandscapeViewportChecks {
     static String run(Instrumentation test) {
         test.runOnMainSync(() -> {
             checkShortPortrait(test.getTargetContext());
+            checkRegularPortrait(test.getTargetContext(), 401);
+            checkRegularPortrait(test.getTargetContext(), 800);
             Configuration landscape = new Configuration(test.getTargetContext().getResources().getConfiguration());
             landscape.orientation = Configuration.ORIENTATION_LANDSCAPE;
             landscape.screenHeightDp = 200;
@@ -121,6 +123,46 @@ final class LandscapeViewportChecks {
                 "short portrait can reveal the entire bottom row");
         portrait.screenHeightDp = 401;
         require(!LandscapeKeyboardViewport.usesCompactLayout(portrait), "ordinary portrait keeps its regular layout");
+    }
+
+    private static void checkRegularPortrait(Context target, int heightDp) {
+        Configuration portrait = new Configuration(target.getResources().getConfiguration());
+        portrait.orientation = Configuration.ORIENTATION_PORTRAIT;
+        portrait.screenWidthDp = 360;
+        portrait.screenHeightDp = heightDp;
+        Context context = target.createConfigurationContext(portrait);
+        require(!LandscapeKeyboardViewport.usesCompactLayout(context.getResources().getConfiguration()),
+                "regular portrait keeps full-size controls");
+        float density = context.getResources().getDisplayMetrics().density;
+        int available = Math.round(heightDp * density);
+        int width = View.MeasureSpec.makeMeasureSpec(Math.round(360 * density), View.MeasureSpec.EXACTLY);
+        LandscapeKeyboardViewport viewport = new LandscapeKeyboardViewport(context);
+        LinearLayout rows = new LinearLayout(context);
+        rows.setOrientation(LinearLayout.VERTICAL);
+        View last = null;
+        // Toolbar, candidates, four full-size rows and voice review text and buttons.
+        for (int i = 0; i < 8; i++) {
+            last = new View(context);
+            rows.addView(last, new LinearLayout.LayoutParams(-1, Math.round((i == 6 ? 90 : 48) * density)));
+        }
+        viewport.setKeyboard(rows);
+        measure(viewport, width, 0, View.MeasureSpec.UNSPECIFIED);
+        ScrollView scroll = (ScrollView) rows.getParent();
+        int naturalHeight = rows.getHeight();
+        int expected = Math.min(naturalHeight, available - Math.round(96 * density));
+        require(scroll.getHeight() == expected && viewport.getHeight() == expected,
+                "review and regular keys share the available budget");
+        require(scroll.shouldDelayChildPressedState() == (naturalHeight > expected),
+                "a fitting keyboard does not delay presses");
+        scroll.scrollTo(0, naturalHeight);
+        require(last.getBottom() - scroll.getScrollY() == expected, "last full-size row reachable");
+        VoiceHoldOverlay overlay = new VoiceHoldOverlay(context);
+        viewport.setVoiceLayer(overlay);
+        measure(viewport, width, 0, View.MeasureSpec.UNSPECIFIED);
+        require(overlay.getHeight() == expected, "voice stays in the previous keyboard footprint");
+        viewport.setVoiceLayer(null);
+        measure(viewport, width, Math.round(160 * density), View.MeasureSpec.AT_MOST);
+        require(viewport.getHeight() == Math.round(160 * density), "smaller portrait parent respected");
     }
 
     static void measure(View view, int width, int height, int mode) {

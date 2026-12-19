@@ -99,6 +99,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     private VoiceHoldOverlay voiceOverlay;
     private HeldVoice heldVoice;
     private VoiceCommitUndo voiceUndo;
+    private VoiceCommitUndo checkingVoiceUndo;
     private int pendingVoiceCaret = -1;
     private int reviewSession=-1;
     private InputConnection reviewConnection;
@@ -110,6 +111,8 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     private EmojiCatalog.Kind emojiSearchKind;
     private EmojiPanel.Search emojiSearchView;
     private boolean emojiFavoritesOpen;
+    private int keySurfaceSession = -1;
+    private EntryField keySurfaceField;
     private long emojiViewGeneration=0, emojiSelectionRevision=0;
     private final EmojiScrollMemory emojiScrollMemory=new EmojiScrollMemory();
     private HorizontalScrollView emojiOuterScroll,emojiTabsScroll;private ScrollView emojiItemsScroll;private EmojiScrollMemory.Offsets emojiPendingOffsets;
@@ -130,32 +133,172 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         root=column();
         root.setBackgroundColor(getColor(R.color.paper));
         root.setPadding(dp(4),dp(3),dp(4),dp(3));
-        landscapeViewport=compact()?new LandscapeKeyboardViewport(this):null;
-        if(landscapeViewport==null){
-            inputSurface.addView(root,new android.widget.FrameLayout.LayoutParams(-1,-2));
-        }else{
-            landscapeViewport.setKeyboard(root);
-            inputSurface.addView(landscapeViewport,new android.widget.FrameLayout.LayoutParams(-1,-2));
-        }
+        landscapeViewport=new LandscapeKeyboardViewport(this);
+        landscapeViewport.setKeyboard(root);
+        inputSurface.addView(landscapeViewport,new android.widget.FrameLayout.LayoutParams(-1,-2));
         voiceOverlay=null;
-        if(landscapeViewport==null&&Build.VERSION.SDK_INT>=30)root.setOnApplyWindowInsetsListener((v,insets)->{android.graphics.Insets bars=insets.getInsets(WindowInsets.Type.navigationBars());v.setPadding(dp(4)+bars.left,dp(3),dp(4)+bars.right,dp(3)+bars.bottom);return insets;});
         rebuild();inputSurface.requestApplyInsets();return inputSurface;
     }
-    @Override public void onStartInput(EditorInfo info,boolean restarting){inputSession++;clearEmojiSearch();discardPreedit();preeditSelection.reset(info.initialSelStart,info.initialSelEnd);stopClipboard();super.onStartInput(info,restarting);if(phraseAssociation!=null)phraseAssociation.clear();LearningStore.cancelPendingAutomatic();emojiScrollMemory.reset(inputSession);editing=false;phrasesOpen=false;if(personalPanel!=null)personalPanel.resetSplit();editorActions.reset();cancelVoice();int type=info.inputType&InputType.TYPE_MASK_CLASS,variation=info.inputType&InputType.TYPE_MASK_VARIATION;password=(type==InputType.TYPE_CLASS_TEXT&&(variation==InputType.TYPE_TEXT_VARIATION_PASSWORD||variation==InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD||variation==InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD))||(type==InputType.TYPE_CLASS_NUMBER&&variation==InputType.TYPE_NUMBER_VARIATION_PASSWORD);numbers=type==InputType.TYPE_CLASS_NUMBER||type==InputType.TYPE_CLASS_PHONE;math=false;if(voiceHold!=null)voiceHold.bindInputSession(inputSession);if(backspaceGesture!=null)backspaceGesture.bind(inputSession);if(beforeCaret!=null)beforeCaret.invalidate();if(privateInput())suppressClipboardUntilChange=true;rebuild();syncClipboard();}
-    @Override public void onFinishInput(){inputSession++;clearEmojiSearch();discardPreedit();preeditSelection.reset(-1,-1);editorActions.reset();if(phraseAssociation!=null)phraseAssociation.clear();LearningStore.cancelPendingAutomatic();if(mathAssociation!=null)mathAssociation.clear();stopClipboard();if(personalPanel!=null)personalPanel.resetSplit();emojiScrollMemory.reset(inputSession);if(voiceHold!=null)voiceHold.clearInputSession();if(backspaceGesture!=null)backspaceGesture.unbind();if(beforeCaret!=null)beforeCaret.invalidate();keyHandler.removeCallbacksAndMessages(null);cancelVoice();current=new String[0];super.onFinishInput();}
+    // A host can reuse both the connection and the EditorInfo object for
+    // different fields. Publish an immutable identity only after input starts.
+    private EntryField voiceField;
+
+    @Override public void onStartInput(EditorInfo info, boolean restarting) {
+        int session = ++inputSession;
+        voiceField = null;
+        EntryField opening = new EntryField(info);
+        clearEmojiSearch();
+        discardPreedit();
+        preeditSelection.reset(info.initialSelStart, info.initialSelEnd);
+        stopClipboard();
+        if (session != inputSession) return;
+        super.onStartInput(info, restarting);
+        if (session != inputSession) return;
+        if (phraseAssociation != null) phraseAssociation.clear();
+        LearningStore.cancelPendingAutomatic();
+        emojiScrollMemory.reset(session);
+        editing = false;
+        phrasesOpen = false;
+        if (personalPanel != null) personalPanel.resetSplit();
+        editorActions.reset();
+        cancelVoice();
+        if (session != inputSession) return;
+        int type = opening.type & InputType.TYPE_MASK_CLASS;
+        int variation = opening.type & InputType.TYPE_MASK_VARIATION;
+        password = (type == InputType.TYPE_CLASS_TEXT
+                && (variation == InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    || variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                    || variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD))
+                || (type == InputType.TYPE_CLASS_NUMBER && variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        numbers = type == InputType.TYPE_CLASS_NUMBER || type == InputType.TYPE_CLASS_PHONE;
+        math = false;
+        if (voiceHold != null) voiceHold.bindInputSession(session);
+        if (session != inputSession) return;
+        if (backspaceGesture != null) backspaceGesture.bind(session);
+        if (beforeCaret != null) beforeCaret.invalidate();
+        if (session != inputSession) return;
+        if (privateInput()) suppressClipboardUntilChange = true;
+        if (session != inputSession) return;
+        voiceField = opening;
+        rebuild();
+        if (session == inputSession) syncClipboard();
+    }
+    // Our pending text lives in the IME. The platform defaults finish the
+    // current connection's composition, which may already belong to a new field.
+    @Override public void onFinishInput(){inputSession++;editorActions.reset();
+        keyHandler.removeCallbacksAndMessages(null);
+        retireInputTarget();
+    }
+
+    // A client can be detached while the same keyboard view is still alive.
+    // Invalidate its actions before entering callbacks that can run them.
+    @Override public void onUnbindInput() {
+        inputSession++;
+        editorActions.reset();
+        retireInputTarget();
+        super.onUnbindInput();
+    }
+
+    @Override public void onBindInput() {
+        inputSession++;
+        editorActions.reset();
+        retireInputTarget();
+        super.onBindInput();
+    }
+
+    @Override public void onFinishInputView(boolean finishingInput) {
+        inputSession++;
+        editorActions.reset();
+        retireInputTarget();
+    }
+
+    @Override public void onFinishCandidatesView(boolean finishingInput) {
+        inputSession++;
+        editorActions.reset();
+        retireInputTarget();
+    }
+
+    @SuppressWarnings("deprecation")
+    @Override public void onViewClicked(boolean focusChanged) {
+        // Some hosts omit this hint. A click without a focus change is not
+        // evidence that the connection or the local composition has changed.
+        if (!focusChanged) return;
+        int session = ++inputSession;
+        editing = false;
+        phrasesOpen = false;
+        editorActions.reset();
+        retireInputTarget();
+        if (inputSession != session || !isInputViewShown()) return;
+        rebindInputSurface(session);
+    }
+
+    @Override public void onStartInputView(EditorInfo info, boolean restarting) {
+        int session = inputSession;
+        EntryField previous = preeditField != null ? preeditField : keySurfaceField;
+        if (keySurfaceSession == session && previous != null && !previous.matches(info)) {
+            session = ++inputSession;
+            editorActions.reset();
+            retireInputTarget();
+            if (inputSession != session) return;
+        }
+        super.onStartInputView(info, restarting);
+        if (inputSession != session) return;
+        // A transition can keep the window open and reuse the same view.
+        if (keySurfaceSession != session) rebindInputSurface(session);
+        if (inputSession == session) syncClipboard();
+    }
+
+    private void rebindInputSurface(int session) {
+        if (getCurrentInputConnection() == null || inputSession != session) return;
+        if (voiceHold != null) voiceHold.bindInputSession(session);
+        if (session != inputSession) return;
+        if (backspaceGesture != null) backspaceGesture.bind(session);
+        if (session == inputSession) rebuild();
+    }
+
+    private void retireInputTarget() {
+        discardPreedit();
+        current = new String[0];
+        preeditSelection.reset(-1, -1);
+        clearEmojiSearch();
+        emojiScrollMemory.reset(inputSession);
+        if (phraseAssociation != null) phraseAssociation.clear();
+        if (mathAssociation != null) mathAssociation.clear();
+        LearningStore.cancelPendingAutomatic();
+        stopClipboard();
+        if (personalPanel != null) personalPanel.resetSplit();
+        if (backspaceGesture != null) backspaceGesture.unbind();
+        if (beforeCaret != null) beforeCaret.invalidate();
+        if (voiceHold != null) voiceHold.clearInputSession();
+        // Cancellation may start another editor. Do not clear its state on return.
+        cancelVoice();
+    }
     @Override public void onWindowShown(){
         super.onWindowShown();
         loadVoiceHoldSettings();
         clearCandidatePages();
         if(voiceHold!=null&&getCurrentInputConnection()!=null)voiceHold.bindInputSession(inputSession);
         if(backspaceGesture!=null&&getCurrentInputConnection()!=null)backspaceGesture.bind(inputSession);
-        // Hiding expires the old picker even if Android reuses the input view.
-        if(emojiPanelActive())rebuild();
+        // A reused input view must not keep the key targets of the hidden session.
+        if (keySurfaceSession != inputSession || emojiPanelActive()) rebuild();
         else refresh();
-        keyHandler.post(()->{showLearningNotice();syncClipboard();captureClipboard(false);if(mathAssociation!=null)mathAssociation.request();if(phraseAssociation!=null)phraseAssociation.request();});
+        KeyTarget opening = new KeyTarget();
+        keyHandler.post(() -> {
+            if (!opening.current()) return;
+            showLearningNotice();
+            if (!opening.current()) return;
+            syncClipboard();
+            if (!opening.current()) return;
+            captureClipboard(false);
+            if (opening.current() && mathAssociation != null) mathAssociation.request();
+            if (opening.current() && phraseAssociation != null) phraseAssociation.request();
+        });
         if(getWindow()!=null)ThemeBars.navigation(this,getWindow().getWindow());
     }
-    @Override public void onWindowHidden(){inputSession++;clearEmojiSearch();discardPreedit();preeditSelection.reset(-1,-1);editorActions.reset();if(phraseAssociation!=null)phraseAssociation.clear();LearningStore.cancelPendingAutomatic();if(mathAssociation!=null)mathAssociation.clear();stopClipboard();if(personalPanel!=null)personalPanel.resetSplit();if(voiceHold!=null)voiceHold.clearInputSession();if(backspaceGesture!=null)backspaceGesture.unbind();if(beforeCaret!=null)beforeCaret.invalidate();cancelVoice();super.onWindowHidden();}
+    @Override public void onWindowHidden(){inputSession++;editorActions.reset();
+        retireInputTarget();
+        super.onWindowHidden();
+    }
     @Override public void onTrimMemory(int level){super.onTrimMemory(level);if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)OfflineVoice.trimMemory();}
     @Override public void onDestroy(){inputSession++;clearEmojiSearch();discardPreedit();preeditSelection.reset(-1,-1);editorActions.reset();if(phraseAssociation!=null)phraseAssociation.close();learningOwnerDestroyed=true;LearningStore.cancelPendingAutomatic();if(mathAssociation!=null)mathAssociation.close();stopClipboard();getSharedPreferences("clipboard",0).unregisterOnSharedPreferenceChangeListener(clipboardPreferences);if(voiceHold!=null)voiceHold.clearInputSession();if(backspaceGesture!=null)backspaceGesture.unbind();if(beforeCaret!=null)beforeCaret.invalidate();OfflineVoice.trimMemory();keyHandler.removeCallbacksAndMessages(null);cancelVoice();super.onDestroy();}
     private LinearLayout column(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.VERTICAL);return l;}
@@ -310,8 +453,53 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         if(result.state!=BeforeCaretEditor.State.APPLIED)toast(result.state==BeforeCaretEditor.State.UNCERTAIN?"撤销结果不明，请核对原文；未自动重试":"文字、光标或输入会话已变化，未覆盖当前内容");rebuild();
     }
     private boolean functionLabel(String label){return java.util.Arrays.asList("↵","⌫","⌄","⌃","123","符号","ABC","中","英","密码·英","字母","数学","剪贴板","语音","数学语音","设置","完成","停止","返回").contains(label);}
+    // Keep the pressed key's editor while its synchronous action still owns the stack.
+    private KeyTarget activeKeyTarget;
+
+    /** A queued click belongs to the key surface that created it, not the next editor. */
+    private final class KeyTarget {
+        private final int session = inputSession;
+        private final long generation = emojiViewGeneration;
+        private final EntryField field = new EntryField(getCurrentInputEditorInfo());
+        private final Object connection = getCurrentInputConnection();
+
+        boolean current() {
+            if (connection == null || session != inputSession || generation != emojiViewGeneration) {
+                return false;
+            }
+            return isInputViewShown() && matches(getCurrentInputConnection());
+        }
+
+        boolean matches(Object current) {
+            return connection != null && connection == current && isInputViewShown()
+                    && field.matches(getCurrentInputEditorInfo())
+                    && session == inputSession && generation == emojiViewGeneration;
+        }
+    }
+
+    private Runnable boundKeyAction(Runnable action) {
+        KeyTarget target = new KeyTarget();
+        return () -> {
+            if (!target.current()) return;
+            cancelBackspace();
+            if (!target.current()) return;
+            if (beforeCaret != null) beforeCaret.invalidate();
+            cancelHoldForOtherInput();
+            if (!target.current()) return;
+            KeyTarget previous = activeKeyTarget;
+            activeKeyTarget = target;
+            try {
+                action.run();
+            } finally {
+                activeKeyTarget = previous;
+            }
+        };
+    }
+
     private Button button(String text,Runnable action){
-        Button b=(text.equals("↵")||text.equals("⌫")||text.equals("⌄")||text.equals("⌃"))?new GlyphKey(this):new Button(this);b.setText(text);b.setAllCaps(false);b.setTextSize(compact()?14:16);b.setMaxLines(1);b.setHorizontallyScrolling(false);b.setAutoSizeTextTypeUniformWithConfiguration(10,compact()?14:16,1,android.util.TypedValue.COMPLEX_UNIT_SP);b.setTextColor(getColor(R.color.ink));b.setMinWidth(0);b.setMinimumWidth(0);b.setPadding(0,0,0,0);if(functionLabel(text))KeyboardSkin.function(this,b,false);else KeyboardSkin.key(this,b,false);b.setOnClickListener(v->{cancelBackspace();if(beforeCaret!=null)beforeCaret.invalidate();cancelHoldForOtherInput();action.run();});
+        Button b=(text.equals("↵")||text.equals("⌫")||text.equals("⌄")||text.equals("⌃"))?new GlyphKey(this):new Button(this);b.setText(text);b.setAllCaps(false);b.setTextSize(compact()?14:16);b.setMaxLines(1);b.setHorizontallyScrolling(false);b.setAutoSizeTextTypeUniformWithConfiguration(10,compact()?14:16,1,android.util.TypedValue.COMPLEX_UNIT_SP);b.setTextColor(getColor(R.color.ink));b.setMinWidth(0);b.setMinimumWidth(0);b.setPadding(0,0,0,0);if(functionLabel(text))KeyboardSkin.function(this,b,false);else KeyboardSkin.key(this,b,false);
+        Runnable click = boundKeyAction(action);
+        b.setOnClickListener(v -> click.run());
         if(text.equals("空格")){b.setContentDescription(BuildConfig.BASIC_TYPING_PREVIEW?"空格；基础输入预览不含语音":"空格；按住本地语音，松手结束");if(inputSurface!=null)inputSurface.spaceKey(b);}
         return b;
     }
@@ -321,7 +509,10 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     private void rebuild(){
         resetEmojiSearchView();
         if(!emojiPanelActive()){emojiSearchKind=null;emojiFavoritesOpen=false;}
-        if(root==null)return;rememberEmojiScroll();emojiViewGeneration++;if(voiceHold!=null&&voiceHold.state().showVoiceLayer()){showVoiceHold(voiceHold.state());return;}voiceOverlay=null;if(landscapeViewport!=null)landscapeViewport.setVoiceLayer(null);if(inputSurface!=null){inputSurface.voiceLayer(null);inputSurface.spaceKey(null);inputSurface.backspaceKey(null);}deleteKey=null;root.removeAllViews();root.addView(buildToolbar());
+        if(root==null)return;
+        keySurfaceSession = inputSession;
+        keySurfaceField = new EntryField(getCurrentInputEditorInfo());
+        rememberEmojiScroll();emojiViewGeneration++;if(voiceHold!=null&&voiceHold.state().showVoiceLayer()){showVoiceHold(voiceHold.state());return;}voiceOverlay=null;if(landscapeViewport!=null)landscapeViewport.setVoiceLayer(null);if(inputSurface!=null){inputSurface.voiceLayer(null);inputSurface.spaceKey(null);inputSurface.backspaceKey(null);}deleteKey=null;root.removeAllViews();root.addView(buildToolbar());
         composition=new TextView(this);composition.setTextSize(compact()?12:14);composition.setSingleLine(true);composition.setEllipsize(android.text.TextUtils.TruncateAt.START);composition.setTextColor(getColor(R.color.ink));composition.setPadding(dp(8),0,dp(8),0);
         candidateLine=row();add(candidateLine,"‹",.7f,()->{if(page==CandidatePages.ALTERNATIVES||page>0)moveCandidatePage(-1);});candidateScroll=new HorizontalScrollView(this);candidateScroll.setHorizontalScrollBarEnabled(false);candidates=row();candidateScroll.addView(candidates);candidateLine.addView(candidateScroll,new LinearLayout.LayoutParams(0,dp(keyHeight()),7));expandedSummary=new TextView(this);expandedSummary.setGravity(Gravity.CENTER);expandedSummary.setTextSize(compact()?12:14);expandedSummary.setTextColor(getColor(R.color.muted));candidateLine.addView(expandedSummary,new LinearLayout.LayoutParams(0,dp(keyHeight()),7));candidateToggle=button("⌄",()->{expandedCandidates=!expandedCandidates;if(!expandedCandidates&&page==CandidatePages.ALTERNATIVES)page=0;rebuild();});candidateLine.addView(candidateToggle,new LinearLayout.LayoutParams(0,dp(keyHeight()),.9f));attachCandidateRegion(root,composition,candidateLine,PinyinDisplayPosition.below(PinyinDisplayPosition.read(()->getSharedPreferences("keyboard",0).getInt("pinyinDisplayPosition",PinyinDisplayPosition.ABOVE))));mathSuggestionBar=row();mathSuggestionBar.setVisibility(View.GONE);root.addView(mathSuggestionBar,new LinearLayout.LayoutParams(-1,-2));phraseSuggestionBar=row();phraseSuggestionBar.setVisibility(View.GONE);root.addView(phraseSuggestionBar,new LinearLayout.LayoutParams(-1,-2));
         voiceReviewPanel=null;
@@ -365,7 +556,8 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     private ImageButton tool(LinearLayout parent,ToolbarIcon.Kind icon,String name,String help,float weight,boolean selected,Runnable action){
         ImageButton b=new ImageButton(this);b.setScaleType(ImageView.ScaleType.CENTER);b.setPadding(0,0,0,0);b.setMinimumWidth(0);b.setMinimumHeight(0);
         b.setContentDescription(name);b.setTooltipText(help);b.setSelected(selected);KeyboardSkin.tool(this,b,selected);setToolIcon(b,icon);
-        b.setOnClickListener(v->{cancelBackspace();if(beforeCaret!=null)beforeCaret.invalidate();cancelHoldForOtherInput();action.run();});
+        Runnable click = boundKeyAction(action);
+        b.setOnClickListener(v -> click.run());
         parent.addView(b,new LinearLayout.LayoutParams(0,dp(48),weight));return b;
     }
     private void setToolIcon(ImageButton b,ToolbarIcon.Kind icon){
@@ -383,14 +575,84 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     }
     private ImageButton cursorButton(){
         CursorControlButton b=new CursorControlButton(this);b.setImageDrawable(new CursorIcon(getResources().getDisplayMetrics().density,getColor(R.color.ink)));b.setScaleType(ImageView.ScaleType.CENTER);b.setPadding(0,0,0,0);b.setMinimumWidth(0);b.setMinimumHeight(0);b.setContentDescription("光标与文本编辑");b.setSelected(editing);b.setTooltipText("单击编辑面板；按住后左右拖动移动光标");KeyboardSkin.tool(this,b,editing);
-        b.setOnClickListener(v->{if(!finishRaw())return;phrasesOpen=false;editing=!editing;editorActions.reset();rebuild();});
-        b.setOnTouchListener(new View.OnTouchListener(){float origin,last;boolean held,moved;Runnable arm;int gestureSession;long gestureDownTime;
-            public boolean onTouch(View v,MotionEvent e){if(e.getActionMasked()!=MotionEvent.ACTION_DOWN&&gestureSession!=inputSession){if(arm!=null)keyHandler.removeCallbacks(arm);b.setPressed(false);return true;}switch(e.getActionMasked()){
-                case MotionEvent.ACTION_DOWN:origin=last=e.getX();held=false;moved=false;gestureSession=inputSession;gestureDownTime=e.getEventTime();int session=inputSession;b.setPressed(true);arm=()->{if(session==inputSession&&b.isPressed()){held=true;toast("左右拖动移动光标；松手结束");}};keyHandler.postDelayed(arm,android.view.ViewConfiguration.getLongPressTimeout());return true;
-                case MotionEvent.ACTION_MOVE:held|=e.getEventTime()-gestureDownTime>=android.view.ViewConfiguration.getLongPressTimeout();if(held){float step=dp(getSharedPreferences("keyboard",0).getInt("cursorStepDp",16));while(Math.abs(e.getX()-last)>=step){if(!moved){if(!finishRaw())return true;moved=true;}int direction=e.getX()>last?1:-1;if(!editorActions.move(direction,false)){toast("此编辑器暂不支持精确移动");last=e.getX();break;}last+=direction*step;}}return true;
-                case MotionEvent.ACTION_UP:case MotionEvent.ACTION_CANCEL:if(arm!=null)keyHandler.removeCallbacks(arm);b.setPressed(false);if(e.getActionMasked()==MotionEvent.ACTION_UP&&!held&&e.getEventTime()-gestureDownTime<android.view.ViewConfiguration.getLongPressTimeout()&&Math.abs(e.getX()-origin)<android.view.ViewConfiguration.get(WangshuIme.this).getScaledTouchSlop())b.performClick();return true;
-            }return true;}
-        });return b;
+        KeyTarget target = new KeyTarget();
+        b.setOnClickListener(v -> {
+            if (!target.current() || !finishRaw() || !target.current()) return;
+            phrasesOpen = false;
+            editing = !editing;
+            editorActions.reset();
+            rebuild();
+        });
+        b.setOnTouchListener(new View.OnTouchListener() {
+            float origin, last;
+            boolean held, moved, tracking;
+            Runnable arm;
+            long gestureDownTime;
+
+            private void release() {
+                tracking = false;
+                if (arm != null) keyHandler.removeCallbacks(arm);
+                arm = null;
+                b.setPressed(false);
+            }
+
+            public boolean onTouch(View v, MotionEvent e) {
+                if (!target.current()) {
+                    release();
+                    return true;
+                }
+                int action = e.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    release();
+                    origin = last = e.getX();
+                    held = moved = false;
+                    tracking = true;
+                    gestureDownTime = e.getEventTime();
+                    b.setPressed(true);
+                    arm = new Runnable() {
+                        public void run() {
+                            if (this == arm && tracking && target.current() && b.isPressed()) {
+                                held = true;
+                                toast("左右拖动移动光标；松手结束");
+                            }
+                        }
+                    };
+                    keyHandler.postDelayed(arm, android.view.ViewConfiguration.getLongPressTimeout());
+                    return true;
+                }
+                if (!tracking) return true;
+                long elapsed = e.getEventTime() - gestureDownTime;
+                int timeout = android.view.ViewConfiguration.getLongPressTimeout();
+                if (action == MotionEvent.ACTION_MOVE) {
+                    held |= elapsed >= timeout;
+                    if (!held) return true;
+                    float step = Math.max(1, dp(getSharedPreferences("keyboard",0).getInt("cursorStepDp",16)));
+                    while (Math.abs(e.getX() - last) >= step) {
+                        if (!target.current() || (!moved && !finishRaw()) || !target.current()) {
+                            release();
+                            break;
+                        }
+                        moved = true;
+                        int direction = e.getX() > last ? 1 : -1;
+                        if (!editorActions.move(direction, false)) {
+                            if (target.current()) toast("此编辑器暂不支持精确移动");
+                            last = e.getX();
+                            break;
+                        }
+                        last += direction * step;
+                    }
+                } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    release();
+                    if (action == MotionEvent.ACTION_UP && !held && elapsed < timeout
+                            && Math.abs(e.getX()-origin) < android.view.ViewConfiguration
+                                    .get(WangshuIme.this).getScaledTouchSlop() && target.current()) {
+                        b.performClick();
+                    }
+                }
+                return true;
+            }
+        });
+        return b;
     }
     int editorSession(){return inputSession;}
     private void editorResult(boolean ok){if(!ok)toast("当前编辑器未确认此操作，请核对当前位置；未自动重试");}
@@ -454,7 +716,14 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             if(page!=CandidatePages.ALTERNATIVES)toast(getString(R.string.no_new_fuzzy_candidates));
         }
     }
-    private void addCaseKey(LinearLayout row,float weight){ImageButton b=new ImageButton(this,null,android.R.attr.buttonStyle);b.setPadding(0,0,0,0);b.setMinimumWidth(0);b.setMinimumHeight(0);b.setScaleType(ImageView.ScaleType.CENTER);KeyboardSkin.function(this,b,caseMode==2);b.setSelected(caseMode==2);b.setImageDrawable(new CaseIcon(caseMode,getResources().getDisplayMetrics().density,getColor(R.color.ink)));b.setOnClickListener(v->{caseMode=(caseMode+1)%3;rebuild();});b.setContentDescription(caseMode==0?"小写":caseMode==1?"下一字母大写":"大写锁定");row.addView(b,new LinearLayout.LayoutParams(0,dp(keyHeight()),weight));}
+    private void addCaseKey(LinearLayout row,float weight){ImageButton b=new ImageButton(this,null,android.R.attr.buttonStyle);b.setPadding(0,0,0,0);b.setMinimumWidth(0);b.setMinimumHeight(0);b.setScaleType(ImageView.ScaleType.CENTER);KeyboardSkin.function(this,b,caseMode==2);b.setSelected(caseMode==2);b.setImageDrawable(new CaseIcon(caseMode,getResources().getDisplayMetrics().density,getColor(R.color.ink)));
+        KeyTarget target = new KeyTarget();
+        b.setOnClickListener(v -> {
+            if (!target.current()) return;
+            caseMode = (caseMode + 1) % 3;
+            rebuild();
+        });
+        b.setContentDescription(caseMode==0?"小写":caseMode==1?"下一字母大写":"大写锁定");row.addView(b,new LinearLayout.LayoutParams(0,dp(keyHeight()),weight));}
     private void letters(){for(String letters:new String[]{"qwertyuiop","asdfghjkl","zxcvbnm"}){LinearLayout r=row();boolean last=letters.equals("zxcvbnm");if(last)addCaseKey(r,1.5f);for(char c:letters.toCharArray()){String key=String.valueOf(caseMode!=0?Character.toUpperCase(c):c);add(r,key,1,()->{key(key);if(caseMode==1){caseMode=0;rebuild();}});}if(last)addBackspace(r,1.5f);keys.addView(r);}bottom();}
     private void numberKeys(){
         LinearLayout layout=row();LinearLayout sidebar=column();ScrollView symbols=new ScrollView(this);symbols.setContentDescription("数字面板常用数学符号，可上下滚动");LinearLayout list=column();for(String symbol:MathSidebar.load(this)){Button b=button(symbol,()->key(symbol));b.setContentDescription("数字面板符号 "+symbol);list.addView(b,new LinearLayout.LayoutParams(-1,dp(keyHeight())));}symbols.addView(list);sidebar.addView(symbols,new LinearLayout.LayoutParams(-1,dp(keyHeight()*3)));Button more=button("符号",()->{numbers=false;math=true;rebuild();});sidebar.addView(more,new LinearLayout.LayoutParams(-1,dp(keyHeight())));layout.addView(sidebar,new LinearLayout.LayoutParams(dp(48),-2));
@@ -597,8 +866,13 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     }
     private void addEnterKey(LinearLayout r,float weight){Button enter=button("↵",this::enter);enter.setContentDescription("回车：有拼音时确认候选；其他情况根据设置和应用输入类型执行");r.addView(enter,new LinearLayout.LayoutParams(0,dp(keyHeight()),weight));}
     private void addLanguageKey(LinearLayout r){
-        final int segmentSession=inputSession;final long segmentView=emojiViewGeneration;final Object segmentOwner=getCurrentInputConnection();
-        Button language=button(english||password?"英":"中",()->{if(!finishRaw())return;english=!english;rebuild();});language.setOnLongClickListener(v->{if(segmentOwner==null||segmentSession!=inputSession||segmentView!=emojiViewGeneration||segmentOwner!=getCurrentInputConnection()||segmentSession!=inputSession||segmentView!=emojiViewGeneration||password||english||math||numbers||buffer.toString().startsWith("\\"))return true;cancelBackspace();if(beforeCaret!=null)beforeCaret.invalidate();cancelHoldForOtherInput();key("`");toast(MixedComposition.active(buffer)?"英段：原样输入英文；再次长按中英键返回拼音，空格在英段内保留":"已返回拼音段；空格确认整条中英候选");return true;});language.setTooltipText("短按切换中英；中文模式长按开始或结束原文英段");language.setContentDescription(password?"密码字段使用英文直输":"中英文切换；长按开始或结束组合内的英文字面段");language.setEnabled(!password);r.addView(language,new LinearLayout.LayoutParams(0,dp(keyHeight()),1));
+        KeyTarget segment = new KeyTarget();
+        Button language=button(english||password?"英":"中",()->{if(!finishRaw())return;english=!english;rebuild();});language.setOnLongClickListener(v->{if(!segment.current()||password||english||math||numbers||buffer.toString().startsWith("\\"))return true;cancelBackspace();
+            if (!segment.current()) return true;
+            if(beforeCaret!=null)beforeCaret.invalidate();
+            cancelHoldForOtherInput();
+            if (!segment.current()) return true;
+            key("`");toast(MixedComposition.active(buffer)?"英段：原样输入英文；再次长按中英键返回拼音，空格在英段内保留":"已返回拼音段；空格确认整条中英候选");return true;});language.setTooltipText("短按切换中英；中文模式长按开始或结束原文英段");language.setContentDescription(password?"密码字段使用英文直输":"中英文切换；长按开始或结束组合内的英文字面段");language.setEnabled(!password);r.addView(language,new LinearLayout.LayoutParams(0,dp(keyHeight()),1));
     }
     private void key(String key){
         if(inputEntryInFlight||pendingCommitInFlight||candidateChoiceInFlight)return;
@@ -741,6 +1015,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             // Cleanup can change the selection or text even while the connection stays the same.
             if(!SplitSelection.Snapshot.matches(snapshotSplit(candidate),before.text,before.start,before.end)||
                     selection!=emojiSelectionRevision||buffer.length()!=0)return false;
+            if(!((SplitOwner)candidate).sourceCurrent())return false;
             return editor.commitText(value,1)&&
                     SplitSelection.Snapshot.matches(snapshotSplit(candidate),expected,caret,caret);
         }catch(RuntimeException uncertain){
@@ -761,7 +1036,21 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             return null;
         }
     }
-    private static final class SplitOwner {final int session;final InputConnection connection;SplitOwner(int s,InputConnection c){session=s;connection=c;}}
+    private static final class SplitOwner {
+        final int session;
+        final InputConnection connection;
+        final java.util.function.BooleanSupplier clipboard;
+        SplitOwner(int s,InputConnection c){this(s,c,null);}
+        SplitOwner(int s,InputConnection c,java.util.function.BooleanSupplier check){
+            session=s;connection=c;clipboard=check;
+        }
+        boolean sourceCurrent(){return clipboard==null||clipboard.getAsBoolean();}
+    }
+    public Object bindClipboard(Object candidate,java.util.function.BooleanSupplier check){
+        if(!(candidate instanceof SplitOwner))return null;
+        SplitOwner owner=(SplitOwner)candidate;
+        return new SplitOwner(owner.session,owner.connection,check);
+    }
     public Object splitOwner(){try{int session=inputSession;InputConnection connection=getCurrentInputConnection();SplitOwner owner=new SplitOwner(session,connection);return splitCurrent(owner)?owner:null;}catch(RuntimeException unavailable){return null;}}
     public boolean splitCurrent(Object candidate){if(!(candidate instanceof SplitOwner))return false;SplitOwner owner=(SplitOwner)candidate;if(owner.connection==null||owner.session!=inputSession||privateInput())return false;InputConnection current=getCurrentInputConnection();return owner.connection==current&&owner.session==inputSession&&!privateInput()&&owner.session==inputSession;}
     public SplitSelection.Snapshot snapshotSplit(Object candidate) {
@@ -784,6 +1073,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             if (!connection.setSelection(start, end) ||
                     !SplitSelection.Snapshot.matches(snapshotSplit(candidate), before.text, start, end))
                 return false;
+            if (!((SplitOwner)candidate).sourceCurrent()) return false;
             if (!connection.commitText(value, 1) || !splitCurrent(candidate)) return false;
             int committedCaret = start + value.length();
             if (caretAfter != committedCaret) {
@@ -955,6 +1245,8 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                                 bindEntrySuffix(selected.entry,text);
                                 if(text.isEmpty())return true;
                                 if(!pendingTargetMatches(selected.owner,()->candidateClickFields(selected,false)))return false;
+                                if(activeKeyTarget!=null&&(!activeKeyTarget.matches(selected.owner)
+                                        ||!candidateClickFields(selected,false)))return false;
                                 boolean accepted=insertEditorText(selected.owner,text);
                                 if(selected.entry!=null)selected.entry.prefixAccepted=accepted;
                                 return accepted;
@@ -1109,9 +1401,12 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         refreshAfterCandidate(false);
     }
     private boolean insertEditorText(InputConnection owner,String text){
+        // Even without a text snapshot an announced composing range is
+        // meaningful. commitText would replace that range, not just insert.
+        if (hostReportsComposing()) return false;
         PreeditSelection.Insertion insertion=preeditSelection.expect(text.length());
         boolean accepted=false;
-        try{accepted=owner.commitText(text,1);return accepted;}
+        try{accepted=preeditSelection.publish(()->owner.commitText(text,1));return accepted;}
         finally{if(!accepted)preeditSelection.refused(insertion);}
     }
     private boolean pendingTargetMatches(InputConnection owner,BooleanSupplier localBinding){
@@ -1132,12 +1427,14 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     // The host can reuse and mutate its EditorInfo. Copy the identifying fields.
     private static final class EntryField {
         final int id,type,options;
+        final int actionId;
         final String field,app;
         final boolean present;
         boolean unsafeBoundary;
         EntryField(EditorInfo info){
             present=info!=null;
             id=present?info.fieldId:0;
+            actionId = present ? info.actionId : 0;
             type=present?info.inputType:0;
             options=present?info.imeOptions:0;
             field=present?info.fieldName:null;
@@ -1146,6 +1443,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         boolean matches(EditorInfo info){
             if(info==null)return !present;
             return present&&id==info.fieldId&&type==info.inputType&&options==info.imeOptions
+                    && actionId == info.actionId
                     &&java.util.Objects.equals(field,info.fieldName)&&java.util.Objects.equals(app,info.packageName);
         }
     }
@@ -1240,6 +1538,8 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 if(clearPending&&!selected.raw.isEmpty()&&!pendingTargetMatches(selected.owner,
                         ()->textWriteFields(selected,selected.raw)))return false;
                 if(!clearPending&&!selected.suffixCurrent.getAsBoolean())return false;
+                if(activeKeyTarget!=null&&(!activeKeyTarget.matches(selected.owner)
+                        ||!textWriteFields(selected,selected.raw)))return false;
                 boolean accepted=insertEditorText(selected.owner,text);
                 if(clearPending)selected.prefixAccepted=accepted;
                 return accepted;
@@ -1381,10 +1681,13 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                     &&(info.inputType&InputType.TYPE_TEXT_FLAG_MULTI_LINE)!=0;
             boolean enabled=EnterPolicy.read(()->getSharedPreferences("keyboard",0).getBoolean("enterActionsEnabled",false));
             if(!textWriteCurrent(selected,""))return;
+            if(activeKeyTarget!=null&&(!activeKeyTarget.matches(selected.owner)
+                    ||!textWriteFields(selected,"")))return;
             EnterPolicy.Decision decision=forceNewline?(multiline?EnterPolicy.Decision.NEWLINE:EnterPolicy.Decision.BLOCK)
                     :EnterPolicy.decide(enabled,offered,navigation,noEnterAction,multiline);
             if(decision==EnterPolicy.Decision.BLOCK){toast("当前单行输入框的回车动作已关闭，请使用应用内按钮");return;}
             boolean editorAction=decision==EnterPolicy.Decision.ACTION;
+            if (hostReportsComposing()) return;
             boolean accepted=editorAction?selected.owner.performEditorAction(action):insertEditorText(selected.owner,"\n");
             if(!textWriteCurrent(selected,"")){textWriteWarning(PendingTextCommit.Result.STALE);return;}
             if(!accepted){textWriteWarning(PendingTextCommit.Result.REJECTED);return;}
@@ -1413,24 +1716,43 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         return true;
     }
     @Override public void onUpdateSelection(int oldStart,int oldEnd,int newStart,int newEnd,int candidatesStart,int candidatesEnd){
-        // commitText may reenter before an undo exists. A conflicting notice
-        // invalidates that future undo even if subsequent reads lag behind.
+        // Even a duplicate selection notice can contradict an earlier snapshot.
+        // Retire the action before the framework or a UI refresh can reenter.
+        boolean conflictingSpan = candidatesStart != candidatesEnd
+                && (candidatesStart >= 0 || candidatesEnd >= 0);
         if (pendingVoiceCaret >= 0 && (newStart != pendingVoiceCaret || newEnd != pendingVoiceCaret
-                || (candidatesStart != candidatesEnd && (candidatesStart >= 0 || candidatesEnd >= 0)))) {
+                || conflictingSpan)) {
             pendingVoiceCaret = -1;
         }
-        super.onUpdateSelection(oldStart,oldEnd,newStart,newEnd,candidatesStart,candidatesEnd);
+        boolean retiredUndo = voiceUndo != null
+                && (!voiceUndo.atCaret(newStart, newEnd) || conflictingSpan);
+        if (retiredUndo) voiceUndo = null;
+        if (checkingVoiceUndo != null && (!checkingVoiceUndo.atCaret(newStart, newEnd) || conflictingSpan)) {
+            checkingVoiceUndo = null;
+        }
+        final int session=inputSession;
+        final long notice=preeditSelection.beginNotice();
         boolean moved=oldStart!=newStart||oldEnd!=newEnd;
         boolean composing=candidatesStart>=0&&candidatesEnd>candidatesStart;
         boolean compositionChanged = composing != hostReportsComposing();
         composingSession = inputSession;
         hostComposing = composing;
-        boolean cleared=preeditSelection.externalMove(oldStart,oldEnd,newStart,newEnd)
-                &&buffer.length()>0&&reconcilePreeditSelection();
-        if(moved){
-            emojiSelectionRevision++;
-            if(voiceUndo!=null&&!voiceUndo.atCaret(newStart,newEnd))clearVoiceUndo();
-        }
+        // Invalidate stale actions before a framework callback can reenter.
+        boolean unreadable=buffer.length()>0 && preeditSnapshot==null;
+        boolean unverifiedNotice=unreadable && !moved
+                && preeditSelection.expectedInsertion(newStart,newEnd)==null;
+        boolean retire=unverifiedNotice && !preeditSelection.publishing();
+        boolean external=preeditSelection.externalMove(oldStart,oldEnd,newStart,newEnd,unreadable);
+        boolean cleared=unreadable && (external || compositionChanged);
+        if(cleared)discardPreedit();
+        else if(retire)shownGeneration++;
+        Object field=preeditField;
+        super.onUpdateSelection(oldStart,oldEnd,newStart,newEnd,candidatesStart,candidatesEnd);
+        if(session!=inputSession || !preeditSelection.isLatestNotice(notice))return;
+        if(external && !cleared && field==preeditField && buffer.length()>0)
+            cleared=reconcilePreeditSelection();
+        if(session!=inputSession || !preeditSelection.isLatestNotice(notice))return;
+        if (moved) emojiSelectionRevision++;
         // A host can start or finish composing without moving the caret.
         // request() clears the previous generation before checking eligibility.
         if (mathAssociation != null && (moved || compositionChanged)) mathAssociation.request();
@@ -1438,7 +1760,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         editorActions.selection(newStart,newEnd);
         if(moved&&backspaceGesture!=null&&backspaceGesture.phase()==BackspaceGesture.Phase.BULK_PREVIEW)cancelBackspace();
         if(heldVoice!=null&&heldVoice.before!=null&&(newStart!=heldVoice.before.start||newEnd!=heldVoice.before.end))heldVoice.contextChanged=true;
-        if(cleared)refresh();
+        if (cleared || retire || retiredUndo) refresh();
         if(moved&&((personalPanel!=null&&personalPanel.splitSelectionChanged())||emojiPanelActive()))rebuild();
     }
     private final EnterSequenceTracker hardwareEnterSequences=new EnterSequenceTracker();
@@ -1493,7 +1815,9 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         Object label=composition;
         InputConnection owner=getCurrentInputConnection();
         if(voiceUndo!=undo||composition!=label)return true;
-        if(password||session!=inputSession||!undo.belongsTo(owner,session)){
+        boolean current = undo.belongsTo(owner, session) && voiceScope(session, owner);
+        if (voiceUndo != undo || composition != label) return true;
+        if (!current) {
             voiceUndo=null;
             return false;
         }
@@ -1504,22 +1828,59 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         composition.setOnClickListener(view->undoVoiceInsertion(undo,session,owner));
         return true;
     }
-    private void undoVoiceInsertion(VoiceCommitUndo undo,int session,InputConnection owner){
-        if(undo==null||undo!=voiceUndo||!undo.belongsTo(owner,session))return;
-        long selection=emojiSelectionRevision;
-        long epoch=voiceEditEpoch,revision=voiceReviewRevision;
-        clearVoiceUndo();
-        BooleanSupplier current=()->voiceResultCurrent(owner,session,revision,epoch)
-                &&voiceUndo==null&&buffer.length()==0&&!hostReportsComposing();
-        VoiceCommitUndo.Result result=undo.restore(
-                current,
-                ()->writableSnapshot(owner),
-                units->{
-                    // An ownership lookup can itself deliver a selection update.
-                    if(!current.getAsBoolean()||selection!=emojiSelectionRevision)return false;
-                    return owner.deleteSurroundingText(units,0);
-                });
-        if(result!=VoiceCommitUndo.Result.RESTORED)toast("未确认撤销结果，请核对原文");
+    // An editor can return a cached ExtractedText after its live caret has moved.
+    // Corroborate before showing Undo and again at the destructive operation.
+    private boolean verifyVoiceTarget(VoiceCommitUndo undo, InputConnection editor, BooleanSupplier current) {
+        try {
+            if (!current.getAsBoolean()) return false;
+            if (Build.VERSION.SDK_INT >= 31) {
+                SurroundingText window = editor.getSurroundingText(undo.leftRequest(), undo.rightRequest(), 0);
+                return window != null && undo.samePosition(window.getText(), window.getSelectionStart(),
+                        window.getSelectionEnd(), window.getOffset()) && current.getAsBoolean();
+            }
+            if (!undo.unambiguous()) return false;
+            CharSequence selected = editor.getSelectedText(0);
+            if (selected != null && selected.length() != 0) return false;
+            return current.getAsBoolean()
+                    && undo.leftMatches(editor.getTextBeforeCursor(undo.leftRequest(), 0))
+                    && current.getAsBoolean()
+                    && undo.rightMatches(editor.getTextAfterCursor(undo.rightRequest(), 0))
+                    && current.getAsBoolean();
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    private void undoVoiceInsertion(VoiceCommitUndo undo, int session, InputConnection owner) {
+        if (undo == null || undo != voiceUndo || !undo.belongsTo(owner, session)) return;
+        long selection = emojiSelectionRevision;
+        long epoch = voiceEditEpoch, revision = voiceReviewRevision;
+        VoiceCommitUndo.Result result;
+        checkingVoiceUndo = undo;
+        try {
+            clearVoiceUndo();
+            BooleanSupplier current = () -> voiceResultCurrent(owner, session, revision, epoch)
+                    && voiceUndo == null && buffer.length() == 0 && !hostReportsComposing();
+            result = undo.restore(
+                    current,
+                    () -> writableSnapshot(owner),
+                    units -> {
+                        // Observe conflicting notifications during validation, including
+                        // in the last lookup, even if text responses are cached.
+                        BooleanSupplier unchanged = () -> current.getAsBoolean()
+                                && selection == emojiSelectionRevision && checkingVoiceUndo == undo;
+                        if (!verifyVoiceTarget(undo, owner, unchanged)) return false;
+                        if (!undo.leftMatches(owner.getTextBeforeCursor(undo.leftRequest(), 0))
+                                || !unchanged.getAsBoolean()) return false;
+                        checkingVoiceUndo = null;
+                        return owner.deleteSurroundingText(units, 0);
+                    });
+        } finally {
+            if (checkingVoiceUndo == undo) checkingVoiceUndo = null;
+        }
+        if (result != VoiceCommitUndo.Result.RESTORED && session == inputSession && revision == voiceReviewRevision) {
+            toast("未确认撤销结果，请核对原文");
+        }
         refresh();
     }
     @Override public boolean onKeyUp(int keyCode,KeyEvent event){
@@ -1532,7 +1893,13 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         final VoiceHoldController.Token token;final OfflineVoice.Task task;final InputConnection connection;
         final SplitSelection.Snapshot before;final String composing;final VoiceResultPolicy resultPolicy;boolean contextChanged;
         HeldVoice(VoiceHoldController.Token owned,InputConnection editor){token=owned;connection=editor;before=voiceSnapshot(editor);composing=buffer.toString();resultPolicy=captureVoiceResultPolicy();task=new OfflineVoice.Task(WangshuIme.this,this);}
-        private boolean owns(){return heldVoice==this&&heldVoice.task==task&&token.inputSession==inputSession&&!password;}
+        private boolean owns() {
+            if (heldVoice != this || token.inputSession != inputSession) return false;
+            boolean current = voiceScope(token.inputSession, connection);
+            if (heldVoice != this || token.inputSession != inputSession) return false;
+            if (!current) voiceHold.cancel(token, VoiceHoldController.CancelReason.INPUT_CHANGED);
+            return current;
+        }
         public void state(String text){if(owns())voiceHold.engineState(token,text.contains("点击")?"本地聆听 · 按住说话，松手结束":text);}
         public void partial(String text){if(owns())voiceHold.partial(token,text);}
         public void result(String text){if(owns())voiceHold.result(token,formatVoiceResult(resultPolicy,text));}
@@ -1615,11 +1982,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             boolean dark=(getResources().getConfiguration().uiMode&android.content.res.Configuration.UI_MODE_NIGHT_MASK)==android.content.res.Configuration.UI_MODE_NIGHT_YES;
             voiceOverlay=new VoiceHoldOverlay(this,new VoiceHoldOverlay.Palette(getColor(R.color.paper),getColor(R.color.surface),getColor(R.color.ink),getColor(R.color.muted),getColor(R.color.selected),dark?Color.rgb(244,147,147):Color.rgb(177,48,48)),compact());
             voiceOverlay.setContentDescription("按住空格本地语音；文字仅在本次预览中");
-            if(landscapeViewport!=null)landscapeViewport.setVoiceLayer(voiceOverlay);
-            else {
-                int height=Math.max(dp(220),root.getHeight()-root.getPaddingTop()-root.getPaddingBottom());
-                root.addView(voiceOverlay,new LinearLayout.LayoutParams(-1,height));
-            }
+            landscapeViewport.setVoiceLayer(voiceOverlay);
             voiceOverlay.coordinateSpace(inputSurface,(token,left,right)->voiceHold.targets(token,left,right));voiceOverlay.waitingCancel(token->voiceHold.cancel(token,VoiceHoldController.CancelReason.USER_ABORT));
             inputSurface.voiceLayer(voiceOverlay);
         }
@@ -1691,9 +2054,21 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         int caret=before.start+text.length();
         return actual.start==caret&&actual.end==caret&&actual.text.equals(before.text.substring(0,before.start)+text+before.text.substring(before.end));
     }
-    private boolean voiceScope(long session,InputConnection editor){
-        if(editor==null||session!=inputSession||password)return false;
-        return editor==getCurrentInputConnection()&&session==inputSession&&!password;
+    private boolean voiceScope(long session, InputConnection editor) {
+        EntryField field = voiceField;
+        if (editor == null || session != inputSession || password || field == null) return false;
+        InputConnection current = getCurrentInputConnection();
+        if (session != inputSession || password || field != voiceField) return false;
+        EditorInfo info = getCurrentInputEditorInfo();
+        if (session != inputSession || password || field != voiceField) return false;
+        if (!field.matches(info)) {
+            // An observed change permanently retires this voice target. Even
+            // if the metadata changes back, only onStartInput may bind again.
+            voiceField = null;
+            cancelVoice();
+            return false;
+        }
+        return editor == current;
     }
     private boolean voiceWriteCurrent(long epoch,long session,InputConnection editor){
         return epoch==voiceEditEpoch&&voiceScope(session,editor)&&epoch==voiceEditEpoch;
@@ -1757,7 +2132,17 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             boundary.setText(after.text);
             if(pendingVoiceCaret >= 0 && postWriteSelection==emojiSelectionRevision&&!hostReportsComposing()
                     &&!text.isEmpty()&&boundary.isBoundary(expected.start)){
-                voiceUndo=new VoiceCommitUndo(expected,after,editor,session);
+                VoiceCommitUndo undo = new VoiceCommitUndo(expected, after, editor, session);
+                BooleanSupplier stable = () -> voiceResultCurrent(editor, session, revision, epoch)
+                        && pendingVoiceCaret >= 0 && postWriteSelection == emojiSelectionRevision
+                        && buffer.length() == 0 && !hostReportsComposing();
+                boolean verified = verifyVoiceTarget(undo, editor, stable);
+                // A query can reenter, retire this session, or publish another review.
+                if (!voiceResultCurrent(editor, session, revision, epoch)) return;
+                if (verified && pendingVoiceCaret >= 0 && postWriteSelection == emojiSelectionRevision
+                        && buffer.length() == 0 && !hostReportsComposing()) {
+                    voiceUndo = undo;
+                }
             }
             voiceReviewRevision++;
             voiceReview=null;voiceReviewReason="";reviewConnection=null;reviewSession=-1;rebuild();

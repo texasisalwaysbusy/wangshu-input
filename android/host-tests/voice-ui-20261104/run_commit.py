@@ -18,6 +18,7 @@ namespace = {}
 exec(script[script.index("def take("):script.index("fragments=")], namespace)
 text = source.read_text(encoding="utf-8")
 signatures = [
+    "private static final class EntryField",
     "static boolean sameVoiceSnapshot(", "static boolean voiceCommitVisible(",
     "private boolean voiceScope(", "private void showVoiceReview(", "private void attemptVoiceCommit(",
     "private void insertVoiceReview(", "private SplitSelection.Snapshot voiceSnapshot(",
@@ -33,6 +34,7 @@ if "private boolean voiceWriteCurrent(" in text:
     signatures.append("private boolean voiceWriteCurrent(")
 if "private boolean voiceResultCurrent(" in text:
     signatures.extend(["private boolean voiceResultCurrent(", "private void dispatchVoiceCommit("])
+signatures.append("private boolean verifyVoiceTarget(")
 bodies = [namespace["take"](text, signature) for signature in signatures]
 # The harness uses only simple Han/ASCII boundaries; Android ICU runs in the APK.
 bodies = [body.replace("android.icu.text.BreakIterator", "java.text.BreakIterator") for body in bodies]

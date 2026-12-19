@@ -2,6 +2,7 @@
 #define main existing_tsf_main
 #include "tsf_edit_test.cpp"
 #undef main
+#include "tsf_edit_record.h"
 
 struct WindowsClipboardTestAccess {
     static void store(TextService* service,std::shared_ptr<wangshu::ClipboardStore> store) {
@@ -344,7 +345,9 @@ int main(int argc,char** argv) {
             first->doc.onRangeRead=[&](LONG left,LONG right) {
                 if(changed) {
                     ++subsequentReads;
-                } else if(first->fullReads==target&&(!finalPrefix||(left==2048&&right==2200))) {
+                } else if((readsUntilPhase < 4 && first->fullReads==target&&(!finalPrefix||(left==2048&&right==2200))) ||
+                          (readsUntilPhase == 4 && first->doc.textWrites == 1 && first->selections == 0) ||
+                          (readsUntilPhase == 5 && first->doc.textWrites == 1 && first->selections == 1)) {
                     changed=true;
                     first->scope=IS_PASSWORD;
                 }
@@ -383,12 +386,130 @@ int main(int argc,char** argv) {
               first->doc.cursor==2200+static_cast<LONG>(wide(sample).size()),
               "ordinary multi-chunk clipboard insertion preserves exact text and selection");
 
+        bool reliable = true;
+        for (int mode = 0; mode < 3; ++mode) {
+            for (const std::string event : {"normal", "loading", "status", "lock", "lost", "late-private",
+                    "replace", "pin", "roundtrip", "focus", "new-caret", "selection", "readback",
+                    "automatic", "extra", "partial", "scope-lock", "scope-status", "drift"}) {
+                if (event == "drift" && mode != 2) continue;
+                reset();
+                first->supportsEditSink = true;
+                service->OnSetFocus(TRUE);
+                if (!panel() || (mode && !press(first,'2')) || (mode == 2 && !press(first,'1')))
+                    throw std::runtime_error("clipboard regression setup failed");
+                if (!preflight(first,'1')) throw std::runtime_error("clipboard action not claimed");
+                auto& doc = first->doc;
+                const int writing = first->fullReads + 2;
+                const auto original = doc.value;
+                const int writes = doc.textAttempts, moves = doc.selectionAttempts;
+                const bool post = event == "new-caret" || event == "selection" || event == "readback";
+                const bool control = event == "normal" || event == "automatic" || event == "pin";
+                const auto expected = mode == 0 ? L"Hi A" + wide(sample) + L"Z" :
+                                      mode == 1 ? L"Hi AHiZ" : L"Hi AZ";
+                const auto destination = static_cast<LONG>(expected.size()) - 1;
+                bool fired = event == "normal", replaced = false;
+                int readsAfterLoss = 0, copies = 0;
+                if (event == "extra") { first->extraRange = true; fired = true; }
+                if (event == "partial") { first->partialEnumeration = true; fired = true; }
+                if (event == "scope-lock" || event == "scope-status") {
+                    first->onInputScope = [&] {
+                        if (!fired && first->writeClient && first->fullReads >= writing) {
+                            if (event == "scope-lock") first->writeClient.reset();
+                            else first->documentStatus.dwDynamicFlags = TS_SD_LOADING;
+                            fired = true;
+                        }
+                    };
+                }
+                if (event == "loading") { first->documentStatus.dwDynamicFlags = TS_SD_LOADING; fired = true; }
+                if (event == "status") { first->statusResult = E_FAIL; fired = true; }
+                if (event == "lock") { first->lockResult = E_FAIL; fired = true; }
+                if (event == "roundtrip") {
+                    if (!first->editSink) throw std::runtime_error("synthetic sink not bound");
+                    const auto caret = doc.cursor;
+                    for (LONG pos : {1L,caret}) {
+                        doc.cursor = pos;
+                        auto* change = new SelectionEditRecord(true,nullptr,nullptr);
+                        first->editSink->OnEndEdit(first,99,change);
+                        change->Release();
+                    }
+                    fired = true;
+                }
+                if (event == "late-private") {
+                    first->onInputScope = [&] {
+                        if (!fired && first->writeClient && first->fullReads >= writing) {
+                            first->onStatus = [&] { first->scope = IS_PRIVATE; fired = true; };
+                        }
+                    };
+                }
+                doc.onRangeRead = [&](LONG, LONG) {
+                    if (fired && (event == "scope-lock" || event == "scope-status" || event == "late-private"))
+                        ++readsAfterLoss;
+                    if (fired || !first->writeClient) return;
+                    if (event == "lost") { first->writeClient.reset(); fired = true; }
+                    if (event == "focus") { focus(second); focus(first); fired = true; }
+                    if (event == "readback" && doc.textAttempts > writes) { doc.cursor = 1; fired = true; }
+                    if (event == "replace" || event == "pin") {
+                        const auto current = history->read(now);
+                        const auto item = current.items.at(0);
+                        if (event == "pin") history->pin(current.revision,item.id,!item.pinned,now);
+                        else {
+                            history->remove(current.revision,item.id,now);
+                            replaced = record() && history->read(now).items.at(0).id != item.id;
+                        }
+                        fired = true;
+                    }
+                };
+                if (event == "drift") {
+                    doc.afterClone = [&](LONG& begin, LONG& end) {
+                        // Both live ranges drift after their snapshots were taken.
+                        if (doc.textAttempts == writes && begin == 4 && end == 6 && (++copies % 2)) {
+                            begin = 5;
+                            fired = true;
+                        }
+                    };
+                }
+                if (event == "new-caret" || event == "selection" || event == "automatic") {
+                    doc.afterWrite = [&] {
+                        doc.cursor = event == "automatic" ? destination : 1;
+                        if (event == "selection") doc.selectionEnd = 3;
+                        fired = true;
+                    };
+                }
+                const bool consumed = dispatch(first,'1');
+                first->documentStatus = {};
+                first->extraRange = first->partialEnumeration = false;
+                first->lockResult = first->statusResult = S_OK;
+                first->onInputScope = {};
+                first->onStatus = {};
+                doc.onRangeRead = {};
+                doc.afterClone = {};
+                doc.afterWrite = {};
+                const int delta = doc.textAttempts - writes;
+                const int moved = doc.selectionAttempts - moves;
+                const bool kept = doc.value == (post || control ? expected : original);
+                if (event == "drift") std::cout << "CLIP_SPAN copies=" << copies
+                    << " retained=" << std::string(doc.value.begin(),doc.value.end()) << "\n";
+                const bool ok = fired && consumed && kept && delta == int(post || control) &&
+                    moved == int(control && event != "automatic") &&
+                    (!post || (doc.cursor == 1 && doc.selectionEnd == (event == "selection" ? 3 : -1))) &&
+                    (!control || doc.cursor == destination) && !readsAfterLoss &&
+                    WindowsClipboardTestAccess::visible(service) == (control && mode != 0) &&
+                    (event != "replace" || replaced) && second->doc.value == secondText && !second->doc.textAttempts;
+                std::cout << "CLIP_EDIT mode=" << mode << " event=" << event << " fired=" << fired
+                          << " consumed=" << consumed << " reads=" << readsAfterLoss << " writes=" << delta
+                          << " selections=" << moved << " preserved=" << kept << " ok=" << ok << "\n";
+                reliable &= ok;
+            }
+        }
+        if (!reliable) std::cerr << "FAIL clipboard writes need a live target, current item and uninterrupted authority\n";
+
         service->Deactivate();
         service->Release();
         manager->Release();
         first->Release();
         second->Release();
         check(objectCount==0,"clipboard UI and edit sessions release both synthetic editors");
+        if (!reliable) return 1;
         std::cout<<"PASS "<<checks<<" clipboard editor assertions\n";
         return 0;
     } catch(const std::exception& e) {

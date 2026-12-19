@@ -7,9 +7,24 @@ root=args.project.resolve();out=args.output.resolve();out.mkdir(parents=True,exi
 here=Path(__file__).resolve().parent;src=root/'android/app/src/main/java/org/wangshu/ime'
 ime_source=(src/'WangshuIme.java').read_text();accessor='int editorSession(){return inputSession;}'
 if ime_source.count(accessor)!=1:raise RuntimeError('missing or ambiguous production editor-session accessor')
-for lifecycle in ('onStartInput','onFinishInput','onWindowHidden','onDestroy'):
- line=next(line for line in ime_source.splitlines() if 'public void '+lifecycle+'(' in line)
- if 'editorActions.reset();' not in line:raise RuntimeError('missing lifecycle selection reset: '+lifecycle)
+def check_selection_reset(source, lifecycle):
+    marker = 'public void ' + lifecycle + '('
+    if source.count(marker) != 1:
+        raise RuntimeError('missing or ambiguous lifecycle: ' + lifecycle)
+    opening = source.index('{', source.index(marker))
+    depth = 1
+    for index in range(opening + 1, len(source)):
+        depth += (source[index] == '{') - (source[index] == '}')
+        if not depth:
+            body = source[opening + 1:index]
+            if 'editorActions.reset();' in body:
+                return
+            break
+    raise RuntimeError('missing lifecycle selection reset: ' + lifecycle)
+
+
+for lifecycle in ('onStartInput', 'onFinishInput', 'onWindowHidden', 'onDestroy'):
+    check_selection_reset(ime_source, lifecycle)
 editor_source=args.editor_source.resolve() if args.editor_source else src/'EditorActions.java'
 editor_copy=out/'production/EditorActions.java';editor_copy.parent.mkdir();editor_copy.write_bytes(editor_source.read_bytes())
 stubs={

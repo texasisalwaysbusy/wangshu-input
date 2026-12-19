@@ -170,9 +170,37 @@ write('org/wangshu/ime/GlyphChecks.java','''package org.wangshu.ime;import andro
 ''')
 write('org/wangshu/ime/WangshuIme.java','''package org.wangshu.ime;import android.view.*;import android.widget.*;public final class WangshuIme extends android.content.Context{
  static class Handler{java.util.List<Runnable> callbacks=new java.util.ArrayList<>();void postDelayed(Runnable r,long n){callbacks.add(r);}void removeCallbacks(Runnable r){callbacks.remove(r);}void fire(){for(Runnable r:new java.util.ArrayList<>(callbacks))r.run();callbacks.clear();}}
- static class Actions{int resets,moves;void reset(){resets++;}boolean move(int d,boolean b){moves+=d;return true;}}
- int inputSession=1,rebuilds,toasts;boolean editing,phrasesOpen=true,finish=true;final Handler keyHandler=new Handler();final Actions editorActions=new Actions();int dp(int n){return n;}void toast(String s){toasts++;}boolean finishRaw(){return finish;}void rebuild(){rebuilds++;}
- '''+method(ime,'private ImageButton cursorButton()')+'''
+ static class Actions{int resets,moves;Runnable moved;void reset(){resets++;}boolean move(int d,boolean b){moves+=d;if(moved!=null)moved.run();return true;}}
+ int inputSession=1,rebuilds,toasts;boolean editing,phrasesOpen=true,finish=true;final Handler keyHandler=new Handler();final Actions editorActions=new Actions();int dp(int n){return n;}void toast(String s){toasts++;}boolean finishRaw(){if(onFinish!=null)onFinish.run();return finish;}void rebuild(){rebuilds++;}
+ static class EditorInfo{int actionId,fieldId=1,inputType=1,imeOptions;String fieldName="first",packageName="fixture";}
+ final EditorInfo ownerInfo=new EditorInfo();
+ long emojiViewGeneration;boolean shown=true;Object inputOwner=new Object();Runnable onFinish;
+ boolean isInputViewShown(){return shown;}
+ Object getCurrentInputConnection(){return inputOwner;}
+ EditorInfo getCurrentInputEditorInfo(){return ownerInfo;}
+ '''+'\n'.join(method(ime,sig) for sig in ('private static final class EntryField','private final class KeyTarget','private ImageButton cursorButton()') if sig in ime)+'''
+ static int extra;
+ void boundaryChecks(){
+   for(int mode=0;mode<=8;mode++){
+     final WangshuIme f=new WangshuIme();
+     ImageButton key=f.cursorButton();
+     if(mode==1)f.inputSession++;
+     if(mode==2)f.emojiViewGeneration++;
+     if(mode==3)f.inputOwner=new Object();
+     if(mode==4)f.onFinish=()->f.inputSession++;
+     if(mode==5)f.onFinish=()->f.ownerInfo.inputType++;
+     if(mode==6)f.editorActions.moved=()->f.inputSession++;
+     if(mode==7)f.shown=false;
+     if(mode==8)f.ownerInfo.fieldName="second";
+     if(mode<=4||mode==8)key.performClick();else{
+       event(key,0,10,100);event(key,2,58,650);event(key,1,58,700);
+     }
+     boolean ok=f.editing==(mode==0)&&f.rebuilds==(mode==0?1:0)
+             && f.editorActions.moves==(mode==6?1:0)&&!key.isPressed()&&f.keyHandler.callbacks.isEmpty();
+     System.out.println("CURSOR mode="+mode+" edited="+f.editing+" moves="+f.editorActions.moves+" accepted="+ok);
+     if(!ok)extra++;
+   }
+ }
  static int checks;static void need(boolean ok,String why){checks++;if(!ok)throw new AssertionError(why);}static void event(ImageButton b,int a,float x,long t){need(b.touch.onTouch(b,new MotionEvent(a,x,t)),"consumes gesture");}
  public static void main(String[]args){
  WangshuIme w=new WangshuIme();ImageButton b=w.cursorButton();need(b.performClick()&&w.editing&&w.rebuilds==1&&b.clicks==1,"accessibility click exactly once");
@@ -182,6 +210,7 @@ write('org/wangshu/ime/WangshuIme.java','''package org.wangshu.ime;import androi
  w=new WangshuIme();b=w.cursorButton();event(b,0,10,100);event(b,2,42,650);event(b,1,42,700);need(w.editorActions.moves==2&&b.clicks==0&&!w.editing,"drag moves without click");
  w=new WangshuIme();b=w.cursorButton();event(b,0,10,100);w.inputSession++;event(b,1,10,200);need(!w.editing&&b.clicks==0&&w.keyHandler.callbacks.isEmpty(),"stale session no click");
  w=new WangshuIme();b=w.cursorButton();w.finish=false;b.performClick();need(!w.editing&&w.rebuilds==0,"failed composition preserves editor");
+ w.boundaryChecks();need(extra==0,"stale or reentrant cursor activations");
  CursorControlButton empty=new CursorControlButton(w);need(!empty.performClick()&&empty.clicks==1,"super boolean return preserved");System.out.println("PASS "+checks+" actual cursor handler/subclass checks on fake views; no Android accessibility-service acceptance");}}
  class CursorIcon{CursorIcon(float d,int c){}}class KeyboardSkin{static void tool(Object c,Object b,boolean s){}}
 ''')

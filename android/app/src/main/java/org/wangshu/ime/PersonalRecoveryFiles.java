@@ -186,19 +186,15 @@ final class PersonalRecoveryFiles {
 
         private void validate(Path target) throws IOException {
             if (!Arrays.deepEquals(originals, originals(target))
-                    || (exact && !Arrays.deepEquals(binding, identity(target))))
+                    || !Arrays.deepEquals(binding, identity(target)))
                 throw new PersonalStore.StaleDataException();
         }
         final int words, phrases, favorites;
 
-        private Plan(Path file, byte[][] originals, JSONObject selected, String source) throws IOException {
-            this(file, originals, selected, source, null);
-        }
-
         private Plan(Path file, byte[][] originals, JSONObject selected, String source,
-                     Object[][] binding) throws IOException {
+                     Object[][] binding, boolean exact) throws IOException {
             this.binding = binding;
-            this.exact = binding != null;
+            this.exact = exact;
             this.file = file;
             this.originals = originals;
             this.payload = PersonalStore.bytes(selected);
@@ -225,28 +221,52 @@ final class PersonalRecoveryFiles {
             byte[] committed = snapshot[BACKUP] != null ? snapshot[BACKUP] : snapshot[BASE];
             JSONObject disk = committed == null ? PersonalStore.empty() : PersonalStore.parse(committed);
             if (!Arrays.equals(PersonalStore.bytes(disk), current)) throw new PersonalStore.StaleDataException();
-            return new Plan(file, snapshot, selected, "完整 V2 备份", binding);
+            return new Plan(file, snapshot, selected, "完整 V2 备份", binding, true);
         }
     }
 
     static Plan prepare(File target, byte[] external) throws IOException {
         Path file = target.toPath().toAbsolutePath().normalize();
+        Object[][] binding = identity(file);
         byte[][] originals = originals(file);
+        if (!Arrays.deepEquals(binding, identity(file))) throw new PersonalStore.StaleDataException();
         JSONObject primary = readable(originals[BASE]);
         JSONObject backup = readable(originals[BACKUP]);
         JSONObject effective = originals[BACKUP] == null ? primary : backup;
         boolean missing = originals[BASE] == null && originals[BACKUP] == null && originals[STAGED] == null;
-        if (originals[PENDING] == null && (effective != null || missing)) {
+        // An abandoned stage must be archived before editing can resume. When
+        // the committed copy is readable, this exception only allows that copy.
+        boolean localStageRecovery = external == null && originals[STAGED] != null;
+        if (originals[PENDING] == null && !localStageRecovery && (effective != null || missing)) {
             throw new IOException("当前个人数据可读。请使用合并导入，保留已有词库与常用语。");
         }
         if (external != null) {
             PersonalStore.ImportData parsed = PersonalStore.importFile(external);
             if (!"JSON".equals(parsed.format)) throw new IOException("故障恢复需要词库与常用语 JSON v1 备份。");
-            return new Plan(file, originals, parsed.data, "所选 JSON 备份");
+            return new Plan(file, originals, parsed.data, "所选 JSON 备份", binding, false);
         }
-        if (backup != null) return new Plan(file, originals, backup, "本机上次保留的备份");
-        if (primary != null) return new Plan(file, originals, primary, "本机当前文件");
+        if (backup != null) return new Plan(file, originals, backup, "本机上次保留的备份", binding, false);
+        if (primary != null) return new Plan(file, originals, primary, "本机当前文件", binding, false);
         throw new IOException("本机没有可读的已保存副本，请选择词库与常用语 JSON 备份。");
+    }
+
+    private static void requireContents(Path path, byte[] expected) throws IOException {
+        int limit = expected == null ? 0 : expected.length;
+        if (!Arrays.equals(expected, readOriginal(path, limit))) throw new PersonalStore.StaleDataException();
+    }
+
+    private static void verifyRecovery(Path file, Plan plan, Path archive, byte[][] live,
+                                       Object[][] owned) throws IOException {
+        // Directory sync can take time. An old preview must not authorize replacing
+        // changes made during that wait, or disposing of someone else's sidecars.
+        for (int i = 0; i < SUFFIXES.length; i++) {
+            Path path = sidecar(file, SUFFIXES[i]);
+            if (plan.originals[i] != null) {
+                requireContents(archive.resolve(path.getFileName()), plan.originals[i]);
+            }
+            requireContents(path, live[i]);
+        }
+        if (!Arrays.deepEquals(owned, identity(file))) throw new PersonalStore.StaleDataException();
     }
 
     static File restore(File target, Plan plan) throws IOException {
@@ -273,22 +293,38 @@ final class PersonalRecoveryFiles {
             SettingsRecoveryFiles.forceDirectory(parent);
             plan.validate(file);
 
+            byte[][] live = plan.originals.clone();
+            Object[][] owned = plan.binding.clone();
             Path pending = sidecar(file, SUFFIXES[PENDING]);
-            if (plan.originals[PENDING] == null) SettingsRecoveryFiles.writeNew(pending, new byte[]{1});
+            if (live[PENDING] == null) {
+                live[PENDING] = new byte[]{1};
+                SettingsRecoveryFiles.writeNew(pending, live[PENDING]);
+                owned[PENDING] = identity(file)[PENDING];
+            }
             SettingsRecoveryFiles.forceDirectory(parent);
+            requireContents(replacement, plan.payload);
+            verifyRecovery(file, plan, archive, live, owned);
 
             // Keep a readable local backup available if publishing the replacement fails.
             Files.move(replacement, file, ATOMIC_MOVE, REPLACE_EXISTING);
             if (!Arrays.equals(plan.payload, readOriginal(file, PersonalStore.MAX_BYTES))) {
                 throw new PersonalStore.UnconfirmedSaveException();
             }
+            live[BASE] = plan.payload;
+            owned[BASE] = identity(file)[BASE];
             SettingsRecoveryFiles.forceDirectory(archive);
             SettingsRecoveryFiles.forceDirectory(parent);
 
+            verifyRecovery(file, plan, archive, live, owned);
             for (int i : new int[]{BACKUP, STAGED}) {
-                if (plan.originals[i] != null) Files.delete(sidecar(file, SUFFIXES[i]));
+                if (live[i] == null) continue;
+                if (!Arrays.deepEquals(owned, identity(file))) throw new PersonalStore.StaleDataException();
+                Files.delete(sidecar(file, SUFFIXES[i]));
+                live[i] = null;
+                owned[i] = null;
             }
             SettingsRecoveryFiles.forceDirectory(parent);
+            verifyRecovery(file, plan, archive, live, owned);
             // A reboot before this unlink persists can only cause another blocked recovery.
             Files.delete(pending);
             return archive.toFile();

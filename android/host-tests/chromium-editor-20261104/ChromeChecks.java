@@ -379,7 +379,237 @@ public final class ChromeChecks {
   ime.confirmRaw();
   check(link.commits==1&&link.text.equals("A😀woZ"),"new composition starts at a corrected boundary");
  }
+ static void keyButtons(){
+  for(int kind=0;kind<3;kind++){
+   Connection link=new Connection("AX",1);
+   WangshuIme ime=new WangshuIme(link);
+   ime.english=true;
+   Runnable press=ime.captureKey(kind);
+   boolean[] changed={false};
+   ime.connectionHook=new Runnable(){
+    public void run(){
+     if(!ime.inputEntryInFlight&&!ime.pendingCommitInFlight){ime.connectionHook=this;return;}
+     changed[0]=true;link.text="BX";ime.testInfo.fieldId++;
+    }
+   };
+   press.run();
+   ime.connectionHook=null;
+   check(changed[0]&&link.commits==0&&link.text.equals("BX"),"key loses field during dispatch "+kind);
+   ime.captureKey(0).run();
+   check(link.commits==1&&link.text.equals("BaX"),"fresh key after dispatch change "+kind);
+  }
+  for(int kind=0;kind<4;kind++)for(int step=0;step<9;step++){
+   Connection a=new Connection("AX",1), b=new Connection("BX",1);
+   WangshuIme ime=new WangshuIme(a);
+   ime.english=true;
+   Runnable press=ime.captureKey(kind);
+   Connection live=a;
+   switch(step){
+    case 1 -> {ime.connection=b;ime.onStartInput(new EditorInfo(),false);live=b;}
+    case 2 -> {a.text="BX";ime.onStartInput(new EditorInfo(),true);}
+    case 3 -> {a.text="BX";ime.onWindowHidden();}
+    case 4 -> {ime.connection=b;live=b;}
+    case 5 -> {a.text="BX";ime.testInfo.fieldId++;}
+    case 6 -> {ime.emojiViewGeneration++;}
+    case 7 -> {ime.beforeAction=()->{ime.connection=b;ime.onStartInput(new EditorInfo(),false);};live=b;}
+    case 8 -> {ime.visible=false;}
+   }
+   int reads=live.extractions;
+   press.run();
+   String value=switch(kind){case 0 -> "AaX";case 1 -> "A X";case 2 -> "A,X";default -> "X";};
+   String expected=step==0?value:live==b||step==2||step==3||step==5?"BX":"AX";
+   int edits=a.commits+a.deletes+b.commits+b.deletes;
+   System.out.println("ACTION kind="+kind+" event="+step+" a="+a.text+" b="+b.text+" edits="+edits+" reads="+(live.extractions-reads));
+   check(live.text.equals(expected)&&edits==(step==0?1:0),"old control cannot edit after target changed "+kind+"/"+step);
+   if(step!=0&&step!=7)check(live.extractions==reads,"stale control never reads new text "+kind+"/"+step);
+   if(step!=0){
+    ime.visible=true;
+    ime.english=true;
+    String prior=live.text;
+    int position=live.start;
+    int count=live.commits;
+    ime.captureKey(0).run();
+    check(live.commits==count+1 && live.text.equals(prior.substring(0,position)+"a"+prior.substring(position)),
+       "fresh control stays usable "+kind+"/"+step);
+   }
+  }
+ }
+ static void inputClientChecks() {
+  for(int event=0;event<6;event++){
+   Connection link=new Connection("AX",1);
+   WangshuIme ime=new WangshuIme(link);
+   link.omit=true;
+   ime.testInfo.imeOptions=EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+   ime.testInfo.actionId=31;
+   ime.rebuild();
+   ime.type("ni");
+   long generation=ime.shownGeneration;
+   Runnable delayed=()->ime.staleCandidate(generation);
+   int reads=link.extractions;
+   boolean stable=event==0;
+   if(!stable)link.text="BX";
+   EditorInfo next=new EditorInfo();
+   next.imeOptions=ime.testInfo.imeOptions;
+   next.actionId=stable?31:44;
+   switch(event){
+    case 0,1 -> {ime.onStartInputView(next,true);delayed.run();}
+    case 2 -> {ime.testInfo.actionId++;delayed.run();}
+    case 3 -> {ime.bindingHook=delayed;ime.onUnbindInput();}
+    case 4 -> {ime.bindingHook=delayed;ime.onBindInput();}
+    case 5 -> {ime.connectionHook=ime::onUnbindInput;delayed.run();}
+   }
+   check(link.commits==(stable?1:0)&&link.text.equals(stable?"A你X":"BX"),
+         "same client or new binding "+event);
+   check(link.extractions==reads&&link.finishes==0,"client switch cannot inspect the editor "+event);
+   int count=link.commits;
+   ime.onStartInput(ime.testInfo,false);
+   ime.type("wo");ime.confirmRaw();
+   check(link.commits==count+1&&link.text.equals(stable?"A你woX":"BwoX"),
+         "fresh input after client boundary "+event);
+  }
+ }
+ static void viewBoundaryChecks() {
+  for(int privacy=0;privacy<3;privacy++) {
+   for(String event:new String[]{"view","view-finishing","candidates","candidates-finishing","input","focus","unchanged","hide","sequence"}) {
+    Connection link=new Connection("A__Z",1);
+    WangshuIme ime=new WangshuIme(link);
+    link.omit=privacy==1;
+    if(privacy==2)ime.testInfo.imeOptions=EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+    ime.type("ni");
+    long shown=ime.shownGeneration;
+    Runnable press=ime.captureKey(2);
+    int reads=link.extractions;
+    boolean unchanged=event.equals("unchanged");
+    if(!unchanged){
+     link.text="B__Z";
+     link.composingStart=1;
+     link.composingEnd=3;
+     ime.voiceWork=true;
+    }
+    switch(event){
+     case "view": ime.onFinishInputView(false);break;
+     case "view-finishing": ime.onFinishInputView(true);break;
+     case "candidates": ime.onFinishCandidatesView(false);break;
+     case "candidates-finishing": ime.onFinishCandidatesView(true);break;
+     case "input": ime.onFinishInput();break;
+     case "focus": ime.onViewClicked(true);break;
+     case "unchanged": ime.onViewClicked(false);break;
+     case "hide": ime.onWindowHidden();break;
+     case "sequence": ime.onFinishInputView(true);ime.onFinishInput();ime.onWindowHidden();break;
+     default: throw new AssertionError(event);
+    }
+    String label=event+" privacy="+privacy;
+    ime.staleCandidate(shown);
+    if(unchanged){
+     check(link.text.equals("A你__Z")&&link.commits==1,"same target still accepts "+label);
+     continue;
+    }
+    check(link.text.equals("B__Z")&&link.commits==0&&ime.buffer.length()==0,
+          "retire preedit before delayed candidate "+label);
+    press.run();
+    check(link.text.equals("B__Z")&&link.commits==0&&link.deletes==0&&!ime.voiceWork,
+          "retire delayed key and work "+label);
+    check(link.finishes==0&&link.composingStart==1&&link.composingEnd==3&&link.extractions==reads,
+          "foreign composition and text stay private "+label);
+    link.text="B__Z";link.start=link.end=1;link.composingStart=link.composingEnd=-1;
+    int before=link.commits;
+    ime.onStartInput(ime.testInfo,false);
+    ime.type("wo");
+    ime.confirmRaw();
+    check(link.text.equals("Bwo__Z")&&link.commits==before+1,"new target accepts one fresh action "+label);
+   }
+  }
+ }
+ static void foreignRangeChecks() {
+  for(int privacy=0;privacy<3;privacy++){
+   for(String action:new String[]{"candidate","space","raw","punctuation","enter","direct","end-before-click"}){
+    Connection link=new Connection("AfooB",1);
+    WangshuIme ime=new WangshuIme(link);
+    link.omit=privacy==1;
+    if(privacy==2)ime.testInfo.imeOptions=EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+    boolean direct=action.equals("direct");
+    if(!direct)ime.type("ni");
+    int reads=link.extractions;
+    link.composingStart=1;link.composingEnd=4;
+    ime.onUpdateSelection(1,1,1,1,1,4);
+    switch(action){
+     case "candidate":ime.confirmCandidate();break;
+     case "space":ime.confirmSpace();break;
+     case "raw":ime.confirmRaw();break;
+     case "punctuation":ime.typePunctuation(',');break;
+     case "enter":ime.confirmEnter();break;
+     case "direct":ime.english=true;ime.type("j");break;
+     case "end-before-click":
+      link.composingStart=link.composingEnd=-1;
+      link.text="BbarZ";ime.onUpdateSelection(1,1,1,1,-1,-1);
+      ime.confirmCandidate();break;
+     default:throw new AssertionError(action);
+    }
+    String expected=action.equals("end-before-click")?"BbarZ":"AfooB";
+    String label=action+" privacy="+privacy;
+    check(link.commits==0&&link.text.equals(expected)&&link.finishes==0&&link.deletes==0,
+          "no write into foreign composition "+label);
+    check(privacy==0||link.extractions==reads,"no fallback target read "+label);
+    link.composingStart=link.composingEnd=-1;
+    ime.onUpdateSelection(1,1,1,1,-1,-1);
+    ime.english=false;
+    int before=link.commits;
+    ime.escape();ime.type("wo");ime.confirmRaw();
+    check(link.commits==before+1&&link.text.equals(expected.substring(0,1)+"wo"+expected.substring(1)),
+          "input usable after composition "+label);
+   }
+  }
+ }
+ static void surfaceReentryChecks(){
+  for(boolean candidates:new boolean[]{false,true}){
+   Connection link=new Connection("B__Z",1);
+   WangshuIme ime=new WangshuIme(link);
+   ime.english=true;
+   Runnable old=ime.captureKey(0);
+   int prior=ime.inputSession;
+   if(candidates)ime.onFinishCandidatesView(false);
+   else ime.onFinishInputView(false);
+   ime.onStartInputView(ime.testInfo,false);
+   old.run();
+   check(ime.inputSession!=prior&&ime.keySurfaceSession==ime.inputSession&&link.commits==0,
+       "reused open window retires old controls "+candidates);
+   ime.captureKey(0).run();
+   check(link.commits==1&&link.text.equals("Ba__Z"),"reused open window has live keys "+candidates);
+  }
+  Connection link=new Connection("A_",1);
+  WangshuIme ime=new WangshuIme(link);
+  ime.type("ni");
+  ime.voiceCancelHook=()->{
+   ime.onStartInput(ime.testInfo,false);
+   ime.type("wo");
+  };
+  ime.onFinishInputView(false);
+  check(ime.buffer.toString().equals("wo")&&ime.current.length>0&&link.commits==0,
+        "nested new editor keeps its own candidate row");
+  ime.confirmRaw();
+  check(link.text.equals("Awo_")&&link.commits==1,"nested fresh input works once");
+ }
+ private static void nestedInputPrivacy(){
+  for(boolean sensitive:new boolean[]{true,false}){
+   Connection link=new Connection("AZ",1);
+   WangshuIme ime=new WangshuIme(link);
+   EditorInfo first=new EditorInfo();
+   first.inputType=android.text.InputType.TYPE_CLASS_TEXT
+       |(sensitive?0:android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+   ime.testInfo.inputType=android.text.InputType.TYPE_CLASS_TEXT
+       |(sensitive?android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD:0);
+   ime.voiceCancelHook=()->ime.onStartInput(ime.testInfo,false);
+   ime.onStartInput(first,false);
+   check(ime.password==sensitive&&link.commits==0,"nested input retains new privacy "+sensitive);
+  }
+ }
  public static void main(String[] args){
+  nestedInputPrivacy();
+  surfaceReentryChecks();
+  inputClientChecks();
+  viewBoundaryChecks();
+  foreignRangeChecks();
+  keyButtons();
   initialBoundaryChecks();
   directCandidateLifetimeChecks();
   fieldOwnershipChecks();

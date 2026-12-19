@@ -901,6 +901,46 @@ int main() {
               first->doc.textWrites==0,"a deferred write callback cannot mutate the document");
         first->deferSynchronous=false;
 
+        bool extentSafe = true;
+        for (const std::string event : {"lock", "status", "scope"}) {
+            int last = 0;
+            for (const std::string mode : {"control", "append", "shorten", "prepend"}) {
+                set(L"Ae\u0301Z", 3);
+                check(preflight(first), "claim backspace for the extent check");
+                auto& doc = first->doc;
+                std::wstring expected = doc.value;
+                bool fired = false;
+                int hits = 0, reads = 0;
+                auto change = [&] {
+                    if (doc.textAttempts || fired || ++hits != last) return;
+                    fired = true;
+                    if (mode == "append") expected += L"\u0301";
+                    if (mode == "shorten") expected.pop_back();
+                    if (mode == "prepend") expected.insert(0, L"x");
+                    doc.value = expected;
+                };
+                std::function<void()> status;
+                status = [&] { change(); first->onStatus = status; };
+                if (event == "status") first->onStatus = status;
+                if (event == "lock") first->onLockQuery = change;
+                if (event == "scope") first->onInputScope = change;
+                doc.onRangeRead = [&](LONG, LONG) { if (fired) ++reads; };
+                const bool consumed = dispatch(first);
+                first->onStatus = {};
+                first->onLockQuery = {};
+                first->onInputScope = {};
+                doc.onRangeRead = {};
+                if (mode == "control") last = hits;
+                const bool ok = consumed && (mode == "control"
+                    ? last > 0 && doc.textAttempts == 1 && doc.value == L"AZ"
+                    : fired && !reads && !doc.textAttempts && !doc.selectionAttempts &&
+                      doc.value == expected);
+                std::cout << "KEY_EXTENT at=" << event << " mode=" << mode << " fired=" << fired
+                          << " reads=" << reads << " writes=" << doc.textAttempts << " ok=" << ok << "\n";
+                extentSafe &= ok;
+            }
+        }
+        check(extentSafe, "stale backspace range after a change in document length");
         service->Deactivate();
         service->Release();
         manager->Release();

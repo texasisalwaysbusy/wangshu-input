@@ -83,11 +83,37 @@ inline voice_position::Range plannedRange(ITfContext* context,TfEditCookie cooki
     return target;
 }
 
+// The last lock, status or scope callback may change the document even if
+// the caret and the mutation range stay in place. Construct the expected
+// end from the current start; an old live end could move with the document.
+// This check needs no additional GetText call. Equal lengths alone do not
+// establish content identity, so the guarded snapshot is still required.
+inline bool sameDocumentExtent(ITfContext* context, TfEditCookie cookie, size_t units) {
+    auto expected = plannedRange(context, cookie, 0, units);
+    if (!expected) return false;
+    ITfRange* rawEnd = nullptr;
+    const HRESULT result = context->GetEnd(cookie, &rawEnd);
+    voice_position::Range end(rawEnd);
+    LONG relation = 1;
+    return result == S_OK && end &&
+        end->CompareStart(cookie, expected.get(), TF_ANCHOR_END, &relation) == S_OK &&
+        relation == 0;
+}
+
 inline bool sameBounds(TfEditCookie cookie,ITfRange* actual,ITfRange* expected) {
     LONG relation=1;
     if(actual->CompareStart(cookie,expected,TF_ANCHOR_START,&relation)!=S_OK||relation)return false;
     relation=1;
     return actual->CompareEnd(cookie,expected,TF_ANCHOR_END,&relation)==S_OK&&!relation;
+}
+
+// Two live ranges may follow the very same edit. Matching one another
+// does not prove that either still starts and ends at the planned offsets.
+// Rebuild from the document start after the final host policy callbacks.
+inline bool stillAtOffsets(ITfContext* context, TfEditCookie cookie, ITfRange* target,
+                           size_t begin, size_t end) {
+    auto current = plannedRange(context, cookie, begin, end);
+    return current && sameBounds(cookie, target, current.get());
 }
 
 template<class Allowed>

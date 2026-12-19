@@ -25,7 +25,7 @@ def block(signature):
 parts={name:block(sig) for name,sig in [('field','private static final class EntryField'),('key','private void key(String key)'),('space','private void space()'),('punctuation','private void punctuation(char c)'),('finishRaw','private boolean finishRaw()'),('TextWrite','private static final class TextWrite'),('textWriteFields','private boolean textWriteFields('),('textWriteCurrent','private boolean textWriteCurrent(')]}
 code='''package org.wangshu.ime;
 public class MixedImeEntryChecks {
- static class EditorInfo {int fieldId,inputType,imeOptions;String fieldName,packageName;}
+ static class EditorInfo {int actionId,fieldId,inputType,imeOptions;String fieldName,packageName;}
  interface InputConnection {boolean commitText(String value,int caret);}
  boolean inputEntryInFlight,pendingCommitInFlight,candidateChoiceInFlight,password,english,numbers,math,shownDictionaryReady=true;StringBuilder buffer=new StringBuilder();int page,inputSession,shownSession,shownModes,updates,chooses,directs,refreshes;long shownGeneration;String shownInput="";TextWrite inputEntry;String committed="";Runnable onConnection=()->{};InputConnection owner=(v,c)->{committed+=v;return true;};
  InputConnection preeditOwner;

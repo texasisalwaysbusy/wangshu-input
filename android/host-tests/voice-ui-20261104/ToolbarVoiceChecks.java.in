@@ -5,6 +5,15 @@ import java.util.List;
 
 /** Production methods of the IME with in-memory stand-ins for Android and the recognizers. */
 public final class ToolbarVoiceChecks {
+    private static final class EditorInfo {
+        int fieldId = 1, inputType = 1, imeOptions, actionId;
+        String fieldName = "synthetic", packageName = "test";
+    }
+    private EditorInfo info = new EditorInfo();
+    private EntryField voiceField = new EntryField(info);
+    private EditorInfo getCurrentInputEditorInfo() { return info; }
+
+
     private static final Runnable NONE = () -> {};
     private static boolean bundled;
     private static int cases, failures;
@@ -265,7 +274,27 @@ public final class ToolbarVoiceChecks {
               "review requires the keyboard to remain visible through recognizer cleanup");
     }
 
+    private static void reusedToolbar() {
+        for (String point : new String[]{"partial", "final", "copy", "equal"}) {
+            ToolbarVoiceChecks h = setup(true);
+            h.startVoice();
+            OfflineVoice.Task task = h.offlineTask;
+            if (point.equals("copy")) task.listener.result("first");
+            if (point.equals("equal")) h.info = new EditorInfo();
+            else h.info.fieldId++;
+            if (point.equals("partial")) task.listener.partial("draft");
+            if (point.equals("copy")) h.copyVoiceReview(h.voiceReviewRevision);
+            else task.listener.result("last");
+            check(h.offlineTask == null && h.clipboardManager.clip == null
+                            && (point.equals("equal") ? "last".equals(h.voiceReview)
+                                : h.voiceReview == null && h.displayedStatus.isEmpty()),
+                    "reused toolbar " + point);
+        }
+    }
+
     public static void main(String[] args) {
+        reusedToolbar();
+
         previewChecks();
         for (boolean local : new boolean[]{true, false}) {
             String backend = local ? "bundled" : "device";

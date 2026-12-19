@@ -13,22 +13,39 @@ sigs += ['private void startLocalCommand()',
          'private static SplitSelection.Snapshot connectionSnapshot(',
          'private boolean pendingTargetMatches(', 'private SplitSelection.Snapshot writableSnapshot(',
          'private boolean hostReportsComposing()']
+sigs += ['private void backspace()']
+sigs += [
+    '@Override public void onFinishInputView(',
+    '@Override public void onFinishCandidatesView(',
+    '@Override public void onViewClicked(',
+    '@Override public void onStartInputView(',
+    '@Override public void onBindInput(',
+    '@Override public void onUnbindInput(',
+    'private void rebindInputSurface(',
+    'private void retireInputTarget('
+]
+sigs += [key for key in ['private final class KeyTarget','private Runnable boundKeyAction('] if key in service]
+button=take(service,'private Button button(')
+start=button.index('b.setOnClickListener(')
+if 'Runnable click = boundKeyAction(action);' in button:start=button.index('Runnable click = boundKeyAction(action);')
+listener=button[start:button.index('if(text.equals("空格"))',start)].strip()
+assert listener.endswith(');')
 fragments={sig:take(service,sig) for sig in sigs}
 
 # Reuse explicit Android stubs, never production replacements for the editing classes.
 tree=ast.parse((here.parent/'editor-boundary-20261103/run.py').read_text());stubs=ast.literal_eval(next(n.value for n in tree.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='stubs' for t in n.targets)))
 stubs['android/view/inputmethod/InputConnection.java']=stubs['android/view/inputmethod/InputConnection.java'].replace('int GET_TEXT_WITH_STYLES=1;', 'int GET_TEXT_WITH_STYLES=1;default boolean setComposingText(CharSequence s,int p){return false;}default boolean performEditorAction(int a){return false;}')
-stubs['android/view/inputmethod/EditorInfo.java']='package android.view.inputmethod;public class EditorInfo {public String fieldName,packageName;public int fieldId,inputType=1,imeOptions,initialSelStart=-1,initialSelEnd=-1;public static final int IME_FLAG_NO_PERSONALIZED_LEARNING=0x1000000,IME_MASK_ACTION=255,IME_ACTION_GO=2,IME_ACTION_SEARCH=3,IME_ACTION_SEND=4,IME_ACTION_NEXT=5,IME_ACTION_DONE=6,IME_ACTION_PREVIOUS=7,IME_FLAG_NO_ENTER_ACTION=1073741824;}'
+stubs['android/view/inputmethod/EditorInfo.java']='package android.view.inputmethod;public class EditorInfo {public String fieldName,packageName;public int actionId,fieldId,inputType=1,imeOptions,initialSelStart=-1,initialSelEnd=-1;public static final int IME_FLAG_NO_PERSONALIZED_LEARNING=0x1000000,IME_MASK_ACTION=255,IME_ACTION_GO=2,IME_ACTION_SEARCH=3,IME_ACTION_SEND=4,IME_ACTION_NEXT=5,IME_ACTION_DONE=6,IME_ACTION_PREVIOUS=7,IME_FLAG_NO_ENTER_ACTION=1073741824;}'
 stubs['android/text/InputType.java']='package android.text;public class InputType {public static final int TYPE_TEXT_FLAG_MULTI_LINE=131072,TYPE_MASK_CLASS=15,TYPE_MASK_VARIATION=4080,TYPE_CLASS_TEXT=1,TYPE_CLASS_NUMBER=2,TYPE_CLASS_PHONE=3,TYPE_TEXT_VARIATION_PASSWORD=128,TYPE_TEXT_VARIATION_VISIBLE_PASSWORD=144,TYPE_TEXT_VARIATION_WEB_PASSWORD=224,TYPE_NUMBER_VARIATION_PASSWORD=16;}'
 stubs['android/view/ViewConfiguration.java']='package android.view;public class ViewConfiguration {public static int getLongPressTimeout(){return 500;}public static ViewConfiguration get(Object o){return new ViewConfiguration();}public int getScaledTouchSlop(){return 8;}}'
 panel_selection=take((src/'PersonalPanel.java').read_text(),'boolean splitSelectionChanged()')
-stubs['org/wangshu/ime/WangshuIme.java']=(here/'Service.java.in').read_text().replace('PANEL_SELECTION',panel_selection).replace('PRODUCTION_METHODS','\n'.join(fragments.values()))
+stubs['org/wangshu/ime/WangshuIme.java']=(here/'Service.java.in').read_text().replace('PANEL_SELECTION',panel_selection).replace('PRESS_LISTENER',listener).replace('PRODUCTION_METHODS','\n'.join(fragments.values()))
 files=[]
 for name,text in stubs.items():
  p=out/'stubs'/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(text);files.append(p)
 files += [src/name for name in ['EditorActions.java','BeforeCaretEditor.java','BackspaceGesture.java','MixedComposition.java','SplitSelection.java','PendingTextCommit.java','EnterPolicy.java','FuzzyPinyin.java','PreeditSelection.java']]
 files += [here/'ChromeChecks.java']
-receipt={'scope':'Production classes and verbatim extracted service methods, simulated callbacks and snapshots. Java regex \\X replaces Android ICU. Android APK/UI/Binder/Chrome/device NOT_RUN. Device failure is not independently reproduced.','source_sha256':{str(p.relative_to(src)):hashlib.sha256(p.read_bytes()).hexdigest() for p in files if p.is_relative_to(src)},'service_sha256':hashlib.sha256(service.encode()).hexdigest(),'method_sha256':{k:hashlib.sha256(v.encode()).hexdigest() for k,v in fragments.items()},'test_sha256':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in here.iterdir() if p.is_file()},'commands':[],'success':False}
+receipt={'scope':'Production classes and verbatim extracted service methods, simulated callbacks and snapshots. Java regex \\X replaces Android ICU. Android APK/UI/Binder/Chrome/device NOT_RUN. Device failure is not independently reproduced.','source_sha256':{str(p.relative_to(src)):hashlib.sha256(p.read_bytes()).hexdigest() for p in files if p.is_relative_to(src)},'service_sha256':hashlib.sha256(service.encode()).hexdigest(),'listener_sha256':hashlib.sha256(listener.encode()).hexdigest(),'method_sha256':{k:hashlib.sha256(v.encode()).hexdigest() for k,v in fragments.items()},'test_sha256':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in here.iterdir() if p.is_file()},'commands':[],'success':False}
 for label,cmd in [('compile',['java','-m','jdk.compiler/com.sun.tools.javac.Main','-encoding','UTF-8','-d',out/'classes',*files]),('run',['java','-cp',out/'classes','org.wangshu.ime.ChromeChecks'])]:
  result=subprocess.run(list(map(str,cmd)),capture_output=True,text=True);(out/(label+'.txt')).write_text(result.stdout+result.stderr);print(result.stdout+result.stderr,end='');receipt['commands'].append({'label':label,'command':list(map(str,cmd)),'returncode':result.returncode})
  if result.returncode:break

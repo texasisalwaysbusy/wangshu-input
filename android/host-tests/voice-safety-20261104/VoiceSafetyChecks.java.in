@@ -4,15 +4,51 @@ import java.util.function.BooleanSupplier;
 
 /** Every editor string is a generated fixture. This is not Android or Chrome. */
 public final class WangshuIme extends VoiceContext {
+    private static final class EditorInfo {
+        int fieldId = 1, inputType = 1, imeOptions, actionId;
+        String fieldName = "synthetic", packageName = "test";
+    }
+    private EditorInfo info = new EditorInfo();
+    private EntryField voiceField = new EntryField(info);
+    private EditorInfo getCurrentInputEditorInfo() { return info; }
+
+
     static int passed,failed;
     static void check(boolean ok,String label){if(ok)passed++;else failed++;System.out.println((ok?"PASS ":"FAIL ")+label);}
     static class ExtractedTextRequest {int hintMaxChars,hintMaxLines,flags;}
     static class ExtractedText {CharSequence text;int startOffset,partialStartOffset=-1,partialEndOffset=-1,selectionStart,selectionEnd;}
-    interface InputConnection {boolean deleteSurroundingText(int n,int after);int GET_TEXT_WITH_STYLES=1;ExtractedText getExtractedText(ExtractedTextRequest q,int flags);boolean finishComposingText();boolean commitText(String text,int cursor);}
+    static final class Build {
+        static final class VERSION { static int SDK_INT = 31; }
+    }
+    record SurroundingText(String getText, int getSelectionStart, int getSelectionEnd, int getOffset) {}
+    interface InputConnection {
+        CharSequence getSelectedText(int flags);
+        CharSequence getTextBeforeCursor(int n, int flags);
+        CharSequence getTextAfterCursor(int n, int flags);
+        SurroundingText getSurroundingText(int left, int right, int flags);
+        boolean deleteSurroundingText(int n,int after);int GET_TEXT_WITH_STYLES=1;ExtractedText getExtractedText(ExtractedTextRequest q,int flags);boolean finishComposingText();boolean commitText(String text,int cursor);}
     static final class EditorActions { /* UTF16 */ }
     static final class Editor implements InputConnection {
         WangshuIme ime;
         int deletes;
+        public CharSequence getSelectedText(int flags) {
+            return start == end ? null : text.substring(Math.min(start, end), Math.max(start, end));
+        }
+        public CharSequence getTextBeforeCursor(int n, int flags) {
+            if (n < 1 || n > 2 || flags != 0) throw new AssertionError("left query");
+            return text.substring(Math.max(0, start - n), start);
+        }
+        public CharSequence getTextAfterCursor(int n, int flags) {
+            if (n < 1 || n > 2 || flags != 0) throw new AssertionError("right query");
+            return text.substring(end, Math.min(text.length(), end + n));
+        }
+        public SurroundingText getSurroundingText(int left, int right, int flags) {
+            if (Build.VERSION.SDK_INT < 31 || flags != 0 || left < 1 || left > 2 || right < 1 || right > 2)
+                throw new AssertionError("position query");
+            int from = Math.max(0, Math.min(start, end) - left);
+            int to = Math.min(text.length(), Math.max(start, end) + right);
+            return new SurroundingText(text.substring(from, to), start - from, end - from, from);
+        }
         public boolean deleteSurroundingText(int len,int after) {
             if(len<1||len>start||after!=0||start!=end)throw new AssertionError("delete bounds");
             deletes++;
@@ -58,6 +94,7 @@ public final class WangshuIme extends VoiceContext {
     private long voiceReviewRevision,emojiSelectionRevision;
     private long voiceCaptureSequence;
     private VoiceCommitUndo voiceUndo;
+    private VoiceCommitUndo checkingVoiceUndo;
     private int pendingVoiceCaret = -1;
     private InputConnection connection=new Editor(),reviewConnection;private Runnable onConnection;
     private View root=new View(),voiceOverlay,voiceReviewPanel;private ImageButton voiceButton=new ImageButton();
@@ -85,6 +122,10 @@ public final class WangshuIme extends VoiceContext {
     }
     private TextView composition=new TextView();
     private final PreeditSelection preeditSelection=new PreeditSelection();
+    private SplitSelection.Snapshot preeditSnapshot;
+    private Object preeditOwner, preeditField;
+    private int page;
+    private long shownGeneration;
     static final class BackspaceGesture {enum Phase {BULK_PREVIEW} Phase phase(){return null;}}
     static final class Hooks {
         void request(){}
@@ -361,6 +402,28 @@ public final class WangshuIme extends VoiceContext {
         nextDuringWrite();
     }
 
-    public static void main(String[] args){ownership();startRaces();snapshots();toolbar();gestures();commitFaults();additionalRaces();System.out.println("RESULT pass="+passed+" fail="+failed+"; synthetic host only, Android/Chrome/microphone NOT_RUN");if(failed>0)System.exit(1);}
+    private static void reusedHold() {
+        for (String point : new String[]{"partial", "state", "result", "equal"}) {
+            WangshuIme h = subject();
+            Editor a = (Editor)h.connection;
+            VoiceHoldController.Token t = hold(h, VoiceHoldController.RightAction.KEEP_TEXT);
+            OfflineVoice.Task task = h.heldVoice.task;
+            if (point.equals("equal")) h.info = new EditorInfo();
+            else h.info.fieldId++;
+            if (point.equals("partial")) task.listener.partial("draft");
+            if (point.equals("state")) task.listener.state("active");
+            boolean stopped = point.equals("result") || point.equals("equal")
+                    || (h.heldVoice == null && task.cancels == 1 && !h.voiceHold.busy());
+            h.voiceHold.up(t, 1, 220, 20, 700);
+            task.listener.result("last");
+            check(stopped && h.heldVoice == null && !h.voiceHold.busy() && task.cancels == 1
+                            && a.writes == (point.equals("equal") ? 1 : 0) && h.voiceReview == null,
+                    "reused hold " + point);
+        }
+    }
+
+    public static void main(String[] args){
+        reusedHold();
+        ownership();startRaces();snapshots();toolbar();gestures();commitFaults();additionalRaces();System.out.println("RESULT pass="+passed+" fail="+failed+"; synthetic host only, Android/Chrome/microphone NOT_RUN");if(failed>0)System.exit(1);}
 }
 class VoiceContext {public void onUpdateSelection(int a,int b,int c,int d,int e,int f){}static class Metrics {float density=1;}static class Resources {Metrics getDisplayMetrics(){return new Metrics();}}Resources getResources(){return new Resources();}}

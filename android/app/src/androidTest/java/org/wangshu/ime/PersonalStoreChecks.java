@@ -259,6 +259,19 @@ final class PersonalStoreChecks {
         store.putWord(1,"wangshu","修改的词");check(Arrays.equals(store.words("wangshu"),new String[]{"望舒测试","修改的词"}),"editing one word preserves sibling with same pinyin");
         store.remove("words",1);check(store.words("wangshu").length==1&&store.words("quantum").length==1,"scoped delete preserves unrelated word and phrase");
         byte[] stable=store.export();AtomicFile atomic=new AtomicFile(path);try(FileOutputStream partial=atomic.startWrite()){partial.write("partial interrupted write".getBytes(StandardCharsets.UTF_8));partial.getFD().sync();}
+        File stage = new File(path + ".new");
+        if (stage.exists()) {
+            byte[] pendingBytes = Files.readAllBytes(stage.toPath());
+            rejects(() -> new PersonalStore(path), "interrupted stage blocks implicit reuse");
+            rejects(store::snapshot, "cached dictionary also waits for explicit recovery");
+            PersonalRecoveryFiles.Plan interruptedPlan = PersonalRecoveryFiles.prepare(path, null);
+            check(Arrays.equals(stable, PersonalStore.bytes(interruptedPlan.data())),
+                    "only the last committed copy is offered");
+            File archive = store.restore(interruptedPlan);
+            check(Arrays.equals(pendingBytes, Files.readAllBytes(new File(archive, stage.getName()).toPath()))
+                            && !stage.exists(),
+                    "explicit recovery archives the interrupted stage before resuming");
+        }
         check(Arrays.equals(new PersonalStore(path).export(),stable),"interrupted AtomicFile write restores last complete backup");
         File parentFile=new File(folder,"not-a-directory");try(FileOutputStream out=new FileOutputStream(parentFile)){out.write(1);}PersonalStore unwritable=new PersonalStore(new File(parentFile,"data.json"));rejects(()->unwritable.putWord(-1,"abc","未保存"),"write failure reported rather than claiming success");check(unwritable.words("abc").length==0,"failed write does not publish unsaved in-memory word");
         extended(folder);

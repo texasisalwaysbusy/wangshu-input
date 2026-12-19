@@ -4,6 +4,7 @@ import java.util.*;
 
 /** Production bodies/fragments are inserted by run.py; Android views are fakes. */
 public final class MobilePresentationChecks {
+    KeyTarget activeKeyTarget;
     static class Node {
         final List<Node> children=new ArrayList<>();
         String text="",description="",tooltip="",skin="";
@@ -27,7 +28,10 @@ public final class MobilePresentationChecks {
     }
     static class Button extends Node {Button(Object ignored){}}
     static class GlyphKey extends Button {GlyphKey(Object ignored){super(ignored);}}
-    static class ImageButton extends Button {ToolbarIcon.Kind icon;ImageButton(Object ignored){super(ignored);}}
+    static class ImageButton extends Button {
+        void setScaleType(int type){}void setSelected(boolean value){}
+        void setMinimumHeight(int size){}void setMinHeight(int size){}
+        ToolbarIcon.Kind icon;ImageButton(Object ignored){super(ignored);}}
     static class TextView {static final int AUTO_SIZE_TEXT_TYPE_NONE=0;}
     static class LinearLayout extends Node {
         static class LayoutParams {int width,height;float weight;
@@ -37,6 +41,7 @@ public final class MobilePresentationChecks {
     static class Space extends Node {Space(Object ignored){}}
     static class ToolbarIcon {/*EXTRACT_ICON_ENUM*/}
     static class KeyboardSkin {
+        static void tool(Object ignored,Node b,boolean selected){}
         static void key(Object ignored,Node b,boolean selected){b.skin="key";}
         static void function(Object ignored,Node b,boolean selected){b.skin="function";}
     }
@@ -73,7 +78,13 @@ public final class MobilePresentationChecks {
     CandidatePages candidatePages;
     String candidateInput;
     boolean privateInput(){return privateField;}
-    int inputSession;long emojiViewGeneration;Object inputOwner=new Object();Object getCurrentInputConnection(){return inputOwner;}
+    int inputSession;long emojiViewGeneration;Object inputOwner=new Object();Runnable onConnection,onCancel,onHold;
+    int cancelCount,holdCount;
+    Object getCurrentInputConnection(){
+        Object value=inputOwner;
+        if(onConnection!=null){Runnable now=onConnection;onConnection=null;now.run();}
+        return value;
+    }
     int position,page,chosen=-1,longPressed=-1,rebuilds,refreshes,voiceStarts,hides;
     Object offlineTask,recognizer;Intent launched;
     LinearLayout root=new LinearLayout(),keys=new LinearLayout(),candidates=new LinearLayout(),toolbar;
@@ -85,15 +96,64 @@ public final class MobilePresentationChecks {
     int dp(int n){return n;}boolean compact(){return isCompact;}int keyHeight(){return isCompact?36:48;}
     int candidateTextSizeSp(){return isCompact?18:20;}int getColor(int color){return color;}
     LinearLayout row(){return new LinearLayout();}LinearLayout column(){return new LinearLayout();}
-    void cancelBackspace(){}void cancelHoldForOtherInput(){}boolean finishRaw(){return finish;}
+    void cancelBackspace(){cancelCount++;if(onCancel!=null)onCancel.run();}
+    void cancelHoldForOtherInput(){holdCount++;if(onHold!=null)onHold.run();}
+    boolean finishRaw(){return finish;}
     void rebuild(){rebuilds++;}void refresh(){refreshes++;}void space(){}void enter(){}
     void punctuation(char ch){}void key(String text){buffer.append(text);}void toast(String text){}
     void captureClipboard(boolean requested){}void startVoice(){voiceStarts++;}
     void requestHideSelf(int flags){hides++;}void startActivity(Intent intent){launched=intent;}
     ImageButton cursorButton(){ImageButton b=new ImageButton(this);b.description="光标与文本编辑";return b;}
-    ImageButton tool(LinearLayout parent,ToolbarIcon.Kind icon,String name,String help,float weight,boolean selected,Runnable action){
-        ImageButton b=new ImageButton(this);b.icon=icon;b.description=name;b.tooltip=help;b.click=action;
-        parent.addView(b,new LinearLayout.LayoutParams(0,48,weight));return b;
+    static class ImageView {static class ScaleType {static final int CENTER=1;}}
+    /*EXTRACT_TOOL*/
+    /*EXTRACT_SCOPE*/
+    static final class EditorInfo {
+        int actionId,fieldId=8,inputType=1,imeOptions=0;
+        String fieldName="first",packageName="synthetic";
+    }
+    final EditorInfo editor=new EditorInfo();
+    EditorInfo getCurrentInputEditorInfo(){return editor;}
+    boolean shown=true;
+    boolean isInputViewShown(){return shown;}
+    void setToolIcon(ImageButton b,ToolbarIcon.Kind icon){b.icon=icon;}
+    private static void staleKeys() {
+        for(int path=0;path<3;path++) for(int condition=0;condition<13;condition++){
+            final int c=condition;
+            final int kind=path;
+            test("ownership "+kind+" condition "+c,()->{
+                MobilePresentationChecks f=new MobilePresentationChecks();
+                f.buffer.setLength(0);
+                Node tap;
+                if(kind==0)tap=f.button("a",()->f.key("a"));
+                else if(kind==1)tap=f.tool(f.row(),ToolbarIcon.Kind.SETTINGS,"test","test",1,false,()->f.key("a"));
+                else {
+                    LinearLayout row=f.row();
+                    f.addLanguageKey(row);
+                    tap=row.children.get(0);
+                }
+                switch(c) {
+                    case 1 -> f.inputSession++;
+                    case 2 -> f.emojiViewGeneration++;
+                    case 3 -> f.inputOwner=new Object();
+                    case 4 -> f.editor.fieldId++;
+                    case 5 -> f.editor.inputType++;
+                    case 6 -> f.editor.imeOptions++;
+                    case 7 -> f.editor.fieldName="next";
+                    case 8 -> f.editor.packageName="other.synthetic";
+                    case 9 -> f.shown=false;
+                    case 10 -> f.onCancel=()->f.inputSession++;
+                    case 11 -> f.onHold=()->f.inputOwner=new Object();
+                    case 12 -> f.onConnection=()->f.emojiViewGeneration++;
+                }
+                tap.press();
+                boolean fired=kind==2?f.english:f.buffer.toString().equals("a");
+                System.out.println("KEY kind="+kind+" mode="+c+" invoked="+fired+" cancelled="+f.cancelCount+" hold="+f.holdCount);
+                check(fired==(c==0),"deliver exactly once only for live key");
+                if(c>=1&&c<=9||c==12)check(f.cancelCount==0&&f.holdCount==0,"old key cannot cancel new gesture");
+                if(c==10)check(f.holdCount==0,"changed target during cancellation leaves new voice intact");
+                if(c==0)check(f.cancelCount==1&&f.holdCount==1,"live key retains cleanup");
+            });
+        }
     }
     void add(LinearLayout row,String value,float weight,Runnable action){row.addView(button(value,action),new LinearLayout.LayoutParams(0,dp(keyHeight()),weight));}
     void addBackspace(LinearLayout row,float weight){add(row,"⌫",weight,()->{});}
@@ -235,6 +295,7 @@ public final class MobilePresentationChecks {
         check(MixedComposition.display("nihao`OpenAI").contains("英段未结束"),"unclosed literal has a continuous status hint");
     }
     public static void main(String[] args){
+        staleKeys();
         test("candidate strip: literal text, real space binding, indices and accessibility",()->candidateChecks(false));
         test("expanded grid: literal text, real space binding, indices and paging",()->candidateChecks(true));
         test("explicit alternatives, return and stale view guards",MobilePresentationChecks::alternativeControls);

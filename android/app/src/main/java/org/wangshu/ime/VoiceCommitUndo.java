@@ -13,6 +13,9 @@ final class VoiceCommitUndo {
     private final Object editor;
     private final long session;
     private boolean consumed;
+    private final int left;
+    private final int right;
+    private final boolean unique;
 
     VoiceCommitUndo(SplitSelection.Snapshot before, SplitSelection.Snapshot after) {
         this(before, after, null, -1);
@@ -23,6 +26,44 @@ final class VoiceCommitUndo {
         this.after = after;
         this.editor = editor;
         this.session = session;
+        // Never widen a query to disambiguate repeated text. Choose complete code
+        // points from the acknowledged snapshot, then test uniqueness locally.
+        String text = after.text;
+        left = after.start == 0 ? 0 : Character.charCount(text.codePointBefore(after.start));
+        right = after.end == text.length() ? 0 : Character.charCount(text.codePointAt(after.end));
+        int from = after.start - left;
+        String anchor = text.substring(from, after.end + right);
+        unique = !anchor.isEmpty() && text.indexOf(anchor) == from && text.lastIndexOf(anchor) == from;
+    }
+
+    int leftRequest() { return left; }
+
+    // At document end a request for zero cannot distinguish a later caret.
+    int rightRequest() { return Math.max(1, right); }
+
+    boolean unambiguous() { return unique; }
+
+    private boolean matchesWindow(CharSequence text, int offset, int length) {
+        if (text == null || text.length() != length) return false;
+        for (int i = 0; i < length; ++i) {
+            if (text.charAt(i) != after.text.charAt(offset + i)) return false;
+        }
+        return true;
+    }
+
+    boolean leftMatches(CharSequence text) {
+        return matchesWindow(text, after.start - left, left);
+    }
+
+    boolean rightMatches(CharSequence text) {
+        return matchesWindow(text, after.end, right);
+    }
+
+    boolean samePosition(CharSequence text, int start, int end, int offset) {
+        if (start != left || end != left) return false;
+        int from = after.start - left;
+        if (offset == -1 ? !unique : offset != from) return false;
+        return matchesWindow(text, from, left + right);
     }
 
     boolean belongsTo(Object connection, long input) {
