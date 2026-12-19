@@ -1418,8 +1418,9 @@ static int lateKeySuite(){
     }
     return failed||objectCount?1:0;
 }
-static int orderedKeysSuite(){
-    const ScriptedKeyboardState keys;
+enum class CapsPattern { Neutral, Action, Letter, Unstable };
+
+static int orderedKeysSuite(CapsPattern pattern=CapsPattern::Neutral){
     for(WPARAM action:{WPARAM(VK_RETURN),WPARAM(VK_SPACE),WPARAM('1'),WPARAM(VK_BACK),
                        WPARAM(VK_ESCAPE),WPARAM(VK_OEM_COMMA),WPARAM(VK_F1)}){
         for(bool first:{false,true}){
@@ -1434,10 +1435,18 @@ static int orderedKeysSuite(){
             auto run=[&](bool queued,State& middle){
                 Fixture f(true);
                 BOOL taken=FALSE;
+                // Give serial and queued calls the same scripted modifiers per key.
+                auto caps=[&](WPARAM k,bool delivery){
+                    return (pattern==CapsPattern::Action && k==action) ||
+                           (pattern==CapsPattern::Letter && k=='I') ||
+                           (pattern==CapsPattern::Unstable && k=='I' && delivery);
+                };
                 auto ask=[&](WPARAM k){
+                    const ScriptedKeyboardState state(false,false,caps(k,false));
                     expect(f.s->OnTestKeyDown(f.c,k,1,&taken)==S_OK&&bool(taken)==(k!=VK_F1));
                 };
                 auto deliver=[&](WPARAM k){
+                    const ScriptedKeyboardState state(false,false,caps(k,true));
                     if(k!=VK_F1)expect(f.s->OnKeyDown(f.c,k,1,&taken)==S_OK&&taken);
                 };
                 auto snapshot=[&]{
@@ -1456,8 +1465,15 @@ static int orderedKeysSuite(){
             State middle{},observed{};
             const State expected=run(false,middle);
             const State actual=run(true,observed);
-            const bool ok=observed.same(middle)&&actual.same(expected)&&
-                (first||(observed.text==L"heni"&&observed.pending=="ni"));
+            bool ok=observed.same(middle)&&actual.same(expected);
+            if (!first) {
+                const std::string pending=pattern==CapsPattern::Letter ? "nI" :
+                    pattern==CapsPattern::Unstable ? "n" : "ni";
+                ok=ok && observed.pending==pending &&
+                    observed.text==L"he"+std::wstring(pending.begin(),pending.end());
+            } else if (pattern==CapsPattern::Unstable) {
+                ok=ok && actual.same(observed);
+            }
             std::cout<<"ORDER key="<<action<<" first="<<first
                      <<" mid="<<observed.pending<<" want="<<middle.pending
                      <<" final="<<actual.pending<<" expected="<<expected.pending
@@ -1531,6 +1547,15 @@ static int repeatKeySuite(){
 int main(int argc,char** argv){
  if(argc==2&&std::string(argv[1])=="--repeat-key")return repeatKeySuite();
  if(argc==2&&std::string(argv[1])=="--ordered-keys")return orderedKeysSuite();
+ if(argc==2&&std::string(argv[1])=="--caps-order"){
+     int result=0;
+     for (auto pattern : {CapsPattern::Action,CapsPattern::Letter,CapsPattern::Unstable}) {
+         std::cout<<"CAPS "<<(pattern==CapsPattern::Action?"action":
+             pattern==CapsPattern::Letter?"letter":"unstable")<<std::endl;
+         result|=orderedKeysSuite(pattern);
+     }
+     return result;
+ }
  if(argc==2&&std::string(argv[1])=="--late-key")return lateKeySuite();
  if(argc==2&&std::string(argv[1])=="--input-dispatch")return inputDispatchSuite();
  if(argc==2&&std::string(argv[1])=="--voice-reentry")return voiceReentrySuite();

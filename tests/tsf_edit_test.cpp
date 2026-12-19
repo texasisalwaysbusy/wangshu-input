@@ -1,5 +1,30 @@
 // Executes production TSF editing code against a text-store fixture, not a replacement IME.
+// A synthetic key must see its scripted modifiers throughout dispatch.
+// Keep normal Windows queries outside a ScriptedKeyboardState scope.
+#define UNICODE
+#define _UNICODE
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <cstring>
+namespace tsf_fixture {
+static thread_local const BYTE* scriptedKeys=nullptr;
+static SHORT keyState(int key) {
+    if (!scriptedKeys) return ::GetKeyState(key);
+    if (key<0 || key>255) return 0;
+    const BYTE value=scriptedKeys[key];
+    return static_cast<SHORT>(((value & 0x80u)<<8) | (value & 1u));
+}
+static BOOL keyboardState(BYTE* values) {
+    if (!scriptedKeys) return ::GetKeyboardState(values);
+    std::memcpy(values,scriptedKeys,256);
+    return TRUE;
+}
+}
+#define GetKeyState tsf_fixture::keyState
+#define GetKeyboardState tsf_fixture::keyboardState
 #include "../windows/text_service.cpp"
+#undef GetKeyboardState
+#undef GetKeyState
 #include "tsf_stubs.h"
 #include <iostream>
 #include <stdexcept>
@@ -316,15 +341,21 @@ static int checks=0;
 static void check(bool ok,const char* label){if(!ok)throw std::runtime_error(label);checks++;std::cout<<"PASS "<<label<<std::endl;}
 class ScriptedKeyboardState {
     BYTE previous[256]{};
+    BYTE keys[256]{};
+    const BYTE* outer=tsf_fixture::scriptedKeys;
 public:
-    explicit ScriptedKeyboardState(bool shift=false,bool ctrl=false) {
-        BYTE keys[256]{};
+    explicit ScriptedKeyboardState(bool shift=false,bool ctrl=false,bool caps=false) {
         if (shift) keys[VK_SHIFT]=0x80;
         if (ctrl) keys[VK_CONTROL]=0x80;
+        if (caps) keys[VK_CAPITAL]=1;
         if (!GetKeyboardState(previous)||!SetKeyboardState(keys))
             throw std::runtime_error("fixture cannot initialize its thread key state");
+        tsf_fixture::scriptedKeys=keys;
     }
-    ~ScriptedKeyboardState(){SetKeyboardState(previous);}
+    ~ScriptedKeyboardState(){
+        tsf_fixture::scriptedKeys=outer;
+        SetKeyboardState(previous);
+    }
     ScriptedKeyboardState(const ScriptedKeyboardState&)=delete;
     ScriptedKeyboardState& operator=(const ScriptedKeyboardState&)=delete;
 };

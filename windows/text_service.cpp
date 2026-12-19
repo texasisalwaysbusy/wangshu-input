@@ -365,7 +365,9 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                next->owner!=press.owner||
                next->epoch!=press.epoch||next->edit!=press.edit||next->stamp!=press.stamp||
                next->generation!=press.generation||next->preedit!=press.preedit)continue;
-            if(edited&&(next->order<=press.order||next->modifiers!=press.modifiers||
+            // Caps Lock may differ between adjacent keys. staleInput still
+            // checks all modifiers for each individual inquiry and dispatch.
+            if(edited&&(next->order<=press.order||((next->modifiers^press.modifiers)&~8u)||
                        (press.modifiers&6u)||(!press.printable&&!next->printable)))continue;
             next->stamp=revision;
             if(edited)next->preedit=!buffer.empty();
