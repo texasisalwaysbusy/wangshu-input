@@ -29,7 +29,8 @@ inline bool sameCaret(ITfContext* context,TfEditCookie cookie,ITfRange* expected
         SUCCEEDED(fresh->CompareEnd(cookie,expected,TF_ANCHOR_END,&end))&&!end;
 }
 
-inline bool complexNeighbor(TfEditCookie cookie,ITfRange* caret) {
+template<class Allowed>
+inline bool complexNeighbor(TfEditCookie cookie,ITfRange* caret,Allowed allowed) {
     voice_position::Range around;
     if (FAILED(voice_position::clone(caret,around))) return false;
     LONG left=0,right=0;
@@ -37,7 +38,7 @@ inline bool complexNeighbor(TfEditCookie cookie,ITfRange* caret) {
         FAILED(around->ShiftEnd(cookie,2,&right,nullptr))||right<0||right>2) return false;
     WCHAR text[5]{};
     ULONG read=0;
-    if (FAILED(around->GetText(cookie,0,text,5,&read))||read!=static_cast<ULONG>(right-left)) return false;
+    if (!allowed()||FAILED(around->GetText(cookie,0,text,5,&read))||read!=static_cast<ULONG>(right-left)) return false;
     return std::any_of(text,text+read,[](wchar_t unit){
         if (unit<128) return unit==L'\r'||unit==L'\n';
         if (unit>=0xd800&&unit<=0xdfff) return true;
@@ -88,6 +89,29 @@ inline bool confirmTarget(ITfContext* context, TfEditCookie cookie, ITfRange* ca
     return SUCCEEDED(endResult)&&end&&SUCCEEDED(full->ShiftEndToRange(cookie,end.get(),TF_ANCHOR_END))&&
         SUCCEEDED(voice_position::readChecked(cookie,full.get(),text,false,allowed))&&
         text==expected.text&&allowed()&&sameCaret(context,cookie,caret);
+}
+
+// Check the actual mutation range and both sides of the cluster, even when
+// a same-length replacement leaves the caret at the original offset.
+template<class Allowed>
+inline bool matchesBoundary(TfEditCookie cookie, ITfRange* range, const Plan& plan, Allowed allowed) {
+    voice_position::Range boundary;
+    if (FAILED(voice_position::clone(range,boundary))) return false;
+    const auto& text=plan.before.text;
+    const auto caret=plan.before.caret;
+    auto begin=plan.begin;
+    if (begin) {
+        --begin;
+        if (begin && text[begin]>=0xdc00 && text[begin]<=0xdfff) --begin;
+    }
+    const auto left=-static_cast<LONG>(plan.begin-begin);
+    const auto right=static_cast<LONG>(std::min<size_t>(2,text.size()-caret));
+    LONG movedLeft=0,movedRight=0;
+    if (FAILED(boundary->ShiftStart(cookie,left,&movedLeft,nullptr)) || movedLeft!=left ||
+        FAILED(boundary->ShiftEnd(cookie,2,&movedRight,nullptr)) || movedRight!=right) return false;
+    std::wstring observed;
+    return SUCCEEDED(voice_position::readChecked(cookie,boundary.get(),observed,true,allowed)) &&
+        observed.size()==caret-begin+right && text.compare(begin,observed.size(),observed)==0;
 }
 
 template<class Allowed>

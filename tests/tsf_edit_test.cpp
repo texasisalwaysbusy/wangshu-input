@@ -4,7 +4,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <functional>
-struct Document{std::wstring value=L"beforeafter";LONG cursor=6,selectionEnd=-1;bool noFull=false,noRead=false,noSelection=false,ignoreMove=false,writeThenFail=false;std::function<void()> onRead,afterWrite;std::function<void(LONG,LONG)> onRangeRead;bool denyText=false,denyComposition=false,denySelection=false,nullComposition=false;int textWrites=0;};
+struct Document{std::wstring value=L"beforeafter";LONG cursor=6,selectionEnd=-1;bool noFull=false,noRead=false,noSelection=false,ignoreMove=false,writeThenFail=false;std::function<void()> onRead,afterWrite,afterShiftEnd;std::function<void(LONG,LONG)> onRangeRead;bool denyText=false,denyComposition=false,denySelection=false,nullComposition=false;int textWrites=0;};
 class Range final:public RangeStub {
 public:
     Document& doc;LONG start,end;
@@ -21,7 +21,13 @@ public:
         if(!actual)return E_POINTER;
         if(halt)return E_NOTIMPL;
         LONG next=static_cast<LONG>(std::max<long long>(start,std::min<long long>(doc.value.size(),static_cast<long long>(end)+requested)));
-        *actual=next-end;end=next;return S_OK;
+        *actual=next-end;
+        end=next;
+        if(doc.afterShiftEnd){
+            auto callback=std::exchange(doc.afterShiftEnd,{});
+            callback();
+        }
+        return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetText(TfEditCookie,DWORD flags,WCHAR* out,ULONG max,ULONG* count) override{if(doc.onRead){auto fn=std::move(doc.onRead);doc.onRead={};fn();}if(doc.onRangeRead)doc.onRangeRead(start,end);if(doc.noRead)return E_ACCESSDENIED;auto s=doc.value.substr(start,end-start);*count=std::min<ULONG>(max,s.size());std::copy_n(s.data(),*count,out);if((flags&TF_TF_MOVESTART)&&!doc.ignoreMove)start+=*count;return S_OK;}
     HRESULT STDMETHODCALLTYPE ShiftEndToRange(TfEditCookie,ITfRange* value,TfAnchor anchor) override{auto other=dynamic_cast<Range*>(value);if(!other||&other->doc!=&doc)return E_INVALIDARG;end=anchor==TF_ANCHOR_END?other->end:other->start;if(start>end)start=end;return S_OK;}
@@ -115,10 +121,14 @@ public:
         drop(editSink);
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE InWriteSession(TfClientId,BOOL* own) override{
+    std::optional<TfClientId> writeClient;
+    HRESULT lockResult=S_OK;
+    std::function<void()> onLockQuery;
+    HRESULT STDMETHODCALLTYPE InWriteSession(TfClientId id, BOOL* own) override {
         if(!own)return E_POINTER;
-        *own=ownWriteSession;
-        return S_OK;
+        if(onLockQuery)onLockQuery();
+        *own=ownWriteSession || (writeClient && *writeClient==id);
+        return lockResult;
     }
     ITfDocumentMgr* documentManager=nullptr; // weak, owned by the manager fixture
     HRESULT STDMETHODCALLTYPE GetDocumentMgr(ITfDocumentMgr** out)override{if(!out)return E_POINTER;*out=documentManager;if(*out)(*out)->AddRef();return *out?S_OK:E_FAIL;}
@@ -139,7 +149,25 @@ public:
     std::function<void()> beforeInsertionQuery;
     TF_SELECTIONSTYLE selectionStyle{TF_AE_NONE,FALSE};
     HRESULT STDMETHODCALLTYPE GetSelection(TfEditCookie,ULONG,ULONG,TF_SELECTION* out,ULONG* count) override{if(doc.noSelection){out->range=nullptr;*count=0;return E_FAIL;}out->range=new Range(doc,std::min(doc.cursor,doc.selectionEnd<0?doc.cursor:doc.selectionEnd),std::max(doc.cursor,doc.selectionEnd<0?doc.cursor:doc.selectionEnd));out->style=selectionStyle;*count=1;return S_OK;}
-    HRESULT STDMETHODCALLTYPE RequestEditSession(TfClientId,ITfEditSession* edit,DWORD flags,HRESULT* result) override{if(deferSynchronous||(deferred&&!(flags&TF_ES_SYNC))){edit->AddRef();queued.push_back(edit);*result=TF_S_ASYNC;}else *result=edit->DoEditSession(99);if((flags&TF_ES_READWRITE)==TF_ES_READ&&afterRead){auto fn=std::move(afterRead);afterRead={};fn();}return S_OK;}
+    HRESULT STDMETHODCALLTYPE RequestEditSession(TfClientId id, ITfEditSession* edit,
+                                                  DWORD flags, HRESULT* result) override {
+        if(deferSynchronous || (deferred && !(flags&TF_ES_SYNC))){
+            edit->AddRef();
+            queued.push_back(edit);
+            *result=TF_S_ASYNC;
+        }else{
+            const auto previous=writeClient;
+            if((flags&TF_ES_READWRITE)==TF_ES_READWRITE)writeClient=id;
+            *result=edit->DoEditSession(99);
+            writeClient=previous;
+        }
+        if((flags&TF_ES_READWRITE)==TF_ES_READ && afterRead){
+            auto fn=std::move(afterRead);
+            afterRead={};
+            fn();
+        }
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE InsertTextAtSelection(TfEditCookie,DWORD flags,const WCHAR*,LONG,ITfRange** out) override{
         if(!(flags&TF_IAS_QUERYONLY))return E_INVALIDARG;
         if(beforeInsertionQuery){auto callback=std::exchange(beforeInsertionQuery,{});callback();}

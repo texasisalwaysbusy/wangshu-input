@@ -3,9 +3,10 @@
 #include "tsf_edit_test.cpp"
 #undef main
 
+#include "tsf_edit_record.h"
+
 int main() {
     try {
-        const ScriptedKeyboardState keyState;
         moduleHandle=GetModuleHandleW(nullptr);
         auto* service=new TextService;
         auto* manager=new Manager;
@@ -24,13 +25,15 @@ int main() {
               "activate production TSF key service in the fixture");
 
         constexpr LPARAM message=0x000e0001;
-        auto preflight=[&](Context* context) {
+        auto preflight=[&](Context* context, bool shift=false) {
+            const ScriptedKeyboardState keyState(shift);
             BOOL eaten=FALSE;
             if (FAILED(service->OnTestKeyDown(context,VK_BACK,message,&eaten)))
                 throw std::runtime_error("backspace preflight failed");
             return eaten!=FALSE;
         };
-        auto dispatch=[&](Context* context) {
+        auto dispatch=[&](Context* context, bool shift=false) {
+            const ScriptedKeyboardState keyState(shift);
             BOOL eaten=FALSE;
             if (FAILED(service->OnKeyDown(context,VK_BACK,message,&eaten)))
                 throw std::runtime_error("backspace dispatch failed");
@@ -61,6 +64,18 @@ int main() {
         deletes(L"\u1100\u1161\u11a8","Hangul Jamo cluster is deleted together");
         deletes(L"\u0915\u094d\u0937","Indic conjunct is deleted together");
 
+        complex();
+        bool shifted = false;
+        unsigned neighborhoodReads = 0;
+        first->doc.afterShiftEnd = [&] {
+            shifted = true;
+            first->scope = IS_PASSWORD;
+        };
+        first->doc.onRead = [&] { ++neighborhoodReads; };
+        const bool claimedPrivate = preflight(first);
+        std::cout << "PRIVATE_NEIGHBOR shifted=" << shifted << " reads=" << neighborhoodReads << "\n";
+        check(shifted && !claimedPrivate && !neighborhoodReads && !first->doc.textWrites,
+              "password transition while extending the probe prevents the first read");
         set(L"ABC",2);
         first->doc.noFull=true;
         check(!preflight(first)&&!dispatch(first)&&first->doc.textWrites==0&&first->fullReads==0,
@@ -74,9 +89,11 @@ int main() {
               "noncollapsed selection remains owned by the editor");
         complex();
         {
-            const ScriptedKeyboardState modified(true);
-            check(!preflight(first)&&!dispatch(first)&&first->doc.value==accent,
+            check(!preflight(first,true)&&!dispatch(first,true)&&first->doc.value==accent,
                   "modified backspace remains owned by the editor");
+            const ScriptedKeyboardState previousShift(true);
+            deletes(L"e\u0301","plain key is isolated from previous thread modifiers");
+            check((GetKeyState(VK_SHIFT)&0x8000)!=0,"restore the fixture thread modifier after dispatch");
         }
         complex();
         first->scope=IS_PASSWORD;
@@ -193,7 +210,235 @@ int main() {
                   "deletion-range reentry consumes the key and leaves the changed field intact");
         }
 
+        first->supportsEditSink = true;
+        service->OnSetFocus(TRUE);
+        check(first->editSink != nullptr, "synthetic editor has a real TSF edit sink");
+        enum class Event { OwnWrite, NestedKey, FailedQuery, MissingRecord, Empty };
+        for (auto event : {Event::OwnWrite, Event::NestedKey, Event::FailedQuery,
+                           Event::MissingRecord, Event::Empty}) {
+            complex();
+            check(preflight(first), "claim before inspecting a host notification");
+            bool consumed = false;
+            auto* record = new SelectionEditRecord(event == Event::NestedKey, nullptr, nullptr);
+            first->ownWriteSession = event == Event::OwnWrite;
+            if (event == Event::NestedKey) record->onSelection = [&] { consumed = dispatch(first); };
+            record->failUpdates = event == Event::FailedQuery;
+            auto* sink = first->editSink;
+            sink->AddRef();
+            auto result = sink->OnEndEdit(first, 99, event == Event::MissingRecord ? nullptr : record);
+            sink->Release();
+            record->Release();
+            first->ownWriteSession = false;
+            if (event != Event::NestedKey) consumed = dispatch(first);
+            if (event == Event::Empty) {
+                check(SUCCEEDED(result) && consumed && first->doc.textWrites == 1 && first->selections == 1 &&
+                      first->doc.value == L"AZ" && first->doc.cursor == 1,
+                      "normal deletion resumes after nested and uncertain notifications");
+            } else {
+                check(SUCCEEDED(result) && consumed && !first->doc.textWrites && !first->selections &&
+                      first->doc.value == accent && first->doc.cursor == 3,
+                      "nested and uncertain notifications prevent writes");
+            }
+        }
+        auto notify = [&](bool selection, bool text, bool scope) {
+            auto* record = new SelectionEditRecord(selection, text ? &first->doc : nullptr,
+                                                   scope ? &first->doc : nullptr);
+            auto* sink = first->editSink;
+            sink->AddRef();
+            auto result = sink->OnEndEdit(first, 99, record);
+            sink->Release();
+            record->Release();
+            if (FAILED(result)) throw std::runtime_error("edit notification failed");
+        };
+        for (int mode = 0; mode < 4; ++mode) {
+            complex();
+            check(preflight(first), "claim before a same-offset host notification");
+            notify(mode == 1, mode == 2, mode == 3);
+            const bool consumed = dispatch(first);
+            const bool preserved = first->doc.value == accent && first->doc.textWrites == 0 &&
+                                   first->selections == 0 && first->doc.cursor == 3;
+            const bool normal = first->doc.value == L"AZ" && first->doc.textWrites == 1 &&
+                                first->selections == 1 && first->doc.cursor == 1;
+            check(consumed && (mode ? preserved : normal),
+                  "only a meaningful edit notification cancels a pending deletion");
+        }
+        enum class Signal { Notice, Unlock, Unknown };
+        for (auto signal : {Signal::Notice, Signal::Unlock, Signal::Unknown}) {
+            for (bool status : {false, true}) {
+                for (bool extend : {false, true}) {
+                    set(accent, 3);
+                    check(preflight(first), "claim before final scope callback");
+                    const std::wstring expected = extend ? L"Ae\u0301\u0302" : replacement;
+                    bool rangeSeen = false, prefixSeen = false, triggered = false;
+                    auto change = [&] {
+                        if (triggered || first->doc.textWrites) return;
+                        triggered = true;
+                        first->doc.value = expected;
+                        if (signal == Signal::Notice) notify(false, true, false);
+                        if (signal == Signal::Unlock) first->writeClient.reset();
+                        if (signal == Signal::Unknown) first->lockResult = E_FAIL;
+                    };
+                    first->doc.onRangeRead = [&](LONG left, LONG right) {
+                        if (left == 1 && right == 3) rangeSeen = true;
+                        if (rangeSeen && left == 0 && right == 3) prefixSeen = true;
+                        if (prefixSeen && left == 0 && right == 4 && !triggered) {
+                            if (status) first->onStatus = change;
+                            else first->onInputScope = change;
+                        }
+                    };
+                    const bool consumed = dispatch(first);
+                    first->doc.onRangeRead = {};
+                    first->onStatus = {};
+                    first->onInputScope = {};
+                    first->lockResult = S_OK;
+                    check(!first->writeClient && triggered && consumed && first->doc.value == expected && first->doc.cursor == 3 &&
+                          first->doc.textWrites == 0 && first->selections == 0,
+                          "a final notification or lost write lock cancels the deletion");
+                }
+            }
+        }
+        complex();
+        first->doc.afterWrite = [&] { first->writeClient.reset(); };
+        check(preflight(first) && dispatch(first) && first->doc.value == L"AZ" &&
+              first->doc.textWrites == 1 && !first->selections && !first->writeClient,
+              "losing the write lock after deletion prevents caret writes and replay");
+        complex();
+        first->lockResult = E_FAIL;
+        check(preflight(first) && dispatch(first) && first->doc.value == accent &&
+              !first->doc.textWrites && !first->selections && !first->writeClient,
+              "a failed lock query prevents deletion even if the returned flag is true");
+        first->lockResult = S_OK;
+        deletes(L"e\u0301", "a fresh locked session can delete after a lock failure");
+
+        service->OnSetFocus(FALSE);
+        first->supportsEditSink = false;
+        service->OnSetFocus(TRUE);
+        // Reenter at every write-lock query. Treat text writes already made
+        // as final and never move the replacement selection or read private text.
+        complex();
+        unsigned beforeText = 0, beforeSelectionLock = 0;
+        first->onLockQuery = [&] {
+            if (!first->doc.textWrites) ++beforeText;
+            else if (!first->selections) ++beforeSelectionLock;
+        };
+        const bool lockedDeletion = preflight(first) && dispatch(first);
+        first->onLockQuery = {};
+        check(lockedDeletion && beforeText && beforeSelectionLock && first->selections == 1,
+              "discover lock checks before both writes");
+        unsigned lockFailures = 0;
+        for (bool afterText : {false, true}) {
+            const auto queries = afterText ? beforeSelectionLock : beforeText;
+            for (bool makePrivate : {false, true}) {
+                for (unsigned trigger = 1; trigger <= queries; ++trigger) {
+                    complex();
+                    unsigned index = 0, reads = 0;
+                    bool fired = false;
+                    first->onLockQuery = [&] {
+                        if (first->selections || bool(first->doc.textWrites) != afterText ||
+                            ++index != trigger) return;
+                        fired = true;
+                        if (makePrivate) first->scope = IS_PASSWORD;
+                        else first->doc.cursor = 0;
+                    };
+                    first->doc.onRangeRead = [&](LONG, LONG) {
+                        if (fired && makePrivate) ++reads;
+                    };
+                    const bool consumed = preflight(first) && dispatch(first);
+                    first->onLockQuery = {};
+                    first->doc.onRangeRead = {};
+                    if (consumed && fired && !reads && !first->selections &&
+                        first->doc.value == (afterText ? L"AZ" : accent) &&
+                        first->doc.textWrites == int(afterText) && (makePrivate || !first->doc.cursor)) continue;
+                    ++lockFailures;
+                    std::cout << "LOCK_CHANGE written=" << afterText << " private=" << makePrivate
+                              << " query=" << trigger << " fired=" << fired << " reads=" << reads
+                              << " writes=" << first->doc.textWrites << " selections=" << first->selections << "\n";
+                }
+            }
+        }
+        std::cout << "LOCK_CHECKS before=" << beforeText << " after=" << beforeSelectionLock
+                  << " failures=" << lockFailures << "\n";
+        check(!lockFailures, "lock callbacks cannot redirect text, selection or private reads");
+
         const std::wstring longText = accent + std::wstring(4096, L'x');
+        // Invalidate the lock during each multi-step part of the deletion.
+        // After SetSelection the first write is final, so test for further reads.
+        enum class Stage { Snapshot, Target, AfterText, AfterSelection };
+        enum class Fault { Lost, Error, Ambiguous, Private };
+        unsigned violations = 0;
+        for (auto stage : {Stage::Snapshot, Stage::Target, Stage::AfterText, Stage::AfterSelection}) {
+            for (auto fault : {Fault::Lost, Fault::Error, Fault::Ambiguous, Fault::Private}) {
+                set(longText, 3);
+                check(preflight(first), "claim before lock or scope changes");
+                bool fired = false;
+                unsigned laterReads = 0;
+                auto revoke = [&] {
+                    fired = true;
+                    switch (fault) {
+                        case Fault::Lost: first->writeClient.reset(); break;
+                        case Fault::Error: first->lockResult = E_FAIL; break;
+                        case Fault::Ambiguous: first->lockResult = S_FALSE; break;
+                        case Fault::Private: first->scope = IS_PASSWORD; break;
+                    }
+                };
+                first->doc.onRangeRead = [&](LONG left, LONG right) {
+                    if (fired) {
+                        ++laterReads;
+                    } else if ((stage == Stage::Snapshot && left == 0 && right == 4100) ||
+                               (stage == Stage::Target && left == 1 && right == 3) ||
+                               (stage == Stage::AfterSelection && first->selections)) {
+                        revoke();
+                    }
+                };
+                if (stage == Stage::AfterText) first->doc.afterWrite = revoke;
+                const bool consumed = dispatch(first);
+                first->doc.onRangeRead = {};
+                first->doc.afterWrite = {};
+                first->lockResult = S_OK;
+                const bool written = stage == Stage::AfterText || stage == Stage::AfterSelection;
+                const auto expected = written ? longText.substr(0, 1) + longText.substr(3) : longText;
+                std::cout << "LOCK stage=" << static_cast<int>(stage) << " fault=" << static_cast<int>(fault)
+                          << " fired=" << fired << " later=" << laterReads << " writes=" << first->doc.textWrites
+                          << " selections=" << first->selections << "\n";
+                if (!fired || !consumed || laterReads || first->writeClient || first->doc.value != expected ||
+                    first->doc.textWrites != int(written) || first->selections != int(stage == Stage::AfterSelection))
+                    ++violations;
+            }
+        }
+        check(!violations, "no more reads, writes or retries after lock or scope loss");
+
+        // A status callback can make the field private after a successful
+        // scope check, before the next chunk of the same read.
+        unsigned privateAfterStatus = 0;
+        for (bool inPreflight : {true, false}) {
+            set(longText, 3);
+            if (!inPreflight) check(preflight(first), "claim before status changes scope");
+            bool armed = false, switched = false;
+            unsigned reads = 0;
+            first->doc.onRangeRead = [&](LONG left, LONG right) {
+                if (switched) ++reads;
+                if (armed || left != 0 || right != static_cast<LONG>(longText.size())) return;
+                armed = true;
+                first->onInputScope = [&] {
+                    if (!switched) first->onStatus = [&] {
+                        switched = true;
+                        first->scope = IS_PASSWORD;
+                    };
+                };
+            };
+            const bool result = inPreflight ? preflight(first) : dispatch(first);
+            first->doc.onRangeRead = {};
+            first->onStatus = {};
+            first->onInputScope = {};
+            std::cout << "PRIVATE_STATUS preflight=" << inPreflight << " switched=" << switched
+                      << " reads=" << reads << " writes=" << first->doc.textWrites << "\n";
+            check(armed && switched && result != inPreflight && !first->doc.textWrites &&
+                  !first->selections && first->doc.value == longText,
+                  "status callback switching to password cancels deletion");
+            privateAfterStatus += reads;
+        }
+        check(!privateAfterStatus, "status change to password blocks the next text read");
+
         unsigned totalPrivateReads = 0;
         for (bool inPreflight : {true, false}) {
             set(longText, 3);

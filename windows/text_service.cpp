@@ -317,6 +317,8 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     bool voicePositionEdited=false;
     bool voiceWriteStarted=false;
     unsigned long long hostEditRevision=0;
+    unsigned long long backspaceEditRevision=0;
+    unsigned editNotificationDepth=0;
     bool voiceStopInProgress=false,voiceSapiStarting=false;
     bool calculationAssociation=false;std::string associationPersonalRevision,associationLearningRevision;
     std::string calculation;wangshu::context_math::Kind calculationKind=wangshu::context_math::Kind::Value;std::shared_ptr<const wangshu::voice_position::Snapshot> calculationPosition;ITfContext* calculationTarget=nullptr;unsigned long long calculationGeneration=0;
@@ -355,7 +357,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     struct BackspaceClaim {
         std::shared_ptr<ITfContext> owner;
         wangshu::grapheme_backspace::Plan plan;
-        unsigned long long revision, epoch;
+        unsigned long long revision, epoch, editRevision;
         LPARAM message;
     };
     std::unique_ptr<BackspaceClaim> backspaceClaim;
@@ -841,6 +843,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     void detachTextEditSink(){
         pendingHostEdit.reset();
         ++textEditBinding;
+        ++backspaceEditRevision;
         auto* source=std::exchange(textEditSource,nullptr);
         auto* context=std::exchange(textEditContext,nullptr);
         const auto cookie=std::exchange(textEditCookie,TF_INVALID_COOKIE);
@@ -1537,42 +1540,68 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         if(FAILED(requested))return requested;
         return result==TF_S_ASYNC?E_ABORT:result;
     }
+    bool deletionCurrent(ITfContext* context, unsigned long long stamp,
+                         unsigned long long epoch, unsigned long long edit) {
+        return !editNotificationDepth && edit == backspaceEditRevision && backspaceCurrent(context,stamp,epoch) &&
+            edit == backspaceEditRevision;
+    }
+    bool ownsDeletion(const BackspaceClaim& claim) const {
+        return !editNotificationDepth && claim.editRevision == backspaceEditRevision && ownsBackspace(claim.revision,claim.epoch);
+    }
     std::unique_ptr<BackspaceClaim> prepareBackspace(ITfContext* context,LPARAM message) noexcept {
         try{
-            const auto stamp=revision, epoch=focusEpoch;
-            if(!plainBackspace()||!backspaceCurrent(context,stamp,epoch))return {};
+            const auto stamp=revision, epoch=focusEpoch, edit=backspaceEditRevision;
+            if(!plainBackspace()||!deletionCurrent(context,stamp,epoch,edit))return {};
             context->AddRef();
             auto owner=std::shared_ptr<ITfContext>(context,[](ITfContext* value){value->Release();});
             std::optional<wangshu::grapheme_backspace::Plan> plan;
             auto result=runSynchronousEdit(context,TF_ES_READ,[&](TfEditCookie cookie)->HRESULT{
                 VoiceGuard guard(context,true);
-                auto current=[&]{return backspaceCurrent(context,stamp,epoch);};
+                auto current=[&]{return deletionCurrent(context,stamp,epoch,edit);};
                 if(!current()||FAILED(guard.DoEditSession(cookie))||!current())return E_ABORT;
+                // Status and focus queries may change the input scope themselves.
+                // Check the scope after those callbacks, before each text read.
+                auto allowed=[&] {
+                    return current() && SUCCEEDED(guard.DoEditSession(cookie)) &&
+                        current() && SUCCEEDED(guard.DoEditSession(cookie)) &&
+                        !editNotificationDepth && backspaceEditRevision==edit && ownsBackspace(stamp,epoch);
+                };
                 auto caret=wangshu::grapheme_backspace::collapsedCaret(context,cookie);
-                if(!caret||!wangshu::grapheme_backspace::complexNeighbor(cookie,caret.get())||
-                    !current()||FAILED(guard.DoEditSession(cookie))||!current())return E_ABORT;
-                auto allowed=[&]{return current()&&SUCCEEDED(guard.DoEditSession(cookie))&&current();};
+                if(!caret||!wangshu::grapheme_backspace::complexNeighbor(cookie,caret.get(),allowed)||
+                    !allowed())return E_ABORT;
                 plan=wangshu::grapheme_backspace::prepare(context,cookie,caret.get(),allowed);
                 if(!plan||FAILED(guard.DoEditSession(cookie)))return E_ABORT;
                 return S_OK;
             });
-            if(FAILED(result)||!plan||!backspaceCurrent(context,stamp,epoch))return {};
+            if(FAILED(result)||!plan||!deletionCurrent(context,stamp,epoch,edit))return {};
             return std::make_unique<BackspaceClaim>(BackspaceClaim{
-                std::move(owner),std::move(*plan),stamp,epoch,message});
+                std::move(owner),std::move(*plan),stamp,epoch,edit,message});
         }catch(...){return {};}
     }
     void applyBackspace(ITfContext* context,LPARAM message,const BackspaceClaim& claim) noexcept {
         try{
-            auto current=[&]{return backspaceCurrent(context,claim.revision,claim.epoch);};
+            auto current=[&]{return deletionCurrent(context,claim.revision,claim.epoch,claim.editRevision);};
             if(context!=claim.owner.get()||message!=claim.message||!plainBackspace()||!current())return;
             const auto& plan=claim.plan;
             const auto result=runSynchronousEdit(context,TF_ES_READWRITE,[&](TfEditCookie cookie)->HRESULT{
+                // Check the actual TSF client lock inside DoEditSession. A successful
+                // request alone cannot establish ownership across reentrant calls.
+                auto locked=[&] {
+                    BOOL own=FALSE;
+                    return ownsDeletion(claim) && context->InWriteSession(client,&own)==S_OK &&
+                        own && ownsDeletion(claim);
+                };
                 VoiceGuard guard(context,true);
-                if(!current()||FAILED(guard.DoEditSession(cookie))||!current())return E_ABORT;
+                if(!locked()||!current()||FAILED(guard.DoEditSession(cookie))||!current())return E_ABORT;
                 auto caret=wangshu::grapheme_backspace::collapsedCaret(context,cookie);
                 if(!caret||plan.insideCluster)return E_ABORT;
                 wangshu::voice_position::Snapshot before;
-                auto allowed=[&]{return current()&&SUCCEEDED(guard.DoEditSession(cookie))&&current();};
+                // Lock and status queries can change the field. End each chunk's
+                // checks with its scope and local ownership, including on readback.
+                auto allowed=[&] {
+                    return locked() && current() && SUCCEEDED(guard.DoEditSession(cookie)) &&
+                        current() && locked() && SUCCEEDED(guard.DoEditSession(cookie)) && ownsDeletion(claim);
+                };
                 if(FAILED(wangshu::voice_position::captureChecked(context,cookie,before,false,allowed))||!(before==plan.before)||
                     !current()||FAILED(guard.DoEditSession(cookie))||!current()||
                     !wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get()))return E_ABORT;
@@ -1582,12 +1611,17 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 if(!range||!current()||FAILED(guard.DoEditSession(cookie))||!current()||
                     !wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get()))return E_ABORT;
                 if(!wangshu::grapheme_backspace::confirmTarget(context,cookie,caret.get(),before,allowed)||
-                    !ownsBackspace(claim.revision,claim.epoch))return E_ABORT;
+                    !locked())return E_ABORT;
+                // The target can change during the final scope or status callbacks.
+                // Check its content and both adjacent scalars against the plan.
+                if(!wangshu::grapheme_backspace::matchesBoundary(cookie,range.get(),plan,allowed)||
+                    !allowed()||!wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get())||
+                    !ownsDeletion(claim))return E_ABORT;
                 auto expected=before.text;
                 expected.erase(plan.begin,before.caret-plan.begin);
                 const auto result=range->SetText(cookie,0,L"",0);
                 // Once a write was attempted, the key is consumed even if the host rejects or partly applies it.
-                if(FAILED(result)||!allowed())return E_ABORT;
+                if(FAILED(result)||!locked()||!allowed())return E_ABORT;
                 if(FAILED(range->Collapse(cookie,TF_ANCHOR_START))||!allowed())return E_ABORT;
                 // SetText may leave the caret at either anchor. Bind the one actually
                 // observed; a scope or focus query can synchronously move the selection.
@@ -1596,11 +1630,10 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                     observed=caret.get();
                     if(!wangshu::grapheme_backspace::sameCaret(context,cookie,observed))return E_ABORT;
                 }
-                // allowed() ends in host status/focus calls. Recheck scope after them,
-                // then compare the caret and check local ownership without another query.
-                if(!allowed()||FAILED(guard.DoEditSession(cookie))||
+                // Keep the selection tied to the observed caret after checking scope.
+                if(!allowed()||
                     !wangshu::grapheme_backspace::sameCaret(context,cookie,observed)||
-                    !ownsBackspace(claim.revision,claim.epoch))return E_ABORT;
+                    !ownsDeletion(claim))return E_ABORT;
                 TF_SELECTION selection{range.get(),{TF_AE_NONE,FALSE}};
                 if(FAILED(context->SetSelection(cookie,1,&selection))||!allowed())return E_ABORT;
                 wangshu::voice_position::Snapshot after;
@@ -1608,7 +1641,9 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                     after.text!=expected||after.caret!=plan.begin||!allowed())return E_ABORT;
                 return S_OK;
             });
-            if(!current())return;
+            // A normal own-client OnEndEdit can arrive after DoEditSession returns.
+            // It retires the proof, but the same key still owns local UI cleanup.
+            if(!backspaceCurrent(context,claim.revision,claim.epoch))return;
             clearCalculation();
             invalidatePending();
             status=SUCCEEDED(result)?L"":plan.insideCluster?L"请将光标移到字符边界后退格":L"无法确认整簇退格，请核对原文";
@@ -2725,12 +2760,18 @@ public:
         if(uiCandidates&&uiCandidates->target==c)endCandidateUI();
         return S_OK;
     }
-    static bool editHasUpdates(ITfEditRecord* record,DWORD flags,const GUID** properties,ULONG size){
+    static bool editHasUpdates(ITfEditRecord* record,DWORD flags,const GUID** properties,ULONG size,bool& known){
         IEnumTfRanges* updates=nullptr;
         ITfRange* range=nullptr;
         ULONG count=0;
-        const bool any=SUCCEEDED(record->GetTextAndPropertyUpdates(flags,properties,size,&updates))&&
-            updates&&updates->Next(1,&range,&count)==S_OK&&count==1&&range;
+        const auto result=record->GetTextAndPropertyUpdates(flags,properties,size,&updates);
+        if(result!=S_OK)known=false;
+        bool any=false;
+        if(SUCCEEDED(result)&&updates){
+            const auto next=updates->Next(1,&range,&count);
+            any=next==S_OK&&count==1&&range;
+            if(!any && !(next==S_FALSE&&count==0&&!range))known=false;
+        }
         drop(range);
         drop(updates);
         return any;
@@ -2781,15 +2822,26 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE OnEndEdit(ITfContext* context,TfEditCookie cookie,ITfEditRecord* record) override{
-        if(!context||!record||context!=textEditContext||!textEditAllowed())return S_OK;
+        if(!context||context!=textEditContext||!textEditAllowed())return S_OK;
+        // Host calls used to classify this notification can dispatch a pending key.
+        struct NotificationGuard {
+            unsigned& depth;
+            explicit NotificationGuard(unsigned& value):depth(value){++depth;}
+            ~NotificationGuard(){--depth;}
+        } guard(editNotificationDepth);
         const auto binding=textEditBinding;
         const auto voice=voiceGeneration,undo=voiceUndoGeneration;
         BOOL own=FALSE,selectionChanged=FALSE;
-        if(FAILED(context->InWriteSession(client,&own))||own)return S_OK;
-        const bool selection=SUCCEEDED(record->GetSelectionStatus(&selectionChanged))&&selectionChanged;
-        const bool text=editHasUpdates(record,TF_GTP_INCL_TEXT,nullptr,0);
+        if(!record || context->InWriteSession(client,&own)!=S_OK || own){
+            ++backspaceEditRevision;
+            return S_OK;
+        }
+        bool known=record->GetSelectionStatus(&selectionChanged)==S_OK;
+        const bool selection=known&&selectionChanged;
+        const bool text=editHasUpdates(record,TF_GTP_INCL_TEXT,nullptr,0,known);
         const GUID* scopeProperties[]={&GUID_PROP_INPUTSCOPE};
-        const bool scope=editHasUpdates(record,0,scopeProperties,1);
+        const bool scope=editHasUpdates(record,0,scopeProperties,1,known);
+        if(!known||selection||text||scope)++backspaceEditRevision;
         if(!selection&&!text&&!scope)return S_OK;
         auto* foreground=focused();
         const bool focusedHere=foreground==context;
