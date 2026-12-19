@@ -3,7 +3,7 @@ import android.view.*;import android.view.inputmethod.*;import android.text.Inpu
 import java.util.function.BooleanSupplier;
 class BaseService {public void onStartInput(EditorInfo e,boolean r){}public void onFinishInput(){}public void onWindowHidden(){}public void onUpdateSelection(int a,int b,int c,int d,int e,int f){}}
 final class WangshuIme extends BaseService {
- SplitSelection.Snapshot preeditSnapshot;InputConnection preeditOwner;final PreeditSelection preeditSelection=new PreeditSelection();boolean pendingCommitInFlight,candidateChoiceInFlight,inputEntryInFlight;final StringBuilder buffer=new StringBuilder();int inputSession,page;long shownGeneration,emojiSelectionRevision;boolean editing,phrasesOpen,password,numbers,math,suppressClipboardUntilChange;
+ SplitSelection.Snapshot preeditSnapshot;EntryField preeditField;InputConnection preeditOwner;final PreeditSelection preeditSelection=new PreeditSelection();boolean pendingCommitInFlight,candidateChoiceInFlight,inputEntryInFlight;final StringBuilder buffer=new StringBuilder();int inputSession,page;long shownGeneration,emojiSelectionRevision;boolean editing,phrasesOpen,password,numbers,math,suppressClipboardUntilChange;
  String[] current={};InputConnection connection;Runnable connectionHook;InputConnection getCurrentInputConnection(){InputConnection saved=connection;if(connectionHook!=null){Runnable r=connectionHook;connectionHook=null;r.run();}return saved;}
  final EditorActions editorActions=new EditorActions(this);BeforeCaretEditor beforeCaret;BeforeCaretEditor.Preview prefixPreview;BackspaceGesture backspaceGesture;
  static final class Handler {final List<Runnable> pending=new ArrayList<>();void postDelayed(Runnable r,long d){pending.add(r);}void removeCallbacks(Runnable r){pending.remove(r);}void removeCallbacksAndMessages(Object o){pending.clear();}void tick(){if(!pending.isEmpty())pending.remove(0).run();}}
@@ -12,13 +12,13 @@ final class WangshuIme extends BaseService {
  static class HeldVoice{SplitSelection.Snapshot before;boolean contextChanged;}HeldVoice heldVoice;static class LearningStore{static void cancelPendingAutomatic(){}}
  static class VoiceUndo{boolean atCaret(int a,int b){return false;}}VoiceUndo voiceUndo;void clearVoiceUndo(){voiceUndo=null;}
  void clearEmojiSearch(){} // Out of scope: the editor scenarios never enter the emoji panel.
- void stopClipboard(){}void syncClipboard(){}boolean voiceWork;Runnable voiceCancelHook;void cancelVoice(){voiceWork=false;if(voiceCancelHook!=null){Runnable r=voiceCancelHook;voiceCancelHook=null;r.run();}}boolean hasVoiceWork(){return voiceWork;}boolean privateInput(){return password;}void rebuild(){refresh();}void refresh(){shownGeneration++;shownInput=buffer.toString();shownSession=inputSession;shownModes=candidateModes();shownPage=page;shownDictionaryReady=DataFiles.ready;current=noCandidates?new String[0]:new String[]{"你","fixture"};}void refreshAfterCandidate(boolean b){refresh();}void toast(String s){}boolean hintVisible;void showDeleteHint(boolean b){hintVisible=b;}boolean emojiPanelActive(){return false;}int candidateModes(){return english?1:0;}int dp(int x){return x;}
+ void stopClipboard(){}void syncClipboard(){}boolean voiceWork;Runnable voiceCancelHook;void cancelVoice(){voiceWork=false;if(voiceCancelHook!=null){Runnable r=voiceCancelHook;voiceCancelHook=null;r.run();}}boolean hasVoiceWork(){return voiceWork;}void rebuild(){refresh();}void refresh(){shownGeneration++;shownInput=buffer.toString();shownSession=inputSession;shownModes=candidateModes();shownPage=page;shownDictionaryReady=DataFiles.ready;current=noCandidates?new String[0]:new String[]{"你","fixture"};}void refreshAfterCandidate(boolean b){refresh();}String message="";void toast(String s){message=s;}boolean hintVisible;void showDeleteHint(boolean b){hintVisible=b;}boolean emojiPanelActive(){return false;}int candidateModes(){return english?1:0;}int dp(int x){return x;}
  WangshuIme(InputConnection c){connection=c;createBackspace();EditorInfo info=new EditorInfo();ExtractedText initial=c.getExtractedText(new ExtractedTextRequest(),0);if(initial!=null){info.initialSelStart=initial.selectionStart;info.initialSelEnd=initial.selectionEnd;}onStartInput(info,false);}
  void appendPending(String s){buffer.append(s);updateEntryComposition(new TextWrite(this));}
  boolean fullSnapshot(){return snapshotFrom(connection)!=null;}
  boolean english,shownDictionaryReady=true,noCandidates,shownFuzzy;int shownSession,shownModes,shownPage;long shownRevision,shownLearningRevision;Set<FuzzyPinyin.Pair> shownRules=new HashSet<>();String shownInput="";TextWrite inputEntry;
  static final class DataFiles{static boolean ready=true;}static final class NativeBridge{static String punctuation(char c,boolean chinese){return chinese&&c==','?"，":String.valueOf(c);}}
- static final class Prefs {boolean getBoolean(String k,boolean d){return d;}}Prefs getSharedPreferences(String n,int m){return new Prefs();}EditorInfo getCurrentInputEditorInfo(){return new EditorInfo();}
+ static final class Prefs {boolean getBoolean(String k,boolean d){return d;}}Prefs getSharedPreferences(String n,int m){return new Prefs();}final EditorInfo testInfo=new EditorInfo();EditorInfo getCurrentInputEditorInfo(){return testInfo;}
  // Dictionary/candidate display is a deterministic synthetic boundary. The actual
  // key/space/enter/punctuation, TextWrite and commitCandidate bodies run below.
  boolean chooseBoundFromEntry(int i,long g,TextWrite origin){if(!candidatesReady())return false;CandidateClick click=new CandidateClick(this,g,origin);boolean accepted=commitCandidate(click,noCandidates?MixedComposition.raw(click.raw):"你");refreshAfterCandidate(accepted);return accepted;}
@@ -28,5 +28,10 @@ final class WangshuIme extends BaseService {
  void commandButton(){try{getClass().getDeclaredMethod("startLocalCommand").invoke(this);}catch(ReflectiveOperationException e){throw new IllegalStateException(e);}}
  int composingSession;
  boolean hostComposing;
+ CandidateClick capturedRow;
+ void captureRow(){capturedRow=new CandidateClick(this,shownGeneration,null);}
+ boolean commitRow(){return commitCandidate(capturedRow,"你");}
+ boolean currentRow(){return candidateClickCurrent(capturedRow);}
+ boolean currentAfterCommit(){return candidateAfterCommitCurrent(capturedRow);}
 PRODUCTION_METHODS
 }

@@ -28,6 +28,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     private boolean pendingCommitInFlight;
     private final PreeditSelection preeditSelection=new PreeditSelection();
     private InputConnection preeditOwner;
+    private EntryField preeditField;
     private SplitSelection.Snapshot preeditSnapshot;
     private final EditorActions editorActions=new EditorActions(this);
     private boolean editing=false,phrasesOpen=false;
@@ -616,6 +617,10 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             }
             if(c=='\\'){
                 if(!finishEntry(selected))return;
+                if(!selected.suffixCurrent.getAsBoolean()){
+                    toast("命令未开始，请核对正文和光标位置");
+                    return;
+                }
                 buffer.append(c);page=0;updateEntryComposition(new TextWrite(selected,buffer.toString()));return;
             }
             if((c>='a'&&c<='z')||(c>='A'&&c<='Z')||c=='\''||(command&&c>='0'&&c<='9')){
@@ -644,7 +649,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         finally{inputEntry=null;inputEntryInFlight=false;}
     }
     private void discardPreedit(){
-        preeditOwner=null;preeditSnapshot=null;
+        preeditOwner=null;preeditField=null;preeditSnapshot=null;
         buffer.setLength(0);
         page=0;
         shownGeneration++;
@@ -838,13 +843,17 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         final long generation,personalRevision,learningRevision;final int session,page,modes;
         final String raw;final String[] rows,values;final Set<FuzzyPinyin.Pair> rules;
         final boolean alias,fuzzy,dictionaryReady;final InputConnection owner;
+        final TextWrite entry;
+        final EntryField field;
         CandidateClick(WangshuIme host,long requestedGeneration,TextWrite origin){
+            field=host.preeditField;
             generation=requestedGeneration;session=host.shownSession;page=host.shownPage;modes=host.shownModes;
             raw=host.shownInput;rows=host.current;values=rows.clone();personalRevision=host.shownRevision;learningRevision=host.shownLearningRevision;
             rules=host.shownRules==null?null:new HashSet<>(host.shownRules);alias=raw.startsWith("\\");fuzzy=host.shownFuzzy;dictionaryReady=host.shownDictionaryReady;
             // Capture the editor last; any synchronous transition is detected
             // against the already-owned display fields before using this owner.
-            owner=origin==null?host.getCurrentInputConnection():origin.owner;
+            entry=origin==null?new TextWrite(host):origin;
+            owner=entry.owner;
         }
     }
     private boolean candidateClickFields(CandidateClick selected,boolean committed){
@@ -856,11 +865,15 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     }
     private boolean candidateClickCurrent(CandidateClick selected){
         if(selected.owner==null||selected.owner!=preeditOwner||!candidateClickFields(selected,false))return false;
-        InputConnection now=getCurrentInputConnection();return now==selected.owner&&now==preeditOwner&&candidateClickFields(selected,false);
+        InputConnection now=getCurrentInputConnection();
+        return now==selected.owner&&selected.field!=null&&selected.field.matches(getCurrentInputEditorInfo())
+                &&selected.field==preeditField&&now==preeditOwner&&candidateClickFields(selected,false);
     }
     private boolean candidateAfterCommitCurrent(CandidateClick selected){
         if(selected.owner==null||!candidateClickFields(selected,true))return false;
-        InputConnection now=getCurrentInputConnection();return now==selected.owner&&candidateClickFields(selected,true);
+        InputConnection now=getCurrentInputConnection();
+        return now==selected.owner&&selected.field!=null&&selected.field.matches(getCurrentInputEditorInfo())
+                &&candidateClickFields(selected,true);
     }
     private boolean rejectCandidateClick(){refresh();toast("候选或输入位置已改变，请重新选择；未自动重试");return false;}
     private boolean chooseBound(int index,long generation){return chooseBoundFromEntry(index,generation,null);}
@@ -937,14 +950,18 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                         if(candidateClickCurrent(selected))result=PendingTextCommit.sendBound(new PendingTextCommit.BoundHost(){
                             public boolean current(){return candidateClickCurrent(selected);}
                             public boolean commit(String text){
-                                return text.isEmpty()||(pendingTargetMatches(selected.owner,
-                                        ()->candidateClickFields(selected,false))&&insertEditorText(selected.owner,text));
+                                bindEntrySuffix(selected.entry,text);
+                                if(text.isEmpty())return true;
+                                if(!pendingTargetMatches(selected.owner,()->candidateClickFields(selected,false)))return false;
+                                boolean accepted=insertEditorText(selected.owner,text);
+                                if(selected.entry!=null)selected.entry.prefixAccepted=accepted;
+                                return accepted;
                             }
                             public boolean clearPendingIfCurrent(){
                                 if(!candidateClickCurrent(selected))return false;
                                 // No external call between the final ownership check
                                 // and these local changes to our pending composition.
-                                preeditOwner=null;preeditSnapshot=null;buffer.setLength(0);page=0;return true;
+                                preeditOwner=null;preeditField=null;preeditSnapshot=null;buffer.setLength(0);page=0;return true;
                             }
                         },value);
                     }
@@ -952,6 +969,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             }
         }catch(RuntimeException uncertain){result=PendingTextCommit.Result.UNCERTAIN;}
         finally{pendingCommitInFlight=false;}
+        retireAcceptedEntry(selected.entry,result);
         if(result!=PendingTextCommit.Result.ACCEPTED){toast(result==PendingTextCommit.Result.REJECTED?"编辑器未接受文字，待输入内容已保留":"输入状态或结果未确认，请核对编辑器；未自动重试");refresh();return false;}
         return true;
     }
@@ -1037,6 +1055,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             if(!prepareTextWrite(selected,false))return false;
         }else{
             PendingTextCommit.Result result=writeBound(selected,MixedComposition.raw(selected.raw),true);
+            retireAcceptedEntry(selected,result);
             if(result!=PendingTextCommit.Result.ACCEPTED){textWriteWarning(result);return false;}
         }
         page=0;refreshAfterCandidate(!selected.raw.isEmpty());
@@ -1046,8 +1065,16 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         if(!inputEntryInFlight||inputEntry==null||selected.owner!=inputEntry.owner||selected.session!=inputEntry.session||selected.modes!=inputEntry.modes)return;
         if(!textWriteCurrent(selected,selected.raw))return;
         boolean hadUndo=beforeCaret!=null&&beforeCaret.hasUndo();
+        boolean continuing=!inputEntry.raw.isEmpty();
         PendingTextCommit.Result result=writeBound(selected,value,false);
-        if(result!=PendingTextCommit.Result.ACCEPTED){textWriteWarning(result);return;}
+        if(result!=PendingTextCommit.Result.ACCEPTED){
+            if(continuing&&result==PendingTextCommit.Result.REJECTED){
+                try{toast("后续字符未获确认，请核对正文，避免重复输入");}
+                catch(RuntimeException ignored){/* Never replay a rejected suffix. */}
+                refreshAfterCandidate(false);
+            }else textWriteWarning(result);
+            return;
+        }
         if(hadUndo)refreshAfterCandidate(true);
         else if(phraseAssociation!=null)phraseAssociation.textEdited();
     }
@@ -1067,9 +1094,12 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         // The candidate strip owns preedit until the user confirms it.
         if(!textWriteCurrent(selected,selected.raw))return;
         if(preeditOwner==null){
+            EntryField field=new EntryField(getCurrentInputEditorInfo());
+            if(!textWriteCurrent(selected,selected.raw)||preeditOwner!=null)return;
             SplitSelection.Snapshot expected=snapshotFrom(selected.owner);
             if(!textWriteCurrent(selected,selected.raw)||preeditOwner!=null)return;
             preeditSnapshot=expected;
+            preeditField=field;
             preeditOwner=selected.owner;
         }
         refreshAfterCandidate(false);
@@ -1082,26 +1112,55 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     }
     private boolean pendingTargetMatches(InputConnection owner,BooleanSupplier localBinding){
         SplitSelection.Snapshot expected=preeditSnapshot;
-        // Hosts that withheld the initial full snapshot use the existing editor binding.
-        if(expected==null)return true;
+        EntryField field=preeditField;
+        if(field!=null&&!field.matches(getCurrentInputEditorInfo()))return false;
+        // A missing initial snapshot does not justify reading any more text.
+        if(expected==null)return field==preeditField&&localBinding.getAsBoolean();
         long selection=emojiSelectionRevision;
         if(privateInput()||getCurrentInputConnection()!=owner||preeditOwner!=owner
                 ||preeditSnapshot!=expected||selection!=emojiSelectionRevision||!localBinding.getAsBoolean())return false;
         // Keep the document read last. A scope or connection lookup can change the host.
         SplitSelection.Snapshot actual=writableSnapshot(owner);
-        return preeditOwner==owner&&preeditSnapshot==expected&&selection==emojiSelectionRevision
+        return (field==null||field.matches(getCurrentInputEditorInfo()))&&field==preeditField
+                &&preeditOwner==owner&&preeditSnapshot==expected&&selection==emojiSelectionRevision
                 &&sameVoiceSnapshot(expected,actual)&&localBinding.getAsBoolean();
+    }
+    // The host can reuse and mutate its EditorInfo. Copy the identifying fields.
+    private static final class EntryField {
+        final int id,type,options;
+        final String field,app;
+        final boolean present;
+        EntryField(EditorInfo info){
+            present=info!=null;
+            id=present?info.fieldId:0;
+            type=present?info.inputType:0;
+            options=present?info.imeOptions:0;
+            field=present?info.fieldName:null;
+            app=present?info.packageName:null;
+        }
+        boolean matches(EditorInfo info){
+            if(info==null)return !present;
+            return present&&id==info.fieldId&&type==info.inputType&&options==info.imeOptions
+                    &&java.util.Objects.equals(field,info.fieldName)&&java.util.Objects.equals(app,info.packageName);
+        }
     }
     private static final class TextWrite {
         final long generation;final int session,modes;final String raw;final InputConnection owner;
+        java.util.function.BooleanSupplier suffixCurrent=()->true;
+        SplitSelection.Snapshot prefixTarget;
+        EntryField prefixField;
+        boolean prefixAccepted;
         TextWrite(WangshuIme host){
             generation=host.shownGeneration;session=host.inputSession;modes=host.candidateModes();raw=host.buffer.toString();
             // Ownership acquisition may reenter; fields above must precede it.
             owner=host.getCurrentInputConnection();
         }
         // Local continuation after a known append/clear: preserve provenance.
-        TextWrite(TextWrite source,String pending,int currentModes){generation=source.generation;session=source.session;modes=currentModes;owner=source.owner;raw=pending;}
-        TextWrite(TextWrite source,String pending){generation=source.generation;session=source.session;modes=source.modes;owner=source.owner;raw=pending;}
+        TextWrite(TextWrite source,String pending,int currentModes){
+            generation=source.generation;session=source.session;modes=currentModes;owner=source.owner;raw=pending;
+            suffixCurrent=source.suffixCurrent;
+        }
+        TextWrite(TextWrite source,String pending){this(source,pending,source.modes);}
     }
     private boolean textWriteFields(TextWrite selected,String pending){
         return selected.session==inputSession&&selected.modes==candidateModes()&&pending.equals(buffer.toString())
@@ -1118,6 +1177,50 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         boolean voice=hasVoiceWork();if(!textWriteCurrent(selected,selected.raw))return false;
         if(voice)cancelVoice();return textWriteCurrent(selected,selected.raw);
     }
+    // The first commit may clear preedit while its key still has work to do.
+    // Keep the original text, selection and field only for that key's lifetime.
+    private void bindEntrySuffix(TextWrite entry,String prefix){
+        if(entry==null||entry.raw.isEmpty())return;
+        SplitSelection.Snapshot before=preeditSnapshot;
+        entry.prefixTarget=before;
+        entry.prefixField=preeditField;
+        if(!inputEntryInFlight)return;
+        long movement=preeditSelection.externalRevision();
+        EntryField initial=preeditField;
+        BooleanSupplier bound=()->{
+            if(initial==null||!initial.present||!textWriteCurrent(entry,""))return false;
+            return initial.matches(getCurrentInputEditorInfo())
+                    &&preeditSelection.externalRevision()==movement&&!hostReportsComposing()&&textWriteFields(entry,"");
+        };
+        entry.suffixCurrent=()->{
+            if(!bound.getAsBoolean())return false;
+            // Preserve the existing no-snapshot path without probing private text.
+            if(before==null)return true;
+            if(privateInput()||!bound.getAsBoolean())return false;
+            SplitSelection.Snapshot after=writableSnapshot(entry.owner);
+            boolean matches=prefix.isEmpty()?sameVoiceSnapshot(before,after)
+                    :verifiedCandidateInsertion(before,after,entry.raw,prefix);
+            if(!matches||!bound.getAsBoolean())return false;
+            // The first read and ownership lookup can themselves change selection.
+            SplitSelection.Snapshot latest=writableSnapshot(entry.owner);
+            return sameVoiceSnapshot(after,latest)&&bound.getAsBoolean();
+        };
+    }
+    // An editor can accept the prefix, then change connections before we clear
+    // it. Retire only that exact preedit, never a new one with identical text.
+    private void retireAcceptedEntry(TextWrite entry,PendingTextCommit.Result result){
+        if(result!=PendingTextCommit.Result.STALE||entry==null||!entry.prefixAccepted||
+                entry.session!=inputSession||entry.generation!=shownGeneration||
+                entry.owner!=preeditOwner||entry.prefixField!=preeditField||
+                entry.prefixTarget!=preeditSnapshot||
+                !entry.raw.equals(buffer.toString()))return;
+        preeditOwner=null;
+        preeditField=null;
+        preeditSnapshot=null;
+        buffer.setLength(0);
+        page=0;
+        ++shownGeneration;
+    }
     // The entry point owns pendingCommitInFlight for this whole operation.
     // No new owner is captured after cleanup, and a direct write never clears
     // the caller's pending composition as a side effect.
@@ -1127,14 +1230,18 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         return PendingTextCommit.sendBound(new PendingTextCommit.BoundHost(){
             public boolean current(){return textWriteCurrent(selected,selected.raw);}
             public boolean commit(String text){
+                if(clearPending)bindEntrySuffix(selected,text);
                 if(text.isEmpty())return true;
                 if(clearPending&&!selected.raw.isEmpty()&&!pendingTargetMatches(selected.owner,
                         ()->textWriteFields(selected,selected.raw)))return false;
-                return insertEditorText(selected.owner,text);
+                if(!clearPending&&!selected.suffixCurrent.getAsBoolean())return false;
+                boolean accepted=insertEditorText(selected.owner,text);
+                if(clearPending)selected.prefixAccepted=accepted;
+                return accepted;
             }
             public boolean clearPendingIfCurrent(){
                 if(!textWriteCurrent(selected,selected.raw))return false;
-                if(clearPending){preeditOwner=null;preeditSnapshot=null;buffer.setLength(0);page=0;}
+                if(clearPending){preeditOwner=null;preeditField=null;preeditSnapshot=null;buffer.setLength(0);page=0;}
                 return true;
             }
         },value);
@@ -1238,7 +1345,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         boolean hadUndo=beforeCaret!=null&&beforeCaret.hasUndo(),selected=editorActions.selecting;
         if(beforeCaret!=null)beforeCaret.invalidate();if(hasVoiceWork())cancelVoice();
         if(buffer.length()>0){buffer.deleteCharAt(buffer.length()-1);page=0;
-            if(buffer.length()==0){preeditOwner=null;preeditSnapshot=null;}
+            if(buffer.length()==0){preeditOwner=null;preeditField=null;preeditSnapshot=null;}
             refresh();
             return new BackspaceGesture.DeleteResult(true,false);}
         EditorActions.Deletion result=editorActions.deleteDetails(false);
@@ -1286,6 +1393,12 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         SplitSelection.Snapshot expected=preeditSnapshot;
         TextWrite selected=new TextWrite(this);
         if(!textWriteCurrent(selected,selected.raw)||expected!=preeditSnapshot)return false;
+        EntryField field=preeditField;
+        if(field!=null&&!field.matches(getCurrentInputEditorInfo())){
+            if(field!=preeditField||expected!=preeditSnapshot)return false;
+            discardPreedit();
+            return true;
+        }
         long selection=emojiSelectionRevision;
         SplitSelection.Snapshot actual=expected==null?null:snapshotFrom(selected.owner);
         if(!textWriteCurrent(selected,selected.raw)||expected!=preeditSnapshot

@@ -22,9 +22,10 @@ def block(signature):
    if not depth:return s[start:j+1]
   j+=1
  raise ValueError(signature)
-parts={name:block(sig) for name,sig in [('key','private void key(String key)'),('space','private void space()'),('punctuation','private void punctuation(char c)'),('finishRaw','private boolean finishRaw()'),('TextWrite','private static final class TextWrite'),('textWriteFields','private boolean textWriteFields('),('textWriteCurrent','private boolean textWriteCurrent(')]}
+parts={name:block(sig) for name,sig in [('field','private static final class EntryField'),('key','private void key(String key)'),('space','private void space()'),('punctuation','private void punctuation(char c)'),('finishRaw','private boolean finishRaw()'),('TextWrite','private static final class TextWrite'),('textWriteFields','private boolean textWriteFields('),('textWriteCurrent','private boolean textWriteCurrent(')]}
 code='''package org.wangshu.ime;
 public class MixedImeEntryChecks {
+ static class EditorInfo {int fieldId,inputType,imeOptions;String fieldName,packageName;}
  interface InputConnection {boolean commitText(String value,int caret);}
  boolean inputEntryInFlight,pendingCommitInFlight,candidateChoiceInFlight,password,english,numbers,math,shownDictionaryReady=true;StringBuilder buffer=new StringBuilder();int page,inputSession,shownSession,shownModes,updates,chooses,directs,refreshes;long shownGeneration;String shownInput="";TextWrite inputEntry;String committed="";Runnable onConnection=()->{};InputConnection owner=(v,c)->{committed+=v;return true;};
  InputConnection preeditOwner;
@@ -46,6 +47,6 @@ public class MixedImeEntryChecks {
 }
 '''
 p=out/'MixedImeEntryChecks.java';p.write_text(code);jdk=r.parent/'_local/bin'
-for name,cmd in [('compile',['java','-m','jdk.compiler/com.sun.tools.javac.Main','-encoding','UTF-8','-d',out,p,src/'MixedComposition.java',src/'PendingTextCommit.java']),('run',['java','-cp',out,'org.wangshu.ime.MixedImeEntryChecks'])]:
+for name,cmd in [('compile',['java','-m','jdk.compiler/com.sun.tools.javac.Main','-encoding','UTF-8','-d',out,p,src/'MixedComposition.java',src/'PendingTextCommit.java',src/'SplitSelection.java']),('run',['java','-cp',out,'org.wangshu.ime.MixedImeEntryChecks'])]:
  v=subprocess.run([str(x) for x in cmd],capture_output=True,text=True);(out/(name+'.txt')).write_text(v.stdout+v.stderr);print(v.stdout+v.stderr,end='');assert v.returncode==0
 (out/'source-receipt.json').write_text(json.dumps({'source_sha256':hashlib.sha256(s.encode()).hexdigest(),'method_sha256':{k:hashlib.sha256(v.encode()).hexdigest() for k,v in parts.items()},'scope':'Actual method bodies with synthetic boundaries; nested constructor host type renamed to wrapper. No Android API resolution or runtime.'},indent=2))

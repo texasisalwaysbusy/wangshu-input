@@ -7,6 +7,8 @@ final class PreeditSelection {
     private static final int MAX_PENDING = 8;
     private final ArrayDeque<Insertion> pending = new ArrayDeque<>();
     private int start = -1, end = -1;
+    private long externalRevision;
+    long externalRevision() { return externalRevision; }
 
     static final class Insertion {
         final int caret;
@@ -47,6 +49,7 @@ final class PreeditSelection {
         if (matching != null) {
             while (pending.removeFirst() != matching) { /* Consume through the acknowledged caret. */ }
         } else if (oldStart != newStart || oldEnd != newEnd) {
+            ++externalRevision;
             reset(newStart, newEnd);
             return true;
         }

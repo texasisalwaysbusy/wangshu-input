@@ -3,9 +3,9 @@ import android.view.inputmethod.*;
 public final class ChromeChecks {
  static int checks,failures;static void check(boolean value,String label){checks++;if(!value)failures++;System.out.println((value?"PASS ":"FAIL ")+label);}
  static class Connection implements InputConnection {
-  String text;int start,end,deletes,commits,finishes,compositions,partial=-1,offset;int composingStart=-1,composingEnd=-1;boolean omit,rejectFinish,honorExtractionHints;Runnable extractHook,finishHook,commitHook;boolean rejectCommit,throwCommit;
+  int extractions;String text;int start,end,deletes,commits,finishes,compositions,partial=-1,offset;int composingStart=-1,composingEnd=-1;boolean omit,rejectFinish,honorExtractionHints;Runnable extractHook,finishHook,commitHook;boolean rejectCommit,throwCommit;
   Connection(String t,int caret){text=t;start=end=caret;}
-  public ExtractedText getExtractedText(ExtractedTextRequest request,int flags){if(omit)return null;ExtractedText x=new ExtractedText();x.text=honorExtractionHints?request.capForTest(text):text;x.startOffset=offset;x.partialStartOffset=partial;x.partialEndOffset=text.length();x.selectionStart=start;x.selectionEnd=end;if(extractHook!=null){Runnable r=extractHook;extractHook=null;r.run();}return x;}
+  public ExtractedText getExtractedText(ExtractedTextRequest request,int flags){extractions++;if(omit)return null;ExtractedText x=new ExtractedText();x.text=honorExtractionHints?request.capForTest(text):text;x.startOffset=offset;x.partialStartOffset=partial;x.partialEndOffset=text.length();x.selectionStart=start;x.selectionEnd=end;if(extractHook!=null){Runnable r=extractHook;extractHook=null;r.run();}return x;}
   public boolean finishComposingText(){finishes++;composingStart=composingEnd=-1;if(finishHook!=null){Runnable r=finishHook;finishHook=null;r.run();}return !rejectFinish;}
   public boolean deleteSurroundingText(int b,int a){deletes++;text=text.substring(0,start-b)+text.substring(end+a);start=end=start-b;return true;}
   public boolean setSelection(int a,int b){start=a;end=b;return true;}
@@ -123,7 +123,218 @@ public final class ChromeChecks {
    }
   }
  }
+ static void continuationChecks() {
+  for (String mode:new String[]{"unchanged","selected","moved","same-offset","same-length","replaced-right"}) {
+   Connection link=new Connection("A__Z",1);
+   WangshuIme ime=new WangshuIme(link);
+   ime.type("ni");
+   link.commitHook=()->{
+    if(mode.equals("selected"))link.setSelection(0,1);
+    if(mode.equals("moved"))link.setSelection(0,0);
+    if(mode.equals("same-offset"))link.text="B你__Z";
+    if(mode.equals("same-length"))link.text="A他__Z";
+    if(mode.equals("replaced-right"))link.text="A你__Y";
+   };
+   ime.typePunctuation(',');
+   boolean normal=mode.equals("unchanged");
+   String expected=normal?"A你，__Z":mode.equals("same-offset")?"B你__Z":mode.equals("same-length")?"A他__Z":
+                   mode.equals("replaced-right")?"A你__Y":"A你__Z";
+   int start=normal?3:mode.equals("moved")||mode.equals("selected")?0:2;
+   int end=mode.equals("selected")?1:start;
+   System.out.println("FOLLOW "+mode+" writes="+link.commits+" text="+link.text+" start="+link.start+" end="+link.end);
+   check(link.commits==(normal?2:1)&&link.text.equals(expected)&&link.start==start&&link.end==end&&ime.buffer.length()==0,
+         "punctuation after candidate checks continuation: "+mode);
+  }
+  for (String mode:new String[]{"same-field","switch","option","password","connection","reenter","no-snapshot",
+                                 "lost-snapshot","ack","ack-late","notified","compose","raw","command","digit"}) {
+   Connection link=new Connection("A__Z",1);
+   boolean unavailable=mode.equals("no-snapshot");
+   link.omit=unavailable;
+   WangshuIme ime=new WangshuIme(link);
+   ime.noCandidates=mode.equals("raw");
+   ime.type("ni");
+   Connection other=new Connection("other",0);
+   final int[] reads={-1};
+   link.commitHook=()->{
+    reads[0]=link.extractions;
+    if(mode.equals("switch"))ime.testInfo.fieldId++;
+    if(mode.equals("option"))ime.testInfo.imeOptions=0x1000000;
+    if(mode.equals("password"))ime.testInfo.inputType=129;
+    if(mode.equals("connection"))ime.connection=other;
+    if(mode.equals("lost-snapshot"))link.omit=true;
+    if(mode.equals("ack"))ime.onUpdateSelection(1,1,2,2,-1,-1);
+    if(mode.equals("ack-late"))link.extractHook=()->ime.onUpdateSelection(1,1,2,2,-1,-1);
+    if(mode.equals("notified"))ime.onUpdateSelection(2,2,0,0,-1,-1);
+    if(mode.equals("compose"))ime.onUpdateSelection(2,2,2,2,1,2);
+    if(mode.equals("reenter"))link.extractHook=()->link.setSelection(0,1);
+    if(mode.equals("raw")||mode.equals("command")||mode.equals("digit"))link.setSelection(0,1);
+   };
+   if(mode.equals("command"))ime.type("\\");
+   else if(mode.equals("digit"))ime.type("7");
+   else ime.typePunctuation(',');
+   if(mode.equals("command")||mode.equals("raw")||mode.equals("digit"))
+    check(ime.message.contains("核对正文"),"report skipped continuation after "+mode);
+   boolean normal=mode.equals("same-field")||mode.equals("ack")||mode.equals("ack-late")||unavailable;
+   boolean verbatim=mode.equals("raw")||mode.equals("command");
+   String expected=normal?"A你，__Z":verbatim?"Ani__Z":"A你__Z";
+   boolean noExtraRead=!(mode.equals("password")||mode.equals("option")||mode.equals("switch")||unavailable)||
+                       link.extractions==reads[0];
+   System.out.println("EXTRA "+mode+" firstReads="+reads[0]+" final="+link.extractions+" writes="+link.commits+" value="+link.text+" buffer="+ime.buffer.length());
+   check(reads[0]>=0&&noExtraRead&&link.commits==(normal?2:1)&&other.commits==0&&link.text.equals(expected)
+         &&ime.buffer.length()==0,
+         "same-key continuation after "+mode);
+  }
+  for (boolean missing:new boolean[]{false,true}) {
+   Connection link=new Connection("A__Z",1);
+   link.omit=missing;
+   Connection next=new Connection("other",0);
+   WangshuIme ime=new WangshuIme(link);
+   ime.type("ni");
+   long oldGeneration=ime.shownGeneration;
+   link.commitHook=()->ime.connection=next;
+   ime.typePunctuation(',');
+   ime.staleCandidate(oldGeneration);
+   check(link.commits==1&&next.commits==0&&link.text.equals("A你__Z")&&next.text.equals("other"),
+         "unnotified connection change never sends a stale candidate to the new field "+missing);
+   ime.onStartInput(new EditorInfo(),false);
+   check(ime.buffer.length()==0&&next.commits==0,"new editor session retires the previous preedit "+missing);
+   ime.type("ni");
+   ime.confirmSpace();
+   check(next.commits==1&&next.text.equals("你other")&&link.commits==1,
+         "the next editor accepts a fresh composition "+missing);
+  }
+  for (String mode:new String[]{"connection","field","notified","composing","session"}) {
+   Connection link=new Connection("A__Z",1);
+   Connection other=new Connection("other",0);
+   WangshuIme ime=new WangshuIme(link);
+   ime.type("ni");
+   final boolean[] fired={false};
+   link.commitHook=()->link.extractHook=()->link.extractHook=()->{
+    fired[0]=true;
+    if(mode.equals("connection"))ime.connection=other;
+    if(mode.equals("field"))ime.testInfo.fieldId++;
+    if(mode.equals("notified"))ime.onUpdateSelection(2,2,0,1,-1,-1);
+    if(mode.equals("composing"))ime.onUpdateSelection(2,2,2,2,1,2);
+    if(mode.equals("session"))ime.onStartInput(new EditorInfo(),false);
+   };
+   ime.typePunctuation(',');
+   System.out.println("LAST_READ "+mode+" fired="+fired[0]+" writes="+link.commits);
+   check(fired[0]&&link.commits==1&&link.text.equals("A你__Z")&&other.commits==0,
+         "final snapshot callbacks retire the suffix "+mode);
+  }
+  for (boolean missing:new boolean[]{false,true}) {
+   Connection original=new Connection("A__Z",1);
+   original.omit=missing;
+   Connection replacement=new Connection("other",0);
+   WangshuIme ime=new WangshuIme(original);
+   ime.type("ni");
+   original.commitHook=()->ime.connection=replacement;
+   ime.typePunctuation(',');
+   ime.connection=original;
+   ime.typePunctuation(',');
+   check(original.commits==2&&original.text.equals("A你，__Z")&&replacement.commits==0,
+         "returning to the original editor cannot duplicate accepted pinyin "+missing);
+  }
+  for (boolean raw:new boolean[]{false,true}){
+   Connection original=new Connection("A__Z",1);
+   Connection replacement=new Connection("other",0);
+   WangshuIme ime=new WangshuIme(original);
+   ime.type("ni");
+   original.commitHook=()->{
+    ime.onFinishInput();
+    ime.connection=replacement;
+    ime.onStartInput(new EditorInfo(),false);
+    ime.appendPending("ni");
+   };
+   if(raw)ime.type("\\");else ime.typePunctuation(',');
+   check(original.commits==1&&replacement.commits==0&&ime.buffer.toString().equals("ni"),
+         "same pending text in a different session survives the old commit "+raw);
+  }
+ }
+ static void prefixTargetChecks(){
+  for(String mode:new String[]{"stable","session","field-id","field-name","package","password","no-learning","same-read"}){
+   Connection link=new Connection("A__Z",1);
+   WangshuIme ime=new WangshuIme(link);
+   ime.type("ni");
+   int before=link.extractions;
+   if(mode.equals("session")){
+    ime.onFinishInput();
+    ime.onStartInput(new EditorInfo(),false);
+    ime.staleCandidate(0);
+   }else{
+    if(mode.equals("field-id"))ime.testInfo.fieldId++;
+    if(mode.equals("field-name"))ime.testInfo.fieldName="second";
+    if(mode.equals("package"))ime.testInfo.packageName="org.example.other";
+    if(mode.equals("password"))ime.testInfo.inputType=129;
+    if(mode.equals("no-learning"))ime.testInfo.imeOptions=EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+    if(mode.equals("same-read"))link.extractHook=()->ime.testInfo.fieldId++;
+    ime.typePunctuation(',');
+   }
+   int reads=link.extractions-before;
+   boolean unchanged=link.commits==0&&link.text.equals("A__Z");
+   boolean sensitive=mode.equals("password")||mode.equals("no-learning");
+   System.out.println("PREFIX "+mode+" reads="+reads+" writes="+link.commits);
+   check(mode.equals("stable")?link.commits==2&&link.text.equals("A你，__Z"):unchanged&&(!sensitive||reads==0),
+         "first write respects the field that owns pending pinyin "+mode);
+  }
+ }
+ static void fieldOwnershipChecks() {
+  for(boolean omit:new boolean[]{false,true}){
+   Connection link=new Connection("A__Z",1);
+   link.omit=omit;
+   WangshuIme ime=new WangshuIme(link);
+   ime.type("ni");
+   ime.captureRow();
+   int reads=link.extractions;
+   ime.testInfo.inputType=129;
+   check(!ime.currentRow(),"candidate check rejects a new password field before learning reads "+omit);
+   ime.onUpdateSelection(1,1,2,2,-1,-1);
+   check(ime.buffer.length()==0&&link.commits==0&&link.extractions==reads,
+         "changed field selection retires pending composition without reading "+omit);
+  }
+  for(boolean change:new boolean[]{false,true}){
+   Connection link=new Connection("A__Z",1);
+   WangshuIme ime=new WangshuIme(link);
+   ime.type("ni");
+   ime.captureRow();
+   check(ime.commitRow(),"an unchanged field accepts the first candidate "+change);
+   if(change)ime.testInfo.fieldId++;
+   check(ime.currentAfterCommit()!=change,"candidate learning requires its original field "+change);
+  }
+ }
+ static void directCandidateLifetimeChecks(){
+  for(boolean missing:new boolean[]{false,true}){
+   for(String mode:new String[]{"field","new-session","refused","uncertain"}){
+    Connection link=new Connection("A__Z",1);
+    link.omit=missing;
+    WangshuIme ime=new WangshuIme(link);
+    ime.type("ni");
+    ime.captureRow();
+    if(mode.equals("field"))link.commitHook=()->ime.testInfo.fieldId++;
+    if(mode.equals("new-session"))link.commitHook=()->{
+     ime.onStartInput(new EditorInfo(),false);
+     ime.appendPending("ni");
+    };
+    if(mode.equals("refused"))link.rejectCommit=true;
+    if(mode.equals("uncertain"))link.throwCommit=true;
+    boolean result=ime.commitRow();
+    boolean field=mode.equals("field");
+    check(!result&&link.commits==1&&link.text.equals(mode.equals("refused")?"A__Z":"A你__Z")
+          &&ime.buffer.toString().equals(field?"":"ni"),"direct click ownership after "+mode+" missing="+missing);
+    if(field){
+     ime.testInfo.fieldId--;
+     ime.typePunctuation(',');
+     System.out.println("DIRECT missing="+missing+" writes="+link.commits+" text="+link.text);
+     check(link.commits==2&&link.text.equals("A你，__Z"),"direct click is not repeated on return "+missing);
+    }
+   }
+  }
+ }
  public static void main(String[] args){
+  directCandidateLifetimeChecks();
+  fieldOwnershipChecks();
+  prefixTargetChecks();
+  continuationChecks();
   bulkPreviewChecks();
   Connection nearLimit=new Connection("a".repeat(32768),1);
   nearLimit.honorExtractionHints=true;

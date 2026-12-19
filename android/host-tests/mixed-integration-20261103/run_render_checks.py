@@ -28,12 +28,16 @@ signatures={'entry':'private void updateEntryComposition(', 'selection':'@Overri
 if 'private void updateComposition()' in s:signatures['normal']='private void updateComposition()'
 if 'private void discardPreedit()' in s:signatures['discard']='private void discardPreedit()'
 if 'private boolean insertEditorText(' in s:signatures['commit']='private boolean insertEditorText('
+signatures['field']='private static final class EntryField'
 signatures['reconcile']='private boolean reconcilePreeditSelection('
 signatures['composing']='private boolean hostReportsComposing('
 fragments={n:take(s,sig) for n,sig in signatures.items()}
 code='''package org.wangshu.ime;
 class Base {static class Panel{boolean splitSelectionChanged(){return false;}} Panel personalPanel;public void onUpdateSelection(int a,int b,int c,int d,int e,int f){}}
 public class RenderChecks extends Base {
+ static class EditorInfo {int fieldId,inputType,imeOptions;String fieldName,packageName;}
+ EditorInfo getCurrentInputEditorInfo(){return new EditorInfo();}
+ EntryField preeditField;
  static final class Connection {String document="ORIGINAL";boolean accept=true;int writes,finishes,commits;boolean setComposingText(String value,int p){writes++;if(accept)document=value;return accept;}boolean finishComposingText(){finishes++;return true;}boolean commitText(String value,int p){commits++;return accept;}}
  final Connection owner=new Connection();Connection preeditOwner; SplitSelection.Snapshot preeditSnapshot, hostSnapshot;
  boolean pendingCommitInFlight,candidateChoiceInFlight,inputEntryInFlight;
