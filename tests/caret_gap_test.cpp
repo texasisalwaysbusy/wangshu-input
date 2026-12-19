@@ -82,6 +82,18 @@ int main(int argc, char** argv) {
     probe(true,u"Time: 15",u" ready",u":",u"",true);
     probe(true,u"ISO date: 2026",u" -12",u"",u"*",true);
     probe(true,u"ISO date: 2026",u" ",u"-",u"",true);
+    probe(false,u"日期：2024",u"2月29日",u"年",u"",true);
+    probe(false,u"日期：2028年6",u"30日",u"月",u"",true);
+    probe(true,u"ISO date: 2026",u"11-07",u"-",u"",true);
+    probe(true,u"ISO date: 2026-03",u"19",u"-",u"",true);
+    probe(false,u"时间：7",u"2分",u"时",u"",true);
+    probe(false,u"时间：08时55",u"04秒",u"分",u"",true);
+    probe(true,u"Time: 22",u"09",u":",u"",true);
+    probe(true,u"Time: 01:09",u"43",u":",u"",true);
+    probe(false,u"日期：2023",u"2月29日",u"",u"*",true);
+    probe(true,u"ISO date: 2040-04",u"31",u"",u"*",true);
+    probe(false,u"时间：24",u"09分",u"",u"*",true);
+    probe(true,u"Time: 15",u"60",u"",u"*",true);
     std::cout << "contexts " << count << " failures " << failures << '\n';
     return failures ? 1 : 0;
 }

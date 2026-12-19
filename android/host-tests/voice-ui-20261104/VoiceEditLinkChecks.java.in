@@ -5,7 +5,7 @@
         int requests;
         String fault = "";
         Runnable beforeExecution = () -> {};
-        Runnable beforeInsert = () -> {}, delayed;
+        Runnable beforeInsert = () -> {}, afterInsert = () -> {}, delayed;
 
         void refresh() {
             document = view.getText().toString();
@@ -29,6 +29,7 @@
                     return true;
                 }
                 boolean ok = destination.performPrivateCommand(action, new android.os.Bundle(args));
+                afterInsert.run();
                 refresh();
                 ++emojiSelectionRevision;
                 if (fault.equals("early")) view.select(4,4);
@@ -261,7 +262,83 @@
                 +" actual="+p.view.getText()+" deletes="+p.view.getText().deletes);
     }
 
+
+    // Before the editor accepts the command only the original caret is valid.
+    // A notification after acceptance must refer to the new caret instead.
+    private static void deliveryNotice(int api, boolean manual, String mode) {
+        android.os.Build.VERSION.SDK_INT = Build.VERSION.SDK_INT = api;
+        android.os.SystemClock.now = 10000;
+        VoiceCommitChecks h = new VoiceCommitChecks();
+        InputConnection p = h.a;
+        p.view = new VoiceEditText(new android.content.Context());
+        p.destination = p.view.onCreateInputConnection(h.info);
+        h.voiceConnectionId = VoiceEditChannel.connection(h.info);
+        h.voiceField = new EntryField(h.info);
+        p.beforeInsert = () -> {
+            switch (mode) {
+                case "stable":
+                case "post-old":
+                case "post-new":
+                    break;
+                case "echo":
+                    h.onUpdateSelection(1,1,1,1,-1,-1);
+                    break;
+                case "empty":
+                    h.onUpdateSelection(1,1,1,1,1,1);
+                    break;
+                case "ahead":
+                    h.onUpdateSelection(3,3,3,3,-1,-1);
+                    break;
+                case "other":
+                    h.onUpdateSelection(0,0,0,0,-1,-1);
+                    break;
+                case "unknown":
+                    h.onUpdateSelection(-1,-1,-1,-1,-1,-1);
+                    break;
+                case "range":
+                    h.onUpdateSelection(0,1,0,1,-1,-1);
+                    break;
+                case "composition-back":
+                    h.onUpdateSelection(1,1,1,1,0,1);
+                    h.onUpdateSelection(1,1,1,1,-1,-1);
+                    break;
+                case "move-back":
+                    h.onUpdateSelection(1,1,0,0,-1,-1);
+                    h.onUpdateSelection(0,0,1,1,-1,-1);
+                    break;
+                default: throw new AssertionError(mode);
+            }
+        };
+        if (mode.equals("post-old")) p.afterInsert = () -> h.onUpdateSelection(1,1,1,1,-1,-1);
+        if (mode.equals("post-new")) p.afterInsert = () -> h.onUpdateSelection(3,3,3,3,-1,-1);
+        if (manual) { h.prepare("语音"); h.press(h.voiceReviewRevision); }
+        else h.auto();
+        boolean written = mode.equals("stable") || mode.equals("echo") || mode.equals("empty")
+                || mode.startsWith("post-");
+        boolean reversible = written && !mode.equals("post-old");
+        boolean actual = "A语音Z".contentEquals(p.view.getText());
+        boolean armed = h.voiceUndo != null;
+        boolean good = (written ? actual : "AZ".contentEquals(p.view.getText()))
+                && armed == reversible && p.writes == 1 && p.deletes == 0;
+        if (good && reversible) {
+            h.undo();
+            good = "AZ".contentEquals(p.view.getText()) && h.voiceUndo == null
+                    && p.requests == 1 && p.view.getText().deletes == 1;
+        }
+        check(good && h.b.writes == 0 && h.b.deletes == 0, "delivery-notice api=" + api
+                + " manual=" + manual + " mode=" + mode + " written=" + actual + " armed=" + armed);
+    }
+
+    private static void checkDeliveryNotices() {
+        for (int sdk : new int[]{26, 31, 33, 36})
+            for (boolean manual : new boolean[]{false, true})
+                for (String event : new String[]{"stable", "echo", "empty", "ahead", "other",
+                        "range", "unknown", "composition-back", "move-back", "post-old", "post-new"})
+                    deliveryNotice(sdk, manual, event);
+    }
+
     private static void runDelivery() {
+        checkDeliveryNotices();
         for(int sdk:new int[]{26,31,33,36}) for(boolean manual:new boolean[]{false,true}) {
             for(String mode:new String[]{"live","undo-live","insert-late","undo-late","insert-expired","undo-expired",
                     "lost-insert","cancel-insert","new-capture","stale-gesture","same-caret","undo-session",
@@ -296,5 +373,5 @@
             }
         }
         System.out.println("VOICE_EDIT_LINK tests="+tests+" failures="+failures);
-        if (failures!=0 || tests!=472) throw new AssertionError("incomplete or failed matrix");
+        if (failures!=0 || tests!=560) throw new AssertionError("incomplete or failed matrix");
     }

@@ -12,6 +12,44 @@ public final class CaptureBoundaryChecks {
  ClipboardManager clipboardManager=new ClipboardManager();
  final class Prefs {boolean getBoolean(String k,boolean d){if(onBoolean!=null){Runnable r=onBoolean;onBoolean=null;r.run();}return enabled;}int getInt(String k,int d){if(onDays!=null)onDays.run();return 7;}}
  Prefs getSharedPreferences(String k,int m){return new Prefs();}boolean isInputViewShown(){return shown;}boolean privateInput(){if(onPrivate!=null){Runnable r=onPrivate;onPrivate=null;r.run();}return privateNow;}void toast(String s){notices++;}void rebuild(){rebuilds++;}
+ static final class AppPreferences {
+  static boolean writable(CaptureBoundaryChecks owner) { return owner.confirmed; }
+ }
+ private boolean confirmed = true;
+ private static void policyChanges() {
+  int failures = 0;
+  for (boolean manual : new boolean[]{false, true}) {
+   for (String at : new String[]{"initial","preferences","privacy","store","primary",
+                                "admission","days","after","stable"}) {
+    ClipboardStore.reset();
+    CaptureBoundaryChecks c = new CaptureBoundaryChecks();
+    Runnable pause = () -> c.confirmed = false;
+    switch (at) {
+     case "initial": pause.run(); break;
+     case "preferences": c.onBoolean = pause; break;
+     case "privacy": c.onPrivate = pause; break;
+     case "store": ClipboardStore.onGet = pause; break;
+     case "primary": c.clipboardManager.onRead = pause; break;
+     case "admission": ClipboardStore.onAllowed = pause; break;
+     case "days": c.onDays = pause; break;
+     case "after": ClipboardStore.onAdd = pause; break;
+    }
+    c.captureClipboard(manual);
+    boolean stable = at.equals("stable");
+    boolean writing = at.equals("after") || stable;
+    boolean reading = writing || at.equals("admission") || at.equals("days") || at.equals("primary");
+    boolean correct = c.clipboardManager.reads == (reading ? 1 : 0)
+        && ClipboardStore.adds == (writing ? 1 : 0)
+        && (stable ? "Synthetic".equals(c.lastClipboardText) : c.lastClipboardText == null)
+        && c.confirmed == stable;
+    System.out.println((correct ? "PASS " : "FAIL ") + "retention " + manual + " " + at
+            + " reads=" + c.clipboardManager.reads + " adds=" + ClipboardStore.adds);
+    if (!correct) failures++;
+    checks++;
+   }
+  }
+  check(failures == 0, "unconfirmed preferences " + failures);
+ }
  /*CURRENT*/
  /*CAPTURE*/
  static int checks;static void check(boolean v,String n){if(!v)throw new AssertionError(n);checks++;}interface Set{void run(CaptureBoundaryChecks c);}
@@ -25,6 +63,7 @@ public final class CaptureBoundaryChecks {
   ClipboardStore.reset();c=new CaptureBoundaryChecks();c.captureClipboard(false);c.captureClipboard(false);check(c.clipboardManager.reads==2&&ClipboardStore.adds==1&&"Synthetic".equals(c.lastClipboardText),"duplicate captured text not stored twice");
   ClipboardStore.reset();c=new CaptureBoundaryChecks();final CaptureBoundaryChecks owner=c;ClipboardStore.onAdd=()->owner.inputSession++;c.captureClipboard(false);check(ClipboardStore.adds==1&&c.lastClipboardText==null,"already-started save may complete but old session cache is not retained");
   ClipboardStore.reset();c=new CaptureBoundaryChecks();c.clipboardListening=false;c.clipboardRegistration=null;c.clipboardListener=null;c.captureClipboard(true);check(ClipboardStore.adds==1,"explicit capture can work without automatic listener");c.privateNow=true;c.captureClipboard(true);check(ClipboardStore.adds==1,"explicit capture never bypasses private guard");
+  policyChanges();
   System.out.println("PASS clipboard capture "+checks+" extracted checks; synthetic OS/store only");
  }
 }

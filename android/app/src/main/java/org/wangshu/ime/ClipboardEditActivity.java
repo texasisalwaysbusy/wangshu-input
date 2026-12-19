@@ -22,8 +22,18 @@ public final class ClipboardEditActivity extends Activity {
 
     @Override public android.content.SharedPreferences getSharedPreferences(String name,int mode){return AppPreferences.managed(name)?AppPreferences.open(this,name):super.getSharedPreferences(name,mode);}
 
+    private int retentionDays() throws java.io.IOException {
+        try {
+            if (AppPreferences.writable(this))
+                return getSharedPreferences("clipboard", 0).getInt("days", 7);
+        } catch (ClassCastException | IllegalStateException unavailable) {
+            // Never fall back to a longer retention period when the policy cannot be read.
+        }
+        throw new java.io.IOException("无法核对剪贴板保存期限，请检查设置后再试。");
+    }
+
     private int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
-    @Override public void onCreate(Bundle state){super.onCreate(state);String id=getIntent().getStringExtra("id");try{JSONArray rows=ClipboardStore.get(this).list(System.currentTimeMillis(),getSharedPreferences("clipboard",0).getInt("days",7));String found=null;for(int i=0;i<rows.length();i++)if(rows.getJSONObject(i).getString("id").equals(id))found=rows.getJSONObject(i).getString("text");if(found==null)throw new java.io.IOException("条目不存在");final String original=found;
+    @Override public void onCreate(Bundle state){super.onCreate(state);String id=getIntent().getStringExtra("id");try{JSONArray rows=ClipboardStore.get(this).list(System.currentTimeMillis(),retentionDays());String found=null;for(int i=0;i<rows.length();i++)if(rows.getJSONObject(i).getString("id").equals(id))found=rows.getJSONObject(i).getString("text");if(found==null)throw new java.io.IOException("条目不存在");final String original=found;
         byte[] currentEntry = entryDigest(id, original);
         reviewedEntry = state == null ? currentEntry : state.getByteArray(REVIEWED_ENTRY);
         boolean canSave = reviewedEntry != null && MessageDigest.isEqual(reviewedEntry, currentEntry);
@@ -38,7 +48,12 @@ public final class ClipboardEditActivity extends Activity {
                 return;
             }
             try{
-                ClipboardStore.get(this).edit(id,original,input.getText().toString());
+                ClipboardStore history = ClipboardStore.get(this);
+                history.edit(id, original, input.getText().toString(), retentionDays());
+            } catch (ClipboardStore.StaleEntryException stale) {
+                if (foregroundSave == owner && !isFinishing() && !isDestroyed())
+                    input.setError("条目已到期或改变。草稿已保留，请重新打开历史后核对。");
+                return;
             }catch(java.io.IOException e){
                 if(foregroundSave==owner&&!isFinishing()&&!isDestroyed())input.setError(e.getMessage());
                 return;

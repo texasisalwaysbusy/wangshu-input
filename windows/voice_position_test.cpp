@@ -130,6 +130,75 @@ static bool dispatchUndo(Fixture& fixture,ITfContext* target,LPARAM message=0){
  return eat!=FALSE;
 }
 static void voiceUndoSuite(){
+ test("a later ordinary edit cannot be undone as speech",[]{
+  bool safe=true;
+  for(const std::string phase:{"ready","claimed","lock","status","scope"}){
+   int last=0;
+   for(const std::string mode:{"normal","same","different","applied-error"}){
+    Fixture f;
+    f.stage();
+    expect(f.enter()&&TextServiceTestAccess::canUndoSpeech(f.s));
+    auto& doc=f.c->doc;
+    const bool normal=mode=="normal";
+    const bool early=phase=="ready"||phase=="claimed";
+    const std::string text=mode=="different"?"newtxt":"speech";
+    const auto expected=mode=="different"?L"beforenewtxtafter":L"beforespeechafter";
+    bool fired=false,inside=false,accepted=false;
+    int hits=0,lateReads=0;
+    const int attempts=doc.textAttempts, moves=doc.selectionAttempts;
+    auto replace=[&]{
+     fired=inside=true;
+     // Same field, length and final caret. The new edit owns the replacement.
+     doc.cursor=6;
+     doc.selectionEnd=12;
+     doc.writeThenFail=mode=="applied-error";
+     accepted=TextServiceTestAccess::commitNow(f.s,f.c,text);
+     doc.writeThenFail=false;
+     doc.cursor=12;
+     doc.selectionEnd=-1;
+     inside=false;
+    };
+    if(phase=="ready"&&!normal)replace();
+    const bool claimed=claimUndo(f,7);
+    if(phase=="claimed"&&!normal)replace();
+    auto invoke=[&]{
+     if(inside||fired||!f.c->writeClient||doc.textAttempts!=attempts||++hits!=last)return;
+     replace();
+    };
+    std::function<void()> status;
+    status=[&]{invoke();f.c->onStatus=status;};
+    if(phase=="lock")f.c->onLockQuery=invoke;
+    if(phase=="scope")f.c->onInputScope=invoke;
+    if(phase=="status")f.c->onStatus=status;
+    doc.onRangeRead=[&](LONG,LONG){if(fired&&!inside)++lateReads;};
+    const bool consumed=claimed&&dispatchUndo(f,f.c,7);
+    f.c->onStatus={};
+    f.c->onInputScope={};
+    f.c->onLockQuery={};
+    doc.onRangeRead={};
+    if(normal)last=hits;
+    const int writes=doc.textAttempts-attempts, selections=doc.selectionAttempts-moves;
+    const bool kept=doc.value==expected&&doc.cursor==12&&doc.selectionEnd==-1;
+    const bool route=phase=="ready"&&!normal?!claimed:consumed;
+    const bool intact=normal?((early||last>0)&&doc.value==L"beforeafter"&&doc.cursor==6):
+     (fired&&accepted==(mode!="applied-error")&&kept&&!lateReads&&selections==(accepted?1:0));
+    const bool retired=!TextServiceTestAccess::canUndoSpeech(f.s);
+    BOOL eaten=FALSE;
+    f.s->OnKeyUp(f.c,'Z',7,&eaten);
+    const auto baseline=doc.value;
+    const auto anchor=doc.cursor;
+    const bool fresh=TextServiceTestAccess::stageVoice(f.s,f.c,"new")&&f.enter()&&
+     claimUndo(f,8)&&dispatchUndo(f,f.c,8)&&doc.value==baseline&&doc.cursor==anchor;
+    const bool ok=route&&intact&&retired&&writes==1&&fresh;
+    std::cout<<"VOICE_OWNER phase="<<phase<<" mode="<<mode<<" last="<<last
+             <<" fired="<<fired<<" accepted="<<accepted<<" claimed="<<claimed
+             <<" consumed="<<consumed<<" attempts="<<writes<<" moves="<<selections
+             <<" later="<<lateReads<<" kept="<<kept<<" fresh="<<fresh<<" ok="<<ok<<"\n";
+    safe&=ok;
+   }
+  }
+  expect(safe);
+ });
  test("voice undo removes only the latest confirmed UTF-16 insertion",[]{
   Fixture f;f.c->doc.value=L"语音原有语音";f.c->doc.cursor=4;
   expect(TextServiceTestAccess::stageVoice(f.s,f.c,u8"语音🎈")&&f.enter());

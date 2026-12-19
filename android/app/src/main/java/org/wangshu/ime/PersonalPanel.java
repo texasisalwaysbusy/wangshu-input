@@ -34,7 +34,17 @@ final class PersonalPanel {
     private void action(LinearLayout row,String title,float weight,int height,Runnable click){row.addView(button(title,click),new LinearLayout.LayoutParams(0,dp(height),weight));}
     private void text(LinearLayout target,String content){TextView v=new TextView(c);v.setText(content);v.setTextColor(c.getColor(R.color.muted));v.setTextSize(14);v.setPadding(dp(12),dp(10),dp(12),dp(10));target.addView(v);}
     private void failure(Exception error){Toast.makeText(c,error instanceof PersonalStore.UnconfirmedSaveException||error instanceof PersonalStore.StaleDataException||error instanceof ClipboardStore.UnconfirmedSaveException||error instanceof ClipboardStore.StaleClearException||error instanceof ClipboardStore.StaleEntryException?error.getMessage():"操作未完成，请重新打开后检查",Toast.LENGTH_LONG).show();}
-    private int retentionDays(){return AppPreferences.open(c,"clipboard").getInt("days",7);}
+    // A failed settings load also returns the seven-day default. Never use that
+    // fallback to discard history or resume a pending action.
+    private boolean historyReady() {
+        try { return AppPreferences.writable(c); }
+        catch (RuntimeException unavailable) { return false; }
+    }
+    private int retentionDays() throws java.io.IOException {
+        if (!historyReady()) throw new java.io.IOException("剪贴板设置暂时无法核对");
+        try { return AppPreferences.open(c, "clipboard").getInt("days", 7); }
+        catch (RuntimeException unavailable) { throw new java.io.IOException(unavailable); }
+    }
     // An existing history row remains usable when recording is off. Its position is not its identity.
     private final class EntryRef {
         final ClipboardStore history;
@@ -62,7 +72,7 @@ final class PersonalPanel {
         }
     }
     private void previewClear(){
-        if(historyHidden())return;
+        if(historyHidden() || !historyReady())return;
         try{
             if(clearPreview==null){
                 ClipboardStore.ClearPreview preview=ClipboardStore.get(c).previewClear();
@@ -74,12 +84,28 @@ final class PersonalPanel {
     }
     View build(boolean compact,int height){
         final long generation=++viewGeneration;
-        if(splitSource!=null){boolean hidden=historyHidden();if(generation!=viewGeneration)return column();if(hidden)resetSplit();else return splitView(compact,height);}
+        if (splitSource != null) {
+            boolean visible = !historyHidden() && (splitSource.history == null || historyReady());
+            if (generation != viewGeneration) return column();
+            if (visible) return splitView(compact, height);
+            resetSplit();
+            return build(compact, height);
+        }
         LinearLayout panel=column(),header=row();action(header,"返回",1,height,host::close);action(header,"剪贴板",2,height,()->{phrases=false;clearPreview=null;host.redraw();});action(header,"常用语",2,height,()->{phrases=true;clearPreview=null;host.redraw();});action(header,phrases?"＋":"清空",1,height,()->{if(phrases)c.startActivity(new Intent(c,PersonalActivity.class).putExtra("phrases",true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));else previewClear();});header.getChildAt(1).setContentDescription("剪贴板标签");header.getChildAt(2).setContentDescription("常用语标签");header.getChildAt(1).setSelected(!phrases);header.getChildAt(2).setSelected(phrases);KeyboardSkin.key(c,header.getChildAt(1),!phrases);KeyboardSkin.key(c,header.getChildAt(2),phrases);panel.addView(header);
         if(historyHidden()){clearPreview=null;text(panel,"此输入框不展示个人历史或常用语");return panel;}
         final Object editorOwner=host.splitOwner();
         if(generation!=viewGeneration)return panel;
         if(historyHidden()){clearPreview=null;text(panel,"此输入框不展示个人历史或常用语");return panel;}
+        if (!phrases && !historyReady()) {
+            clearPreview = null;
+            header.getChildAt(3).setEnabled(false);
+            text(panel, "暂时无法核对保存期限，历史记录已保留。请检查设置后重新打开。");
+            LinearLayout footer = row();
+            action(footer, "历史设置", 1, 40, () -> c.startActivity(new Intent(c, ClipboardSettingsActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
+            panel.addView(footer);
+            return panel;
+        }
         ClipboardStore.ClearPreview preview=clearPreview;
         if(preview!=null){
             text(panel,"清空这 "+preview.count+" 条历史，包括置顶？系统剪贴板保留。");
@@ -89,6 +115,7 @@ final class PersonalPanel {
                 if(!current(generation,editorOwner)||historyHidden()||
                         generation!=viewGeneration||clearPreview!=preview)return;
                 clearPreview=null;
+                if (!historyReady()) { host.redraw(); return; }
                 try{ClipboardStore.get(c).confirmClear(preview);}
                 catch(java.io.IOException error){failure(error);}
                 host.redraw();

@@ -2623,7 +2623,16 @@ public:
         // Retire the in-flight edit before SetText, even if the host writes
         // and then returns an error. Do not call the host again here.
         if(activeBackspace)activeBackspace->cancelled=true;
-        ++batchGeneration;
+        // An identical replacement also ends ownership of any pending
+        // deletion and previous speech. Keep retired references alive here:
+        // a final COM Release between validation and SetText could reenter.
+        auto retiredBackspace=std::move(backspaceClaim);
+        if(retiredBackspace)expiredBackspaceClaim=true;
+        const auto retiredBatch=batchDelete;
+        clearBatchDelete();
+        auto retiredSpeech=std::move(voiceUndo);
+        if(retiredSpeech)clearVoiceUndo();
+        else ++voiceUndoGeneration; // Undo may already hold the moved record.
         h=range->SetText(cookie,0,text.c_str(),static_cast<LONG>(text.size()));
         if(!sameEdit()||!currentUppercase()||!sameEdit())return E_ABORT;
         if(SUCCEEDED(h)){

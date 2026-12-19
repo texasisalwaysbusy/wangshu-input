@@ -11,7 +11,26 @@ final class PreeditSelection {
     long externalRevision() { return externalRevision; }
 
     private long latestNotice;
-    long beginNotice() { return ++latestNotice; }
+    private long lastConflict;
+    private int reportedCaret = -1;
+
+    long noticeRevision() { return latestNotice; }
+
+    // A final snapshot cannot tell us whether the editor moved away and
+    // returned. Keep the start of the latest uninterrupted run at one caret.
+    long beginNotice(int start, int end, boolean changed) {
+        if (reportedCaret != start) lastConflict = latestNotice;
+        ++latestNotice;
+        reportedCaret = start;
+        if (changed || start < 0 || start != end) lastConflict = latestNotice;
+        return latestNotice;
+    }
+
+    boolean stableCaretSince(long revision, int caret) {
+        return revision == latestNotice
+                || (revision >= lastConflict && reportedCaret == caret);
+    }
+
     boolean isLatestNotice(long notice) { return latestNotice == notice; }
 
     private boolean publishing;

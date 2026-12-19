@@ -23,14 +23,14 @@ final class ClipboardStoreChecks {
         check(Arrays.equals(marked, java.nio.file.Files.readAllBytes(path.toPath())),
                 "reading legacy clipboard history preserves the original bytes");
         ClipboardStore older = new ClipboardStore(path);
-        opened.edit(id, text, "已编辑");
+        opened.edit(id, text, "已编辑", 200, 7);
         byte[] edited = java.nio.file.Files.readAllBytes(path.toPath());
         JSONArray rows = new ClipboardStore(path).list(200, 7);
         check(rows.length() == 1 && rows.getJSONObject(0).getBoolean("pinned") &&
                 rows.getJSONObject(0).getString("text").equals("已编辑") && edited[0] == '{',
                 "explicit edit of marked clipboard history reopens with pin and canonical encoding");
         try {
-            older.edit(id, text, "过期");
+            older.edit(id, text, "过期", 200, 7);
             throw new AssertionError("stale clipboard edit accepted");
         } catch (IOException expected) {
             check(Arrays.equals(edited, java.nio.file.Files.readAllBytes(path.toPath())),
@@ -59,10 +59,48 @@ final class ClipboardStoreChecks {
             }
         }
     }
+    private static void editRetention(File folder) throws Exception {
+        File file = new File(folder, "clipboard-retention-" + UUID.randomUUID() + ".json");
+        ClipboardStore history = new ClipboardStore(file);
+        long at = 50 * ClipboardStore.DAY;
+        history.add("first", at, 7);
+        String id = history.list(at, 7).getJSONObject(0).getString("id");
+        history.add("other", at + 1, 7);
+        history.edit(id, "first", "at boundary", at + ClipboardStore.DAY, 1);
+        byte[] before = java.nio.file.Files.readAllBytes(file.toPath());
+        try {
+            history.edit(id, "at boundary", "expired", at + ClipboardStore.DAY + 1, 1);
+            throw new AssertionError("expired edit was accepted");
+        } catch (ClipboardStore.StaleEntryException expected) {
+            check(Arrays.equals(before, java.nio.file.Files.readAllBytes(file.toPath())),
+                    "a stale draft cannot edit past the deadline or prune unrelated entries");
+        }
+        long later = at + 2 * ClipboardStore.DAY;
+        ClipboardStore reopened = new ClipboardStore(file);
+        reopened.edit(id, "at boundary", "current", later, 7);
+        check(findText(reopened, later, "current") && findText(reopened, later, "other"),
+                "the active retention period is applied to the same id after reordering");
+        reopened.pin(id, true);
+        reopened.edit(id, "current", "pinned", later, 1);
+        JSONObject saved = new ClipboardStore(file).list(later, 7).getJSONObject(0);
+        check(saved.getBoolean("pinned") && "pinned".equals(saved.getString("text"))
+                        && saved.getLong("at") == at,
+                "pinned edits survive reopen without extending the original timestamp");
+        reopened.pin(id, false);
+        try {
+            reopened.edit(id, "pinned", "too late", later, 1);
+            throw new AssertionError("expired unpinned edit was accepted");
+        } catch (ClipboardStore.StaleEntryException expected) {
+            check(findText(new ClipboardStore(file), later, "pinned"),
+                    "an unpinned stale draft leaves the prior text untouched");
+        }
+    }
+
     static String run(Instrumentation test)throws Exception {
         count=0;log=new StringBuilder();File path=new File(test.getTargetContext().getFilesDir(),"clipboard-checks-"+UUID.randomUUID()+".json");ClipboardStore store=new ClipboardStore(path);long now=100*ClipboardStore.DAY;
         rejectAmbiguousFile(test.getTargetContext().getCacheDir());
         readLegacyHistory(test.getTargetContext().getCacheDir());
+        editRetention(test.getTargetContext().getCacheDir());
         ClipData plain=ClipData.newPlainText("synthetic clipboard check","数学 α\nEnglish 👩‍🔬");check(ClipboardStore.allowedText(plain,false,false)==null,"recording disabled refuses clipboard text");check(ClipboardStore.allowedText(plain,true,true)==null,"password or private editor refuses history");check(ClipboardStore.allowedText(plain,true,false).equals("数学 α\nEnglish 👩‍🔬"),"enabled normal editor accepts exact multiline Unicode text");
         ClipData sensitive=ClipData.newPlainText("synthetic sensitive flag","TEST-SECRET");PersistableBundle extras=new PersistableBundle();extras.putBoolean("android.content.extra.IS_SENSITIVE",true);sensitive.getDescription().setExtras(extras);check(ClipboardStore.allowedText(sensitive,true,false)==null,"official sensitive-content flag never enters history");
         ClipData uri=new ClipData(new ClipDescription("synthetic URI",new String[]{"text/plain"}),new ClipData.Item(android.net.Uri.parse("content://example.invalid/not-opened")));check(ClipboardStore.allowedText(uri,true,false)==null,"URI reference refused without resolving content provider");
@@ -70,8 +108,8 @@ final class ClipboardStoreChecks {
         check(store.add("same",now,7),"first explicit record persists");String id=store.list(now,7).getJSONObject(0).getString("id");store.pin(id,true);store.add("same",now+1,7);check(store.list(now+1,7).length()==1&&store.list(now+1,7).getJSONObject(0).getBoolean("pinned"),"repeat copy deduplicates while retaining stable identity and pin");
         store.add("recent",now,7);store.add("expired",now-8*ClipboardStore.DAY,7);JSONArray visible=store.list(now,7);check(visible.length()==2&&visible.getJSONObject(0).getString("id").equals(id),"expiry removes only old unpinned rows and pins stay first");
         check(new ClipboardStore(path).list(now,7).length()==2,"expired rows physically removed from persisted store");
-        store.edit(id,"same","edited");check(store.list(now,7).getJSONObject(0).getString("text").equals("edited"),"editing targets stable ID and preserves unrelated entry");boolean stale=false;try{store.edit(id,"same","wrong");}catch(IOException expected){stale=true;}check(stale&&store.list(now,7).getJSONObject(0).getString("text").equals("edited"),"stale edit refuses rather than overwriting a newer value");
-        boolean duplicate=false;try{store.edit(id,"edited","recent");}catch(IOException expected){duplicate=true;}check(duplicate,"editing to another existing row text is explicitly refused");
+        store.edit(id,"same","edited",now,7);check(store.list(now,7).getJSONObject(0).getString("text").equals("edited"),"editing targets stable ID and preserves unrelated entry");boolean stale=false;try{store.edit(id,"same","wrong",now,7);}catch(IOException expected){stale=true;}check(stale&&store.list(now,7).getJSONObject(0).getString("text").equals("edited"),"stale edit refuses rather than overwriting a newer value");
+        boolean duplicate=false;try{store.edit(id,"edited","recent",now,7);}catch(IOException expected){duplicate=true;}check(duplicate,"editing to another existing row text is explicitly refused");
         boolean staleDelete=false;try{store.remove(id,"old value");}catch(IOException expected){staleDelete=true;}check(staleDelete&&findText(store,now,"edited"),"stale deletion refuses a history row whose content changed");
         store.remove(id,"edited");check(store.list(now,7).length()==1&&store.list(now,7).getJSONObject(0).getString("text").equals("recent"),"individual deletion preserves unrelated history");
         for(int i=0;i<110;i++)store.add("row"+i,now+i,7);check(store.list(now+200,7).length()==100,"bounded history evicts only oldest unpinned content");

@@ -1116,7 +1116,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         }
     }
     private void clipboardChanged(){if(privateInput()){suppressClipboardUntilChange=true;return;}suppressClipboardUntilChange=false;lastClipboardText=null;captureClipboard(false);}
-    private boolean clipboardCaptureCurrent(boolean requested,int session,ClipboardManager manager,Object ticket,Object listener){if(manager==null||manager!=clipboardManager||session!=inputSession||suppressClipboardUntilChange)return false;if(!requested&&(!clipboardListening||ticket==null||listener==null||ticket!=clipboardRegistration||listener!=clipboardListener))return false;if(!isInputViewShown()||!getSharedPreferences("clipboard",0).getBoolean("enabled",false)||privateInput())return false;return session==inputSession&&manager==clipboardManager&&!suppressClipboardUntilChange&&(requested||(clipboardListening&&ticket==clipboardRegistration&&listener==clipboardListener));}
+    private boolean clipboardCaptureCurrent(boolean requested,int session,ClipboardManager manager,Object ticket,Object listener){if(manager==null||manager!=clipboardManager||session!=inputSession||suppressClipboardUntilChange)return false;if(!requested&&(!clipboardListening||ticket==null||listener==null||ticket!=clipboardRegistration||listener!=clipboardListener))return false;if(!isInputViewShown()||!getSharedPreferences("clipboard",0).getBoolean("enabled",false)||privateInput()||!AppPreferences.writable(this))return false;return session==inputSession&&manager==clipboardManager&&!suppressClipboardUntilChange&&(requested||(clipboardListening&&ticket==clipboardRegistration&&listener==clipboardListener));}
     private void captureClipboard(boolean userRequested){int session=inputSession;ClipboardManager manager=clipboardManager;Object ticket=clipboardRegistration,listener=clipboardListener;try{if(!clipboardCaptureCurrent(userRequested,session,manager,ticket,listener))return;ClipboardStore store=ClipboardStore.get(this);if(!clipboardCaptureCurrent(userRequested,session,manager,ticket,listener))return;android.content.ClipData clip=manager.getPrimaryClip();if(!clipboardCaptureCurrent(userRequested,session,manager,ticket,listener))return;String value=ClipboardStore.allowedText(clip,true,false);int days=getSharedPreferences("clipboard",0).getInt("days",7);if(!clipboardCaptureCurrent(userRequested,session,manager,ticket,listener))return;if(value!=null&&!value.equals(lastClipboardText)){if(store.add(value,System.currentTimeMillis(),days)){if(clipboardCaptureCurrent(userRequested,session,manager,ticket,listener)){lastClipboardText=value;if(phrasesOpen)rebuild();}}else if(phrasesOpen)toast("历史已满且全部置顶，请先取消置顶或删除一条");}}catch(ClipboardStore.UnconfirmedSaveException blocked){if(!clipboardPausedWarned){clipboardPausedWarned=true;toast(blocked.getMessage());}}catch(Exception ignored){/* unavailable clipboard: no reset, no logging of contents */}}
     // Keyboard helpers may append punctuation/text only if the original scope
     // survived selection. chooseBound itself reports the established insertion.
@@ -1735,8 +1735,8 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             checkingVoiceUndo = null;
         }
         final int session=inputSession;
-        final long notice=preeditSelection.beginNotice();
         boolean moved=oldStart!=newStart||oldEnd!=newEnd;
+        final long notice = preeditSelection.beginNotice(newStart, newEnd, moved || conflictingSpan);
         boolean composing=candidatesStart>=0&&candidatesEnd>candidatesStart;
         boolean compositionChanged = composing != hostReportsComposing();
         composingSession = inputSession;
@@ -1906,7 +1906,18 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         final long captureSequence=++voiceCaptureSequence;
         final VoiceHoldController.Token token;final OfflineVoice.Task task;final InputConnection connection;
         final SplitSelection.Snapshot before;final String composing;final VoiceResultPolicy resultPolicy;boolean contextChanged;
-        HeldVoice(VoiceHoldController.Token owned,InputConnection editor){token=owned;connection=editor;before=voiceSnapshot(editor);composing=buffer.toString();resultPolicy=captureVoiceResultPolicy();task=new OfflineVoice.Task(WangshuIme.this,this);}
+        final long selectionNotice;
+
+        HeldVoice(VoiceHoldController.Token owned, InputConnection editor, long notice) {
+            token = owned;
+            connection = editor;
+            selectionNotice = notice;
+            before = voiceSnapshot(editor);
+            composing = buffer.toString();
+            resultPolicy=captureVoiceResultPolicy();
+            task = new OfflineVoice.Task(WangshuIme.this, this);
+        }
+
         private boolean owns() {
             if (heldVoice != this || token.inputSession != inputSession) return false;
             boolean current = voiceScope(token.inputSession, connection);
@@ -1946,13 +1957,14 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 if(!canStartHold(token)||!VoiceModels.available(WangshuIme.this)||
                         checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)return false;
                 long epoch=voiceEditEpoch;
+                long notice = preeditSelection.noticeRevision();
                 InputConnection editor=getCurrentInputConnection();
                 if(!voiceWriteCurrent(epoch,token.inputSession,editor)||!canStartHold(token))return false;
                 // Retire an older insertion or undo still reading from this editor.
                 epoch=++voiceEditEpoch;
                 clearVoiceUndo();
                 if(!canStartHold(token)||epoch!=voiceEditEpoch)return false;
-                HeldVoice capture=new HeldVoice(token,editor);
+                HeldVoice capture=new HeldVoice(token, editor, notice);
                 // Reading the editor can cancel, release, or replace this gesture in the same input session.
                 if(!voiceWriteCurrent(epoch,token.inputSession,editor)||!canStartHold(token)){
                     capture.task.cancel();
@@ -1976,7 +1988,10 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 if(completion.releasedAt==VoiceHoldController.Target.RIGHT_ACTION&&completion.rightAction==VoiceHoldController.RightAction.CUSTOM){showVoiceReview(value,"自定义动作尚未连接，结果保留供核对",capture.connection,token.inputSession,true);return;}
                 String reason=heldVoiceReviewReason(capture);
                 if(!voiceWriteCurrent(epoch,token.inputSession,capture.connection)||revision!=voiceReviewRevision)return;
-                if(reason==null&&selection!=emojiSelectionRevision)reason="松手后输入位置或选区已变化";
+                if (reason == null && (selection != emojiSelectionRevision
+                        || !preeditSelection.stableCaretSince(capture.selectionNotice, capture.before.start))) {
+                    reason = "录音期间输入位置、选区或组合已变化";
+                }
                 // A new recording may finish while an older editor is still returning.
                 if(reason==null&&voiceCommitInFlight)reason="请核对本次语音的插入位置";
                 if(reason==null)attemptVoiceCommit(value,capture.connection,capture.before,token.inputSession);
@@ -2106,6 +2121,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                                      long session,long revision,boolean manual){
         if(voiceCommitInFlight)return;
         voiceCommitInFlight=true;
+        long notice = preeditSelection.noticeRevision();
         long epoch=voiceEditEpoch;
         boolean dispatched=false;
         try{
@@ -2115,7 +2131,8 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             if(!voiceResultCurrent(editor,session,revision,epoch))return;
             if(manual)expected=before;
             if(selection!=emojiSelectionRevision||buffer.length()>0||hostReportsComposing()||expected==null
-                    ||expected.start!=expected.end||!sameVoiceSnapshot(expected,before)){
+                    ||expected.start!=expected.end||!sameVoiceSnapshot(expected,before)
+                    || !preeditSelection.stableCaretSince(notice, expected.start)){
                 if(manual)toast("请先结束拼音并将选区收为光标；结果仍保留，可选择复制");
                 else showVoiceReview(text,"请先确认输入位置并结束拼音组合",editor,session,true);
                 return;
@@ -2129,20 +2146,32 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             SplitSelection.Snapshot ready=finished?voiceSnapshot(editor):null;
             // Reading the old connection can deliver a newer field or selection callback.
             if(!voiceResultCurrent(editor,session,revision,epoch))return;
-            if(selection!=emojiSelectionRevision||buffer.length()>0||hostReportsComposing()||!sameVoiceSnapshot(expected,ready)){
+            if(selection!=emojiSelectionRevision||buffer.length()>0||hostReportsComposing()||!sameVoiceSnapshot(expected,ready)
+                    || !preeditSelection.stableCaretSince(notice, expected.start)){
                 showVoiceReview(text,"编辑器状态变化，结果保留供核对",editor,session,true);
                 return;
             }
             dispatched=true;
-            pendingVoiceCaret = expected.start + text.length();
+            int destination = expected.start + text.length();
             String receipt = voiceConnectionId == null || text.isEmpty() ? null
                     : VoiceEditChannel.issue(voiceConnectionId, expected.start);
-            boolean accepted = receipt == null ? editor.commitText(text, 1)
-                    : VoiceEditChannel.send(editor, receipt, text, ready,
-                            () -> voiceCommitInFlight && inputSession == session && !password
-                                    && voiceReviewRevision == revision && voiceEditEpoch == epoch
-                                    && emojiSelectionRevision == selection && pendingVoiceCaret >= 0
-                                    && buffer.length() == 0 && !hostReportsComposing());
+            boolean accepted;
+            if (receipt == null) {
+                pendingVoiceCaret = destination;
+                accepted = editor.commitText(text, 1);
+            } else {
+                accepted = VoiceEditChannel.send(editor, receipt, text, ready, () -> {
+                    if (!voiceCommitInFlight || inputSession != session || password
+                            || voiceReviewRevision != revision || voiceEditEpoch != epoch
+                            || emojiSelectionRevision != selection
+                            || !preeditSelection.stableCaretSince(notice, ready.start)
+                            || buffer.length() != 0 || hostReportsComposing()) return false;
+                    // Only the editor's synchronous claim starts the write.
+                    // Before that point a duplicate notice refers to the old caret.
+                    pendingVoiceCaret = destination;
+                    return true;
+                });
+            }
             if(!voiceResultCurrent(editor,session,revision,epoch))return;
             // A host can acknowledge asynchronously or return a misleading bool.
             // Retain an explicit copy path unless the actual resulting text and

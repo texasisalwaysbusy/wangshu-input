@@ -807,6 +807,52 @@ int main() {
             }
             check(safe, "a nested ordinary write, even one reporting failure, supersedes the old action");
         });
+        test("a replacement owns identical text after preflight", []{
+            bool safe = true;
+            for (const std::string action : {"delete", "undo", "back"}) {
+                for (const std::string mode : {"normal", "same", "applied-error"}) {
+                    const bool undo = action == "undo", plain = action == "back";
+                    const bool normal = mode == "normal";
+                    Fixture f;
+                    auto& doc = f.context->doc;
+                    if (plain) {
+                        doc.value = L"Ae\u0301e\u0301Z";
+                        doc.cursor = 5;
+                    }
+                    Keyboard keys(!plain);
+                    if (plain ? !f.preflight(VK_BACK) :
+                        !f.press() || (undo && (!f.release() || !f.preflight('Z'))))
+                        throw std::runtime_error("prepare the pending action");
+                    const auto initial = doc.value;
+                    const LONG anchor = doc.cursor;
+                    const int attempts = doc.textAttempts, moves = doc.selectionAttempts;
+                    bool accepted = false;
+                    if (!normal) {
+                        doc.cursor = undo ? 0 : anchor - 2;
+                        doc.selectionEnd = doc.cursor + 2;
+                        doc.writeThenFail = mode == "applied-error";
+                        accepted = TextServiceTestAccess::commitNow(f.service, f.context,
+                            plain ? "e\xcc\x81" : undo ? "af" : "re");
+                        doc.writeThenFail = false;
+                        doc.cursor = anchor;
+                        doc.selectionEnd = -1;
+                    }
+                    const bool consumed = plain ? f.dispatch(VK_BACK) : undo ? f.dispatch('Z') : f.release();
+                    const auto control = plain ? L"Ae\u0301Z" : undo ? L"beforeafter" : L"after";
+                    const int writes = doc.textAttempts - attempts;
+                    const int selections = doc.selectionAttempts - moves;
+                    const bool kept = doc.value == initial && doc.cursor == anchor && doc.selectionEnd == -1;
+                    const bool ok = consumed && writes == 1 && (normal ?
+                        doc.value == control && doc.cursor == (plain ? 3 : undo ? 6 : 0) :
+                        kept && accepted == (mode == "same") && selections == (accepted ? 1 : 0));
+                    std::cout << "PENDING action=" << action << " mode=" << mode
+                              << " accepted=" << accepted << " attempts=" << writes << " moves=" << selections
+                              << " consumed=" << consumed << " kept=" << kept << " ok=" << ok << "\n";
+                    safe &= ok;
+                }
+            }
+            check(safe, "pending deletion or undo cannot edit replacement text");
+        });
         std::cout << passed << " scoped batch deletion checks passed\n";
         return failed?1:0;
     } catch (const std::exception& error) {

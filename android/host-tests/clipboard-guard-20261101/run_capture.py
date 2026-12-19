@@ -1,5 +1,5 @@
 from pathlib import Path
-import subprocess,sys
+import os,subprocess,sys
 root=Path(sys.argv[1]);tmp=Path(sys.argv[2]);src=root/'android/app/src/main/java/org/wangshu/ime/WangshuIme.java'
 lines=[x.strip() for x in src.read_text().splitlines() if x.strip().startswith('private void captureClipboard(boolean userRequested)')]
 assert len(lines)==1
@@ -14,6 +14,9 @@ class ClipboardStore {
  boolean add(String s,long t,int d){adds++;if(onAdd!=null)onAdd.run();return true;}
 }
 public class CaptureChecks {
+ static final class AppPreferences {
+  static boolean writable(CaptureChecks owner) { return true; }
+ }
  boolean clipboardListening=true,suppressClipboardUntilChange=false,clipboardPausedWarned=false,phrasesOpen=false,privateNow=false,enabled=true;Object clipboardRegistration=new Object(),clipboardListener=new Object();String lastClipboardText;int notices,inputSession=1;Runnable onRead;
  class ClipboardManager {int reads;String getPrimaryClip(){reads++;if(onRead!=null)onRead.run();return "SYNTHETIC";}}ClipboardManager clipboardManager=new ClipboardManager();
  class Prefs {boolean getBoolean(String k,boolean d){return enabled;}int getInt(String k,int d){return 7;}}
@@ -28,6 +31,7 @@ public class CaptureChecks {
   System.out.println("PASS 7 extracted capture checks, fake manager and storage; Android NOT RUN");}
 }'''
 java=tmp/'CaptureChecks.java';java.write_text(code)
-jdk=root.parent.parent/'.tools/jdk21/bin'
-subprocess.run([str(jdk/'javac'),'-d',str(tmp),str(java)],check=True)
+jdk=Path(os.environ['JAVA_HOME'])/'bin'
+assert jdk.resolve().drive == tmp.resolve().drive == root.resolve().drive == 'E:'
+subprocess.run([str(jdk/'java'),'-m','jdk.compiler/com.sun.tools.javac.Main','-proc:none','-d',str(tmp),str(java)],check=True)
 subprocess.run([str(jdk/'java'),'-XX:-UsePerfData','-cp',str(tmp),'org.wangshu.ime.CaptureChecks'],check=True)

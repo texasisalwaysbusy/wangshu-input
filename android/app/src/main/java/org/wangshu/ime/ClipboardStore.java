@@ -124,7 +124,29 @@ final class ClipboardStore {
     synchronized boolean add(String value,long now,int days)throws IOException {
         ensureReady();PersonalStore.text(value,MAX_TEXT,true);JSONArray fresh=visible(now,days),next=new JSONArray();boolean pin=false;String id=UUID.randomUUID().toString();try{for(int i=0;i<fresh.length();i++){JSONObject item=fresh.getJSONObject(i);if(value.equals(item.getString("text"))){pin=item.getBoolean("pinned");id=item.getString("id");now=Math.max(now,item.getLong("at"));}else next.put(item);}if(next.length()>=MAX_ENTRIES){int victim=-1;long oldest=Long.MAX_VALUE;for(int i=0;i<next.length();i++){JSONObject item=next.getJSONObject(i);if(!item.getBoolean("pinned")&&item.getLong("at")<oldest){victim=i;oldest=item.getLong("at");}}if(victim<0)return false;next.remove(victim);}JSONArray ordered=new JSONArray().put(new JSONObject().put("id",id).put("text",value).put("at",now).put("pinned",pin));for(int i=0;i<next.length();i++)ordered.put(next.getJSONObject(i));save(ordered);return true;}catch(JSONException e){throw new IOException("历史保存失败",e);}
     }
-    synchronized void edit(String id,String expected,String value)throws IOException {ensureReady();PersonalStore.text(value,MAX_TEXT,true);JSONArray next=copy();try{for(int i=0;i<next.length();i++){JSONObject other=next.getJSONObject(i);if(!id.equals(other.getString("id"))&&value.equals(other.getString("text")))throw new IOException("已有相同内容的条目");}for(int i=0;i<next.length();i++){JSONObject item=next.getJSONObject(i);if(id.equals(item.getString("id"))){if(!expected.equals(item.getString("text")))throw new IOException("条目已经改变，请重新打开");item.put("text",value);save(next);return;}}throw new IOException("条目不存在");}catch(JSONException e){throw new IOException("历史保存失败",e);}}
+    synchronized void edit(String id, String expected, String value, int days) throws IOException {
+        // Check time after acquiring the store lock, not when the editor was opened.
+        edit(id, expected, value, System.currentTimeMillis(), days);
+    }
+    synchronized void edit(String id, String expected, String value, long now, int days) throws IOException {
+        // Do not call list(): a refused edit must not rewrite or prune other rows.
+        requireVisible(id, expected, now, days);
+        PersonalStore.text(value, MAX_TEXT, true);
+        JSONArray next = copy();
+        try {
+            JSONObject target = null;
+            for (int i = 0; i < next.length(); i++) {
+                JSONObject item = next.getJSONObject(i);
+                if (id.equals(item.getString("id"))) target = item;
+                else if (value.equals(item.getString("text"))) throw new IOException("已有相同内容的条目");
+            }
+            if (target == null) throw new StaleEntryException();
+            target.put("text", value);
+            save(next);
+        } catch (JSONException invalid) {
+            throw new IOException("历史保存失败", invalid);
+        }
+    }
     synchronized void pin(String id, boolean pin) throws IOException {
         pin(id, null, pin);
     }
