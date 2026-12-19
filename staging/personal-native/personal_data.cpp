@@ -73,7 +73,30 @@ void PersonalData::setFavorite(const std::string& glyph,bool favorite) {
         favorites.push_back(glyph);
     }else if(found!=favorites.end())favorites.erase(found);
 }
-std::string PersonalData::serialize()const{Json object={{"kind","wangshu-personal"},{"version",favorites.empty()?1:2},{"words",Json::array()},{"phrases",Json::array()}};for(const auto& w:words)object["words"].push_back({{"pinyin",w.pinyin},{"text",w.text}});for(const auto& p:phrases)object["phrases"].push_back({{"shortcut",p.shortcut},{"text",p.text}});if(!favorites.empty())object["favorites"]=favorites;std::string raw;try{raw=object.dump();}catch(const Json::exception&){throw std::runtime_error("Invalid personal Unicode");}PersonalData::parse(raw);return raw;}
+std::string PersonalData::serialize() const {
+    Json object = {{"kind","wangshu-personal"}, {"version", favorites.empty() ? 1 : 2},
+                   {"words", Json::array()}, {"phrases", Json::array()}};
+    for (const auto& word : words)
+        object["words"].push_back({{"pinyin", word.pinyin}, {"text", word.text}});
+    for (const auto& phrase : phrases)
+        object["phrases"].push_back({{"shortcut", phrase.shortcut}, {"text", phrase.text}});
+    if (!favorites.empty()) object["favorites"] = favorites;
+
+    std::string raw;
+    try {
+        raw = object.dump();
+        // A missing shortcut reads as empty. Preserve the usual bytes whenever they fit.
+        if (raw.size() > 1024 * 1024) {
+            for (auto& row : object["phrases"])
+                if (row.at("shortcut") == "") row.erase("shortcut");
+            raw = object.dump();
+        }
+    } catch (const Json::exception&) {
+        throw std::runtime_error("Invalid personal Unicode");
+    }
+    PersonalData::parse(raw);
+    return raw;
+}
 PersonalData PersonalData::merged(const PersonalData& other)const{PersonalData result;std::set<std::pair<std::string,std::string>> seenWords,seenPhrases;for(const auto* source:{this,&other}){auto checked=parse(source->serialize());for(const auto& word:checked.words)if(seenWords.emplace(word.pinyin,word.text).second)result.words.push_back(word);for(const auto& phrase:checked.phrases)if(seenPhrases.emplace(phrase.shortcut,phrase.text).second)result.phrases.push_back(phrase);for(const auto& glyph:checked.favorites)result.setFavorite(glyph,true);}return parse(result.serialize());}
 std::vector<Candidate> PersonalData::lookup(const Engine& base,const std::string& input,size_t page)const{if(input.empty()||input[0]=='\\'||page>1000)return base.lookup(input,9,page);std::string normalized;try{normalized=key(input);}catch(const std::exception&){return base.lookup(input,9,page);}std::vector<Candidate> values;std::set<std::string> unique;for(const auto& word:words)if(word.pinyin==normalized&&unique.insert(word.text).second)values.push_back({word.text,"个人",0});for(const auto& phrase:phrases)if(phrase.shortcut==normalized&&unique.insert(phrase.text).second)values.push_back({phrase.text,"常用语",0});if(values.empty())return base.lookup(input,9,page);size_t needed=(page+1)*9;for(size_t i=0;i<=page&&values.size()<needed;i++){auto chunk=base.lookup(input,9,i);for(auto& value:chunk)if(unique.insert(value.text).second)values.push_back(std::move(value));if(chunk.size()<9)break;}size_t from=page*9;if(from>=values.size())return {};size_t to=std::min(values.size(),needed);return {values.begin()+static_cast<std::ptrdiff_t>(from),values.begin()+static_cast<std::ptrdiff_t>(to)};}
 }

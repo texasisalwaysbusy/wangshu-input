@@ -736,6 +736,77 @@ int main() {
             }
             check(safe, "co-moving ranges cannot transfer an old edit");
         });
+        test("a nested same-service commit retires pending destructive edits", []{
+            bool safe = true;
+            for (const std::string action : {"delete", "undo", "back"}) {
+                const bool undo = action == "undo", plain = action == "back";
+                for (const std::string event : {"lock", "status", "scope"}) {
+                    int last = 0;
+                    for (const std::string mode : {"normal", "nested", "applied-error"}) {
+                        Fixture f;
+                        auto* c = f.context;
+                        auto& doc = c->doc;
+                        if (plain) {
+                            doc.value = L"Ae\u0301e\u0301Z";
+                            doc.cursor = 5;
+                        }
+                        if (!plain && (!f.press() || (undo && !f.release())))
+                            throw std::runtime_error("prepare the batch operation");
+                        Keyboard keys(!plain);
+                        if (plain && !f.preflight(VK_BACK))
+                            throw std::runtime_error("prepare the grapheme operation");
+                        const int attempts = doc.textAttempts, moves = doc.selectionAttempts;
+                        const LONG anchor = doc.cursor;
+                        const std::wstring expected = plain ? L"Ae\u0301o\u0301Z" :
+                            undo ? L"XYter" : L"befoXYafter";
+                        int hits = 0, lateReads = 0;
+                        bool fired = false, inside = false, accepted = false;
+                        auto inject = [&] {
+                            if (inside || fired || !c->writeClient || doc.textAttempts != attempts ||
+                                ++hits != last) return;
+                            fired = inside = true;
+                            // Replace two units via the real synchronous edit session.
+                            // The host restores the same caret before the outer call resumes.
+                            doc.cursor = undo ? 0 : anchor - 2;
+                            doc.selectionEnd = doc.cursor + 2;
+                            doc.writeThenFail = mode == "applied-error";
+                            accepted = TextServiceTestAccess::commitNow(f.service, c, plain ? "o\xcc\x81" : "XY");
+                            doc.writeThenFail = false;
+                            doc.cursor = anchor;
+                            doc.selectionEnd = -1;
+                            inside = false;
+                        };
+                        std::function<void()> status;
+                        status = [&] { inject(); c->onStatus = status; };
+                        if (event == "lock") c->onLockQuery = inject;
+                        if (event == "status") c->onStatus = status;
+                        if (event == "scope") c->onInputScope = inject;
+                        doc.onRangeRead = [&](LONG, LONG) { if (fired && !inside) ++lateReads; };
+                        const bool consumed = plain ? f.dispatch(VK_BACK) : undo ? f.press('Z') : f.release();
+                        c->onStatus = {};
+                        c->onLockQuery = {};
+                        c->onInputScope = {};
+                        doc.onRangeRead = {};
+                        const bool normal = mode == "normal";
+                        if (normal) last = hits;
+                        const auto control = plain ? L"Ae\u0301Z" : undo ? L"beforeafter" : L"after";
+                        const int writes = doc.textAttempts - attempts;
+                        const bool ok = consumed && writes == 1 && !lateReads && (normal ?
+                            last > 0 && doc.value == control && doc.cursor == (plain ? 3 : undo ? 6 : 0) :
+                            fired && accepted == (mode == "nested") && doc.value == expected &&
+                            doc.cursor == anchor && doc.selectionEnd == -1 &&
+                            doc.selectionAttempts == moves + (accepted ? 1 : 0));
+                        std::cout << "NEST action=" << action << " at=" << event << " mode=" << mode
+                                  << " last=" << last << " fired=" << fired << " accepted=" << accepted
+                                  << " attempts=" << writes << " selections=" << doc.selectionAttempts - moves
+                                  << " late=" << lateReads << " kept=" << (doc.value == expected)
+                                  << " ok=" << ok << "\n";
+                        safe &= ok;
+                    }
+                }
+            }
+            check(safe, "a nested ordinary write, even one reporting failure, supersedes the old action");
+        });
         std::cout << passed << " scoped batch deletion checks passed\n";
         return failed?1:0;
     } catch (const std::exception& error) {

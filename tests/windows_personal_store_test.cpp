@@ -344,6 +344,29 @@ static int checkPersonalExact(const std::filesystem::path& parent) {
           "explicit recovery keeps the displaced main and the older backup");
     check(current.revision == earlier.serialize() && store.previewImport(earlier).data().words.size() == 2,
           "merge still preserves existing entries after an exact restore");
+    // Local V1 can represent an empty set, but only full V2 can request clearing it.
+    const auto fullAgain = (folder / L"full-again.json").wstring();
+    WindowsPersonalStore::exportFullNew(fullAgain, restored.data);
+    check(read(path) == read(legacy) && read(fullAgain) == read(selected),
+          "an empty local V1 re-exports as an explicit empty V2 backup");
+    check(rejected([&] { store.modify(updated.revision, [](PersonalData& data) {
+              data.setFavorite(u8"😀", true);
+          }); }) && read(path) == read(legacy) && read(path + L".bak") == before,
+          "an editor opened before clearing cannot put an old favorite back");
+    WindowsPersonalStore reopened(path);
+    const auto edited = reopened.modify(restored.revision, [](PersonalData& data) {
+        data.phrases.push_back({"again", "after restore"});
+    });
+    const auto fresh = WindowsPersonalStore(path).readFresh();
+    check(!edited.fromBackup && !fresh.fromBackup && fresh.data.favorites.empty() &&
+          fresh.data.phrases.size() == 1 && fresh.data.phrases.front().text == "after restore" &&
+          fresh.revision == edited.revision && read(path + L".bak") == read(legacy),
+          "the next ordinary save rotates the cleared generation without reviving favorites");
+    const auto merged = reopened.confirmImport(reopened.previewImport(
+        WindowsPersonalStore::parseImport(read(legacy))));
+    check(merged.data.favorites.empty() && merged.data.phrases.size() == 1 &&
+          WindowsPersonalStore(path).readFresh().revision == edited.revision,
+          "merging legacy V1 after an edit preserves the cleared set and newer phrase");
     std::cout << "EXACT " << count << " PASS" << std::endl;
     return 0;
 }

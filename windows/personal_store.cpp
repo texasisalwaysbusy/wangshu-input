@@ -522,6 +522,12 @@ std::string fullPersonalBackup(const PersonalData& data) {
     value["version"] = 2;
     value["favorites"] = data.favorites;
     auto encoded = value.dump();
+    // An explicit empty favorites array can push a full V2 backup past the V1 limit.
+    if (encoded.size() > 1024 * 1024 && data.favorites.empty()) {
+        for (auto& row : value.at("phrases"))
+            if (row.contains("shortcut") && row.at("shortcut") == "") row.erase("shortcut");
+        encoded = value.dump();
+    }
     PersonalData::parse(encoded, normalizedWord);
     return encoded;
 }

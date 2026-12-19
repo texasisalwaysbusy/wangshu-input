@@ -7,7 +7,48 @@ using namespace wangshu;
 static int checks=0;
 static void check(bool condition,const char* text){if(!condition)throw std::runtime_error(text);++checks;std::cout<<"PASS "<<text<<'\n';}
 static void refused(const std::function<void()>& action,const char* label){bool failure=false;try{action();}catch(const std::exception&){failure=true;}check(failure,label);}
+static void phraseCapacityChecks() {
+    constexpr size_t limit = 1024 * 1024;
+    std::string old = R"({"kind":"wangshu-personal","version":1,"words":[],"phrases":[)";
+    for (int i = 0; i < 261; ++i) {
+        if (i) old += ',';
+        old += R"({"text":")" + std::to_string(1000 + i).substr(1) + std::string(3997, 'a') + "\"}";
+    }
+    old += "]}";
+    auto data = PersonalData::parse(old);
+    check(old.size() == 1047194 && data.phrases.size() == 261, "legacy phrases fit before adding empty shortcuts");
+    auto roundtrip = [&] {
+        const auto bytes = data.serialize();
+        const auto reopened = PersonalData::parse(bytes);
+        check(reopened.phrases.size() == data.phrases.size() && reopened.favorites == data.favorites,
+              "all phrases and favorites survive size fallback");
+        for (size_t i = 0; i < data.phrases.size(); ++i) {
+            if (reopened.phrases[i].text != data.phrases[i].text ||
+                    reopened.phrases[i].shortcut != data.phrases[i].shortcut)
+                throw std::runtime_error("size fallback changed a phrase or shortcut");
+        }
+        check(reopened.serialize() == bytes, "size fallback preserves phrase order and is stable on reopen");
+        return bytes;
+    };
+    check(roundtrip().size() == old.size(), "legacy V1 fits without default shortcut fields");
+    data.phrases[65].shortcut = "abc";
+    data.setFavorite("😀", true);
+    check(roundtrip().size() <= limit, "V2 keeps its nonempty shortcut and favorite");
+
+    data = PersonalData::parse(old);
+    data.phrases.back().text.resize(4000 - 2272);
+    const auto exact = data.serialize();
+    check(exact.size() == limit && exact.find("\"shortcut\":\"\"") != std::string::npos,
+          "usual representation stays unchanged at exactly 1 MiB");
+    data = PersonalData::parse(old);
+    for (int i = 0; i < 92; ++i) data.phrases[i].shortcut = "a";
+    data.phrases[0].shortcut = "abc";
+    check(roundtrip().size() == limit, "fallback can use the final byte");
+    data.phrases[0].shortcut += "d";
+    refused([&] { data.serialize(); }, "fallback still refuses 1 MiB plus one byte");
+}
 int main(int argc,char** argv){try{
+    phraseCapacityChecks();
     if(argc!=2&&argc!=3)throw std::runtime_error("Dictionary data directory required");
     Engine engine;check(engine.load(argv[1]),"existing full native dictionary loads unchanged");
     auto data=PersonalData::parse(R"({"kind":"wangshu-personal","version":1,"words":[{"pinyin":"WANG'SHU","text":"望舒"},{"pinyin":"wangshu","text":"望舒"},{"pinyin":"wangshu","text":"同音词"}],"phrases":[{"shortcut":"THANKS","text":"谢谢\nThank you 👩‍🔬"}]})");

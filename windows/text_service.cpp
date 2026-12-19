@@ -2618,6 +2618,12 @@ public:
             // accepting SetText. This review must never dispatch a second write.
             voiceWriteStarted=true;
         }
+        // A synchronous commit can nest inside a deletion or its undo. It can
+        // replace equal-length text and restore the caret before OnEndEdit.
+        // Retire the in-flight edit before SetText, even if the host writes
+        // and then returns an error. Do not call the host again here.
+        if(activeBackspace)activeBackspace->cancelled=true;
+        ++batchGeneration;
         h=range->SetText(cookie,0,text.c_str(),static_cast<LONG>(text.size()));
         if(!sameEdit()||!currentUppercase()||!sameEdit())return E_ABORT;
         if(SUCCEEDED(h)){

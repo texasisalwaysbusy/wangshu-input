@@ -297,6 +297,9 @@ struct TextServiceTestAccess {
     static bool recovery(TextService* service){return !service->voiceRecovery.empty();}
     static bool rebind(TextService* service,ITfContext* c){service->startVoice(c);return !service->voiceReview.empty();}
     static bool restrictedVoice(TextService* service,ITfContext* c){service->startVoice(c);return !service->localVoice.active()&&!service->recognizer&&!service->recoContext;}
+    static bool commitNow(TextService* service, ITfContext* context, const std::string& text) {
+        return service->commit(context, text);
+    }
     static bool click(TextService* service,ITfContext* c,const std::string& value){return service->commit(c,value,true);}
     static std::string pendingText(TextService* service){return service->buffer;}
     static bool caret(TextService* service,RECT expected){return service->caretValid&&EqualRect(&service->caretBounds,&expected);}
