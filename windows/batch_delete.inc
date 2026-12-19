@@ -50,7 +50,7 @@
         context->AddRef();
         auto owner = std::shared_ptr<ITfContext>(context, [](ITfContext* value){ value->Release(); });
         auto prepared = std::make_shared<BatchDelete>(BatchDelete{
-            std::move(owner), std::move(before), std::nullopt, stamp, epoch, GetTickCount64() + 10000, observedEdit});
+            std::move(owner), std::move(before), std::nullopt, stamp, epoch, GetTickCount64() + 10000, observedEdit, notifications});
         makeWindow();
         if (!current() || !popup || !SetTimer(popup, BatchDeleteTimer, 250, nullptr)) return {};
         return prepared;
@@ -121,7 +121,8 @@
                 auto operation = batchDelete;
                 if (operation && !operation->undo && operation->owner.get() == context && batchShortcut() &&
                     batchCurrent(context, operation->stamp, operation->epoch) && batchDelete == operation &&
-                    operation->observedEdit == hostEditRevision && GetTickCount64() < operation->expires) {
+                    operation->observedEdit == hostEditRevision && operation->notifications == backspaceEditRevision &&
+                    GetTickCount64() < operation->expires) {
                     clearUppercase();
                     clearVoiceUndo();
                     clearCalculation();
@@ -169,7 +170,9 @@
         try {
             if (!operation || operation->owner.get() != context || undo != operation->undo.has_value() ||
                 GetTickCount64() >= operation->expires) { update(); return; }
-            if (operation->observedEdit != observedEdit) {
+            // Failed lock or update queries can leave hostEditRevision unchanged.
+            // Keep the original notification boundary through key-up and undo.
+            if (operation->observedEdit != observedEdit || operation->notifications != notifications) {
                 status = L"正文或光标已变化，操作已取消";
                 update();
                 return;
@@ -229,7 +232,7 @@
             if (confirmed && !undo && popup && SetTimer(popup, BatchDeleteTimer, 250, nullptr)) {
                 batchDelete = std::make_shared<BatchDelete>(BatchDelete{
                     std::move(operation->owner), edit.after, std::move(reverse),
-                    revision, focusEpoch, GetTickCount64() + 20000, observedEdit});
+                    revision, focusEpoch, GetTickCount64() + 20000, observedEdit, backspaceEditRevision});
                 status = BatchUndoHint;
             } else if (confirmed) {
                 status = undo ? L"已撤销本次批量删除" : L"已批量删除";

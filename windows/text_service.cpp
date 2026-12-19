@@ -478,7 +478,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         std::shared_ptr<ITfContext> owner;
         wangshu::voice_position::Snapshot expected;
         std::optional<wangshu::clipboard_edit::Edit> undo;
-        unsigned long long stamp, epoch, expires, observedEdit;
+        unsigned long long stamp, epoch, expires, observedEdit, notifications;
         bool prompt=false;
     };
     std::shared_ptr<BatchDelete> batchDelete;

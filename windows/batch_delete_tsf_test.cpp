@@ -69,6 +69,96 @@ struct Fixture {
 };
 }
 
+static int observedSuite() {
+    int bad=0, total=0;
+    for (const std::string phase : {"delete-before-down", "delete-held", "delete-before-up",
+                                    "undo-ready", "undo-before-down"}) {
+        const bool undo=phase.compare(0,4,"undo")==0;
+        for (const std::string mode : {"normal", "empty", "known-selection", "known-text",
+                                       "lock-failed", "lock-partial", "updates-failed",
+                                       "nested", "no-record", "lost-before-write"}) {
+            Fixture f;
+            auto* c=f.context;
+            c->supportsEditSink=true;
+            f.service->OnSetFocus(TRUE);
+            if (!c->editSink) return 3;
+            Keyboard keys(true);
+            if (!f.preflight(VK_BACK)) return 4;
+            if (phase!="delete-before-down" && !f.dispatch(VK_BACK)) return 5;
+            if (undo && !f.release()) return 6;
+            if (phase=="delete-before-up" && !f.preflightUp(VK_BACK)) return 7;
+            if (phase=="undo-before-down" && !f.preflight('Z')) return 8;
+
+            auto& doc=c->doc;
+            const auto initial=doc.value;
+            const auto cursor=doc.cursor;
+            const int writes=doc.textAttempts, moves=doc.selectionAttempts;
+            int notifications=0, nested=0, refused=0;
+            auto send=[&](SelectionEditRecord* record){
+                ++notifications;
+                if (c->editSink->OnEndEdit(c,99,record)!=S_OK) throw std::runtime_error("notify failed");
+                if (record) record->Release();
+            };
+            if (mode=="empty") send(new SelectionEditRecord(false,nullptr,nullptr));
+            if (mode=="no-record") send(nullptr);
+            if (mode=="known-selection" || mode=="lock-failed" || mode=="lock-partial") {
+                // An external user selection actually moves twice, outside our write session.
+                c->lockResult=mode=="known-selection"?S_OK:mode=="lock-failed"?E_FAIL:S_FALSE;
+                for (LONG at : {LONG(1),cursor}) {
+                    doc.cursor=at;
+                    send(new SelectionEditRecord(true,nullptr,nullptr));
+                }
+                c->lockResult=S_OK;
+            }
+            if (mode=="known-text" || mode=="updates-failed" || mode=="nested") {
+                for (const auto ch : {wchar_t('X'),initial.at(0)}) {
+                    doc.value.at(0)=ch;
+                    auto* record=new SelectionEditRecord(false,&doc,nullptr);
+                    record->failUpdates=(mode!="known-text");
+                    if (mode!="nested") send(record);
+                    else {
+                        auto* outer=new SelectionEditRecord(false,nullptr,nullptr);
+                        outer->onSelection=[&]{++nested;send(record);};
+                        send(outer);
+                    }
+                }
+            }
+            if (mode=="lost-before-write") {
+                c->onLockQuery=[&]{
+                    if (c->writeClient) { ++refused; c->writeClient.reset(); }
+                };
+            }
+            if (doc.value!=initial || doc.cursor!=cursor || c->writeClient.has_value() ||
+                writes!=doc.textAttempts || moves!=doc.selectionAttempts) return 9;
+            bool consumed=false;
+            if (phase=="delete-before-down") consumed=f.dispatch(VK_BACK) && f.release();
+            if (phase=="delete-held") consumed=f.release();
+            if (phase=="delete-before-up") {
+                BOOL taken=FALSE;
+                consumed=f.service->OnKeyUp(c,VK_BACK,2,&taken)==S_OK && taken;
+            }
+            if (phase=="undo-ready") consumed=f.press('Z');
+            if (phase=="undo-before-down") consumed=f.dispatch('Z');
+            c->onLockQuery={};
+            const bool positive=mode=="normal" || mode=="empty";
+            const bool fired=(mode!="lost-before-write" || refused>0) && (mode!="nested" || nested==2);
+            const bool ok=consumed && fired && (positive ?
+                doc.textAttempts==writes+1 && doc.selectionAttempts==moves+1 &&
+                    doc.value==(undo?L"beforeafter":L"after") && doc.cursor==(undo?6:0) :
+                doc.textAttempts==writes && doc.selectionAttempts==moves &&
+                    doc.value==initial && doc.cursor==cursor);
+            std::cout<<"WINDOW phase="<<phase<<" mode="<<mode<<" notified="<<notifications
+                     <<" nested="<<nested<<" refused="<<refused<<" consumed="<<consumed
+                     <<" attempts="<<doc.textAttempts-writes<<" moves="<<doc.selectionAttempts-moves
+                     <<" changed="<<(doc.value!=initial)<<" cursor="<<doc.cursor<<" ok="<<ok<<std::endl;
+            ++total;
+            if (!ok) ++bad;
+        }
+    }
+    std::cout<<"WINDOW_TOTAL n="<<total<<" bad="<<bad<<" leaks="<<objectCount<<std::endl;
+    return bad || objectCount ? 1 : 0;
+}
+
 int main() {
     int passed = 0;
     int failed=0;
@@ -520,6 +610,9 @@ int main() {
             doc.afterClone = {};
             check(up && redirected && !doc.textAttempts && !doc.selectionAttempts &&
                   doc.value == L"beforeafter", "drifting live range must not be written");
+        });
+        test("ambiguous notifications cannot authorize a later deletion or undo", [] {
+            check(observedSuite() == 0, "preserve batch notification boundary");
         });
         std::cout << passed << " scoped batch deletion checks passed\n";
         return failed?1:0;
