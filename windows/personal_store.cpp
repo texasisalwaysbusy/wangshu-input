@@ -292,16 +292,41 @@ public:
         staged_.emplace(backup_+L"."+uniqueSuffix()+L".tmp");
         staged_->write(previous?*previous:readBytes(canonical));
     }
-    void publish(){
-        if(!staged_)return;
-        // Close our reservation before replacing the destination.
-        existing_.reset();
-        try{staged_->publish(backup_);}
-        catch(const std::exception&){
-            if(!staged_->discard())
-                throw std::runtime_error("Data was saved but backup rotation and cleanup were not confirmed; refresh before retrying");
-            throw std::runtime_error("Data was saved but backup rotation was not confirmed; refresh before retrying");
+    template<class Verify>
+    void publishChecked(OwnedTemporary& primary, const std::wstring& path, Verify verify) {
+        try {
+            primary.publish(path);
+            verify();
+        } catch (...) {
+            // A rename transfers ownership before close and readback. The old
+            // primary now exists only in staging, even if verification failed.
+            if (!primary.owned && staged_) retainPrevious(false);
+            throw;
         }
+        if (!staged_) return;
+        existing_.reset();
+        try {
+            staged_->publish(backup_);
+        } catch (...) {
+            if (!staged_->owned)
+                throw std::runtime_error("Data was saved but backup closure was not confirmed; refresh before retrying");
+            retainPrevious(true);
+        }
+    }
+private:
+    [[noreturn]] void retainPrevious(bool verified) {
+        try {
+            staged_->publish(backup_ + L"." + uniqueSuffix() + L".unrotated", false);
+        } catch (...) {
+            // Do not let cleanup discard the last copy after a second failure.
+            staged_->owned = false;
+            throw std::runtime_error(verified
+                ? "Data was saved but backup rotation was not confirmed. Preserve private .bak.*.tmp or .unrotated files and refresh"
+                : "Write unconfirmed. Preserve private .bak.*.tmp or .unrotated files and refresh without retrying");
+        }
+        throw std::runtime_error(verified
+            ? "Data was saved but backup rotation was not confirmed. Previous generation retained in private .bak.*.unrotated file. Refresh before retrying"
+            : "Write unconfirmed. Previous generation retained in private .bak.*.unrotated file. Refresh without retrying");
     }
 };
 }
@@ -364,14 +389,14 @@ void WindowsPersonalStore::writeAtomic(const PersonalSnapshot& old,const Persona
     if (!old.fromBackup && hasSpecialWord(old.data)) retainLegacyBackup(file_);
     const bool special = hasSpecialWord(data);
     if (special) stageWordProof(file_, temporary, bytes);
-    temporary.publish(file_);
-    {
-        std::lock_guard<std::mutex> guard(cacheGate_);
-        haveCache_=false;
-    }
-    if(readBytes(file_)!=bytes || (special && !verifiedWordFile(file_, bytes)))
-        throw std::runtime_error("Personal-data save outcome not confirmed; refresh without retrying");
-    backup.publish();
+    backup.publishChecked(temporary, file_, [&] {
+        {
+            std::lock_guard<std::mutex> guard(cacheGate_);
+            haveCache_ = false;
+        }
+        if (readBytes(file_) != bytes || (special && !verifiedWordFile(file_, bytes)))
+            throw std::runtime_error("Personal-data save outcome not confirmed; refresh without retrying");
+    });
 }
 PersonalSnapshot WindowsPersonalStore::modify(const std::string& expected,const std::function<void(PersonalData&)>& action){
     WriteLock guard(file_);
@@ -380,6 +405,11 @@ PersonalSnapshot WindowsPersonalStore::modify(const std::string& expected,const 
     if(current.revision!=expected)throw std::runtime_error("Data changed in another window; refresh before editing");
     auto next=current.data;
     action(next);
+    // A named mutex also admits recursive acquisition by this thread.
+    // Do not overwrite an edit committed from inside the callback.
+    const auto live=readUncached();
+    if(live.fromBackup||live.revision!=current.revision)
+        throw std::runtime_error("个人数据已变化，请刷新后重新编辑");
     writeAtomic(current,next);
     return read();
 }
@@ -537,6 +567,10 @@ PersonalRestorePreview WindowsPersonalStore::previewExact(const std::string& sel
     const auto raw = checked_json::parse(selectedBytes, 16);
     if (raw.at("version") != 2 || !raw.contains("favorites") || !raw.at("favorites").is_array())
         throw std::runtime_error("精确恢复需要含收藏列表的完整 V2 JSON。旧版文件请使用合并导入。");
+    if (raw.at("words").size() != plan.data_.words.size() ||
+        raw.at("phrases").size() != plan.data_.phrases.size() ||
+        raw.at("favorites").size() != plan.data_.favorites.size())
+        throw std::runtime_error("完整备份包含重复条目，请先核对，未替换。");
     fullPersonalBackup(plan.data_);
     WriteLock guard(file_);
     plan.path_ = file_;
@@ -848,10 +882,10 @@ void WindowsPersonalStore::prepareLearningRollback(const std::string& expected){
     PendingBackup priorRollback(learningRollbackPath(),false);
     // A failure before publishing the projection leaves the original v8
     // primary authoritative. An old build can write only after this step.
-    preserved.publish(learningRollbackPath());
-    if(readBytes(learningRollbackPath())!=preservedBytes)
-        throw std::runtime_error("分词恢复副本写入未确认；原排序保留");
-    priorRollback.publish();
+    priorRollback.publishChecked(preserved, learningRollbackPath(), [&] {
+        if (readBytes(learningRollbackPath()) != preservedBytes)
+            throw std::runtime_error("分词恢复副本写入未确认；原排序保留");
+    });
     projection.publish(path);
     if(readBytes(path)!=legacyBytes)
         throw std::runtime_error("旧版排序写入未确认；请刷新核对");
@@ -867,9 +901,14 @@ void WindowsPersonalStore::writeLearningAtomic(const LearningSnapshot& old,const
     // A successful claim is the publication linearization point. Cancellation
     // after this point does not revoke this already-confirmed selection's save.
     if(gate&&gate->claim&&!gate->claim())throw LearningDiscarded("Learning publication cancelled");
-    temporary.publish(path);
-    if(readBytes(path)!=bytes)throw std::runtime_error("Learning save outcome not confirmed; refresh without retrying");
-    backup.publish();
+    // Both the user action and the publication gate can reenter the store.
+    // Revision includes the file identity, so even a same-content forget is a fence.
+    if(!old.fromBackup&&readLearningUncached().revision!=old.revision)
+        throw LearningDiscarded("Personal ranking changed during save; refresh before editing");
+    backup.publishChecked(temporary, path, [&] {
+        if (readBytes(path) != bytes)
+            throw std::runtime_error("Learning save outcome not confirmed; refresh without retrying");
+    });
     }catch(const LearningDiscarded& e){std::string message=e.what();if(!temporary.discard())throw std::runtime_error(message+"; temporary cleanup not confirmed, private temporary may remain");throw;}
     catch(const std::exception& e){std::string message=e.what();if(!temporary.discard())message+="; temporary cleanup not confirmed, private temporary may remain";throw std::runtime_error(message);}
     catch(...){if(!temporary.discard())throw std::runtime_error("Learning save failed; temporary cleanup not confirmed, private temporary may remain");throw;}
@@ -883,7 +922,12 @@ LearningSnapshot WindowsPersonalStore::updateLearning(const std::string& expecte
     if(current.fromBackup)throw LearningDiscarded("Personal ranking uses backup; explicitly restore before editing");
     auto next=current.data;
     action(next);
-    if(!publishUnchanged&&next.serialize()==current.data.serialize())return current;
+    if(!publishUnchanged&&next.serialize()==current.data.serialize()){
+        auto live=readLearningUncached();
+        if(live.revision!=current.revision)
+            throw LearningDiscarded("Personal ranking changed during edit; refresh before editing");
+        return live;
+    }
     writeLearningAtomic(current,next,gate);
     return readLearningUncached();
 }
