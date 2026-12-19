@@ -500,6 +500,27 @@ int main() {
             }
             check(safe,"host changes cannot be hidden by a matching later snapshot");
         });
+        test("batch edits must use the exact live range inspected before SetText", [] {
+            Fixture f;
+            auto& doc = f.context->doc;
+            check(f.press() && !doc.textAttempts, "preview is read only");
+            bool prefixSeen = false, redirected = false;
+            doc.onRangeRead = [&](LONG start, LONG end) {
+                if (!start && end == 6) prefixSeen = true;
+            };
+            doc.afterClone = [&](LONG& start, LONG& end) {
+                // The copy remains [0,6]. Only its live source moves to [2,6].
+                if (prefixSeen && !redirected && start == 0 && end == 6) {
+                    start = 2;
+                    redirected = true;
+                }
+            };
+            const bool up = f.release();
+            doc.onRangeRead = {};
+            doc.afterClone = {};
+            check(up && redirected && !doc.textAttempts && !doc.selectionAttempts &&
+                  doc.value == L"beforeafter", "drifting live range must not be written");
+        });
         std::cout << passed << " scoped batch deletion checks passed\n";
         return failed?1:0;
     } catch (const std::exception& error) {

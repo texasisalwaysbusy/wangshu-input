@@ -49,6 +49,101 @@ int main() {
         };
         auto complex=[&] {set(L"Ae\u0301Z",3);};
         const std::wstring accent=L"Ae\u0301Z";
+        unsigned failures=0;
+        for(const std::string mode:{"repeat","replace","caret","focus","return","notify","message",
+                                    "released","released-direct","fresh","nested-ask","nested-down",
+                                    "nested-change","key-up","probe-up","probe-down","probe-repeat",
+                                    "probe-plain","queued-before","queued-after"}){
+            first->supportsEditSink=second->supportsEditSink=true;
+            focus(first);
+            service->OnSetFocus(TRUE);
+            complex();
+            second->doc=Document{};
+            second->doc.value=accent;
+            second->doc.cursor=3;
+            const ScriptedKeyboardState keys;
+            auto* target=first;
+            BOOL ignored=FALSE;
+            bool reached=true,inner=true;
+            auto release=[&](bool test){
+                if(test)service->OnTestKeyUp(target,VK_BACK,0,&ignored);
+                else service->OnKeyUp(target,VK_BACK,0,&ignored);
+            };
+            if(mode=="probe-plain")set(L"ABC",2);
+            if(mode.rfind("probe-",0)==0){
+                reached=false;
+                first->doc.onRead=[&]{
+                    reached=true;
+                    if(mode=="probe-down")inner=dispatch(first);
+                    else if(mode=="probe-repeat")inner=preflight(first);
+                    else release(true);
+                };
+            }
+            const bool claimed=preflight(first);
+            bool asked=true;
+            if(mode=="replace"||mode=="fresh"||mode=="queued-before")first->doc.value=L"Bo\u0301Z";
+            if(mode=="caret"){first->doc.value=L"Ae\u0301o\u0301";first->doc.cursor=5;}
+            if(mode=="focus"||mode=="return"){
+                focus(second);target=second;
+                if(mode=="return"){focus(first);target=first;}
+            }
+            if(mode=="notify"||mode=="queued-before"){
+                auto* rec=new SelectionEditRecord(true,&first->doc,nullptr);
+                first->editSink->OnEndEdit(first,99,rec);
+                rec->Release();
+            }
+            if(mode=="released"||mode=="fresh")release(true);
+            if(mode=="released-direct")release(false);
+            if(mode=="message") {
+                BOOL answer=FALSE;
+                service->OnTestKeyDown(first,VK_BACK,message+1,&answer);
+                asked=answer;
+            }
+            if(mode=="repeat"||mode=="replace"||mode=="caret"||mode=="focus"||
+               mode=="return"||mode=="notify"||mode=="fresh")asked=preflight(target);
+            if(mode=="nested-ask"||mode=="nested-down"||mode=="nested-change"||mode=="key-up"){
+                reached=false;
+                first->onStatus=[&]{
+                    reached=true;
+                    if(mode=="key-up")release(false);
+                    else if(mode=="nested-down")inner=dispatch(first);
+                    else if(mode=="nested-change")inner=preflight(second);
+                    else inner=preflight(first);
+                };
+            }
+            const auto value=first->doc.value;
+            const auto cursor=first->doc.cursor;
+            bool consumed=claimed&&dispatch(target);
+            const bool allowed=mode=="repeat"||mode=="fresh"||mode=="nested-ask"||
+                               mode=="probe-repeat"||mode=="queued-after";
+            bool ok=reached&&inner&&asked&&consumed&&!second->doc.textAttempts&&!second->doc.selectionAttempts;
+            if(mode=="probe-plain")ok=!claimed&&!first->doc.textAttempts&&first->doc.value==L"ABC";
+            else if(allowed)ok=ok&&first->doc.value==(mode=="fresh"?L"BZ":L"AZ")&&first->doc.cursor==1&&
+                                  first->doc.textAttempts==1&&first->doc.selectionAttempts==1;
+            else ok=ok&&first->doc.value==value&&first->doc.cursor==cursor&&
+                       !first->doc.textAttempts&&!first->doc.selectionAttempts;
+            if(mode=="queued-after"){
+                // An independent update can become visible once the write session returns.
+                ok=ok&&!first->writeClient;
+                first->doc.value=L"next";
+                first->doc.cursor=4;
+                auto* rec=new SelectionEditRecord(true,&first->doc,nullptr);
+                first->editSink->OnEndEdit(first,99,rec);
+                rec->Release();
+                ok=ok&&first->doc.value==L"next"&&first->doc.textAttempts==1;
+            }
+            std::cout<<"PRESS "<<mode<<" claimed="<<claimed<<" inner="<<inner<<" consumed="<<consumed
+                     <<" first="<<first->doc.textAttempts<<" second="<<second->doc.textAttempts
+                     <<" reached="<<reached<<" ok="<<ok<<std::endl;
+            failures+=!ok;
+            release(true);
+            release(false);
+        }
+        focus(first);
+        service->OnSetFocus(TRUE);
+        complex();
+        check(preflight(first)&&dispatch(first)&&first->doc.value==L"AZ","independent key after stale callbacks");
+        check(!failures,"a repeated backspace inquiry cannot move a pending press to another range");
         // The editor may relocate a live write range independently of the
         // clone returned to the verifier. Use repeated text so merely checking
         // the cluster contents would not detect a move to its neighbour.

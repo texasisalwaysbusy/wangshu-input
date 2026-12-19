@@ -299,28 +299,75 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     };
     std::unique_ptr<VoiceUndo> voiceUndo;
     unsigned long long voiceUndoGeneration=0;
-    struct ReviewKey {
+    struct InputKey {
+        ITfContext* owner; // Identity only. Never dereferenced after the inquiry.
         LPARAM message;
-        unsigned long long generation,epoch;
-        bool reviewing,here;
-        bool ambiguous=false;
+        unsigned long long generation,epoch,edit,stamp,order;
+        unsigned modifiers;
+        bool reviewing,here,preedit,printable,ambiguous;
+        bool claimed=false, released=false;
+        LPARAM repeatMessage=0;
+        unsigned long long repeatOrder=0;
     };
-    std::optional<ReviewKey> enterReview,spaceReview;
+    std::optional<InputKey> pendingKeys[256];
+    unsigned long long inputOrder=0;
 
-    std::optional<ReviewKey>* reviewSlot(WPARAM key) {
-        if(key==VK_RETURN)return &enterReview;
-        if(key==VK_SPACE)return &spaceReview;
-        return nullptr;
+    std::optional<InputKey>* inputSlot(WPARAM key) {
+        return key<256?&pendingKeys[key]:nullptr;
     }
-    ReviewKey reviewAt(ITfContext* context,LPARAM message) const {
-        return {message,voiceGeneration,focusEpoch,!voiceReview.empty(),context&&context==voiceTarget};
+    void releaseInput(WPARAM key) {
+        // A late dispatch must still be consumed. Only a fresh inquiry
+        // can give this physical key a new target after release.
+        if(auto* slot=inputSlot(key);slot&&*slot){
+            (*slot)->ambiguous=true;
+            (*slot)->released=true;
+        }
     }
-    bool staleReview(const ReviewKey& press,ITfContext* context,LPARAM message) const {
-        if(press.ambiguous)return true;
-        if(!press.reviewing&&voiceReview.empty())return false;
-        return editNotificationDepth||!press.reviewing||voiceReview.empty()||!press.here||context!=voiceTarget||
-            press.generation!=voiceGeneration||press.epoch!=focusEpoch||
-            press.message!=message||(message&PreviousKeyDown);
+    static unsigned keyModifiers() {
+        return (shift()?1u:0u)|(ctrl()?2u:0u)|((GetKeyState(VK_MENU)&0x8000)?4u:0u)|
+            ((GetKeyState(VK_CAPITAL)&1)?8u:0u);
+    }
+    InputKey inputAt(ITfContext* context,WPARAM key,LPARAM message) {
+        const auto modifiers=keyModifiers();
+        const bool printable=!(modifiers&6u)&&key!=VK_RETURN&&key!=VK_SPACE&&key!=VK_ESCAPE&&
+            key!=VK_BACK&&key!=VK_PRIOR&&key!=VK_NEXT&&!(key>='0'&&key<='9');
+        return {context,message,voiceGeneration,focusEpoch,backspaceEditRevision,revision,
+                ++inputOrder,modifiers,!voiceReview.empty(),context&&context==voiceTarget,
+                !buffer.empty(),printable,editNotificationDepth!=0};
+    }
+    bool staleInput(const InputKey& press,ITfContext* context,WPARAM key,LPARAM message,
+                    bool dispatched=false) const {
+        if(press.ambiguous||editNotificationDepth)return true;
+        if((key==VK_RETURN||key==VK_SPACE)&&(press.reviewing||!voiceReview.empty())){
+            if(!press.reviewing||voiceReview.empty()||!press.here||context!=voiceTarget||
+               press.generation!=voiceGeneration||press.epoch!=focusEpoch||
+               press.message!=message||(message&PreviousKeyDown))return true;
+            // Another confirmation can be tested for the same review. A
+            // preflight alone does not invalidate that speech generation.
+            return press.claimed&&(press.modifiers!=keyModifiers()||press.edit!=backspaceEditRevision);
+        }
+        return press.claimed&&(press.owner!=context||press.message!=message||press.epoch!=focusEpoch||
+            press.edit!=backspaceEditRevision||press.stamp+(dispatched?1:0)!=revision||
+            press.preedit!=!buffer.empty()||press.modifiers!=keyModifiers()||
+            press.generation!=voiceGeneration);
+    }
+
+    // A later inquiry alone can invalidate the prediction request without
+    // changing the text. Only carry a queued key across an actual edit when
+    // the earlier claimed key completed in this same typing sequence.
+    void advanceTyping(const InputKey& press,bool edited) {
+        if(press.ambiguous||press.reviewing||editNotificationDepth||press.stamp+1!=revision||
+           press.epoch!=focusEpoch||press.edit!=backspaceEditRevision||
+           press.generation!=voiceGeneration||(edited&&!press.claimed))return;
+        for(auto& next:pendingKeys){
+            if(!next||!next->claimed||next->ambiguous||next->reviewing||next->owner!=press.owner||
+               next->epoch!=press.epoch||next->edit!=press.edit||next->stamp!=press.stamp||
+               next->generation!=press.generation||next->preedit!=press.preedit)continue;
+            if(edited&&(next->order<=press.order||next->modifiers!=press.modifiers||
+                       (press.modifiers&6u)||(!press.printable&&!next->printable)))continue;
+            next->stamp=revision;
+            if(edited)next->preedit=!buffer.empty();
+        }
     }
     struct VoiceUndoClaim {LPARAM message;unsigned long long generation;};
     std::optional<VoiceUndoClaim> voiceUndoClaim;
@@ -389,6 +436,30 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     };
     std::unique_ptr<BackspaceClaim> backspaceClaim;
     bool expiredBackspaceClaim=false;
+    bool releasedBackspace=false;
+
+    // The prepared range is local while TSF is inside either callback. A
+    // nested inquiry for that press must not prepare a replacement range.
+    struct ActiveBackspace {
+        ActiveBackspace*& current;
+        ITfContext* owner;
+        LPARAM message;
+        bool cancelled=false, released=false;
+        ActiveBackspace(ActiveBackspace*& slot,ITfContext* context,LPARAM value)
+            :current(slot),owner(context),message(value){current=this;}
+        ~ActiveBackspace(){current=nullptr;}
+        ActiveBackspace(const ActiveBackspace&)=delete;
+        ActiveBackspace& operator=(const ActiveBackspace&)=delete;
+    };
+    ActiveBackspace* activeBackspace=nullptr;
+    void releaseBackspace(){
+        if(activeBackspace){
+            activeBackspace->cancelled=true;
+            activeBackspace->released=true;
+        }
+        expireBackspace();
+        releasedBackspace=expiredBackspaceClaim;
+    }
     struct EditorPanel {
         std::shared_ptr<ITfContext> owner;
         wangshu::editor_selection::Snapshot expected;
@@ -1590,7 +1661,8 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             edit == backspaceEditRevision;
     }
     bool ownsDeletion(const BackspaceClaim& claim) const {
-        return !editNotificationDepth && claim.editRevision == backspaceEditRevision && ownsBackspace(claim.revision,claim.epoch);
+        return activeBackspace && !activeBackspace->cancelled && !editNotificationDepth &&
+            claim.editRevision == backspaceEditRevision && ownsBackspace(claim.revision,claim.epoch);
     }
     std::unique_ptr<BackspaceClaim> prepareBackspace(ITfContext* context,LPARAM message) noexcept {
         try{
@@ -1624,7 +1696,10 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     }
     void applyBackspace(ITfContext* context,LPARAM message,const BackspaceClaim& claim) noexcept {
         try{
-            auto current=[&]{return deletionCurrent(context,claim.revision,claim.epoch,claim.editRevision);};
+            auto current=[&]{
+                return ownsDeletion(claim)&&deletionCurrent(context,claim.revision,claim.epoch,claim.editRevision)&&
+                    ownsDeletion(claim);
+            };
             if(context!=claim.owner.get()||message!=claim.message||!plainBackspace()||!current())return;
             const auto& plan=claim.plan;
             const auto result=runSynchronousEdit(context,TF_ES_READWRITE,[&](TfEditCookie cookie)->HRESULT{
@@ -2409,8 +2484,8 @@ public:
         clearEditorPanel();editorKeyClaim.reset();
         clearBatchDelete();batchBackClaim.reset();batchUndoClaim.reset();batchEscapeClaim.reset();
         batchBackDown=batchUndoDown=false;
-        enterReview.reset();spaceReview.reset();
-        clearUppercase();uppercaseClaim.reset();clearVoiceUndo();voiceUndoClaim.reset();voiceUndoKeyDown=false;clearClipboard();clipboardKeyClaim.reset();clipboardStore.reset();if(learningQueue){learningQueue->close();learningQueue.reset();}seenLearningFailure=seenLearningCancelled=0;backspaceClaim.reset();expiredBackspaceClaim=false;++revision;pendingRevision=0;caretValid=false;clearCalculation();destroyPredictionWindow();stopVoice();voiceRecovery.clear();bool removeKeys=keysAdvised;keysAdvised=false;if(manager){ITfKeystrokeMgr* keys=nullptr;if(removeKeys&&SUCCEEDED(manager->QueryInterface(IID_ITfKeystrokeMgr,reinterpret_cast<void**>(&keys)))){keys->UnadviseKeyEventSink(client);keys->Release();}if(sinkCookie!=TF_INVALID_COOKIE){ITfSource* source=nullptr;if(SUCCEEDED(manager->QueryInterface(IID_ITfSource,reinterpret_cast<void**>(&source)))){source->UnadviseSink(sinkCookie);source->Release();}}}sinkCookie=TF_INVALID_COOKIE;endCandidateUI();drop(uiManager);activationFlags=0;drop(composition);drop(composingContext);compositionText.clear();drop(manager);client=0;if(popup){DestroyWindow(popup);popup=nullptr;}if(font){DeleteObject(font);font=nullptr;}buffer.clear();personalStore.reset();sharedEngine.reset();noLearn=false;learningWriteFailed=false;learningTimerActive=false;privateInput=false;loaded=false;return S_OK;
+        for(auto& key:pendingKeys)key.reset();
+        clearUppercase();uppercaseClaim.reset();clearVoiceUndo();voiceUndoClaim.reset();voiceUndoKeyDown=false;clearClipboard();clipboardKeyClaim.reset();clipboardStore.reset();if(learningQueue){learningQueue->close();learningQueue.reset();}seenLearningFailure=seenLearningCancelled=0;backspaceClaim.reset();expiredBackspaceClaim=false;releasedBackspace=false;++revision;pendingRevision=0;caretValid=false;clearCalculation();destroyPredictionWindow();stopVoice();voiceRecovery.clear();bool removeKeys=keysAdvised;keysAdvised=false;if(manager){ITfKeystrokeMgr* keys=nullptr;if(removeKeys&&SUCCEEDED(manager->QueryInterface(IID_ITfKeystrokeMgr,reinterpret_cast<void**>(&keys)))){keys->UnadviseKeyEventSink(client);keys->Release();}if(sinkCookie!=TF_INVALID_COOKIE){ITfSource* source=nullptr;if(SUCCEEDED(manager->QueryInterface(IID_ITfSource,reinterpret_cast<void**>(&source)))){source->UnadviseSink(sinkCookie);source->Release();}}}sinkCookie=TF_INVALID_COOKIE;endCandidateUI();drop(uiManager);activationFlags=0;drop(composition);drop(composingContext);compositionText.clear();drop(manager);client=0;if(popup){DestroyWindow(popup);popup=nullptr;}if(font){DeleteObject(font);font=nullptr;}buffer.clear();personalStore.reset();sharedEngine.reset();noLearn=false;learningWriteFailed=false;learningTimerActive=false;privateInput=false;loaded=false;return S_OK;
     }
     HRESULT edit(ITfContext* c,TfEditCookie cookie,const std::wstring& text,bool finish,bool* confirmed=nullptr,
                  const unsigned long long* expectedVoice=nullptr,const UppercaseKey* uppercase=nullptr,
@@ -2599,14 +2674,45 @@ public:
     }
     HRESULT STDMETHODCALLTYPE OnTestKeyDown(ITfContext* c,WPARAM k,LPARAM message,BOOL* eat) override{
         if(!eat)return E_POINTER;
-        auto* slot=reviewSlot(k);
+        if(k==VK_BACK){
+            if(activeBackspace){
+                if(activeBackspace->owner!=c||activeBackspace->message!=message)
+                    activeBackspace->cancelled=true;
+                *eat=TRUE;
+                return S_OK;
+            }
+            if(releasedBackspace){
+                releasedBackspace=false;
+                expiredBackspaceClaim=false;
+            }
+            if(backspaceClaim||expiredBackspaceClaim){
+                if(backspaceClaim&&(backspaceClaim->owner.get()!=c||backspaceClaim->message!=message))
+                    expireBackspace();
+                *eat=TRUE;
+                return S_OK;
+            }
+        }
+        auto* slot=inputSlot(k);
+        if(slot&&*slot&&(*slot)->released)slot->reset();
         if(slot&&*slot){
             // A second inquiry cannot bind this press to a replacement result.
-            if((*slot)->message!=message)(*slot)->ambiguous=true;
+            auto& original=**slot;
+            if(original.message!=message){
+                // An autorepeat can be queried before the initial key is
+                // delivered. Keep it bound to the same editor and sequence.
+                if(!(original.message&PreviousKeyDown)&&(message&PreviousKeyDown)&&
+                   (!original.repeatOrder||original.repeatMessage==message)){
+                    if(!original.repeatOrder){
+                        original.repeatMessage=message;
+                        original.repeatOrder=++inputOrder;
+                    }
+                    if(staleInput(original,c,k,original.message))original.ambiguous=true;
+                }else original.ambiguous=true;
+            }
             *eat=TRUE;
             return S_OK;
         }
-        const auto press=reviewAt(c,message);
+        auto press=inputAt(c,k,message);
         // TSF may ask again before dispatch, after focus or the visible panel
         // has changed. Keep the original claim until dispatch or key release.
         if(clipboardKeyClaim&&clipboardKeyClaim->key==k&&clipboardKeyClaim->message==message){
@@ -2616,7 +2722,7 @@ public:
         clipboardKeyClaim.reset();
         if(repeatedVoiceConfirmation(c,k)){
             // An inquiry during SetText can be dispatched after a new review opens.
-            if(slot){*slot=press;(*slot)->ambiguous=true;}
+            if(slot){press.ambiguous=true;*slot=press;}
             *eat=TRUE;
             return S_OK;
         }
@@ -2653,26 +2759,50 @@ public:
             status.clear();
             update();
         }
-        backspaceClaim.reset();expiredBackspaceClaim=false;
+        expireBackspace();
         bool hadCalculation=!calculation.empty();clearCalculation();
         if(hadCalculation){status.clear();update();}
         invalidatePending();
         if((listening||!voiceReview.empty())&&!voiceModifier(k)&&k!=VK_ESCAPE&&!(ctrl()&&shift()&&k=='V')&&
             (voiceReview.empty()||(k!=VK_RETURN&&k!=VK_SPACE))){
-            stopVoice(true);status.clear();update();
+            stopVoice(true);
+            if(voiceGeneration==press.generation+1&&voiceReview.empty()){
+                press.generation=voiceGeneration;
+                press.reviewing=false;
+            }
+            status.clear();
+            update();
         }
         if(claimUppercase(c,k,message)){*eat=TRUE;return S_OK;}
         *eat=eats(c,k);
+        advanceTyping(press,false);
         if(*eat&&slot){
             if(*slot)(*slot)->ambiguous=true;
-            else *slot=press;
+            else {
+                ++press.stamp; // invalidatePending above
+                press.claimed=true;
+                *slot=press;
+            }
         }
-        if(!*eat&&k==VK_BACK){backspaceClaim=prepareBackspace(c,message);*eat=backspaceClaim?TRUE:FALSE;}
+        if(!*eat&&k==VK_BACK){
+            ActiveBackspace active(activeBackspace,c,message);
+            auto plan=prepareBackspace(c,message);
+            if(active.cancelled){
+                // Plain text is handled by the host even if a key-up arrived
+                // during the probe. Never fall through after a nested dispatch.
+                expiredBackspaceClaim=plan||!active.released;
+                releasedBackspace=expiredBackspaceClaim&&active.released;
+                *eat=expiredBackspaceClaim;
+            }else{
+                backspaceClaim=std::move(plan);
+                *eat=backspaceClaim?TRUE:FALSE;
+            }
+        }
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE OnTestKeyUp(ITfContext* c,WPARAM key,LPARAM,BOOL* eat) override{
         if(!eat)return E_POINTER;
-        if(auto* slot=reviewSlot(key))slot->reset();
+        releaseInput(key);
         if(clipboardKeyClaim&&clipboardKeyClaim->key==key)clipboardKeyClaim.reset();
         if(editorKeyClaim&&editorKeyClaim->key==key)editorKeyClaim.reset();
         if(key==VK_BACK&&(batchBackDown||batchBackClaim)){*eat=TRUE;return S_OK;}
@@ -2680,7 +2810,7 @@ public:
         if(voiceModifier(key)&&batchDelete&&!batchDelete->undo){clearBatchDelete();update();}
         if(uppercaseClaim&&uppercaseClaim->key==key)uppercaseClaim.reset();
         if(key=='Z'){voiceUndoClaim.reset();voiceUndoKeyDown=false;}
-        if(key==VK_BACK)expireBackspace();
+        if(key==VK_BACK)releaseBackspace();
         *eat=FALSE;
         if(clipboardPanel||editorPanel)return S_OK;
         const bool movement=key==VK_LEFT||key==VK_RIGHT||key==VK_UP||key==VK_DOWN||key==VK_HOME||key==VK_END;
@@ -2691,8 +2821,9 @@ public:
     }
     HRESULT STDMETHODCALLTYPE OnKeyUp(ITfContext* c,WPARAM key,LPARAM,BOOL* eat) override{
         if(!eat)return E_POINTER;
-        if(auto* slot=reviewSlot(key))slot->reset();
+        releaseInput(key);
         if(clipboardKeyClaim&&clipboardKeyClaim->key==key)clipboardKeyClaim.reset();
+        if(key==VK_BACK)releaseBackspace();
         if(key==VK_BACK&&(batchBackDown||batchBackClaim)){
             const bool wasDown=std::exchange(batchBackDown,false);
             batchBackClaim.reset();
@@ -2709,14 +2840,14 @@ public:
         *eat=FALSE;return S_OK;
     }
     HRESULT STDMETHODCALLTYPE OnPreservedKey(ITfContext*,REFGUID,BOOL* eat) override{if(!eat)return E_POINTER;*eat=FALSE;return S_OK;}
-    HRESULT keyDownImpl(ITfContext* c,WPARAM k,LPARAM message,BOOL* eat,const ReviewKey& press){
+    HRESULT keyDownImpl(ITfContext* c,WPARAM k,LPARAM message,BOOL* eat,const InputKey& press){
         if(!eat)return E_POINTER;
         const bool hadCalculation=!calculation.empty();
         if(hadCalculation||predictionRequest)clearCalculation();
         if(hadCalculation){status.clear();update();}
         invalidatePending();
         *eat=eats(c,k);
-        if(reviewSlot(k)&&staleReview(press,c,message)){*eat=TRUE;return S_OK;}
+        if(staleInput(press,c,k,message,true)||(!*eat&&press.claimed)){*eat=TRUE;return S_OK;}
         if(!*eat)return S_OK;
         const auto editStamp=revision;
         const bool emojiSearch=wangshu::symbol_panel::searching(buffer);
@@ -2755,7 +2886,9 @@ public:
         if((buffer.empty()||buffer[0]!='\\')&&(mixedKey=='`'||(wangshu::mixed::active(buffer)&&mixedKey>=32&&mixedKey<=126))){
             if(buffer.size()>=128){*eat=TRUE;return S_OK;}
             buffer.push_back(mixedKey);page=0;status=L"中英分段：反引号切换原文英段；关闭英段后空格确认，Enter原文";
+            const auto length=buffer.size();
             if(mixedKey!='`')*eat=acceptPreeditKey(c);
+            if(*eat&&buffer.size()==length&&buffer.back()==mixedKey)advanceTyping(press,true);
             update();return S_OK;
         }
         if(!buffer.empty()&&buffer[0]=='\\'&&k>='0'&&k<='9'&&!dictionary().lookup(buffer+static_cast<char>(k)).empty()){
@@ -2765,7 +2898,11 @@ public:
             const bool protectSelection=static_cast<bool>(selectedPreedit);
             size_t n=static_cast<size_t>(k-'1');
             bool openingCategory=buffer==wangshu::symbol_panel::Prefix;
-            if(n<candidates.size())*eat=selectCandidate(c,n)||openingCategory||protectSelection||emojiPicker||editStamp!=revision;
+            if(n<candidates.size()){
+                const bool confirmed=selectCandidate(c,n);
+                *eat=confirmed||openingCategory||protectSelection||emojiPicker||editStamp!=revision;
+                if(confirmed&&buffer.empty())advanceTyping(press,true);
+            }
             return S_OK;
         }
         if(k==VK_SPACE||k==VK_RETURN){
@@ -2778,9 +2915,15 @@ public:
             const bool confirmed=k==VK_RETURN||candidates.empty()?commit(c,wangshu::mixed::raw(buffer)):
                 selectCandidate(c,uiCandidates?uiCandidates->selection():0)||openingCategory;
             *eat=confirmed||protectSelection||editStamp!=revision;
+            if(confirmed&&buffer.empty())advanceTyping(press,true);
             return S_OK;
         }
-        if(k==VK_ESCAPE){*eat=commit(c,"")||editStamp!=revision;return S_OK;}
+        if(k==VK_ESCAPE){
+            const bool cleared=commit(c,"");
+            *eat=cleared||editStamp!=revision;
+            if(cleared&&buffer.empty())advanceTyping(press,true);
+            return S_OK;
+        }
         if(k==VK_BACK){
             std::string previous=buffer;
             const auto previousPage=page;
@@ -2795,7 +2938,7 @@ public:
                     buffer=std::move(previous);
                     page=previousPage;
                     status=L"编辑器暂时拒绝删除，拼音仍保留，可重试";
-                }
+                }else advanceTyping(press,true);
             }
             update();
             return S_OK;
@@ -2816,27 +2959,56 @@ public:
         }
         if(a&&std::strchr(",.?!;:",a)){
             const bool protectSelection=static_cast<bool>(selectedPreedit);
-            if(!buffer.empty()&&!candidates.empty()&&buffer!=wangshu::symbol_panel::Prefix)
-                *eat=selectCandidate(c,0,false,punctuation)||protectSelection||editStamp!=revision;
-            else *eat=commit(c,wangshu::mixed::raw(buffer)+punctuation)||protectSelection||editStamp!=revision;
+            const bool confirmed=!buffer.empty()&&!candidates.empty()&&buffer!=wangshu::symbol_panel::Prefix
+                ?selectCandidate(c,0,false,punctuation)
+                :commit(c,wangshu::mixed::raw(buffer)+punctuation);
+            *eat=confirmed||protectSelection||editStamp!=revision;
+            if(confirmed&&buffer.empty())advanceTyping(press,true);
             return S_OK;
         }
         if(buffer.size()>=128){*eat=TRUE;return S_OK;}
-        buffer.push_back(a);page=0;status.clear();*eat=acceptPreeditKey(c);update();return S_OK;
+        const auto length=buffer.size();
+        buffer.push_back(a);
+        page=0;
+        status.clear();
+        *eat=acceptPreeditKey(c);
+        if(*eat&&buffer.size()==length+1&&buffer.back()==a)advanceTyping(press,true);
+        update();
+        return S_OK;
     }
     HRESULT STDMETHODCALLTYPE OnKeyDown(ITfContext* c,WPARAM k,LPARAM l,BOOL* eat) override{
         if(!eat)return E_POINTER;
+        if(k==VK_BACK&&activeBackspace){
+            activeBackspace->cancelled=true;
+            *eat=TRUE;
+            return S_OK;
+        }
+        if(k==VK_BACK&&(backspaceClaim||expiredBackspaceClaim)){
+            *eat=TRUE;
+            ActiveBackspace active(activeBackspace,c,l);
+            auto claim=std::move(backspaceClaim);
+            expiredBackspaceClaim=false;
+            releasedBackspace=false;
+            if(claim)applyBackspace(c,l,*claim);
+            return S_OK;
+        }
         // Direct dispatch is permitted, but callbacks during key routing
         // must not change the result we are about to confirm.
-        auto press=reviewAt(c,l);
+        auto press=inputAt(c,k,l);
         bool claimedReview=false;
-        if(auto* slot=reviewSlot(k)){
+        if(auto* slot=inputSlot(k)){
             if(*slot){
                 press=**slot;
-                claimedReview=press.reviewing;
-                slot->reset();
+                claimedReview=press.reviewing&&(k==VK_RETURN||k==VK_SPACE);
+                if(press.repeatOrder){
+                    auto& repeat=**slot;
+                    repeat.message=press.repeatMessage;
+                    repeat.order=press.repeatOrder;
+                    repeat.repeatOrder=0;
+                    if(staleInput(press,c,k,l))repeat.ambiguous=true;
+                }else slot->reset();
             }
-            if(staleReview(press,c,l)){*eat=TRUE;return S_OK;}
+            if(staleInput(press,c,k,l)){*eat=TRUE;return S_OK;}
         }
         const auto clipboardClaim=std::exchange(clipboardKeyClaim,std::nullopt);
         if(clipboardClaim&&clipboardClaim->key==k&&clipboardClaim->message==l){
@@ -2867,18 +3039,7 @@ public:
             applyUppercase(c,*claim);
             return S_OK;
         }
-        if(k==VK_BACK){
-            auto claim=std::move(backspaceClaim);
-            const bool expired=expiredBackspaceClaim;
-            expiredBackspaceClaim=false;
-            if(claim||expired){
-                *eat=TRUE;
-                if(claim)applyBackspace(c,l,*claim);
-                return S_OK;
-            }
-        }else{
-            backspaceClaim.reset();expiredBackspaceClaim=false;
-        }
+        if(k!=VK_BACK)expireBackspace();
         // A push callback may precede publication of the new top. Only the
         // current context can start a fresh composition after that transition.
         leaveCompositionFor(c);
@@ -2887,8 +3048,8 @@ public:
             if(claimedReview)*eat=TRUE;
             return result;
         }
-        catch(const std::bad_alloc&){*eat=claimedReview;return E_OUTOFMEMORY;}
-        catch(...){*eat=claimedReview;return E_FAIL;}
+        catch(const std::bad_alloc&){*eat=press.claimed;return E_OUTOFMEMORY;}
+        catch(...){*eat=press.claimed;return E_FAIL;}
     }
     HRESULT STDMETHODCALLTYPE OnInitDocumentMgr(ITfDocumentMgr*) override{return S_OK;}
     HRESULT STDMETHODCALLTYPE OnUninitDocumentMgr(ITfDocumentMgr*) override{return S_OK;}
@@ -3003,15 +3164,39 @@ public:
         const auto binding=textEditBinding;
         const auto voice=voiceGeneration,undo=voiceUndoGeneration;
         BOOL own=FALSE,selectionChanged=FALSE;
-        if(!record || context->InWriteSession(client,&own)!=S_OK || own){
+        if(!record || context->InWriteSession(client,&own)!=S_OK){
             ++backspaceEditRevision;
             return S_OK;
+        }
+        const auto previousEdit=backspaceEditRevision;
+        if(own){
+            ++backspaceEditRevision;
+            bool awaitingLetter=false;
+            for(const auto& key:pendingKeys){
+                if(key&&key->printable&&!key->ambiguous&&key->owner==context&&key->edit==previousEdit){
+                    awaitingLetter=true;
+                    break;
+                }
+            }
+            if(!awaitingLetter)return S_OK;
         }
         bool known=record->GetSelectionStatus(&selectionChanged)==S_OK;
         const bool selection=known&&selectionChanged;
         const bool text=editHasUpdates(record,TF_GTP_INCL_TEXT,nullptr,0,known);
         const GUID* scopeProperties[]={&GUID_PROP_INPUTSCOPE};
         const bool scope=editHasUpdates(record,0,scopeProperties,1,known);
+        if(own){
+            // A known empty notification in our own session cannot retarget
+            // text. Keep confirmation, undo and deletion guards independent.
+            if(known&&!selection&&!text&&!scope&&backspaceEditRevision==previousEdit+1&&
+               textEditBinding==binding&&textEditContext==context&&editNotificationDepth==1){
+                for(auto& key:pendingKeys){
+                    if(key&&key->printable&&!key->ambiguous&&key->owner==context&&key->edit==previousEdit)
+                        key->edit=backspaceEditRevision;
+                }
+            }
+            return S_OK;
+        }
         if(!known||selection||text||scope)++backspaceEditRevision;
         if(!selection&&!text&&!scope)return S_OK;
         auto* foreground=focused();

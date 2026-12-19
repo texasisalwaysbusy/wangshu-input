@@ -77,10 +77,12 @@ struct Fixture {
 
 namespace {
 
-static void notifySelection(Context* context,bool changed=true,bool updated=false,bool scope=false){
+static void notifySelection(Context* context,bool changed=true,bool updated=false,bool scope=false,
+                            std::function<void()> duringSelection={}){
     expect(context->editSink!=nullptr);
     const auto sink=retain(context->editSink);
     auto record=new SelectionEditRecord(changed,updated?&context->doc:nullptr,scope?&context->doc:nullptr);
+    record->onSelection=std::move(duringSelection);
     const auto result=sink->OnEndEdit(context,99,record);
     record->Release();
     expect(SUCCEEDED(result));
@@ -1223,7 +1225,314 @@ static int voiceReentrySuite(){
     return failed||objectCount?1:0;
 }
 
+static int rolloverSuite(){
+    const ScriptedKeyboardState keys;
+    for(int testCase=0;testCase<14;++testCase){
+        Fixture f(true);
+        BOOL taken=FALSE;
+        auto ask=[&](WPARAM k){
+            expect(f.s->OnTestKeyDown(f.c,k,1,&taken)==S_OK&&taken);
+        };
+        auto deliver=[&](WPARAM k){
+            expect(f.s->OnKeyDown(f.c,k,1,&taken)==S_OK&&taken);
+        };
+        const bool pending=testCase%2!=0;
+        if(pending)deliver('S');
+        const auto initial=f.c->doc.value;
+        const auto original=TextServiceTestAccess::pendingText(f.s);
+        bool allLetters=true;
+        if(testCase<8){
+            ask('N');
+            ask('I');
+            if(testCase>=2)ask('H');
+            if(testCase>=4)ask(VK_OEM_COMMA);
+            if(testCase>=6)notifySelection(f.c,true,false);
+            deliver('N');
+            deliver('I');
+            if(testCase>=2)deliver('H');
+            if(testCase>=4){
+                allLetters=TextServiceTestAccess::pendingText(f.s)==original+"nih"&&
+                           f.c->doc.value==initial+L"nih";
+                deliver(VK_OEM_COMMA);
+            }
+        }else{
+            if(testCase<10){
+                notifySelection(f.c,false,true,false,[&]{ask('I');});
+            }else{
+                ask('I');
+                if(testCase<12){
+                    f.c->onStatus=[&]{notifySelection(f.c,true,false);};
+                }else{
+                    f.c->onStatus=[&]{notifySelection(f.c,false,true);};
+                }
+            }
+            deliver('I');
+        }
+        const auto after=TextServiceTestAccess::pendingText(f.s);
+        const bool ok=testCase<2 ? (after==original+"ni"&&f.c->doc.value==initial+L"ni"):
+            testCase<4 ? (after==original+"nih"&&f.c->doc.value==initial+L"nih"):
+            testCase<6 ? (allLetters&&after.empty()&&f.c->doc.value.size()>=4&&
+                          f.c->doc.value.substr(0,2)==L"he"&&f.c->doc.value.back()==L'，') :
+            (after==original&&f.c->doc.value==initial);
+        std::cout<<"ROLLOVER case="<<testCase<<" pending="<<pending<<" remaining="<<after.size()
+                 <<" size="<<f.c->doc.value.size()<<" ok="<<ok<<std::endl;
+        if(!ok)++failed;
+    }
+    return failed||objectCount?1:0;
+}
+
+static int inputDispatchSuite(){
+    // Simulate an accepted key whose delivery is delayed until a different
+    // editor or composition is live, without obtaining system key state.
+    rolloverSuite();
+    const ScriptedKeyboardState keys;
+    for (WPARAM key : {WPARAM('I'), WPARAM(VK_OEM_COMMA), WPARAM(VK_SPACE),
+                       WPARAM(VK_RETURN), WPARAM('1'), WPARAM(VK_ESCAPE), WPARAM(VK_BACK)}){
+        for (int testCase=0;testCase<12;++testCase){
+            const bool printable=key=='I'||key==VK_OEM_COMMA;
+            if (!printable && (testCase==8||testCase==9)) continue;
+            Fixture f(true);
+            auto next=std::shared_ptr<Context>(new Context,[](Context* p){p->Release();});
+            next->supportsEditSink=true;
+            next->documentManager=f.m->document;
+            next->doc.value=L"next";
+            next->doc.cursor=4;
+            auto* field=f.c;
+            auto typed=[&](WPARAM letter){
+                BOOL taken=FALSE;
+                expect(f.s->OnKeyDown(field,letter,1,&taken)==S_OK&&taken);
+            };
+            if (testCase!=8&&testCase!=9) typed('N');
+            if (testCase==5) field->onStatus=[&]{typed('A');};
+            BOOL accepted=FALSE,handled=FALSE;
+            auto ask=[&]{
+                expect(f.s->OnTestKeyDown(field,key,1,&accepted)==S_OK&&accepted);
+            };
+            ask();
+            if (testCase==1||testCase==2||testCase==8){
+                field=next.get();
+                static_cast<DocumentManager*>(f.m->document)->setTop(field);
+                expect(f.s->OnSetFocus(f.m->document,f.m->document)==S_OK);
+                typed('H');
+                if (testCase==2) ask();
+            }
+            if (testCase==3) typed('A');
+            if (testCase==4||testCase==11) notifySelection(field,true,false);
+            if (testCase==7) ask();
+            if (testCase==11) {
+                f.release(key);
+                ask();
+            }
+            auto text=field->doc.value;
+            auto composition=TextServiceTestAccess::pendingText(f.s);
+            auto writes=field->doc.textWrites;
+            auto placements=field->selections;
+            auto cursor=field->doc.cursor;
+            auto end=field->doc.selectionEnd;
+            int calls=0;
+            auto deliver=[&]{
+                ++calls;
+                expect(f.s->OnKeyDown(field,key,1,&handled)==S_OK);
+            };
+            if (testCase==6||testCase==10){
+                notifySelection(field,testCase==6,testCase==10,false,deliver);
+            } else deliver();
+            const bool fresh=testCase==0||testCase==7||testCase==9||testCase==11;
+            const auto after=TextServiceTestAccess::pendingText(f.s);
+            const bool unchanged=field->doc.value==text&&after==composition&&
+                field->doc.textWrites==writes&&field->selections==placements&&
+                field->doc.cursor==cursor&&field->doc.selectionEnd==end;
+            const bool valid=key=='I' ? (after==composition+"i"&&field->doc.value==text+L"i") :
+                (after.empty()&&field->doc.textWrites==writes+1&&
+                 (key==VK_OEM_COMMA ? !field->doc.value.empty()&&field->doc.value.back()==L'，' :
+                  key==VK_BACK||key==VK_ESCAPE ? field->doc.value==L"he" :
+                  key==VK_RETURN ? field->doc.value==text : field->doc.value!=text));
+            const bool ok=calls==1&&accepted&&handled&&(fresh?valid:unchanged);
+            std::cout<<"DISPATCH key="<<key<<" case="<<testCase<<" calls="<<calls
+                     <<" fresh="<<fresh<<" consumed="<<handled<<" writes="<<field->doc.textWrites-writes
+                     <<" selections="<<field->selections-placements<<" changed="<<!unchanged
+                     <<" ok="<<ok<<std::endl;
+            if(!ok) ++failed;
+        }
+    }
+    return failed||objectCount?1:0;
+}
+
+static int lateKeySuite(){
+    const ScriptedKeyboardState keys;
+    for(const WPARAM key:{WPARAM('I'),WPARAM(VK_OEM_COMMA),WPARAM(VK_SPACE),WPARAM(VK_RETURN),
+                          WPARAM('1'),WPARAM(VK_ESCAPE),WPARAM(VK_BACK)}){
+        for(const std::string mode:{"test-up","key-up","reclaim","message","shift","unknown","unchanged"}){
+            Fixture f(true);
+            BOOL eaten=FALSE,claimed=FALSE,up=FALSE;
+            auto type=[&](WPARAM letter){
+                BOOL handled=FALSE;
+                expect(f.s->OnKeyDown(f.c,letter,1,&handled)==S_OK&&handled);
+            };
+            auto ask=[&]{expect(f.s->OnTestKeyDown(f.c,key,1,&claimed)==S_OK&&claimed);};
+            type('N');
+            ask();
+            if(mode=="test-up"||mode=="key-up"||mode=="reclaim"){
+                if(mode=="key-up")expect(f.s->OnKeyUp(f.c,key,2,&up)==S_OK);
+                else expect(f.s->OnTestKeyUp(f.c,key,2,&up)==S_OK);
+                type('A');
+                if(mode=="reclaim")ask();
+            }else if(mode=="unknown"){
+                expect(f.c->editSink&&f.c->editSink->OnEndEdit(f.c,99,nullptr)==S_OK);
+            }else if(mode=="unchanged"){
+                notifySelection(f.c,false,false);
+            }
+            const auto text=f.c->doc.value;
+            const auto composition=TextServiceTestAccess::pendingText(f.s);
+            const auto writes=f.c->doc.textAttempts;
+            const auto moves=f.c->doc.selectionAttempts;
+            {
+                ScriptedKeyboardState modifier(mode=="shift");
+                expect(f.s->OnKeyDown(f.c,key,mode=="message"?2:1,&eaten)==S_OK);
+            }
+            const bool fresh=mode=="unchanged"||mode=="reclaim";
+            const bool intact=f.c->doc.value==text&&composition==TextServiceTestAccess::pendingText(f.s)&&
+                moves==f.c->doc.selectionAttempts;
+            const bool ok=eaten&&f.c->doc.textAttempts-writes==int(fresh)&&(fresh||intact);
+            std::cout<<"LATE_KEY key="<<key<<" mode="<<mode<<" consumed="<<eaten
+                     <<" attempts="<<f.c->doc.textAttempts-writes<<" ok="<<ok<<std::endl;
+            if(!ok)++failed;
+        }
+    }
+    for(const WPARAM key:{WPARAM(VK_RETURN),WPARAM(VK_SPACE)}){
+        for(bool retry:{false,true}){
+            Fixture f(true);
+            BOOL asked=FALSE,eaten=FALSE,up=FALSE;
+            expect(TextServiceTestAccess::stageVoice(f.s,f.c,"old"));
+            expect(f.s->OnTestKeyDown(f.c,key,1,&asked)==S_OK&&asked);
+            expect(f.s->OnKeyUp(f.c,key,2,&up)==S_OK);
+            expect(TextServiceTestAccess::stageVoice(f.s,f.c,"new"));
+            if(retry)expect(f.s->OnTestKeyDown(f.c,key,1,&asked)==S_OK&&asked);
+            expect(f.s->OnKeyDown(f.c,key,1,&eaten)==S_OK);
+            const bool ok=eaten&&f.c->doc.textAttempts==int(retry)&&
+                f.c->doc.value==(retry?L"henew":L"he")&&TextServiceTestAccess::hasVoice(f.s)!=retry;
+            std::cout<<"LATE_VOICE key="<<key<<" retry="<<retry<<" attempts="<<f.c->doc.textAttempts
+                     <<" ok="<<ok<<std::endl;
+            if(!ok)++failed;
+        }
+    }
+    return failed||objectCount?1:0;
+}
+static int orderedKeysSuite(){
+    const ScriptedKeyboardState keys;
+    for(WPARAM action:{WPARAM(VK_RETURN),WPARAM(VK_SPACE),WPARAM('1'),WPARAM(VK_BACK),
+                       WPARAM(VK_ESCAPE),WPARAM(VK_OEM_COMMA),WPARAM(VK_F1)}){
+        for(bool first:{false,true}){
+            struct State {
+                std::wstring text;
+                std::string pending;
+                int writes;
+                bool same(const State& that) const {
+                    return text==that.text&&pending==that.pending&&writes==that.writes;
+                }
+            };
+            auto run=[&](bool queued,State& middle){
+                Fixture f(true);
+                BOOL taken=FALSE;
+                auto ask=[&](WPARAM k){
+                    expect(f.s->OnTestKeyDown(f.c,k,1,&taken)==S_OK&&bool(taken)==(k!=VK_F1));
+                };
+                auto deliver=[&](WPARAM k){
+                    if(k!=VK_F1)expect(f.s->OnKeyDown(f.c,k,1,&taken)==S_OK&&taken);
+                };
+                auto snapshot=[&]{
+                    return State{f.c->doc.value,TextServiceTestAccess::pendingText(f.s),int(f.c->doc.textWrites)};
+                };
+                deliver('N');
+                WPARAM a=first?action:'I',b=first?'I':action;
+                ask(a);
+                if(queued)ask(b);
+                deliver(a);
+                middle=snapshot();
+                if(!queued)ask(b);
+                deliver(b);
+                return snapshot();
+            };
+            State middle{},observed{};
+            const State expected=run(false,middle);
+            const State actual=run(true,observed);
+            const bool ok=observed.same(middle)&&actual.same(expected)&&
+                (first||(observed.text==L"heni"&&observed.pending=="ni"));
+            std::cout<<"ORDER key="<<action<<" first="<<first
+                     <<" mid="<<observed.pending<<" want="<<middle.pending
+                     <<" final="<<actual.pending<<" expected="<<expected.pending
+                     <<" size="<<actual.text.size()<<" ref="<<expected.text.size()
+                     <<" ok="<<ok<<std::endl;
+            if(!ok)++failed;
+        }
+    }
+    return failed||objectCount?1:0;
+}
+
+// Empty, changed and unknown own-session callbacks, then letter/Enter/
+// Backspace repeats in their original editor, after focus, and after a
+// fresh inquiry. The last two cases cover scope and failed enumeration.
+static int repeatKeySuite(){
+    const ScriptedKeyboardState keys;
+    const LPARAM again=(LPARAM(1)<<30)|1;
+    for(int trial=0;trial<14;trial++){
+        Fixture f(true);
+        auto next=std::shared_ptr<Context>(new Context,[](Context* p){p->Release();});
+        next->supportsEditSink=true;
+        next->documentManager=f.m->document;
+        next->doc.value=L"next";
+        next->doc.cursor=4;
+        Context* c=f.c;
+        BOOL eaten=FALSE;
+        auto type=[&](WPARAM k,LPARAM l=1){expect(f.s->OnKeyDown(c,k,l,&eaten)==S_OK&&eaten);};
+        auto test=[&](WPARAM k,LPARAM l=1){expect(f.s->OnTestKeyDown(c,k,l,&eaten)==S_OK&&eaten);};
+        type('N');
+        const WPARAM key=(trial<6||trial>=12)?'I':(trial<9?VK_RETURN:VK_BACK);
+        test(key);
+        if(trial<3||trial>=12){
+            c->ownWriteSession=true;
+            if(trial==13){
+                auto* notice=new SelectionEditRecord(false,nullptr,nullptr);
+                notice->failUpdates=true;
+                expect(c->editSink&&c->editSink->OnEndEdit(c,99,notice)==S_OK);
+                notice->Release();
+            }else notifySelection(c,trial==1,trial==2,trial==12);
+            c->ownWriteSession=false;
+        }else if(trial%3!=2)test(key,again);
+        if(trial>=3&&trial<12&&trial%3==1){
+            c=next.get();
+            static_cast<DocumentManager*>(f.m->document)->setTop(c);
+            expect(f.s->OnSetFocus(f.m->document,f.m->document)==S_OK);
+            type('H');
+        }
+        const auto old=c->doc.value;
+        const auto before=TextServiceTestAccess::pendingText(f.s);
+        const auto attempts=c->doc.textAttempts;
+        type(key);
+        if(trial>=3&&trial<12){
+            if(trial%3==2){
+                if(trial>=6)type('H');
+                test(key,again);
+            }
+            expect(f.s->OnKeyDown(c,key,again,&eaten)==S_OK&&eaten);
+        }
+        const auto after=TextServiceTestAccess::pendingText(f.s);
+        const bool safe=trial>=12||(trial>=3&&trial%3==1)||(trial>0&&trial<3);
+        const bool ok=safe?after==before&&old==c->doc.value&&attempts==c->doc.textAttempts:
+            trial==0?after=="ni":trial<6?after=="nii":
+            trial==6||trial==9?after.empty()&&c->doc.textAttempts==attempts+1:
+            after.empty()&&c->doc.textAttempts==attempts+3;
+        std::cout<<"REPEAT trial="<<trial<<" key="<<key<<" before="<<before<<" after="<<after
+                 <<" attempts="<<c->doc.textAttempts-attempts<<" ok="<<ok<<std::endl;
+        if(!ok)++failed;
+    }
+    return failed||objectCount?1:0;
+}
 int main(int argc,char** argv){
+ if(argc==2&&std::string(argv[1])=="--repeat-key")return repeatKeySuite();
+ if(argc==2&&std::string(argv[1])=="--ordered-keys")return orderedKeysSuite();
+ if(argc==2&&std::string(argv[1])=="--late-key")return lateKeySuite();
+ if(argc==2&&std::string(argv[1])=="--input-dispatch")return inputDispatchSuite();
  if(argc==2&&std::string(argv[1])=="--voice-reentry")return voiceReentrySuite();
  if(argc==2&&std::string(argv[1])=="--voice-confirm-claim")return voiceConfirmClaimSuite();
  if(argc==2&&std::string(argv[1])=="--voice-ranges")return voiceRangeSuite();

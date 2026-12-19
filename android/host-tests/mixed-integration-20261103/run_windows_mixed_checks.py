@@ -4,7 +4,7 @@ r=Path(__file__).resolve().parents[1];source=Path(sys.argv[1]).resolve() if len(
 # Reuse just the extractor definition, without importing a runner with side effects.
 helper=(Path(__file__).resolve().parent/'run_render_checks.py').read_text();ns={};exec(helper[helper.index('def take('):helper.index('fragments=')],ns);take=ns['take']
 s=(source/'windows/text_service.cpp').read_text();parts={n:take(s,sig) for n,sig in {'input':'    static std::string compositionInput(', 'eats':'    bool eats(', 'preedit':'    bool acceptPreeditKey(', 'key':'    HRESULT keyDownImpl(', 'candidate':'    bool sameCandidateComposition('}.items()}
-parts["review"]=s[s.index("    struct ReviewKey {"):s.index("    struct VoiceUndoClaim {")]
+parts["review"]=s[s.index("    struct InputKey {"):s.index("    struct VoiceUndoClaim {")]
 parts["status"]=take(s,"    enum class StatusCheck ")+";"
 code=r'''
 #include <string>
@@ -20,7 +20,7 @@ using HRESULT=int;using BOOL=int;using WPARAM=unsigned;using LPARAM=long;using T
 constexpr HRESULT S_OK=0,E_POINTER=-1,E_FAIL=-2;constexpr BOOL TRUE=1,FALSE=0;
 #define FAILED(x) ((x)<0)
 #define SUCCEEDED(x) ((x)>=0)
-constexpr unsigned VK_RETURN=13,VK_SPACE=32,VK_BACK=8,VK_ESCAPE=27,VK_NEXT=34,VK_PRIOR=33,VK_MENU=18;
+constexpr unsigned VK_RETURN=13,VK_SPACE=32,VK_BACK=8,VK_ESCAPE=27,VK_NEXT=34,VK_PRIOR=33,VK_MENU=18,VK_CAPITAL=20;
 int GetKeyState(unsigned){return 0;}
 std::wstring wide(const std::string& s){return std::wstring(s.begin(),s.end());}
 struct ITfRange{void Release(){}};
@@ -38,7 +38,7 @@ struct Dictionary{std::vector<Candidate> lookup(const std::string& s){return s==
 struct UI{size_t selection(){return 0;}};
 struct Host {
  bool voiceSapiStarting=false,predictionRequest=false;
- unsigned long long revision=0,focusEpoch=0,voiceGeneration=0;
+ unsigned long long revision=0,focusEpoch=0,voiceGeneration=0,backspaceEditRevision=0;
  unsigned editNotificationDepth=0;
  ITfContext* voiceTarget=nullptr;
  '''+parts['status']+parts['review']+r'''
@@ -54,7 +54,7 @@ struct Host {
  bool sameCompositionRange(ITfContext*,TfEditCookie,ITfRange*,const std::wstring& expected){return expected==document;}
 '''+ '\n'.join(v for k,v in parts.items() if k not in ('review','status'))+r'''
  HRESULT keyDownImpl(ITfContext* c,WPARAM k,LPARAM m,BOOL* eat){
-     return keyDownImpl(c,k,m,eat,reviewAt(c,m));
+     return keyDownImpl(c,k,m,eat,inputAt(c,k,m));
  }
  void type(char c){BOOL eaten=FALSE;keyDownImpl(&context,1000+static_cast<unsigned char>(c),0,&eaten);}
 };
