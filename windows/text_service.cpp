@@ -1627,8 +1627,12 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                     !locked())return E_ABORT;
                 // The target can change during the final scope or status callbacks.
                 // Check its content and both adjacent scalars against the plan.
-                if(!wangshu::grapheme_backspace::matchesBoundary(cookie,range.get(),plan,allowed)||
-                    !allowed()||!wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get())||
+                if(!wangshu::grapheme_backspace::matchesBoundary(cookie,range.get(),plan,allowed))return E_ABORT;
+                auto target=wangshu::grapheme_backspace::plannedRange(context,cookie,plan.begin,before.caret);
+                LONG relation=1;
+                if(!target||!allowed()||!wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get())||
+                    range->CompareEnd(cookie,caret.get(),TF_ANCHOR_END,&relation)!=S_OK||relation||
+                    !wangshu::grapheme_backspace::sameBounds(cookie,range.get(),target.get())||
                     !ownsDeletion(claim))return E_ABORT;
                 auto expected=before.text;
                 expected.erase(plan.begin,before.caret-plan.begin);
@@ -1648,8 +1652,12 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                     // the whole text without using that anchor as a prefix limit.
                     observed=caret.get();
                     if(!anchored() ||
-                       !wangshu::grapheme_backspace::matchesDocument(context,cookie,expected,anchored) ||
-                       !anchored())return E_ABORT;
+                       !wangshu::grapheme_backspace::matchesDocument(context,cookie,expected,anchored))return E_ABORT;
+                    // The collapsed repair range can move while reading back the document.
+                    auto destination=wangshu::grapheme_backspace::plannedRange(context,cookie,plan.begin,plan.begin);
+                    if(!destination||!anchored()||
+                       !wangshu::grapheme_backspace::sameBounds(cookie,range.get(),destination.get())||
+                       !ownsDeletion(claim))return E_ABORT;
                     TF_SELECTION selection{range.get(),{TF_AE_NONE,FALSE}};
                     if(FAILED(context->SetSelection(cookie,1,&selection)))return E_ABORT;
                     observed=range.get();

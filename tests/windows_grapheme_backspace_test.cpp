@@ -49,6 +49,71 @@ int main() {
         };
         auto complex=[&] {set(L"Ae\u0301Z",3);};
         const std::wstring accent=L"Ae\u0301Z";
+        // The editor may relocate a live write range independently of the
+        // clone returned to the verifier. Use repeated text so merely checking
+        // the cluster contents would not detect a move to its neighbour.
+        unsigned anchorErrors=0;
+        for (std::string fault : {"stable","previous","short-left","short-right","both","empty"}) {
+            const std::wstring repeated=L"Ae\u0301e\u0301Z";
+            set(repeated,5);
+            bool seen=false,fired=false;
+            const bool claimed=preflight(first);
+            first->doc.onRangeRead=[&](LONG left,LONG right) {
+                if (left==3 && right==5) seen=true;
+            };
+            first->doc.afterClone=[&](LONG& left,LONG& right) {
+                if(fired || !seen || left!=3 || right!=5 || first->doc.textWrites)return;
+                fired=true;
+                if(fault=="previous"){left=1;right=3;}
+                if(fault=="short-left")left=4;
+                if(fault=="short-right")right=4;
+                if(fault=="both")left=1;
+                if(fault=="empty")left=right;
+            };
+            const bool consumed=claimed&&dispatch(first);
+            first->doc.afterClone={};
+            first->doc.onRangeRead={};
+            const bool stable=fault=="stable";
+            const bool ok=fired&&consumed&&first->doc.textAttempts==int(stable)&&
+                first->doc.textWrites==int(stable)&&first->doc.selectionAttempts==int(stable)&&
+                first->doc.value==(stable?L"Ae\u0301Z":repeated)&&first->doc.cursor==(stable?3:5);
+            std::cout<<"ANCHOR mode="<<fault<<" fired="<<fired<<" consumed="<<consumed
+                     <<" writes="<<first->doc.textAttempts<<" selection="<<first->doc.selectionAttempts
+                     <<" ok="<<ok<<"\n";
+            if(!ok)++anchorErrors;
+        }
+        check(!anchorErrors,"only the two verified anchors may be edited");
+
+        // A retained caret can be repaired only with the planned empty span.
+        unsigned repairErrors=0;
+        for(std::string fault:{"normal","shift","expand","empty-start"}){
+            set(L"Ae\u0301e\u0301Z",5);
+            bool fired=false;
+            const bool claimed=preflight(first);
+            first->doc.afterCollapse=[&](LONG& left,LONG& right) {
+                if(first->doc.textWrites!=1||left!=3||right!=3)return;
+                first->doc.onRangeRead=[&](LONG,LONG) {
+                    if(fired)return;
+                    fired=true;
+                    if(fault=="shift")left=right=1;
+                    if(fault=="expand")left=1;
+                    if(fault=="empty-start")left=right=0;
+                };
+            };
+            const bool consumed=claimed&&dispatch(first);
+            first->doc.afterCollapse={};
+            first->doc.onRangeRead={};
+            const bool normal=fault=="normal";
+            const bool ok=fired&&consumed&&first->doc.value==L"Ae\u0301Z"&&
+                first->doc.textAttempts==1&&first->doc.textWrites==1&&
+                first->doc.selectionAttempts==int(normal)&&first->doc.cursor==(normal?3:5);
+            std::cout<<"REPAIR mode="<<fault<<" fired="<<fired<<" consumed="<<consumed
+                     <<" writes="<<first->doc.textAttempts<<" selection="<<first->doc.selectionAttempts
+                     <<" ok="<<ok<<"\n";
+            if(!ok)++repairErrors;
+        }
+        check(!repairErrors,"a changed range cannot redirect post-delete caret repair");
+
         auto deletes=[&](const std::wstring& cluster,const char* label) {
             const std::wstring original=L"A"+cluster+L"Z";
             set(original,static_cast<LONG>(1+cluster.size()));

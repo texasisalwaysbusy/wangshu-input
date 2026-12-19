@@ -70,6 +70,30 @@ inline std::optional<Plan> prepare(ITfContext* context,TfEditCookie cookie,ITfRa
     return plan;
 }
 
+// GetText verifies a clone. Independently reconstruct both intended
+// offsets so the actual write range cannot drift to an identical neighbour.
+inline voice_position::Range plannedRange(ITfContext* context,TfEditCookie cookie,size_t begin,size_t end) {
+    if(begin>end||end>voice_position::MaxUnits)return {};
+    ITfRange* start=nullptr;
+    const HRESULT result=context->GetStart(cookie,&start);
+    voice_position::Range target(start);
+    if(result!=S_OK||!target)return {};
+    const LONG right=static_cast<LONG>(end);
+    const LONG left=static_cast<LONG>(begin);
+    LONG moved=0;
+    if(target->ShiftEnd(cookie,right,&moved,nullptr)!=S_OK||moved!=right)return {};
+    moved=0;
+    if(left&&(target->ShiftStart(cookie,left,&moved,nullptr)!=S_OK||moved!=left))return {};
+    return target;
+}
+
+inline bool sameBounds(TfEditCookie cookie,ITfRange* actual,ITfRange* expected) {
+    LONG relation=1;
+    if(actual->CompareStart(cookie,expected,TF_ANCHOR_START,&relation)!=S_OK||relation)return false;
+    relation=1;
+    return actual->CompareEnd(cookie,expected,TF_ANCHOR_END,&relation)==S_OK&&!relation;
+}
+
 template<class Allowed>
 inline bool matchesDocument(ITfContext* context, TfEditCookie cookie,
                             const std::wstring& expected, Allowed allowed) {

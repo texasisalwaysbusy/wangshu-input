@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <functional>
 struct Document{
+    std::function<void(LONG&,LONG&)> afterClone,afterCollapse;
     int textAttempts=0,selectionAttempts=0;
     std::wstring value=L"beforeafter";LONG cursor=6,selectionEnd=-1;bool noFull=false,noRead=false,noSelection=false,ignoreMove=false,writeThenFail=false;std::function<void()> onRead,afterWrite,afterShiftEnd;std::function<void(LONG,LONG)> onRangeRead;bool denyText=false,denyComposition=false,denySelection=false,nullComposition=false;int textWrites=0;};
 class Range final:public RangeStub {
@@ -35,8 +36,16 @@ public:
     }
     HRESULT STDMETHODCALLTYPE GetText(TfEditCookie,DWORD flags,WCHAR* out,ULONG max,ULONG* count) override{if(doc.onRead){auto fn=std::move(doc.onRead);doc.onRead={};fn();}if(doc.onRangeRead)doc.onRangeRead(start,end);if(doc.noRead)return E_ACCESSDENIED;auto s=doc.value.substr(start,end-start);*count=std::min<ULONG>(max,s.size());std::copy_n(s.data(),*count,out);if((flags&TF_TF_MOVESTART)&&!doc.ignoreMove)start+=*count;return S_OK;}
     HRESULT STDMETHODCALLTYPE ShiftEndToRange(TfEditCookie,ITfRange* value,TfAnchor anchor) override{auto other=dynamic_cast<Range*>(value);if(!other||&other->doc!=&doc)return E_INVALIDARG;end=anchor==TF_ANCHOR_END?other->end:other->start;if(start>end)start=end;return S_OK;}
-    HRESULT STDMETHODCALLTYPE Clone(ITfRange** out) override{*out=new Range(doc,start,end);return S_OK;}
-    HRESULT STDMETHODCALLTYPE Collapse(TfEditCookie,TfAnchor anchor) override{if(anchor==TF_ANCHOR_END)start=end;else end=start;return S_OK;}
+    HRESULT STDMETHODCALLTYPE Clone(ITfRange** out) override{
+        *out=new Range(doc,start,end);
+        if(doc.afterClone)doc.afterClone(start,end);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Collapse(TfEditCookie,TfAnchor anchor) override{
+        if(anchor==TF_ANCHOR_END)start=end;else end=start;
+        if(doc.afterCollapse)doc.afterCollapse(start,end);
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE CompareStart(TfEditCookie,ITfRange* value,TfAnchor anchor,LONG* result) override{
         if(!result)return E_POINTER;auto other=dynamic_cast<Range*>(value);if(!other||&other->doc!=&doc||(anchor!=TF_ANCHOR_START&&anchor!=TF_ANCHOR_END))return E_INVALIDARG;
         LONG point=anchor==TF_ANCHOR_END?other->end:other->start;*result=start<point?-1:start>point?1:0;return S_OK;
