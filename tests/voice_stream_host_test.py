@@ -43,8 +43,37 @@ public AudioRecord(int a,int b,int c,int d,int e){
  opens++;
 }
 public static int getMinBufferSize(int a,int b,int c){return 16000;}
-public int getState(){return scenario.startsWith("init-")?0:STATE_INITIALIZED;}
-public int getRecordingState(){return stops==0?RECORDSTATE_RECORDING:RECORDSTATE_STOPPED;}
+public static int validations, startChecks, stopChecks;
+public static boolean pauseQuery;
+public static final java.util.concurrent.CountDownLatch querying=new java.util.concurrent.CountDownLatch(1);
+public static final java.util.concurrent.CountDownLatch resume=new java.util.concurrent.CountDownLatch(1);
+private static void queryFault(){
+ if(pauseQuery){
+  querying.countDown();
+  try{
+   if(!resume.await(4,java.util.concurrent.TimeUnit.SECONDS))throw new AssertionError("Query not resumed");
+  }catch(InterruptedException e){throw new AssertionError(e);}
+ }
+ throw new IllegalStateException("synthetic status query");
+}
+public int getState(){
+ validations++;
+ if(scenario.startsWith("init-query"))queryFault();
+ return scenario.startsWith("init-")?0:STATE_INITIALIZED;
+}
+public int getRecordingState(){
+ if(stops==0){
+  startChecks++;
+  if(scenario.equals("start-wrong"))return RECORDSTATE_STOPPED;
+  if(scenario.startsWith("start-"))queryFault();
+  return RECORDSTATE_RECORDING;
+ }
+ stopChecks++;
+ if(scenario.equals("stop-wrong"))return RECORDSTATE_RECORDING;
+ if(scenario.startsWith("stop-query"))queryFault();
+ if(scenario.equals("start-stop-query"))throw new UnsatisfiedLinkError("synthetic stop status");
+ return RECORDSTATE_STOPPED;
+}
 public void startRecording(){starts++;}
 public int read(short[] a,int b,int c){
  if(++reads==1)return c;
@@ -61,7 +90,7 @@ public void stop(){
 }
 public void release(){
  releases++;
- if(scenario.equals("init-release"))throw new IllegalStateException("synthetic init cleanup");
+ if(scenario.endsWith("-release"))throw new IllegalStateException("synthetic release");
  if(scenario.equals("close-oom"))throw new OutOfMemoryError("synthetic close");
 }
 }''',
@@ -690,26 +719,37 @@ public class VoiceStreamChecks {
   @Override public void result(String text){results++;transcript=text;}
   @Override public void failure(String text){failures++;error=text;}
  }
- static void recorderCase(Context context,String scenario,boolean cancel)throws Exception {
+ static void recorderCase(Context context,String scenario,String timing)throws Exception {
+  boolean during=timing.equals("during");
+  boolean cancel=during||Boolean.parseBoolean(timing);
   boolean badInit=scenario.startsWith("init-");
-  boolean badStop=scenario.equals("stop-oom");
-  boolean badRelease=scenario.equals("init-release")||scenario.equals("close-oom");
+  boolean badStart=scenario.startsWith("start-");
+  boolean badStop=scenario.startsWith("stop-")||scenario.equals("start-stop-query");
+  boolean badRelease=scenario.endsWith("-release")||scenario.equals("close-oom");
+  AudioRecord.pauseQuery=during;
   boolean healthy=scenario.equals("healthy");
   AudioRecord.scenario=scenario;
   TerminalEvents first=new TerminalEvents();
   OfflineVoice.Task task=new OfflineVoice.Task(context,first); // Actual Microphone wrapper.
   task.start();
   try {
-   if(!badInit){
+   if(!badInit&&!badStart){
     require(AudioRecord.inRead.await(3,TimeUnit.SECONDS),"Second read entered");
     task.finish(); // Only the independent stop can release this read.
    }
+   if(during){
+    require(AudioRecord.querying.await(3,TimeUnit.SECONDS),"Driver entered status query");
+    task.cancel();
+    require(AudioRecord.releases==0,"Never release under a pending query");
+    AudioRecord.resume.countDown();
+   }
    require(task.awaitStopped(3000),"Recorder worker retired");
   } finally {
+   AudioRecord.resume.countDown();
    AudioRecord.stopped.countDown();
   }
   // Cancel after the terminal callback has been posted but before the UI dispatches it.
-  if(cancel){task.cancel();task.cancel();}
+  if(cancel&&!during){task.cancel();task.cancel();}
   Source next=new Source();next.fail=true;
   int[] factories={0};
   TerminalEvents following=new TerminalEvents();
@@ -718,16 +758,19 @@ public class VoiceStreamChecks {
   require(probe.awaitStopped(3000),"Next request terminated");
   Handler.drain();
   task.cancel();Handler.drain();
-  System.out.println("RECORDER "+scenario+" cancel="+cancel+" results="+first.results+
+  System.out.println("RECORDER "+scenario+" cancel="+timing+" results="+first.results+
       " failures="+first.failures+" warnings="+first.warnings+" stops="+AudioRecord.stops+
       " releases="+AudioRecord.releases+" nextFactories="+factories[0]);
   require(AudioRecord.opens==1&&AudioRecord.releases==1&&AudioRecord.starts==(badInit?0:1)
-      &&AudioRecord.reads==(badInit?0:2)&&AudioRecord.stops==(badInit?0:1),"Single owner cleanup");
+      &&AudioRecord.reads==(badInit||badStart?0:2)&&AudioRecord.stops==(badInit?0:1),"Single owner cleanup");
+  require(AudioRecord.validations==1&&AudioRecord.startChecks==AudioRecord.starts
+      &&AudioRecord.stopChecks==(scenario.equals("stop-oom")?0:AudioRecord.stops),"Status checks run exactly once");
+  require(healthy||OnlineStream.lastFinishedFrames==0,"No final decoding after a driver failure");
   require(first.partials==0&&first.states.isEmpty(),"Retired recording callbacks expired");
   require(first.results==(!cancel&&healthy?1:0)&&first.failures==(!cancel&&!healthy?1:0)
       &&first.warnings==(cancel&&(badStop||badRelease)?1:0),"Wrong terminal event or cleanup warning");
   if(!cancel&&healthy)require("synthetic hypothesis".equals(first.transcript),"Healthy final result");
-  if(!cancel&&badStop)require(first.error.contains("停止未确认"),"Explicit stop failure");
+  if(!cancel&&badStop&&!badRelease)require(first.error.contains("停止未确认"),"Explicit stop failure");
   if(!cancel&&badRelease)require(first.error.contains("释放未确认"),"Explicit release failure");
   require(factories[0]==(badRelease?0:1)&&next.starts==factories[0]&&next.closes==factories[0],
       "Only an unconfirmed release must block reopening");
@@ -737,7 +780,7 @@ public class VoiceStreamChecks {
  public static void main(String[] args)throws Exception {
   Context context=new Context();
   if(args.length==3&&args[0].equals("recorder")){
-   recorderCase(context,args[1],Boolean.parseBoolean(args[2]));return;
+   recorderCase(context,args[1],args[2]);return;
   }
   if(args.length==1&&args[0].equals("watch")){watchCases(context);return;}
   if(args.length==1&&args[0].equals("cancel-close")){cancelledCleanup(context,true);return;}
@@ -817,8 +860,13 @@ jni_options = ["-Xcheck:jni", f"-Djava.library.path={jni_directory}"] if jni_dir
 checks = [('VoiceStreamChecks', ['watch']), ('VoicePreviewDeliveryChecks', []), ('VoiceStreamChecks', ['cancel-close']),
           ('VoiceStreamChecks', ['jni'] if jni_directory is not None else [])]
 checks += [('VoiceStreamChecks', ['recorder', scenario, cancel])
-           for scenario in ('healthy', 'init-clean', 'init-release', 'stop-oom', 'close-oom')
+           for scenario in ('healthy', 'init-clean', 'init-release', 'stop-oom', 'close-oom',
+                            'start-query', 'start-wrong', 'start-query-release', 'start-stop-query',
+                            'stop-query', 'stop-wrong', 'stop-query-release')
            for cancel in ('false', 'true')]
+checks += [('VoiceStreamChecks', ['recorder', scenario, 'during'])
+           for scenario in ('init-query', 'init-query-release', 'start-query', 'start-query-release',
+                            'stop-query', 'stop-query-release')]
 failed = []
 for name, extra in checks:
     run = subprocess.run(['java', '-XX:-UsePerfData', *jni_options, '-cp', str(classes), 'org.wangshu.ime.' + name, *extra])
