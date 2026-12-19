@@ -1489,7 +1489,14 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         VoiceCommitUndo undo=voiceUndo;
         if(undo==null||buffer.length()!=0)return false;
         int session=inputSession;
+        // Looking up the current editor can itself cancel or render a newer result.
+        Object label=composition;
         InputConnection owner=getCurrentInputConnection();
+        if(voiceUndo!=undo||composition!=label)return true;
+        if(password||session!=inputSession||!undo.belongsTo(owner,session)){
+            voiceUndo=null;
+            return false;
+        }
         composition.setText("已插入语音文字 · 点此撤销本次");
         composition.setContentDescription("撤销本次语音插入");
         composition.setTextColor(getColor(R.color.accent));
@@ -1498,7 +1505,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         return true;
     }
     private void undoVoiceInsertion(VoiceCommitUndo undo,int session,InputConnection owner){
-        if(undo==null||undo!=voiceUndo)return;
+        if(undo==null||undo!=voiceUndo||!undo.belongsTo(owner,session))return;
         long selection=emojiSelectionRevision;
         long epoch=voiceEditEpoch,revision=voiceReviewRevision;
         clearVoiceUndo();
@@ -1560,8 +1567,10 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 long epoch=voiceEditEpoch;
                 InputConnection editor=getCurrentInputConnection();
                 if(!voiceWriteCurrent(epoch,token.inputSession,editor)||!canStartHold(token))return false;
+                // Retire an older insertion or undo still reading from this editor.
+                epoch=++voiceEditEpoch;
                 clearVoiceUndo();
-                if(!canStartHold(token))return false;
+                if(!canStartHold(token)||epoch!=voiceEditEpoch)return false;
                 HeldVoice capture=new HeldVoice(token,editor);
                 // Reading the editor can cancel, release, or replace this gesture in the same input session.
                 if(!voiceWriteCurrent(epoch,token.inputSession,editor)||!canStartHold(token)){
@@ -1587,6 +1596,8 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 String reason=heldVoiceReviewReason(capture);
                 if(!voiceWriteCurrent(epoch,token.inputSession,capture.connection)||revision!=voiceReviewRevision)return;
                 if(reason==null&&selection!=emojiSelectionRevision)reason="松手后输入位置或选区已变化";
+                // A new recording may finish while an older editor is still returning.
+                if(reason==null&&voiceCommitInFlight)reason="请核对本次语音的插入位置";
                 if(reason==null)attemptVoiceCommit(value,capture.connection,capture.before,token.inputSession);
                 else showVoiceReview(value,reason,capture.connection,token.inputSession,true);
             }
@@ -1746,7 +1757,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             boundary.setText(after.text);
             if(pendingVoiceCaret >= 0 && postWriteSelection==emojiSelectionRevision&&!hostReportsComposing()
                     &&!text.isEmpty()&&boundary.isBoundary(expected.start)){
-                voiceUndo=new VoiceCommitUndo(expected,after);
+                voiceUndo=new VoiceCommitUndo(expected,after,editor,session);
             }
             voiceReviewRevision++;
             voiceReview=null;voiceReviewReason="";reviewConnection=null;reviewSession=-1;rebuild();

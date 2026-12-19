@@ -1,5 +1,6 @@
 package org.wangshu.ime;
 import java.util.*;
+import java.util.function.BooleanSupplier;
 
 /** Every editor string is a generated fixture. This is not Android or Chrome. */
 public final class WangshuIme extends VoiceContext {
@@ -7,14 +8,25 @@ public final class WangshuIme extends VoiceContext {
     static void check(boolean ok,String label){if(ok)passed++;else failed++;System.out.println((ok?"PASS ":"FAIL ")+label);}
     static class ExtractedTextRequest {int hintMaxChars,hintMaxLines,flags;}
     static class ExtractedText {CharSequence text;int startOffset,partialStartOffset=-1,partialEndOffset=-1,selectionStart,selectionEnd;}
-    interface InputConnection {int GET_TEXT_WITH_STYLES=1;ExtractedText getExtractedText(ExtractedTextRequest q,int flags);boolean finishComposingText();boolean commitText(String text,int cursor);}
+    interface InputConnection {boolean deleteSurroundingText(int n,int after);int GET_TEXT_WITH_STYLES=1;ExtractedText getExtractedText(ExtractedTextRequest q,int flags);boolean finishComposingText();boolean commitText(String text,int cursor);}
     static final class EditorActions { /* UTF16 */ }
     static final class Editor implements InputConnection {
+        WangshuIme ime;
+        int deletes;
+        public boolean deleteSurroundingText(int len,int after) {
+            if(len<1||len>start||after!=0||start!=end)throw new AssertionError("delete bounds");
+            deletes++;
+            int old=start;
+            text=text.substring(0,start-len)+text.substring(end);
+            start=end=old-len;
+            ime.onUpdateSelection(old,old,start,end,-1,-1);
+            return true;
+        }
         String text="old|";int start=4,end=4,startOffset,partialStart=-1,partialEnd=-1,reads,finishes,writes;boolean nullSnapshot,throwRead,accept=true,apply=true,finishOk=true,throwFinish,throwWrite;
         Runnable onRead,onFinish,onWrite;int callbackRead;
         public ExtractedText getExtractedText(ExtractedTextRequest q,int flags){reads++;if(throwRead)throw new IllegalStateException("synthetic read");if(nullSnapshot)return null;ExtractedText x=new ExtractedText();x.text=text;x.selectionStart=start;x.selectionEnd=end;x.startOffset=startOffset;x.partialStartOffset=partialStart;x.partialEndOffset=partialEnd;if(onRead!=null&&(callbackRead==0||reads==callbackRead)){Runnable r=onRead;onRead=null;r.run();}return x;}
         public boolean finishComposingText(){finishes++;if(onFinish!=null){Runnable r=onFinish;onFinish=null;r.run();}if(throwFinish)throw new IllegalStateException("synthetic finish");return finishOk;}
-        public boolean commitText(String value,int cursor){writes++;if(apply){text=text.substring(0,start)+value+text.substring(end);start+=value.length();end=start;}if(onWrite!=null){Runnable r=onWrite;onWrite=null;r.run();}if(throwWrite)throw new IllegalStateException("synthetic write");return accept;}
+        public boolean commitText(String value,int cursor){writes++;if(apply){text=text.substring(0,start)+value+text.substring(end);start+=value.length();end=start;if(ime!=null)ime.onUpdateSelection(start-value.length(),start-value.length(),start,end,-1,-1);}if(onWrite!=null){Runnable r=onWrite;onWrite=null;r.run();}if(throwWrite)throw new IllegalStateException("synthetic write");return accept;}
     }
     static class View {static final int GONE=8;int visibility;boolean selected;Object background;String description,tooltip;void setVisibility(int v){visibility=v;}void setSelected(boolean s){selected=s;}void setContentDescription(String v){description=v;}void setTooltipText(String v){tooltip=v;}void setBackgroundTintList(Object v){}void setBackground(Object v){background=v;}}
     static class ImageButton extends View {ToolbarIcon.Kind icon;}
@@ -24,7 +36,7 @@ public final class WangshuIme extends VoiceContext {
     static class RippleDrawable {InsetDrawable inset;RippleDrawable(Object c,InsetDrawable i,Object mask){inset=i;}}
     static class ColorStateList {static Object valueOf(int v){return v;}}
     static class KeyboardSkin {static int color(VoiceContext c,int n){return n;}/* SKIN */}
-    static class R {static class color {static final int selected=31,accent=32;}}
+    static class R {static class color {static final int selected=31,accent=32,ink=33,muted=34;}}
     static class Handler {Runnable queued;void postDelayed(Runnable action,long delay){queued=action;}void removeCallbacks(Runnable action){if(queued==action)queued=null;}}
     static class ViewConfiguration {static int getLongPressTimeout(){return 500;}static ViewConfiguration get(Object c){return new ViewConfiguration();}int getScaledTouchSlop(){return 8;}}
     static class BuildConfig {static boolean BASIC_TYPING_PREVIEW;}
@@ -55,7 +67,38 @@ public final class WangshuIme extends VoiceContext {
     InputConnection getCurrentInputConnection(){InputConnection old=connection;if(onConnection!=null){Runnable r=onConnection;onConnection=null;r.run();}return old;}
     private void loadVoiceHoldSettings(){}private int checkSelfPermission(String p){return 0;}private void space(){}private void toast(String s){lastToast=s;}
     private void rebuild(){rebuilds++;}private void showVoiceHold(VoiceHoldController.State s){voiceOverlay=new View();}
-    private void refreshCompositionStatus(){statusRefreshes++;}private void setToolIcon(ImageButton b,ToolbarIcon.Kind k){b.icon=k;}
+    private void refresh(){refreshCompositionStatus();}
+    static final class BeforeCaretEditor {static class UndoTicket {} UndoTicket undoTicket(){return null;}}
+    private BeforeCaretEditor beforeCaret;
+    private void undoBeforeCaret(BeforeCaretEditor.UndoTicket u){}
+    private boolean english,numbers,editing;
+    private boolean compact(){return false;}
+    private int dp(int n){return n;}
+    private int getColor(int n){return n;}
+    static class DataFiles {static boolean ready=true;static String failure="";}
+    static class MixedComposition {static String display(String v){return v;}}
+    private final class TextView extends View {
+        Runnable tap;
+        void setOnClickListener(java.util.function.Consumer<View> listener){tap=listener==null?null:()->listener.accept(this);}
+        void setText(String v){statusRefreshes++;}
+        void setTextColor(int n){}void setMinHeight(int n){}void setTextSize(int n){}
+    }
+    private TextView composition=new TextView();
+    private final PreeditSelection preeditSelection=new PreeditSelection();
+    static final class BackspaceGesture {enum Phase {BULK_PREVIEW} Phase phase(){return null;}}
+    static final class Hooks {
+        void request(){}
+        void selectionChanged(int s,int e,boolean c,boolean m){}
+        void selection(int s,int e){}
+        boolean splitSelectionChanged(){return false;}
+    }
+    private final Hooks editorActions=new Hooks();
+    private Hooks mathAssociation,phraseAssociation,personalPanel;
+    private BackspaceGesture backspaceGesture;
+    private boolean reconcilePreeditSelection(){throw new AssertionError("unexpected preedit");}
+    private void cancelBackspace(){}
+    private boolean emojiPanelActive(){return false;}
+    private void setToolIcon(ImageButton b,ToolbarIcon.Kind k){b.icon=k;}
     private VoiceResultPolicy captureVoiceResultPolicy(){return VoiceResultPolicy.RAW;}private String formatVoiceResult(VoiceResultPolicy p,String text){return text;}
     /* PRODUCTION */
     static WangshuIme subject(){WangshuIme h=new WangshuIme();h.createVoiceHold();h.voiceHold.bindInputSession(h.inputSession);return h;}
@@ -176,6 +219,148 @@ public final class WangshuIme extends VoiceContext {
             h.attemptVoiceCommit("synthetic",e,before,h.inputSession);check(e.writes==(point.equals("write")?1:0)&&b.writes==0&&h.voiceReview==null,"reentry cannot continue or leak review: "+point);}
         WangshuIme h=subject();Editor e=(Editor)h.connection;VoiceHoldController.Token t=hold(h,VoiceHoldController.RightAction.KEEP_TEXT);h.heldVoice.task.onCancel=h::cancelVoice;release(h,t,"synthetic");check(e.writes==0&&h.voiceReview==null,"reentrant cancellation while releasing capture prevents commit");
     }
-    public static void main(String[] args){startRaces();snapshots();toolbar();gestures();commitFaults();additionalRaces();System.out.println("RESULT pass="+passed+" fail="+failed+"; synthetic host only, Android/Chrome/microphone NOT_RUN");if(failed>0)System.exit(1);}
+
+    // Real controller and recognition adapter, with synthetic, fully reported editor mutations.
+    static WangshuIme ownerSubject(){
+        WangshuIme h=subject();
+        ((Editor)h.connection).ime=h;
+        return h;
+    }
+    static Editor replace(WangshuIme h,boolean same,boolean session){
+        Editor previous=(Editor)h.connection, next=new Editor();
+        next.ime=h;
+        next.text=same?previous.text:"new field";
+        next.start=next.end=next.text.length();
+        h.connection=next;
+        if(session){
+            h.inputSession++;
+            h.cancelVoice();
+            h.voiceHold.bindInputSession(h.inputSession);
+        }
+        h.onUpdateSelection(previous.start,previous.end,next.start,next.end,-1,-1);
+        return next;
+    }
+    static VoiceHoldController.Token begin(WangshuIme h){
+        VoiceHoldController.Token token=hold(h,VoiceHoldController.RightAction.KEEP_TEXT);
+        if(h.heldVoice==null||h.heldVoice.task.starts!=1)throw new AssertionError("new hold not begun");
+        return token;
+    }
+    static void finish(WangshuIme h,VoiceHoldController.Token token,String text){
+        OfflineVoice.Task task=h.heldVoice.task;
+        h.voiceHold.up(token,1,150,180,700);
+        task.listener.result(text);
+        task.listener.result("duplicate");
+    }
+    static void insert(WangshuIme h,boolean manual,String text){
+        if(manual){
+            h.showVoiceReview(text,"synthetic",h.connection,h.inputSession,true);
+            h.insertVoiceReview(h.voiceReviewRevision);
+        }else finish(h,begin(h),text);
+    }
+    static void renderCase(boolean manual,String action){
+        WangshuIme h=ownerSubject();
+        Editor a=(Editor)h.connection;
+        insert(h,manual,"OLD");
+        h.refreshCompositionStatus();
+        Runnable first=h.composition.tap;
+        if(first==null)throw new AssertionError("no initial Undo");
+        Editor b=null;
+        boolean ok=false;
+        switch(action){
+            case "ordinary":
+                first.run();first.run();
+                ok=a.deletes==1&&a.text.equals("old|")&&h.voiceUndo==null;
+                break;
+            case "saved":
+                b=replace(h,true,false); first.run();
+                ok=b.reads==0&&b.deletes==0&&b.text.equals("old|OLD")&&a.text.equals("old|OLD");
+                break;
+            case "same-render":case "different-render":case "session-render":{
+                boolean same=!action.equals("different-render");
+                b=replace(h,same,action.equals("session-render"));
+                h.refreshCompositionStatus();
+                Runnable after=h.composition.tap;
+                if(after!=null)after.run();
+                ok=after==null&&b.reads==0&&b.deletes==0&&a.deletes==0&&b.text.equals(same?"old|OLD":"new field");
+                break;
+            }
+            case "cancel-render":
+                h.onConnection=h::cancelVoice;
+                h.refreshCompositionStatus();
+                ok=h.voiceUndo==null&&h.composition.tap==null;
+                break;
+            case "next-render":
+                h.onConnection=()->{h.cancelVoice();insert(h,false,"NEW");h.refreshCompositionStatus();};
+                h.refreshCompositionStatus();
+                first.run();
+                if(h.composition.tap!=null)h.composition.tap.run();
+                ok=a.writes==2&&a.deletes==1&&a.text.equals("old|OLD");
+                break;
+            case "old-late":
+                h.cancelVoice();insert(h,false,"NEXT");h.refreshCompositionStatus();
+                first.run();
+                boolean protectedNew=a.deletes==0&&a.text.equals("old|OLDNEXT")&&h.voiceUndo!=null;
+                if(h.composition.tap!=null)h.composition.tap.run();
+                ok=protectedNew&&a.deletes==1&&a.text.equals("old|OLD");
+                break;
+        }
+        check(ok,"OWN render="+action+" manual="+manual+" a="+a.text+"/"+a.deletes
+                +" b="+(b==null?"-":b.text+"/"+b.deletes+" reads="+b.reads)+" tap="+(h.composition.tap!=null));
+    }
+    static void nextDuringUndo(boolean manual){
+        WangshuIme h=ownerSubject();
+        Editor a=(Editor)h.connection;
+        insert(h,manual,"OLD"); h.refreshCompositionStatus();
+        VoiceHoldController.Token[] next={null};
+        a.onRead=()->next[0]=begin(h);
+        h.composition.tap.run();
+        boolean kept=h.heldVoice!=null&&h.voiceUndo==null&&a.deletes==0&&a.text.equals("old|OLD");
+        finish(h,next[0],"NEXT");
+        check(kept&&a.writes==2&&a.text.equals("old|OLDNEXT")&&h.voiceUndo!=null,
+              "OWN hold-during-undo manual="+manual+" a="+a.text+" deletes="+a.deletes+" review="+h.voiceReview);
+    }
+    static void nextDuringWrite(){
+        WangshuIme h=ownerSubject();Editor a=(Editor)h.connection;
+        VoiceHoldController.Token[] next={null};
+        a.onWrite=()->next[0]=begin(h);
+        insert(h,false,"OLD");
+        boolean wasArmed=h.voiceUndo!=null;
+        finish(h,next[0],"NEXT");
+        check(!wasArmed&&a.writes==2&&a.text.equals("old|OLDNEXT")&&h.voiceUndo!=null,
+              "OWN hold-during-write armed="+wasArmed+" a="+a.text+" deletes="+a.deletes);
+    }
+    static void resultDuringCommit(boolean manual,String where,boolean cancel){
+        WangshuIme h=ownerSubject();Editor a=(Editor)h.connection;
+        Runnable next=()->{
+            replace(h,false,true);
+            VoiceHoldController.Token t=begin(h);OfflineVoice.Task task=h.heldVoice.task;
+            if(cancel){h.cancelVoice();task.listener.result("NEXT");}
+            else finish(h,t,"NEXT");
+        };
+        if(where.equals("before"))a.onFinish=next;else a.onWrite=next;
+        insert(h,manual,"OLD");
+        Editor b=(Editor)h.connection;
+        boolean offered="NEXT".equals(h.voiceReview)&&h.reviewConnection==b&&h.reviewCanInsert&&h.reviewSession==h.inputSession;
+        boolean sent=b.writes==1&&b.text.equals("new fieldNEXT");
+        if(offered){long rev=h.voiceReviewRevision;h.insertVoiceReview(rev);h.insertVoiceReview(rev);}
+        boolean ok=b!=a&&a.deletes==0&&b.deletes==0&&a.writes==(where.equals("before")?0:1)
+            &&a.text.equals(where.equals("before")?"old|":"old|OLD")&&h.voiceReview==null&&h.heldVoice==null
+            &&(cancel?(!offered&&!sent&&b.writes==0&&b.text.equals("new field"))
+                     :(offered!=sent&&b.writes==1&&b.text.equals("new fieldNEXT")));
+        check(ok,"OWN new-result="+where+" manual="+manual+" cancel="+cancel+" sent="+sent+" offered="+offered
+              +" a="+a.text+" b="+b.text+" writesB="+b.writes);
+    }
+    static void ownership(){
+        for(boolean manual:new boolean[]{false,true}){
+            for(String action:new String[]{"ordinary","saved","same-render","different-render","session-render",
+                    "cancel-render","next-render","old-late"})renderCase(manual,action);
+            nextDuringUndo(manual);
+            for(boolean cancel:new boolean[]{false,true})
+                for(String where:new String[]{"before","after"})resultDuringCommit(manual,where,cancel);
+        }
+        nextDuringWrite();
+    }
+
+    public static void main(String[] args){ownership();startRaces();snapshots();toolbar();gestures();commitFaults();additionalRaces();System.out.println("RESULT pass="+passed+" fail="+failed+"; synthetic host only, Android/Chrome/microphone NOT_RUN");if(failed>0)System.exit(1);}
 }
-class VoiceContext {static class Metrics {float density=1;}static class Resources {Metrics getDisplayMetrics(){return new Metrics();}}Resources getResources(){return new Resources();}}
+class VoiceContext {public void onUpdateSelection(int a,int b,int c,int d,int e,int f){}static class Metrics {float density=1;}static class Resources {Metrics getDisplayMetrics(){return new Metrics();}}Resources getResources(){return new Resources();}}

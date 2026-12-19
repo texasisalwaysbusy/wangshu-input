@@ -12,6 +12,8 @@ def take(text,prefix):
   depth+=(text[end]=='{')-(text[end]=='}');end+=1
  return text[start:end]
 signatures=[
+ 'private boolean showVoiceUndo(', 'private void undoVoiceInsertion(', 'private void refreshCompositionStatus(',
+ '@Override public void onUpdateSelection(',
  'private final class HeldVoice', 'private static final class ToolbarVoice', 'private HeldVoice ownedVoice(',
  'private void createVoiceHold()', 'private String heldVoiceReviewReason(', 'private boolean hasVoiceWork()',
  'private void cancelHoldForOtherInput()', 'private void clearVoiceUndo(',
@@ -40,7 +42,7 @@ table=ast.literal_eval(next(node.value for node in scope.body if isinstance(node
 span=out/'android/text/Spanned.java'
 span.parent.mkdir(parents=True)
 span.write_text(table['android/text/Spanned.java'],encoding='utf-8')
-sources=[java,stub,color,span,src/'VoiceHoldController.java',src/'SplitSelection.java',src/'VoiceCommitUndo.java']
+sources=[java,stub,color,span,src/'PreeditSelection.java',src/'VoiceHoldController.java',src/'SplitSelection.java',src/'VoiceCommitUndo.java']
 # A shared complete-snapshot helper, when present, is compiled unmodified.
 for name in ['ExtractedTextSnapshot.java','EditorSnapshot.java','FullTextSnapshot.java']:
  if (src/name).exists():sources.append(src/name)

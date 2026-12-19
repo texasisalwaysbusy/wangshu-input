@@ -10,11 +10,23 @@ final class VoiceCommitUndo {
 
     private final SplitSelection.Snapshot before;
     private final SplitSelection.Snapshot after;
+    private final Object editor;
+    private final long session;
     private boolean consumed;
 
     VoiceCommitUndo(SplitSelection.Snapshot before, SplitSelection.Snapshot after) {
+        this(before, after, null, -1);
+    }
+
+    VoiceCommitUndo(SplitSelection.Snapshot before, SplitSelection.Snapshot after, Object editor, long session) {
         this.before = before;
         this.after = after;
+        this.editor = editor;
+        this.session = session;
+    }
+
+    boolean belongsTo(Object connection, long input) {
+        return editor != null && editor == connection && session == input;
     }
 
     boolean atCaret(int start, int end) {
