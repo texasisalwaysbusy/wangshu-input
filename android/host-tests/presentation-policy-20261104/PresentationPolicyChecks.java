@@ -90,6 +90,18 @@ public final class PresentationPolicyChecks {
                 "包裹12千克，样品2006克。","preserve kilogram and gram units");
         eq(VoiceNumberFormat.apply("编号 A_三米；旧值-负三摄氏度。"),
                 "编号 A_三米；旧值-负三摄氏度。","keep structured tokens and ambiguous signs");
+        eq(VoiceNumberFormat.apply("资料名二〇二七年六月六日.pdf，实际日期二〇二七年六月六日。"),
+                "资料名二〇二七年六月六日.pdf，实际日期2027年6月6日。","preserve date filename and convert prose");
+        eq(VoiceNumberFormat.apply("版本Ｖ百分之三点二，正文中写百分之三点二。"),
+                "版本Ｖ百分之三点二，正文中写3.2%。","preserve fullwidth version prefix");
+        eq(VoiceNumberFormat.apply("截止二〇二七年六月六日9点，版本是百分之五-v1，实际提高百分之五。"),
+                "截止2027年6月6日9点，版本是百分之五-v1，实际提高5%。","keep date next to clock and protect percent suffix");
+        eq(VoiceNumberFormat.apply("培训日期为二〇二七年六月六日-8日。允许误差百分之零点一-0.5%。"),
+                "培训日期为2027年6月6日-8日。允许误差0.1%-0.5%。","convert both lower bounds in prose ranges");
+        eq(VoiceNumberFormat.apply("文件名是二〇二七年六月六日-8日.txt。文件名百分之五-8%.tsv。"),
+                "文件名是二〇二七年六月六日-8日.txt。文件名百分之五-8%.tsv。","preserve ranges inside filenames");
+        eq(VoiceNumberFormat.apply("查询参数是二〇二七年六月六日?key=done。下次 sync 定在二〇二七年二月十号?OK, then."),
+                "查询参数是二〇二七年六月六日?key=done。下次 sync 定在2027年2月10号?OK, then.","distinguish query from punctuation");
         String ambiguous="一点点，下午三点五分，一百二个，一万二个，二〇二三年二月二十九日，编号为零九号，型号A三米，001个";
         eq(VoiceNumberFormat.apply(ambiguous),ambiguous,"preserve time, shorthand, invalid dates and ambiguous identifiers");
         eq(VoiceNumberFormat.apply("他说等一等。已经看过了吗？"),"他说等一等。已经看过了吗？",

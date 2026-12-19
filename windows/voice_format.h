@@ -118,6 +118,42 @@ inline bool structuredNumberStart(wchar_t previous) {
         (previous>=L'a'&&previous<=L'z')||std::wstring_view(L".@_/\\#=+-?&%").find(previous)!=std::wstring_view::npos);
 }
 
+inline bool identifierChar(wchar_t c) {
+    return (c>=L'A'&&c<=L'Z') || (c>=L'a'&&c<=L'z') || (c>=L'0'&&c<=L'9') || c==L'_'
+        || (c>=L'Ａ'&&c<=L'Ｚ') || (c>=L'ａ'&&c<=L'ｚ') || (c>=L'０'&&c<=L'９') || c==L'＿';
+}
+
+// Preserve attached code and path components without consuming sentence punctuation.
+inline bool embeddedDateOrPercent(std::wstring_view text,const std::wsmatch& match,wchar_t previous) {
+    if (structuredNumberStart(previous)||identifierChar(previous)||
+        std::wstring_view(L"＝＋－＃＠／＼＆").find(previous)!=std::wstring_view::npos) return true;
+    const auto end=static_cast<size_t>(match.position()+match.length());
+    if (end==text.size()) return false;
+    const auto next=text[end];
+    if (identifierChar(next)) {
+        size_t i=end;
+        while (i<text.size()&&i-end<2&&((text[i]>=L'0'&&text[i]<=L'9')||
+               (text[i]>=L'０'&&text[i]<=L'９'))) ++i;
+        return !(i>end&&i<text.size()&&std::wstring_view(L"点时:：").find(text[i])!=std::wstring_view::npos);
+    }
+    if (end+1==text.size()||!identifierChar(text[end+1])) return false;
+    if (next==L'-') {
+        // A complete upper day or percentage can follow a hyphen in prose.
+        static const std::wstring rangeEnd=LR"((?=$|[ \t\r\n，。！？、；：,;!㐀-鿿]))";
+        static const std::wregex dayRange(L"-(?:0?[1-9]|[12][0-9]|3[01])[日号]"+rangeEnd);
+        static const std::wregex percentRange(L"-[0-9]{1,20}(?:[.][0-9]{1,12})?[%％]"+rangeEnd);
+        const auto last=text[end-1];
+        const auto& range=last==L'日'||last==L'号'?dayRange:percentRange;
+        return !std::regex_search(text.begin()+end,text.end(),range,std::regex_constants::match_continuous);
+    }
+    if (next==L'?') {
+        size_t i=end+1;
+        while (i<text.size()&&identifierChar(text[i])) ++i;
+        return i<text.size()&&text[i]==L'=';
+    }
+    return std::wstring_view(L".@/\\#=+-&＝＋－＃＠／＼＆").find(next)!=std::wstring_view::npos;
+}
+
 inline std::int64_t dateField(std::wstring_view value) {
     if (value.size()==2&&digit(value[0])==0&&digit(value[1])>=0) return digit(value[1]);
     return integer(value);
@@ -155,8 +191,8 @@ inline std::wstring numbers(const std::wstring& text) {
     static const std::wregex percent(L"(负?)"+percentPrefix+L"(负?)(["+integerClass+
         L"]{1,20})(?:[点.](["+digitClass+L"]{1,12}))?(?!["+numberClass+L".%％]|"+units+
         L"|[到至](?!负?"+percentPrefix+L")["+numberClass+L"])");
-    auto dates=rewrite(text,date,[](const std::wsmatch& match,wchar_t previous) {
-        if (structuredNumberStart(previous)) return match.str();
+    auto dates=rewrite(text,date,[&text](const std::wsmatch& match,wchar_t previous) {
+        if (embeddedDateOrPercent(text,match,previous)) return match.str();
         const int year=std::stoi(digits(match[1].str()));
         const auto month=dateField(match[2].str()),day=dateField(match[3].str());
         constexpr int days[]={31,28,31,30,31,30,31,31,30,31,30,31};
@@ -184,8 +220,8 @@ inline std::wstring numbers(const std::wstring& text) {
     auto ids=rewrite(years,identifier,[](const std::wsmatch& match,wchar_t) {
         return match[1].str()+digits(match[2].str());
     });
-    auto percentages=rewrite(ids,percent,[](const std::wsmatch& match,wchar_t previous) {
-        if (structuredNumberStart(previous)) return match.str();
+    auto percentages=rewrite(ids,percent,[&ids](const std::wsmatch& match,wchar_t previous) {
+        if (embeddedDateOrPercent(ids,match,previous)) return match.str();
         const bool leadingMinus=match[1].length()!=0,internalMinus=match[2].length()!=0;
         if (leadingMinus&&internalMinus) return match.str();
         const auto whole=match[3].str();

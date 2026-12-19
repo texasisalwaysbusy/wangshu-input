@@ -117,7 +117,7 @@ final class VoiceNumberFormat {
     }
 
     private static String formatDate(MatchResult match, String text) {
-        if (structuredNumberStart(text, match.start())) return match.group();
+        if (embeddedDateOrPercent(text, match)) return match.group();
         int year = Integer.parseInt(digits(match.group(1)));
         long month = dateField(match.group(2));
         long day = dateField(match.group(3));
@@ -138,7 +138,7 @@ final class VoiceNumberFormat {
     }
 
     private static String formatPercent(MatchResult match, String text) {
-        if (structuredNumberStart(text, match.start())) return match.group();
+        if (embeddedDateOrPercent(text, match)) return match.group();
         boolean leadingMinus = !match.group(1).isEmpty();
         boolean internalMinus = !match.group(2).isEmpty();
         if (leadingMinus && internalMinus) return match.group();
@@ -164,6 +164,43 @@ final class VoiceNumberFormat {
         // An isolated zero before a classifier can be lexical, as in 零件.
         if (value < 0 || (value == 0 && fraction == null && !negative)) return match.group();
         return (negative ? "-" : "") + value + (fraction == null ? "" : "." + digits(fraction));
+    }
+
+    private static boolean identifierChar(char c) {
+        return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_'
+                || c >= 'Ａ' && c <= 'Ｚ' || c >= 'ａ' && c <= 'ｚ' || c >= '０' && c <= '９' || c == '＿';
+    }
+
+    // A complete upper day or percentage can follow a hyphen in prose.
+    private static final String RANGE_END = "(?=$|[ \\t\\r\\n，。！？、；：,;!㐀-鿿])";
+    private static final Pattern DAY_RANGE = Pattern.compile("-(?:0?[1-9]|[12][0-9]|3[01])[日号]" + RANGE_END);
+    private static final Pattern PERCENT_RANGE = Pattern.compile("-[0-9]{1,20}(?:[.][0-9]{1,12})?[%％]" + RANGE_END);
+
+    // Preserve attached code and path components without consuming sentence punctuation.
+    private static boolean embeddedDateOrPercent(String text, MatchResult match) {
+        int start = match.start(), end = match.end();
+        if (structuredNumberStart(text, start) || start > 0 && (identifierChar(text.charAt(start - 1))
+                || "＝＋－＃＠／＼＆".indexOf(text.charAt(start - 1)) >= 0)) return true;
+        if (end == text.length()) return false;
+        char next = text.charAt(end);
+        if (identifierChar(next)) {
+            int i = end;
+            while (i < text.length() && i - end < 2 && ((text.charAt(i) >= '0' && text.charAt(i) <= '9')
+                    || (text.charAt(i) >= '０' && text.charAt(i) <= '９'))) i++;
+            return !(i > end && i < text.length() && "点时:：".indexOf(text.charAt(i)) >= 0);
+        }
+        if (end + 1 == text.length() || !identifierChar(text.charAt(end + 1))) return false;
+        if (next == '-') {
+            char last = text.charAt(end - 1);
+            Pattern range = last == '日' || last == '号' ? DAY_RANGE : PERCENT_RANGE;
+            return !range.matcher(text).region(end, text.length()).lookingAt();
+        }
+        if (next == '?') {
+            int i = end + 1;
+            while (i < text.length() && identifierChar(text.charAt(i))) i++;
+            return i < text.length() && text.charAt(i) == '=';
+        }
+        return ".@/\\#=+-&＝＋－＃＠／＼＆".indexOf(next) >= 0;
     }
 
     private static boolean structuredNumberStart(String text, int start) {
