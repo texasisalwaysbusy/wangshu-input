@@ -1,0 +1,300 @@
+
+        VoiceEditText view;
+        android.view.inputmethod.InputConnection destination;
+        android.os.Bundle sent;
+        int requests;
+        String fault = "";
+        Runnable beforeExecution = () -> {};
+        Runnable beforeInsert = () -> {}, delayed;
+
+        void refresh() {
+            document = view.getText().toString();
+            start = view.getSelectionStart();
+            end = view.getSelectionEnd();
+        }
+
+        @Override public boolean commitText(CharSequence text, int cursor) {
+            throw new AssertionError("raw fallback after opt-in");
+        }
+
+        @Override public boolean performPrivateCommand(String action, android.os.Bundle args) {
+            if (args.size()!=2 || args.toString().contains("语音") || args.toString().contains("AZ"))
+                throw new AssertionError("unexpected command payload");
+            if (VoiceEditChannel.INSERT.equals(action)) {
+                ++writes;
+                beforeInsert.run();
+                if (fault.equals("insert-late") || fault.equals("insert-expired")) {
+                    android.os.Bundle copy = new android.os.Bundle(args);
+                    delayed = () -> destination.performPrivateCommand(action,copy);
+                    return true;
+                }
+                boolean ok = destination.performPrivateCommand(action, new android.os.Bundle(args));
+                refresh();
+                ++emojiSelectionRevision;
+                if (fault.equals("early")) view.select(4,4);
+                return ok;
+            }
+            if (!VoiceEditChannel.UNDO.equals(action)) throw new AssertionError("unrelated action");
+            if (fault.equals("strip")) args.entrySet().removeIf(k -> k.getValue() instanceof String);
+            ++requests;
+            beforeExecution.run();
+            if (fault.equals("undo-late") || fault.equals("undo-expired")) {
+                android.os.Bundle copy = new android.os.Bundle(args);
+                delayed = () -> destination.performPrivateCommand(action,copy);
+                return true;
+            }
+            sent = new android.os.Bundle(args);
+            if (fault.equals("refused")) return false;
+            if (fault.equals("threw")) throw new IllegalStateException("offline");
+            if (fault.equals("queued")) return true;
+            if (fault.equals("expired")) android.os.SystemClock.now += 1001;
+            if (fault.equals("edge")) android.os.SystemClock.now += 1000;
+            if (fault.equals("future")) --android.os.SystemClock.now;
+            if (fault.equals("broken")) args.clear();
+            if (fault.equals("invalid")) args.replaceAll((key, value) -> true);
+            boolean ok = destination.performPrivateCommand(action, args);
+            refresh();
+            return ok;
+        }
+/* TESTS */
+    private static boolean send(android.view.inputmethod.InputConnection link, String tag, String value,
+                                String before, int caret) {
+        return VoiceEditChannel.send(link,tag,value,new SplitSelection.Snapshot(before,caret,caret),()->true);
+    }
+
+    private static VoiceCommitChecks open(int sdk, boolean manual, String value, String fault) {
+        Build.VERSION.SDK_INT = android.os.Build.VERSION.SDK_INT = sdk;
+        android.os.SystemClock.now = 2000;
+        VoiceCommitChecks h = new VoiceCommitChecks();
+        h.a.view = new VoiceEditText(new android.content.Context());
+        h.a.destination = h.a.view.onCreateInputConnection(h.info);
+        h.voiceConnectionId = VoiceEditChannel.connection(h.info);
+        h.voiceField = new EntryField(h.info);
+        h.a.fault = fault;
+        h.a.view.misreport = fault.equals("wrong-range");
+        if (manual) {
+            h.prepare(value);
+            h.press(h.voiceReviewRevision);
+        } else h.attemptVoiceCommit(value, h.a, new SplitSelection.Snapshot("AZ",1,1), h.inputSession);
+        if (h.a.writes!=1 || h.a.view.annotated!=0 || !h.a.document.equals("A"+value+"Z")
+                || h.voiceUndo==null || h.voiceUndo.receipt==null)
+            throw new AssertionError("missing opted-in insertion " + sdk + " " + manual + " " + value + " " + fault);
+        return h;
+    }
+
+    private static void exercise(int sdk, boolean manual, String fault) {
+        String title = "api=" + sdk + " manual=" + manual + " " + fault;
+        String value = fault.equals("unicode") ? "🎤e\u0301\n" : "语音";
+        VoiceCommitChecks h = open(sdk,manual,value,fault);
+        InputConnection proxy = h.a;
+        VoiceEditText field = proxy.view;
+        android.view.inputmethod.InputConnection original = proxy.destination;
+        String inserted = "A" + value + "Z";
+        String expected = switch (fault) {
+            case "move-right" -> inserted;
+            case "prefix" -> "X" + inserted;
+            case "same-size" -> "B示例Z";
+            case "none", "unicode", "edge" -> "AZ";
+            default -> inserted;
+        };
+        boolean allowed = expected.equals("AZ");
+        proxy.beforeExecution = () -> {
+            switch(fault) {
+                case "move-right" -> field.select(4,4);
+                case "move-back" -> { field.select(4,4); field.select(3,3); }
+                case "selection" -> field.select(1,3);
+                case "prefix" -> field.replace("X"+inserted,4);
+                case "same-size" -> field.replace("B示例Z",3);
+                case "text-back" -> { field.replace("B示例Z",3); field.replace(inserted,3); }
+                case "other-field", "same-field-text" -> {
+                    proxy.view = new VoiceEditText(new android.content.Context());
+                    proxy.view.replace(fault.equals("other-field") ? "C字段Q" : inserted,3);
+                    proxy.destination = proxy.view.onCreateInputConnection(new EditorInfo());
+                }
+                case "blur" -> { field.focus(false); field.focus(true); }
+                case "window" -> { field.onWindowFocusChanged(false); field.onWindowFocusChanged(true); }
+                case "composing" -> field.getText().composing=1;
+                case "composing-back" -> original.setComposingRegion(1,3);
+                case "empty-composing" -> original.setComposingText("",1);
+                case "modern-empty" -> original.setComposingText("",1,null);
+                case "modern-composing" -> original.setComposingRegion(1,3,null);
+                case "detach" -> field.detach();
+                case "disabled" -> field.enabled=false;
+                case "close" -> original.closeConnection();
+                case "restart" -> field.onCreateInputConnection(new EditorInfo());
+            }
+        };
+        if (fault.equals("stale")) field.select(4,4);
+        if (fault.equals("stale-ack")) {
+            h.onUpdateSelection(1,1,3,3,-1,-1);
+            field.select(4,4);
+        }
+        h.undo();
+        h.undo();
+        boolean clean = proxy.requests==1 && proxy.deletes==0 && field.getText().deletes==(allowed?1:0)
+                && expected.equals(field.getText().toString());
+        if (proxy.view!=field)
+            clean &= proxy.view.getText().deletes==0 && proxy.view.getText().toString().equals(
+                    fault.equals("other-field") ? "C字段Q" : inserted);
+        if (allowed)
+            clean &= !original.performPrivateCommand(VoiceEditChannel.UNDO,proxy.sent)
+                    && field.getText().deletes==1 && field.getText().toString().equals("AZ");
+        if (fault.equals("queued")) {
+            String id = VoiceEditChannel.issue(h.voiceConnectionId,3);
+            clean &= send(original,id,"新","A语音Z",3);
+            clean &= !original.performPrivateCommand(VoiceEditChannel.UNDO,proxy.sent)
+                    && field.getText().toString().equals("A语音新Z");
+            clean &= send(original,id,null,"A语音新Z",4) && field.getText().toString().equals(inserted)
+                    && field.getText().deletes==1;
+        }
+        check(clean,title+" requests="+proxy.requests+" deletes="+field.getText().deletes);
+    }
+
+    private static void staleInsertion(int sdk, String transition) {
+        android.os.Build.VERSION.SDK_INT = sdk;
+        android.os.SystemClock.now = 5000;
+        VoiceEditText field = new VoiceEditText(new android.content.Context());
+        EditorInfo info = new EditorInfo();
+        android.view.inputmethod.InputConnection link = field.onCreateInputConnection(info);
+        String scope = VoiceEditChannel.connection(info);
+        String id = VoiceEditChannel.issue(scope,1);
+        switch (transition) {
+            case "replay" -> {
+                if (!send(link,id,"先","AZ",1) || !send(link,id,null,"A先Z",2))
+                    throw new AssertionError("initial action");
+            }
+            case "text" -> { field.replace("BZ",1); field.replace("AZ",1); }
+            case "move" -> { field.select(2,2); field.select(1,1); }
+            case "blur" -> { field.focus(false); field.focus(true); }
+            case "expired" -> android.os.SystemClock.now += 1001;
+            case "composition" -> link.setComposingRegion(0,1);
+            case "malformed" -> id = id + "x";
+            case "other" -> id = VoiceEditChannel.issue(VoiceEditChannel.open(new EditorInfo()),1);
+        }
+        boolean blocked = !send(link,id,"旧","AZ",1) && field.getText().toString().equals("AZ");
+        String fresh = VoiceEditChannel.issue(scope,1);
+        check(blocked && send(link,fresh,"新","AZ",1) && field.getText().toString().equals("A新Z")
+                && send(link,fresh,null,"A新Z",2) && field.getText().toString().equals("AZ"),
+                "api="+sdk+" rejected before insertion "+transition+" and allowed fresh action");
+    }
+
+
+    private static void delivery(int api, boolean manual, String mode) {
+        android.os.Build.VERSION.SDK_INT = Build.VERSION.SDK_INT = api;
+        android.os.SystemClock.now = 10000;
+        VoiceCommitChecks h = new VoiceCommitChecks();
+        InputConnection p = h.a;
+        p.view = new VoiceEditText(new android.content.Context());
+        p.destination = p.view.onCreateInputConnection(h.info);
+        h.voiceConnectionId = VoiceEditChannel.connection(h.info);
+        h.voiceField = new EntryField(h.info);
+        p.fault = mode;
+        if (mode.equals("same-caret")) p.view.replace("BZ",1);
+        if (mode.equals("lost-insert")) p.beforeInsert = h::switchToB;
+        if (mode.equals("cancel-insert")) p.beforeInsert = h::cancelReview;
+        if (mode.equals("new-capture")) p.beforeInsert = () -> ++h.voiceEditEpoch;
+        if (mode.equals("stale-gesture")) p.beforeInsert = () -> ++h.emojiSelectionRevision;
+        if (manual) { h.prepare("语音"); h.press(h.voiceReviewRevision); }
+        else h.auto();
+        boolean undo = mode.startsWith("undo-");
+        if (undo) {
+            if (h.voiceUndo==null) throw new AssertionError("undo control not armed");
+            if (mode.equals("undo-session")) p.beforeExecution = h::switchToB;
+            if (mode.equals("undo-notice")) p.beforeExecution = () -> h.onUpdateSelection(3,3,4,4,-1,-1);
+            if (mode.equals("undo-review")) p.beforeExecution = h::cancelReview;
+            if (mode.equals("undo-start")) p.beforeExecution = () -> ++h.voiceEditEpoch;
+            h.undo();
+        }
+        boolean queued = mode.endsWith("late") || mode.endsWith("expired");
+        if (queued) {
+            if (p.delayed == null) throw new AssertionError("queue was not entered");
+            android.os.SystemClock.now += mode.endsWith("expired") ? 1001 : 1;
+            p.delayed.run();
+        }
+        boolean normal = mode.equals("live") || mode.equals("undo-live");
+        String expected = mode.equals("same-caret") ? "BZ" : mode.equals("live") || (undo && !normal) ? "A语音Z" : "AZ";
+        boolean good = expected.contentEquals(p.view.getText()) && p.deletes==0 && p.view.annotated==0
+                && p.view.getText().deletes==(undo && normal ? 1:0)
+                && p.view.getSelectionStart()==(expected.length()-1)
+                && p.view.getSelectionEnd()==(expected.length()-1)
+                && h.b.writes==0 && h.b.deletes==0 && p.writes==1 && p.requests==(undo?1:0);
+        check(good,"delivery api="+api+" manual="+manual+" fault="+mode
+                +" expected="+expected+" actual="+p.view.getText()+" deletes="+p.view.getText().deletes);
+    }
+
+
+    private static void repeated(int api, boolean manual, String change) {
+        android.os.Build.VERSION.SDK_INT = Build.VERSION.SDK_INT = api;
+        android.os.SystemClock.now = 10000;
+        VoiceCommitChecks h = new VoiceCommitChecks();
+        InputConnection p = h.a;
+        p.view = new VoiceEditText(new android.content.Context());
+        p.view.replace("AZ语音Z",1);
+        p.refresh();
+        p.unknownOffset = true;
+        p.destination = p.view.onCreateInputConnection(h.info);
+        h.voiceConnectionId = VoiceEditChannel.connection(h.info);
+        h.voiceField = new EntryField(h.info);
+        if (manual) { h.prepare("语音"); h.press(h.voiceReviewRevision); }
+        else h.attemptVoiceCommit("语音", p, new SplitSelection.Snapshot("AZ语音Z",1,1),h.inputSession);
+        if (!p.view.getText().toString().equals("A语音Z语音Z")) throw new AssertionError("missing insertion");
+        boolean armed = h.voiceUndo != null;
+        if (change.equals("move")) p.view.select(6,6);
+        if (change.equals("restore")) {
+            p.view.select(6,6);
+            p.view.select(3,3);
+        }
+        if (change.equals("replace")) p.view.replace("A语音Z语音Z",3);
+        if (change.equals("other")) {
+            p.view = new VoiceEditText(new android.content.Context());
+            p.view.replace("A语音Z语音Z",3);
+            p.destination=p.view.onCreateInputConnection(new EditorInfo());
+        }
+        if (armed) { h.undo(); h.undo(); }
+        boolean allowed = change.equals("normal");
+        String expected = allowed ? "AZ语音Z" : "A语音Z语音Z";
+        int caret = allowed ? 1 : change.equals("move") ? 6 : 3;
+        check((!allowed || armed) && p.view.getText().toString().equals(expected)
+                        && p.view.getText().deletes==(allowed?1:0) && p.deletes==0
+                        && p.view.getSelectionStart()==caret && p.view.getSelectionEnd()==caret,
+                "repeat api="+api+" manual="+manual+" change="+change+" armed="+armed
+                +" actual="+p.view.getText()+" deletes="+p.view.getText().deletes);
+    }
+
+    private static void runDelivery() {
+        for(int sdk:new int[]{26,31,33,36}) for(boolean manual:new boolean[]{false,true}) {
+            for(String mode:new String[]{"live","undo-live","insert-late","undo-late","insert-expired","undo-expired",
+                    "lost-insert","cancel-insert","new-capture","stale-gesture","same-caret","undo-session",
+                    "undo-notice","undo-review","undo-start"}) delivery(sdk,manual,mode);
+        }
+    }
+
+    public static void main(String[] args) {
+        runDelivery();
+        for(int api:new int[]{26,31,33,36}) for(boolean manual:new boolean[]{false,true})
+            for(String mode:new String[]{"normal","move","restore","replace","other"}) repeated(api,manual,mode);
+        for (int sdk : new int[]{26,31,33,36}) {
+            for (String change : new String[]{"replay","text","move","blur","expired","composition","malformed","other"})
+                staleInsertion(sdk,change);
+            for (boolean manual : new boolean[]{false,true}) {
+                for (String fault : new String[]{"none","move-right","prefix","same-size","other-field",
+                        "same-field-text","move-back","text-back","selection","blur","window","composing",
+                        "composing-back","detach","disabled","close","restart","queued","strip","refused",
+                        "threw","early","stale","stale-ack","wrong-range","empty-composing","expired","edge","broken","invalid","future","unicode"})
+                    exercise(sdk,manual,fault);
+                if (sdk>=33) {
+                    exercise(sdk,manual,"modern-composing");
+                    exercise(sdk,manual,"modern-empty");
+                }
+                VoiceCommitChecks h = open(sdk,manual,"语音","");
+                h.a.view.onCreateInputConnection(h.info);
+                h.undo();
+                check(h.a.requests==0 && h.a.deletes==0 && h.a.view.getText().deletes==0,
+                        "api="+sdk+" manual="+manual+" connection change visible");
+                h.info.packageName="com.example.external";
+                check(VoiceEditChannel.connection(h.info)==null,"third-party opt-in denied");
+            }
+        }
+        System.out.println("VOICE_EDIT_LINK tests="+tests+" failures="+failures);
+        if (failures!=0 || tests!=472) throw new AssertionError("incomplete or failed matrix");
+    }

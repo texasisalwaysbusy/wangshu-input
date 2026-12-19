@@ -162,6 +162,104 @@ final class PersonalStoreChecks {
         rejects(()->store.confirmImport(fresh),"a previously committed Android preview cannot be replayed");
         rejects(()->other.confirmImport(fresh),"Android preview is bound to its original store identity");
     }
+    private static void capacityChecks(File folder) throws Exception {
+        JSONObject legacy = PersonalStore.empty();
+        JSONArray rows = legacy.getJSONArray("phrases");
+        String suffix = repeated("a", 3997);
+        for (int i = 0; i < 261; i++) {
+            String value = String.format(Locale.ROOT, "%03d", i) + suffix;
+            rows.put(new JSONObject().put("text", value));
+        }
+        byte[] original = utf8(legacy.toString());
+        File file = new File(folder, "near-limit.json");
+        Files.write(file.toPath(), original);
+        PersonalStore store = new PersonalStore(file);
+        JSONObject canonical = store.snapshot();
+        check(original.length == 1047194 && utf8(canonical.toString()).length > PersonalStore.MAX_BYTES,
+                "legacy file fits before empty shortcuts are supplied");
+        check(Arrays.equals(store.exportLegacy(), original)
+                        && canonical.getJSONArray("phrases").getJSONObject(0).getString("shortcut").isEmpty(),
+                "compact output preserves all text and canonical empty shortcuts");
+        rejects(() -> store.putPhrase(-1, repeated("x", 4000), "abc"),
+                "oversize update still fails after compacting");
+        check(Arrays.equals(original, Files.readAllBytes(file.toPath())) && store.revision() == 0,
+                "oversize update preserves the disk and in-memory version");
+        store.putPhrase(17, "测试/😀\\/\n" + repeated("a", 3900), "TrY");
+        byte[] full = store.confirmBackup(store.prepareBackup(false), false);
+        JSONObject parsed = PersonalStore.parseExact(full);
+        check(parsed.getJSONArray("phrases").length() == 261
+                        && parsed.getJSONArray("phrases").getJSONObject(17).getString("shortcut").equals("try"),
+                "a compact complete backup keeps nonempty shortcuts");
+        PersonalStore.ExactPreview preview = store.prepareExact(full);
+        check(preview.removedPhrases == 0 && preview.phrases == 261,
+                "missing empty shortcuts do not count as removed phrases");
+        store.confirmExact(preview, full);
+        PersonalStore reopened = new PersonalStore(file);
+        check(Arrays.equals(full, reopened.confirmBackup(reopened.prepareBackup(false), false))
+                        && Arrays.equals(reopened.words("try"), store.words("try")),
+                "exact restore preserves every phrase on reopen");
+    }
+
+    private static void committedOrderChecks(File folder) throws Exception {
+        for (boolean backup : new boolean[]{false, true}) {
+            String label = backup ? "ordered backup" : "ordered base";
+            File path = new File(folder, backup ? "ordered-backup.json" : "ordered-base.json");
+            File source = backup ? new File(path + ".bak") : path;
+            PersonalStore store = new PersonalStore(path);
+            JSONObject saved = new JSONObject()
+                    .put("words", new JSONArray().put(new JSONObject().put("text", "甲").put("pinyin", "jia")))
+                    .put("phrases", new JSONArray().put(new JSONObject().put("shortcut", "y").put("text", "乙")))
+                    .put("kind", "wangshu-personal").put("version", backup ? 2 : 1);
+            if (backup) saved.put("favorites", new JSONArray().put("😀"));
+            byte[] original = PersonalStore.bytes(saved);
+            byte[] canonical = PersonalStore.bytes(PersonalStore.parse(original));
+            byte[] stage = PersonalStore.bytes(PersonalStore.empty());
+            if (backup) Files.write(path.toPath(), stage);
+            Files.write(source.toPath(), original);
+            Files.write(new File(path + ".new").toPath(), stage);
+            PersonalRecoveryFiles.Plan plan = PersonalRecoveryFiles.prepare(path, null);
+            plan.data().getJSONArray("words").getJSONObject(0).put("text", "改");
+            check(Arrays.equals(original, PersonalStore.bytes(plan.data()))
+                            && !Arrays.equals(original, canonical),
+                    label + " keeps root and entry order in an independent preview");
+            Files.write(source.toPath(), canonical);
+            rejects(() -> store.restore(plan), label + " reordered bytes invalidate prior confirmation");
+            Files.write(source.toPath(), original);
+            File archive = store.restore(PersonalRecoveryFiles.prepare(path, null));
+            check(Arrays.equals(original, Files.readAllBytes(path.toPath()))
+                            && Arrays.equals(original, Files.readAllBytes(new File(archive, source.getName()).toPath()))
+                            && Arrays.equals(stage, Files.readAllBytes(new File(archive, path.getName() + ".new").toPath())),
+                    label + " exact committed bytes restored and stage archived separately");
+            check(Arrays.equals(canonical, store.export()) && Arrays.equals(canonical, new PersonalStore(path).export()),
+                    label + " warm and cold readers agree on canonical values");
+            store.putPhrase(-1, "丙", "b");
+            check(Arrays.equals(store.export(), new PersonalStore(path).export())
+                            && store.snapshot().getJSONArray("phrases").length() == 2,
+                    label + " first ordinary save succeeds without a stale cache");
+        }
+        File path = new File(folder, "legacy-normalization.json");
+        PersonalStore store = new PersonalStore(path);
+        JSONObject old = PersonalStore.empty();
+        old.getJSONArray("words").put(new JSONObject().put("text", "甲").put("pinyin", " JI'A "));
+        old.getJSONArray("words").put(new JSONObject().put("text", "甲").put("pinyin", "jia"));
+        old.getJSONArray("phrases").put(new JSONObject().put("text", "乙"));
+        old.put("version", 2).put("favorites", new JSONArray());
+        byte[] original = PersonalStore.bytes(old);
+        Files.write(path.toPath(), original);
+        Files.write(new File(path + ".new").toPath(), utf8("partial"));
+        PersonalRecoveryFiles.Plan plan = PersonalRecoveryFiles.prepare(path, null);
+        JSONObject preview = plan.data();
+        check(plan.words == 1 && "jia".equals(preview.getJSONArray("words").getJSONObject(0).getString("pinyin"))
+                        && "".equals(preview.getJSONArray("phrases").getJSONObject(0).getString("shortcut"))
+                        && preview.getInt("version") == 1 && !preview.has("favorites"),
+                "legacy migration still normalizes keys, deduplicates and supplies missing fields");
+        File archive = store.restore(plan);
+        check(Arrays.equals(PersonalStore.bytes(preview), Files.readAllBytes(path.toPath()))
+                        && !Arrays.equals(original, Files.readAllBytes(path.toPath()))
+                        && Arrays.equals(original, Files.readAllBytes(new File(archive, path.getName()).toPath())),
+                "migration archives unmodified source and publishes the validated preview");
+    }
+
     private static void recoveryChecks(File folder)throws Exception {
         File path=new File(folder,"recovery.json");
         File marker=new File(path+".pending"),backup=new File(path+".bak"),staged=new File(path+".new");
@@ -277,6 +375,8 @@ final class PersonalStoreChecks {
         extended(folder);
         confirmedImportChecks(folder);
         recoveryChecks(folder);
+        committedOrderChecks(folder);
+        capacityChecks(folder);
         try(FileOutputStream out=new FileOutputStream(new File(folder,"result.txt"))){out.write(log.toString().getBytes(StandardCharsets.UTF_8));}
         return "PASS "+count+" isolated Android AtomicFile/JSON personal-data checks\n"+log+"No real user input or clipboard capture; test-owned files retained\n";
     }

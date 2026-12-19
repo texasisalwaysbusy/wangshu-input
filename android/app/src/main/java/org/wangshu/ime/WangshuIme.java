@@ -143,9 +143,11 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     // A host can reuse both the connection and the EditorInfo object for
     // different fields. Publish an immutable identity only after input starts.
     private EntryField voiceField;
+    private String voiceConnectionId;
 
     @Override public void onStartInput(EditorInfo info, boolean restarting) {
         int session = ++inputSession;
+        voiceConnectionId = null;
         voiceField = null;
         EntryField opening = new EntryField(info);
         clearEmojiSearch();
@@ -180,6 +182,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         if (session != inputSession) return;
         if (privateInput()) suppressClipboardUntilChange = true;
         if (session != inputSession) return;
+        voiceConnectionId = VoiceEditChannel.connection(info);
         voiceField = opening;
         rebuild();
         if (session == inputSession) syncClipboard();
@@ -1839,7 +1842,8 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 return window != null && undo.samePosition(window.getText(), window.getSelectionStart(),
                         window.getSelectionEnd(), window.getOffset()) && current.getAsBoolean();
             }
-            if (!undo.unambiguous()) return false;
+            // An opted-in field still checks the exact insertion on its UI thread.
+            if (undo.receipt == null && !undo.unambiguous()) return false;
             CharSequence selected = editor.getSelectedText(0);
             if (selected != null && selected.length() != 0) return false;
             return current.getAsBoolean()
@@ -1873,6 +1877,15 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                         if (!verifyVoiceTarget(undo, owner, unchanged)) return false;
                         if (!undo.leftMatches(owner.getTextBeforeCursor(undo.leftRequest(), 0))
                                 || !unchanged.getAsBoolean()) return false;
+                        if (undo.receipt != null) {
+                            // Recheck local ownership on the editor thread. Do not invoke
+                            // another editor call inside the receiving view's callback.
+                            return VoiceEditChannel.send(owner, undo.receipt, null, undo.insertedDocument(),
+                                    () -> checkingVoiceUndo == undo && inputSession == session && !password
+                                            && voiceReviewRevision == revision && voiceEditEpoch == epoch
+                                            && emojiSelectionRevision == selection && buffer.length() == 0
+                                            && !hostReportsComposing());
+                        }
                         checkingVoiceUndo = null;
                         return owner.deleteSurroundingText(units, 0);
                     });
@@ -2062,10 +2075,12 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         if (session != inputSession || password || field != voiceField) return false;
         EditorInfo info = getCurrentInputEditorInfo();
         if (session != inputSession || password || field != voiceField) return false;
-        if (!field.matches(info)) {
+        if (!field.matches(info)
+                || !java.util.Objects.equals(voiceConnectionId, VoiceEditChannel.connection(info))) {
             // An observed change permanently retires this voice target. Even
             // if the metadata changes back, only onStartInput may bind again.
             voiceField = null;
+            voiceConnectionId = null;
             cancelVoice();
             return false;
         }
@@ -2120,7 +2135,14 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             }
             dispatched=true;
             pendingVoiceCaret = expected.start + text.length();
-            boolean accepted=editor.commitText(text,1);
+            String receipt = voiceConnectionId == null || text.isEmpty() ? null
+                    : VoiceEditChannel.issue(voiceConnectionId, expected.start);
+            boolean accepted = receipt == null ? editor.commitText(text, 1)
+                    : VoiceEditChannel.send(editor, receipt, text, ready,
+                            () -> voiceCommitInFlight && inputSession == session && !password
+                                    && voiceReviewRevision == revision && voiceEditEpoch == epoch
+                                    && emojiSelectionRevision == selection && pendingVoiceCaret >= 0
+                                    && buffer.length() == 0 && !hostReportsComposing());
             if(!voiceResultCurrent(editor,session,revision,epoch))return;
             // A host can acknowledge asynchronously or return a misleading bool.
             // Retain an explicit copy path unless the actual resulting text and
@@ -2133,7 +2155,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             boundary.setText(after.text);
             if(pendingVoiceCaret >= 0 && postWriteSelection==emojiSelectionRevision&&!hostReportsComposing()
                     &&!text.isEmpty()&&boundary.isBoundary(expected.start)){
-                VoiceCommitUndo undo = new VoiceCommitUndo(expected, after, editor, session);
+                VoiceCommitUndo undo = new VoiceCommitUndo(expected, after, editor, session, receipt);
                 BooleanSupplier stable = () -> voiceResultCurrent(editor, session, revision, epoch)
                         && pendingVoiceCaret >= 0 && postWriteSelection == emojiSelectionRevision
                         && buffer.length() == 0 && !hostReportsComposing();

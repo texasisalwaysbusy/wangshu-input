@@ -48,7 +48,8 @@ final class PersonalStore {
     }
     private File restore(PersonalRecoveryFiles.Plan plan, long expected) throws IOException {
         if (plan == null || plan.exact != (expected >= 0)) throw new StaleDataException();
-        JSONObject replacement=plan.data();
+        // Compare subsequent writes against the same canonical representation as a cold open.
+        JSONObject replacement=plan.canonicalData();
         synchronized(this){
             if (plan.exact) {
                 ensureReadable();
@@ -276,7 +277,49 @@ final class PersonalStore {
         try{JSONArray rows=data.getJSONArray("phrases");ArrayList<String> out=new ArrayList<>();for(int i=0;i<rows.length();i++)out.add(rows.getJSONObject(i).getString("text"));return new PersonalPhraseAssociation.PhraseData(revision,out);}
         catch(JSONException invalid){throw new IOException("个人短语暂不可读，原数据保留",invalid);}
     }
-    static byte[] bytes(JSONObject value)throws IOException {
+    // Both readers supply an empty shortcut for older text-only phrases.
+    // Only compact an oversized encoding. Never change the in-memory rows.
+    private static JSONObject withoutEmptyShortcuts(JSONObject value) throws IOException {
+        JSONArray rows = value.optJSONArray("phrases");
+        if (rows == null || rows.length() > MAX_PHRASES) return value;
+        try {
+            JSONArray phrases = new JSONArray();
+            boolean changed = false;
+            for (int i = 0; i < rows.length(); i++) {
+                JSONObject row = rows.optJSONObject(i);
+                if (row != null && row.length() == 2 && row.has("text")
+                        && "".equals(row.opt("shortcut"))) {
+                    phrases.put(new JSONObject().put("text", row.get("text")));
+                    changed = true;
+                } else {
+                    phrases.put(rows.get(i));
+                }
+            }
+            if (!changed) return value;
+            JSONObject copy = new JSONObject();
+            for (Iterator<String> it = value.keys(); it.hasNext();) {
+                String key = it.next();
+                copy.put(key, "phrases".equals(key) ? phrases : value.get(key));
+            }
+            return copy;
+        } catch (JSONException invalid) {
+            throw new IOException("常用语数据格式不正确", invalid);
+        }
+    }
+
+    static byte[] bytes(JSONObject value) throws IOException {
+        java.nio.ByteBuffer encoded = encode(value);
+        if (encoded.remaining() > MAX_BYTES) {
+            JSONObject compact = withoutEmptyShortcuts(value);
+            if (compact != value) encoded = encode(compact);
+            if (encoded.remaining() > MAX_BYTES) throw new IOException("文件超过 1 MiB 限制");
+        }
+        byte[] bytes = new byte[encoded.remaining()];
+        encoded.get(bytes);
+        return bytes;
+    }
+
+    private static java.nio.ByteBuffer encode(JSONObject value) throws IOException {
         String json=value.toString();
         if(json.contains("\\/")){
             // Match the shared file's compact slash representation. Consume
@@ -293,14 +336,10 @@ final class PersonalStore {
             json=compact.toString();
         }
         try{
-            java.nio.ByteBuffer encoded=StandardCharsets.UTF_8.newEncoder()
+            return StandardCharsets.UTF_8.newEncoder()
                     .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
                     .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
                     .encode(java.nio.CharBuffer.wrap(json));
-            if(encoded.remaining()>MAX_BYTES)throw new IOException("文件超过 1 MiB 限制");
-            byte[] bytes=new byte[encoded.remaining()];
-            encoded.get(bytes);
-            return bytes;
         }catch(java.nio.charset.CharacterCodingException e){
             throw new IOException("个人数据包含不完整的 Unicode 字符",e);
         }
@@ -469,7 +508,8 @@ final class PersonalStore {
             this.revision = revision;
             this.selected = selected;
             plan = PersonalRecoveryFiles.prepareExact(owner.path, bytes(current), selected);
-            JSONObject next = plan.data();
+            // A compact backup may omit empty shortcuts. Compare logical rows.
+            JSONObject next = plan.canonicalData();
             words = plan.words;
             phrases = plan.phrases;
             favorites = plan.favorites;

@@ -18,6 +18,8 @@ class BaseService {
  public void onStartInputView(EditorInfo info,boolean restarting){}
  public void onWindowHidden(){}public void onUpdateSelection(int a,int b,int c,int d,int e,int f){}}
 final class WangshuIme extends BaseService {
+ String voiceConnectionId;
+ static class VoiceEditChannel {static String connection(EditorInfo info){return null;}}
  SplitSelection.Snapshot preeditSnapshot;EntryField preeditField;InputConnection preeditOwner;final PreeditSelection preeditSelection=new PreeditSelection();boolean pendingCommitInFlight,candidateChoiceInFlight,inputEntryInFlight;final StringBuilder buffer=new StringBuilder();int inputSession,page;long shownGeneration,emojiSelectionRevision;boolean editing,phrasesOpen,password,numbers,math,suppressClipboardUntilChange;
  String[] current={};InputConnection connection;Runnable connectionHook;InputConnection getCurrentInputConnection(){InputConnection saved=connection;if(connectionHook!=null){Runnable r=connectionHook;connectionHook=null;r.run();}return saved;}
  final EditorActions editorActions=new EditorActions(this);BeforeCaretEditor beforeCaret;BeforeCaretEditor.Preview prefixPreview;BackspaceGesture backspaceGesture;

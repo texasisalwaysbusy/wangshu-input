@@ -11,6 +11,12 @@ public final class ToolbarVoiceChecks {
     }
     private EditorInfo info = new EditorInfo();
     private EntryField voiceField = new EntryField(info);
+    private String voiceConnectionId;
+    // Ordinary external editor. The opted-in editor is covered separately.
+    private static final class VoiceEditChannel {
+        static String connection(EditorInfo info) { return null; }
+    }
+
     private EditorInfo getCurrentInputEditorInfo() { return info; }
 
 

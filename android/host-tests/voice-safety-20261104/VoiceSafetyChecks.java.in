@@ -10,6 +10,17 @@ public final class WangshuIme extends VoiceContext {
     }
     private EditorInfo info = new EditorInfo();
     private EntryField voiceField = new EntryField(info);
+    private String voiceConnectionId;
+    // Ordinary external editor. The opted-in editor is covered separately.
+    private static final class VoiceEditChannel {
+        static String connection(EditorInfo info) { return null; }
+        static String issue(String id, int start) { throw new AssertionError("no editor opt-in"); }
+        static boolean send(InputConnection owner, String tag, String value, SplitSelection.Snapshot expected,
+                            java.util.function.BooleanSupplier active) {
+            throw new AssertionError("unexpected private command");
+        }
+    }
+
     private EditorInfo getCurrentInputEditorInfo() { return info; }
 
 

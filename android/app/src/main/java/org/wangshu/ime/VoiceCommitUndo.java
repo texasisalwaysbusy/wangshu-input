@@ -12,6 +12,7 @@ final class VoiceCommitUndo {
     private final SplitSelection.Snapshot after;
     private final Object editor;
     private final long session;
+    final String receipt;
     private boolean consumed;
     private final int left;
     private final int right;
@@ -22,6 +23,12 @@ final class VoiceCommitUndo {
     }
 
     VoiceCommitUndo(SplitSelection.Snapshot before, SplitSelection.Snapshot after, Object editor, long session) {
+        this(before, after, editor, session, null);
+    }
+
+    VoiceCommitUndo(SplitSelection.Snapshot before, SplitSelection.Snapshot after,
+                    Object editor, long session, String receipt) {
+        this.receipt = receipt;
         this.before = before;
         this.after = after;
         this.editor = editor;
@@ -35,6 +42,8 @@ final class VoiceCommitUndo {
         String anchor = text.substring(from, after.end + right);
         unique = !anchor.isEmpty() && text.indexOf(anchor) == from && text.lastIndexOf(anchor) == from;
     }
+
+    SplitSelection.Snapshot insertedDocument() { return after; }
 
     int leftRequest() { return left; }
 
@@ -62,7 +71,8 @@ final class VoiceCommitUndo {
     boolean samePosition(CharSequence text, int start, int end, int offset) {
         if (start != left || end != left) return false;
         int from = after.start - left;
-        if (offset == -1 ? !unique : offset != from) return false;
+        // An unknown offset requires an independent editor receipt or a unique anchor.
+        if (offset == -1 ? (receipt == null && !unique) : offset != from) return false;
         return matchesWindow(text, from, left + right);
     }
 

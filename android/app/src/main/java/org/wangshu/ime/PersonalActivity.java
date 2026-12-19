@@ -351,7 +351,7 @@ public final class PersonalActivity extends Activity {
         fields.setOrientation(LinearLayout.VERTICAL);
         fields.setPadding(dp(20), dp(8), dp(20), dp(8));
 
-        EditText key = new EditText(this);
+        EditText key = new VoiceEditText(this);
         key.setSingleLine(true);
         key.setHint(words ? "全拼，例如 wangshu（ü 用 v）" : "可选英文简称，例如 thanks");
         key.setContentDescription(words ? "词条拼音" : "常用语简称");
@@ -359,7 +359,7 @@ public final class PersonalActivity extends Activity {
         key.setText(draft.key);
         fields.addView(key);
 
-        EditText value = new EditText(this);
+        EditText value = new VoiceEditText(this);
         value.setHint(words ? "词条文字" : "常用语内容（支持换行）");
         value.setContentDescription("个人条目内容");
         value.setMinLines(words ? 1 : 3);

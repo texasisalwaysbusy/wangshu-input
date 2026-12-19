@@ -1,5 +1,7 @@
 package org.wangshu.ime;
 
+import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
@@ -10,12 +12,14 @@ import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.Objects;
 import java.util.Set;
 
@@ -176,6 +180,35 @@ final class PersonalRecoveryFiles {
         return result;
     }
 
+    // Called only on a strict, validated local snapshot or a payload produced by this class.
+    private static JSONObject orderedObject(byte[] bytes) throws IOException {
+        try {
+            return new JSONObject(new String(bytes, StandardCharsets.UTF_8));
+        } catch (JSONException invalid) {
+            throw new IOException("个人数据恢复预览无法读取。", invalid);
+        }
+    }
+
+    // Ignore member order only. Array order, field presence, types and values must all match.
+    private static boolean sameValue(Object clean, Object saved) {
+        if (clean instanceof JSONObject a && saved instanceof JSONObject b) {
+            if (a.length() != b.length()) return false;
+            for (Iterator<String> it = a.keys(); it.hasNext();) {
+                String key = it.next();
+                if (!b.has(key) || !sameValue(a.opt(key), b.opt(key))) return false;
+            }
+            return true;
+        }
+        if (clean instanceof JSONArray a && saved instanceof JSONArray b) {
+            if (a.length() != b.length()) return false;
+            for (int i = 0; i < a.length(); i++) {
+                if (!sameValue(a.opt(i), b.opt(i))) return false;
+            }
+            return true;
+        }
+        return Objects.equals(clean, saved);
+    }
+
     static final class Plan {
         private final Path file;
         private final byte[][] originals;
@@ -192,12 +225,16 @@ final class PersonalRecoveryFiles {
         final int words, phrases, favorites;
 
         private Plan(Path file, byte[][] originals, JSONObject selected, String source,
-                     Object[][] binding, boolean exact) throws IOException {
+                     Object[][] binding, boolean exact, byte[] local) throws IOException {
             this.binding = binding;
             this.exact = exact;
             this.file = file;
             this.originals = originals;
-            this.payload = PersonalStore.bytes(selected);
+            byte[] normalized = PersonalStore.bytes(selected);
+            // Keep a valid committed copy byte-for-byte when recovery needs no migration.
+            // External imports and normalized legacy records still use the validated output.
+            this.payload = local != null && !Arrays.equals(normalized, local)
+                    && sameValue(selected, orderedObject(local)) ? local : normalized;
             this.source = source;
             this.words = selected.optJSONArray("words").length();
             this.phrases = selected.optJSONArray("phrases").length();
@@ -205,6 +242,10 @@ final class PersonalRecoveryFiles {
         }
 
         JSONObject data() throws IOException {
+            return orderedObject(payload);
+        }
+
+        JSONObject canonicalData() throws IOException {
             return PersonalStore.parse(payload);
         }
     }
@@ -221,7 +262,7 @@ final class PersonalRecoveryFiles {
             byte[] committed = snapshot[BACKUP] != null ? snapshot[BACKUP] : snapshot[BASE];
             JSONObject disk = committed == null ? PersonalStore.empty() : PersonalStore.parse(committed);
             if (!Arrays.equals(PersonalStore.bytes(disk), current)) throw new PersonalStore.StaleDataException();
-            return new Plan(file, snapshot, selected, "完整 V2 备份", binding, true);
+            return new Plan(file, snapshot, selected, "完整 V2 备份", binding, true, null);
         }
     }
 
@@ -243,10 +284,10 @@ final class PersonalRecoveryFiles {
         if (external != null) {
             PersonalStore.ImportData parsed = PersonalStore.importFile(external);
             if (!"JSON".equals(parsed.format)) throw new IOException("故障恢复需要词库与常用语 JSON v1 备份。");
-            return new Plan(file, originals, parsed.data, "所选 JSON 备份", binding, false);
+            return new Plan(file, originals, parsed.data, "所选 JSON 备份", binding, false, null);
         }
-        if (backup != null) return new Plan(file, originals, backup, "本机上次保留的备份", binding, false);
-        if (primary != null) return new Plan(file, originals, primary, "本机当前文件", binding, false);
+        if (backup != null) return new Plan(file, originals, backup, "本机上次保留的备份", binding, false, originals[BACKUP]);
+        if (primary != null) return new Plan(file, originals, primary, "本机当前文件", binding, false, originals[BASE]);
         throw new IOException("本机没有可读的已保存副本，请选择词库与常用语 JSON 备份。");
     }
 
