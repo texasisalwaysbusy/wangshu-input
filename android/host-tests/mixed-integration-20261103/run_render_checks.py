@@ -51,7 +51,7 @@ public class RenderChecks extends Base {
      void request(){requests++;}
      void selectionChanged(int a,int b,boolean composing,boolean moved){}
  } Association mathAssociation,phraseAssociation;
- static final class VoiceUndo {boolean atCaret(int a,int b){return false;}}VoiceUndo voiceUndo;void clearVoiceUndo(){}
+ static final class VoiceUndo {boolean atCaret(int a,int b){return false;}}VoiceUndo voiceUndo;int pendingVoiceCaret=-1;void clearVoiceUndo(){}
  static final class Undo {boolean hasUndo(){return false;}void invalidate(){}}Undo beforeCaret=new Undo();boolean hasVoiceWork(){return false;}void cancelVoice(){}
  static final class BackspaceGesture {static final class DeleteResult {DeleteResult(boolean a,boolean b){}}enum Phase {BULK_PREVIEW,IDLE}Phase phase(){return Phase.IDLE;}}BackspaceGesture backspaceGesture;
  static final class EditorActions {boolean selecting;static final class Failure {String message="unavailable";}static final class Deletion {boolean accepted=true,changed,newline;Failure failure;}Deletion deleteDetails(boolean b){return new Deletion();}void selection(int a,int b){}}EditorActions editorActions=new EditorActions();

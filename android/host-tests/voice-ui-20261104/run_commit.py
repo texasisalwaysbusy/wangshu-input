@@ -22,6 +22,7 @@ signatures = [
     "private boolean voiceScope(", "private void showVoiceReview(", "private void attemptVoiceCommit(",
     "private void insertVoiceReview(", "private SplitSelection.Snapshot voiceSnapshot(",
     "private void clearVoiceUndo(", "private void undoVoiceInsertion(",
+    "@Override public void onUpdateSelection(",
     "static SplitSelection.Snapshot connectionSnapshot(InputConnection editor){",
     "private static SplitSelection.Snapshot connectionSnapshot(",
 ]
@@ -57,7 +58,7 @@ java = Path(os.environ["JAVA_HOME"]) / "bin/java.exe"
 assert java.resolve().drive == output.drive == "E:"
 commands = [
     [java, "-m", "jdk.compiler/com.sun.tools.javac.Main", "-encoding", "UTF-8", "-d", output,
-     test, *stubs, java_root / "SplitSelection.java", java_root / "VoiceCommitUndo.java"],
+     test, *stubs, java_root / "SplitSelection.java", java_root / "VoiceCommitUndo.java", java_root / "PreeditSelection.java"],
     [java, "-cp", output, "org.wangshu.ime.VoiceCommitChecks"],
 ]
 steps = []
@@ -70,7 +71,7 @@ for label, command in zip(("compile", "run"), commands, strict=True):
         break
 inputs = [source, template, Path(__file__), extractor, existing_stubs, editor_actions, *stubs,
           java_root / "SplitSelection.java",
-          java_root / "VoiceCommitUndo.java"]
+          java_root / "VoiceCommitUndo.java", java_root / "PreeditSelection.java"]
 (output / "RESULT.json").write_text(json.dumps({
     "steps": steps, "source_sha256": {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in inputs},
     "scope": "Production voice commit methods with synthetic editors. No Android framework, device or microphone.",

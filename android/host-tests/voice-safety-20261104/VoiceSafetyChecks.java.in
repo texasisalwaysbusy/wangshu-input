@@ -46,6 +46,7 @@ public final class WangshuIme extends VoiceContext {
     private long voiceReviewRevision,emojiSelectionRevision;
     private long voiceCaptureSequence;
     private VoiceCommitUndo voiceUndo;
+    private int pendingVoiceCaret = -1;
     private InputConnection connection=new Editor(),reviewConnection;private Runnable onConnection;
     private View root=new View(),voiceOverlay,voiceReviewPanel;private ImageButton voiceButton=new ImageButton();
     private VoiceHoldController voiceHold;private HeldVoice heldVoice;private OfflineVoice.Task offlineTask;private SpeechRecognizer recognizer;

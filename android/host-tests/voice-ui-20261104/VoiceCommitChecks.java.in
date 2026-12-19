@@ -6,7 +6,33 @@ import android.view.inputmethod.ExtractedTextRequest;
 import java.util.Locale;
 import java.util.function.BooleanSupplier;
 
-public final class VoiceCommitChecks {
+class SelectionHost {
+    public void onUpdateSelection(int oldStart,int oldEnd,int start,int end,int left,int right) {}
+}
+
+public final class VoiceCommitChecks extends SelectionHost {
+    // The actual selection callback is extracted with commit and undo.
+    private final PreeditSelection preeditSelection = new PreeditSelection();
+    private int pendingVoiceCaret = -1;
+    static final class BackspaceGesture {
+        enum Phase { BULK_PREVIEW }
+        Phase phase() { return null; }
+    }
+    static final class Hooks {
+        SplitSelection.Snapshot before;
+        boolean contextChanged;
+        void request() {}
+        void selectionChanged(int start,int end,boolean composing,boolean moved) {}
+        void selection(int start,int end) {}
+        boolean splitSelectionChanged() { return false; }
+    }
+    private final Hooks editorActions = new Hooks();
+    private Hooks mathAssociation, phraseAssociation, personalPanel, heldVoice;
+    private BackspaceGesture backspaceGesture;
+    private boolean reconcilePreeditSelection() { throw new AssertionError("No preedit"); }
+    private void cancelBackspace() {}
+    private boolean emojiPanelActive() { return false; }
+
     private final InputConnection a = new InputConnection();
     private final InputConnection b = new InputConnection();
     private InputConnection active = a, reviewConnection;
@@ -37,13 +63,17 @@ public final class VoiceCommitChecks {
         static final int GET_TEXT_WITH_STYLES = 1;
         String document = "AZ";
         boolean styledComposition;
+        int reportedCaret = -1;
+        boolean plainComposition;
         int start = 1, end = 1, reads, finishes, writes, deletes;
         boolean acknowledge = true, failAfterWrite, finishAccepted = true, silentlyIgnoreWrite;
         Runnable firstRead = () -> {}, secondRead = () -> {}, onRead = () -> {},
             onFinish = () -> {}, onCommit = () -> {};
 
         SplitSelection.Snapshot snapshot() {
-            SplitSelection.Snapshot before = new SplitSelection.Snapshot(document, start, end);
+            SplitSelection.Snapshot before = reportedCaret < 0
+                ? new SplitSelection.Snapshot(document, start, end)
+                : new SplitSelection.Snapshot(document, reportedCaret, reportedCaret);
             ++reads;
             if (reads == 1) firstRead.run();
             if (reads == 2) secondRead.run();
@@ -80,7 +110,7 @@ public final class VoiceCommitChecks {
             ++deletes;
             // In a composing editor Android may expand the effective selection
             // to include the composing span before computing the deleted range.
-            int limit = hostReportsComposing() ? Math.min(1, start) : start;
+            int limit = hostReportsComposing() || plainComposition ? Math.min(1, start) : start;
             int from = Math.max(0, limit - units);
             document = document.substring(0, from) + document.substring(limit);
             start -= limit - from;
@@ -124,7 +154,74 @@ public final class VoiceCommitChecks {
 
     /* METHODS */
 
+    private static void duringVoiceWrite(boolean manual, String mode) {
+        VoiceCommitChecks h = new VoiceCommitChecks();
+        boolean normal = mode.equals("no-notice") || mode.equals("ack")
+                || mode.equals("nested") || mode.equals("empty-composition");
+        h.a.onCommit = () -> {
+            int destination = h.a.start;
+            if (mode.equals("no-notice")) return;
+            if (!mode.equals("direct"))
+                h.onUpdateSelection(1, 1, destination, destination, -1, -1);
+            if (mode.startsWith("nested") && h.a.writes == 1) h.auto();
+            if (mode.equals("ack") || mode.equals("nested")) return;
+            if (mode.equals("empty-composition")) {
+                h.onUpdateSelection(3, 3, 3, 3, 3, 3);
+                return;
+            }
+            if (mode.startsWith("composing")) {
+                // The host may send a partial composing range with plain text.
+                h.a.plainComposition = true;
+                int left = mode.equals("composing-right") ? -1 : 1;
+                int right = mode.equals("composing-left") ? -1 : 3;
+                if (mode.equals("composing-reverse")) { left = 3; right = 1; }
+                h.onUpdateSelection(3, 3, 3, 3, left, right);
+                if (mode.equals("composing-ended")) {
+                    h.a.plainComposition = false;
+                    h.onUpdateSelection(3, 3, 3, 3, -1, -1);
+                }
+                return;
+            }
+            // The editor moves after insertion and notifies synchronously.
+            // Snapshot reads still report the acknowledged insertion point.
+            h.a.reportedCaret = destination;
+            h.a.start = mode.equals("range") ? destination : destination + 1;
+            h.a.end = destination + 1;
+            int old = mode.equals("direct") ? 1 : destination;
+            if (mode.equals("unknown")) h.onUpdateSelection(old, old, -1, -1, -1, -1);
+            else h.onUpdateSelection(old, old, h.a.start, h.a.end, -1, -1);
+            if (mode.equals("late-ack")) h.onUpdateSelection(old, old, destination, destination, -1, -1);
+        };
+        if (manual) {
+            h.prepare("语音");
+            h.press(h.voiceReviewRevision);
+        } else h.auto();
+        boolean armed = h.voiceUndo != null;
+        boolean inserted = h.a.document.equals("A语音Z") && h.a.writes == 1;
+        h.undo();
+        check(inserted && h.pendingVoiceCaret == -1 && armed == normal && h.a.deletes == (normal ? 1 : 0)
+                && h.a.document.equals(normal ? "AZ" : "A语音Z")
+                && h.b.document.equals("AZ") && h.b.writes == 0 && h.b.deletes == 0,
+              "voice write selection " + mode + " manual=" + manual + " armed=" + armed
+                + " deletes=" + h.a.deletes + " document=" + h.a.document);
+        if (mode.equals("nested-move")) {
+            h.a.reportedCaret = -1;
+            h.a.onCommit = () -> {};
+            h.prepare("X");
+            h.press(h.voiceReviewRevision);
+            boolean fresh = h.voiceUndo != null && h.a.document.equals("A语音ZX");
+            h.undo();
+            check(fresh && h.a.document.equals("A语音Z") && h.a.writes == 2 && h.a.deletes == 1
+                    && h.pendingVoiceCaret == -1, "fresh undo after nested movement manual=" + manual);
+        }
+    }
+
     public static void main(String[] args) {
+        for (boolean manual : new boolean[]{false,true})
+            for (String mode : new String[]{"no-notice","ack","move","direct","range","unknown","late-ack",
+                    "nested","nested-move","empty-composition","composing","composing-ended",
+                    "composing-left","composing-right","composing-reverse"})
+                duringVoiceWrite(manual, mode);
         VoiceCommitChecks h = new VoiceCommitChecks();
         h.auto();
         check(h.a.document.equals("A语音Z") && h.a.writes == 1 && h.voiceUndo != null,

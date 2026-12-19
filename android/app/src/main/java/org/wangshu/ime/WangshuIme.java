@@ -99,6 +99,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     private VoiceHoldOverlay voiceOverlay;
     private HeldVoice heldVoice;
     private VoiceCommitUndo voiceUndo;
+    private int pendingVoiceCaret = -1;
     private int reviewSession=-1;
     private InputConnection reviewConnection;
     private String voiceReviewReason="";
@@ -1412,6 +1413,12 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         return true;
     }
     @Override public void onUpdateSelection(int oldStart,int oldEnd,int newStart,int newEnd,int candidatesStart,int candidatesEnd){
+        // commitText may reenter before an undo exists. A conflicting notice
+        // invalidates that future undo even if subsequent reads lag behind.
+        if (pendingVoiceCaret >= 0 && (newStart != pendingVoiceCaret || newEnd != pendingVoiceCaret
+                || (candidatesStart != candidatesEnd && (candidatesStart >= 0 || candidatesEnd >= 0)))) {
+            pendingVoiceCaret = -1;
+        }
         super.onUpdateSelection(oldStart,oldEnd,newStart,newEnd,candidatesStart,candidatesEnd);
         boolean moved=oldStart!=newStart||oldEnd!=newEnd;
         boolean composing=candidatesStart>=0&&candidatesEnd>candidatesStart;
@@ -1725,6 +1732,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 return;
             }
             dispatched=true;
+            pendingVoiceCaret = expected.start + text.length();
             boolean accepted=editor.commitText(text,1);
             if(!voiceResultCurrent(editor,session,revision,epoch))return;
             // A host can acknowledge asynchronously or return a misleading bool.
@@ -1736,7 +1744,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             if(!voiceCommitVisible(expected,text,after)){showVoiceReview(text,"插入请求已发出，结果暂无法核实；请核对原文，可复制本次结果",editor,session,false);return;}
             android.icu.text.BreakIterator boundary=android.icu.text.BreakIterator.getCharacterInstance(Locale.ROOT);
             boundary.setText(after.text);
-            if(postWriteSelection==emojiSelectionRevision&&!hostReportsComposing()
+            if(pendingVoiceCaret >= 0 && postWriteSelection==emojiSelectionRevision&&!hostReportsComposing()
                     &&!text.isEmpty()&&boundary.isBoundary(expected.start)){
                 voiceUndo=new VoiceCommitUndo(expected,after);
             }
@@ -1747,7 +1755,10 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 String reason=dispatched?"编辑器未确认插入，请核对原文后选择复制":"编辑器暂不可用，结果保留供核对";
                 showVoiceReview(text,reason,editor,session,!dispatched);
             }
-        }finally{voiceCommitInFlight=false;}
+        }finally{
+            pendingVoiceCaret = -1;
+            voiceCommitInFlight=false;
+        }
     }
     private void insertVoiceReview(long revision){
         if(voiceCommitInFlight||revision!=voiceReviewRevision)return;
