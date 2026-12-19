@@ -937,10 +937,15 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             }
         }
     }
-    bool disabled(ITfContext* c){
+    enum class StatusCheck { Usual, RequireSuccess };
+    bool disabled(ITfContext* c, StatusCheck check=StatusCheck::Usual){
         if(!c)return true;
         TF_STATUS status{};
-        if(SUCCEEDED(c->GetStatus(&status))){
+        const HRESULT result=c->GetStatus(&status);
+        // Without a definite status a single-range deletion cannot rule out
+        // a read-only field or a disjoint selection. Preserve other key routing.
+        if(check==StatusCheck::RequireSuccess && result!=S_OK)return true;
+        if(SUCCEEDED(result)){
             // Read-only can change between preview and dispatch. Keep the
             // separate multi-selection restriction for single-range edits.
             if((status.dwDynamicFlags & TS_SD_READONLY) ||
@@ -1526,8 +1531,9 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             buffer.empty() && !listening && voiceReview.empty() && !privateInput &&
             !(activationFlags & (TF_TMAE_SECUREMODE | TF_TMAE_COMLESS | TF_TMAE_CONSOLE));
     }
-    bool backspaceCurrent(ITfContext* context,unsigned long long stamp,unsigned long long epoch) {
-        if(!context||!ownsBackspace(stamp,epoch)||disabled(context))return false;
+    bool backspaceCurrent(ITfContext* context,unsigned long long stamp,unsigned long long epoch,
+                          StatusCheck check=StatusCheck::Usual) {
+        if(!context||!ownsBackspace(stamp,epoch)||disabled(context,check))return false;
         auto* target=focused();
         const bool focusedContext=target==context;
         drop(target);
@@ -1548,7 +1554,8 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     }
     bool deletionCurrent(ITfContext* context, unsigned long long stamp,
                          unsigned long long epoch, unsigned long long edit) {
-        return !editNotificationDepth && edit == backspaceEditRevision && backspaceCurrent(context,stamp,epoch) &&
+        return !editNotificationDepth && edit == backspaceEditRevision &&
+            backspaceCurrent(context,stamp,epoch,StatusCheck::RequireSuccess) &&
             edit == backspaceEditRevision;
     }
     bool ownsDeletion(const BackspaceClaim& claim) const {
@@ -1632,19 +1639,26 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 // SetText may leave the caret at either anchor. Bind the one actually
                 // observed; a scope or focus query can synchronously move the selection.
                 ITfRange* observed=range.get();
+                auto anchored=[&] {
+                    return allowed() && wangshu::grapheme_backspace::sameCaret(context,cookie,observed) &&
+                        ownsDeletion(claim);
+                };
                 if(!wangshu::grapheme_backspace::sameCaret(context,cookie,observed)){
+                    // The old anchor may be beyond the shortened document. Check
+                    // the whole text without using that anchor as a prefix limit.
                     observed=caret.get();
-                    if(!wangshu::grapheme_backspace::sameCaret(context,cookie,observed))return E_ABORT;
+                    if(!anchored() ||
+                       !wangshu::grapheme_backspace::matchesDocument(context,cookie,expected,anchored) ||
+                       !anchored())return E_ABORT;
+                    TF_SELECTION selection{range.get(),{TF_AE_NONE,FALSE}};
+                    if(FAILED(context->SetSelection(cookie,1,&selection)))return E_ABORT;
+                    observed=range.get();
                 }
-                // Keep the selection tied to the observed caret after checking scope.
-                if(!allowed()||
-                    !wangshu::grapheme_backspace::sameCaret(context,cookie,observed)||
-                    !ownsDeletion(claim))return E_ABORT;
-                TF_SELECTION selection{range.get(),{TF_AE_NONE,FALSE}};
-                if(FAILED(context->SetSelection(cookie,1,&selection))||!allowed())return E_ABORT;
+                // A host that already placed the caret needs no selection write.
+                if(!anchored())return E_ABORT;
                 wangshu::voice_position::Snapshot after;
-                if(FAILED(wangshu::voice_position::captureChecked(context,cookie,after,false,allowed))||
-                    after.text!=expected||after.caret!=plan.begin||!allowed())return E_ABORT;
+                if(FAILED(wangshu::voice_position::captureChecked(context,cookie,after,false,anchored))||
+                    after.text!=expected||after.caret!=plan.begin||!anchored())return E_ABORT;
                 return S_OK;
             });
             // A normal own-client OnEndEdit can arrive after DoEditSession returns.

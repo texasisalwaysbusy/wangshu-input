@@ -65,6 +65,92 @@ int main() {
         deletes(L"\u0915\u094d\u0937","Indic conjunct is deleted together");
 
         // A read-only store can deny SetText. Count attempts even when it refuses.
+        unsigned postwriteFailures=0;
+        for (bool autoCaret : {false,true}) {
+            for (std::string mode : {"unchanged","extended","appended","unreadable","private","lost-lock","selected","moved","second-chunk"}) {
+                const bool longField=mode=="second-chunk";
+                const std::wstring suffix=longField ? std::wstring(4096,L'x') : L"";
+                set(accent+suffix,3);
+                bool fired=false;
+                unsigned reads=0;
+                first->doc.onRangeRead=[&](LONG,LONG) {
+                    if(!first->doc.textWrites)return;
+                    ++reads;
+                    if(longField && reads==1)first->scope=IS_PASSWORD;
+                };
+                first->doc.afterWrite=[&] {
+                    fired=true;
+                    if(autoCaret)first->doc.cursor=1;
+                    if(mode=="extended")first->doc.value[1]=L'\u0302';
+                    if(mode=="appended")first->doc.value+=L'Q';
+                    if(mode=="unreadable")first->doc.noRead=true;
+                    if(mode=="private")first->scope=IS_PASSWORD;
+                    if(mode=="lost-lock")first->writeClient.reset();
+                    if(mode=="selected"){first->doc.cursor=0;first->doc.selectionEnd=2;}
+                    if(mode=="moved")first->doc.cursor=0;
+                };
+                const bool consumed=preflight(first)&&dispatch(first);
+                first->doc.afterWrite={};
+                first->doc.onRangeRead={};
+                const bool clean=mode=="unchanged";
+                const bool correct=clean&&!autoCaret;
+                const bool noRead=mode=="private"||mode=="lost-lock"||mode=="selected"||mode=="moved";
+                const auto expected=mode=="extended"?std::wstring(L"A\u0302"):mode=="appended"?std::wstring(L"AZQ"):L"AZ"+suffix;
+                const LONG caret=mode=="selected"||mode=="moved"?0:autoCaret||clean?1:3;
+                const bool valid=fired&&consumed&&first->doc.textAttempts==1&&first->doc.textWrites==1&&
+                    first->doc.selectionAttempts==int(correct)&&first->selections==int(correct)&&
+                    first->doc.value==expected&&first->doc.cursor==caret&&
+                    first->doc.selectionEnd==(mode=="selected"?2:-1)&&
+                    (!noRead||reads==0)&&(!longField||reads==1)&&(!clean||reads>0);
+                std::cout<<"POSTCHECK auto="<<autoCaret<<" mode="<<mode<<" fired="<<fired
+                         <<" consumed="<<consumed<<" writes="<<first->doc.textWrites
+                         <<" selections="<<first->doc.selectionAttempts<<" reads="<<reads<<" ok="<<valid<<"\n";
+                if(!valid)++postwriteFailures;
+            }
+        }
+        check(!postwriteFailures,"verify post-write content before moving a retained caret and leave an automatic caret alone");
+
+        unsigned gapFailures = 0;
+        for (HRESULT injected : {E_FAIL, S_FALSE, TF_E_DISCONNECTED, S_OK}) {
+            for (std::string stage : {"initial","after-read","claimed","after-write"}) {
+                complex();
+                unsigned triggered=0;
+                auto change=[&]{ ++triggered; first->statusResult=injected; };
+                if(stage=="initial")change();
+                if(stage=="after-read")first->afterRead=change;
+                if(stage=="after-write")first->doc.afterWrite=change;
+                const bool claimed=preflight(first);
+                if(stage=="claimed")change();
+                const bool eaten=claimed&&dispatch(first);
+                const bool normal=injected==S_OK;
+                const bool text=normal||stage=="after-write";
+                const bool control=text||stage=="claimed";
+                const bool valid=triggered==1 && claimed==control && eaten==control &&
+                    first->doc.textAttempts==int(text)&&first->doc.textWrites==int(text)&&
+                    first->doc.selectionAttempts==int(normal)&&first->selections==int(normal)&&
+                    first->doc.value==(text?L"AZ":accent);
+                std::cout<<"GAP hr="<<std::hex<<injected<<std::dec<<" stage="<<stage
+                         <<" triggered="<<triggered<<" claimed="<<claimed<<" consumed="<<eaten
+                         <<" text="<<first->doc.textAttempts<<"/"<<first->doc.textWrites
+                         <<" selection="<<first->doc.selectionAttempts<<"/"<<first->selections
+                         <<" ok="<<valid<<"\n";
+                if(!valid)++gapFailures;
+                first->statusResult=S_OK;
+                first->doc.afterWrite={};
+                first->afterRead={};
+            }
+            complex();
+            first->statusResult=injected;
+            BOOL letter=FALSE,arrow=FALSE;
+            const ScriptedKeyboardState keyState(false);
+            const HRESULT a=service->OnTestKeyDown(first,'A',message,&letter);
+            const HRESULT b=service->OnTestKeyDown(first,VK_LEFT,message,&arrow);
+            std::cout<<"CONTROL hr="<<std::hex<<injected<<std::dec<<" A="<<letter<<" LEFT="<<arrow<<"\n";
+            if(FAILED(a)||FAILED(b)||!letter||arrow||first->doc.textAttempts||first->doc.selectionAttempts)++gapFailures;
+            first->statusResult=S_OK;
+        }
+        check(!gapFailures,"only explicit status success permits grapheme backspace while other keys retain routing");
+
         unsigned statusErrors = 0;
         for (auto stage : {"initial", "after-read", "claimed", "after-write", "disjoint", "writable"}) {
             complex();

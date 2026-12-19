@@ -70,6 +70,20 @@ inline std::optional<Plan> prepare(ITfContext* context,TfEditCookie cookie,ITfRa
     return plan;
 }
 
+template<class Allowed>
+inline bool matchesDocument(ITfContext* context, TfEditCookie cookie,
+                            const std::wstring& expected, Allowed allowed) {
+    ITfRange *a=nullptr,*b=nullptr;
+    const HRESULT first=context->GetStart(cookie,&a);
+    voice_position::Range full(a);
+    if (FAILED(first)||!full) return false;
+    const HRESULT last=context->GetEnd(cookie,&b);
+    voice_position::Range end(b);
+    std::wstring observed;
+    return SUCCEEDED(last)&&end&&SUCCEEDED(full->ShiftEndToRange(cookie,end.get(),TF_ANCHOR_END))&&
+        SUCCEEDED(voice_position::readChecked(cookie,full.get(),observed,false,allowed))&&observed==expected;
+}
+
 // Validate the prefix before the complete text: a following combining mark
 // can extend the deletion cluster without changing the prefix. Recheck scope
 // before each text read and after the last callback.

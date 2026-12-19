@@ -197,12 +197,13 @@ public:
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE StartComposition(TfEditCookie,ITfRange* range,ITfCompositionSink* sink,ITfComposition** out) override{if(doc.denyComposition)return E_ACCESSDENIED;if(doc.nullComposition){*out=nullptr;return S_OK;}starts++;if(beforeCompositionReturn){auto fn=std::exchange(beforeCompositionReturn,{});fn();}*out=new Composition(range,sink);return S_OK;}
+    HRESULT statusResult=S_OK;
     TF_STATUS documentStatus{};
     std::function<void()> onStatus;
     HRESULT STDMETHODCALLTYPE GetStatus(TF_STATUS* status) override{
         *status=documentStatus;
         if(onStatus){auto callback=std::exchange(onStatus,{});callback();}
-        return S_OK;
+        return statusResult;
     }
 };
 class Manager final:public ManagerStub,public ITfUIElementMgr {
