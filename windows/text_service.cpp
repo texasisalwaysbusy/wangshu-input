@@ -939,7 +939,13 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     }
     bool disabled(ITfContext* c){
         if(!c)return true;
-        TF_STATUS s{};if(SUCCEEDED(c->GetStatus(&s))&&(s.dwStaticFlags&TS_SD_READONLY))return true;
+        TF_STATUS status{};
+        if(SUCCEEDED(c->GetStatus(&status))){
+            // Read-only can change between preview and dispatch. Keep the
+            // separate multi-selection restriction for single-range edits.
+            if((status.dwDynamicFlags & TS_SD_READONLY) ||
+               (status.dwStaticFlags & TS_SS_DISJOINTSEL))return true;
+        }
         ITfCompartmentMgr* cm=nullptr;if(SUCCEEDED(c->QueryInterface(IID_ITfCompartmentMgr,reinterpret_cast<void**>(&cm)))){
             bool result=false;for(const GUID* g:{&GUID_COMPARTMENT_KEYBOARD_DISABLED,&GUID_COMPARTMENT_EMPTYCONTEXT}){ITfCompartment* x=nullptr;VARIANT v;VariantInit(&v);if(SUCCEEDED(cm->GetCompartment(*g,&x))){if(SUCCEEDED(x->GetValue(&v))&&v.vt==VT_I4&&v.lVal)result=true;VariantClear(&v);x->Release();}}
             cm->Release();return result;

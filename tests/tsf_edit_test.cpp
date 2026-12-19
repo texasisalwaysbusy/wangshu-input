@@ -4,12 +4,16 @@
 #include <iostream>
 #include <stdexcept>
 #include <functional>
-struct Document{std::wstring value=L"beforeafter";LONG cursor=6,selectionEnd=-1;bool noFull=false,noRead=false,noSelection=false,ignoreMove=false,writeThenFail=false;std::function<void()> onRead,afterWrite,afterShiftEnd;std::function<void(LONG,LONG)> onRangeRead;bool denyText=false,denyComposition=false,denySelection=false,nullComposition=false;int textWrites=0;};
+struct Document{
+    int textAttempts=0,selectionAttempts=0;
+    std::wstring value=L"beforeafter";LONG cursor=6,selectionEnd=-1;bool noFull=false,noRead=false,noSelection=false,ignoreMove=false,writeThenFail=false;std::function<void()> onRead,afterWrite,afterShiftEnd;std::function<void(LONG,LONG)> onRangeRead;bool denyText=false,denyComposition=false,denySelection=false,nullComposition=false;int textWrites=0;};
 class Range final:public RangeStub {
 public:
     Document& doc;LONG start,end;
     Range(Document& d,LONG a,LONG b):doc(d),start(a),end(b){}
-    HRESULT STDMETHODCALLTYPE SetText(TfEditCookie,DWORD,const WCHAR* text,LONG n) override{if(doc.denyText)return E_ACCESSDENIED;if(n<0)return E_INVALIDARG;doc.value.replace(start,end-start,text,n);doc.textWrites++;end=start+n;if(doc.afterWrite){auto fn=std::move(doc.afterWrite);doc.afterWrite={};fn();}return doc.writeThenFail?E_FAIL:S_OK;}
+    HRESULT STDMETHODCALLTYPE SetText(TfEditCookie,DWORD,const WCHAR* text,LONG n) override{
+        ++doc.textAttempts;
+        if(doc.denyText)return E_ACCESSDENIED;if(n<0)return E_INVALIDARG;doc.value.replace(start,end-start,text,n);doc.textWrites++;end=start+n;if(doc.afterWrite){auto fn=std::move(doc.afterWrite);doc.afterWrite={};fn();}return doc.writeThenFail?E_FAIL:S_OK;}
     // Bounded plain-text fixture movement used by exact snapshot verification.
     HRESULT STDMETHODCALLTYPE ShiftStart(TfEditCookie,LONG requested,LONG* actual,const TF_HALTCOND* halt)override{
         if(!actual)return E_POINTER;
@@ -180,6 +184,7 @@ public:
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE SetSelection(TfEditCookie,ULONG count,const TF_SELECTION* selected) override{
+        ++doc.selectionAttempts;
         if(doc.denySelection)return E_ACCESSDENIED;
         if(count!=1)return E_INVALIDARG;
         auto r=static_cast<Range*>(selected->range);
@@ -192,9 +197,10 @@ public:
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE StartComposition(TfEditCookie,ITfRange* range,ITfCompositionSink* sink,ITfComposition** out) override{if(doc.denyComposition)return E_ACCESSDENIED;if(doc.nullComposition){*out=nullptr;return S_OK;}starts++;if(beforeCompositionReturn){auto fn=std::exchange(beforeCompositionReturn,{});fn();}*out=new Composition(range,sink);return S_OK;}
+    TF_STATUS documentStatus{};
     std::function<void()> onStatus;
     HRESULT STDMETHODCALLTYPE GetStatus(TF_STATUS* status) override{
-        *status={};
+        *status=documentStatus;
         if(onStatus){auto callback=std::exchange(onStatus,{});callback();}
         return S_OK;
     }

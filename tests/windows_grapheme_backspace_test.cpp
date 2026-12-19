@@ -64,6 +64,48 @@ int main() {
         deletes(L"\u1100\u1161\u11a8","Hangul Jamo cluster is deleted together");
         deletes(L"\u0915\u094d\u0937","Indic conjunct is deleted together");
 
+        // A read-only store can deny SetText. Count attempts even when it refuses.
+        unsigned statusErrors = 0;
+        for (auto stage : {"initial", "after-read", "claimed", "after-write", "disjoint", "writable"}) {
+            complex();
+            const std::string when(stage);
+            first->documentStatus = {};
+            auto readOnly = [&] {
+                first->documentStatus.dwDynamicFlags |= TS_SD_READONLY;
+                first->doc.denyText = true;
+                first->doc.denySelection = true;
+            };
+            if (when == "initial") readOnly();
+            if (when == "after-read") first->afterRead = readOnly;
+            if (when == "after-write") first->doc.afterWrite = readOnly;
+            if (when == "disjoint") first->documentStatus.dwStaticFlags = TS_SS_DISJOINTSEL;
+            if (when == "writable") {
+                first->documentStatus.dwDynamicFlags = TS_SD_TKBPREDICTIONENABLE;
+                first->documentStatus.dwStaticFlags = TS_SS_NOHIDDENTEXT;
+            }
+            const bool claimed = preflight(first);
+            if (when == "claimed") readOnly();
+            const bool consumed = claimed && dispatch(first);
+            const bool written = when == "after-write" || when == "writable";
+            const bool expectClaim = written || when == "claimed";
+            const bool selected = when == "writable";
+            const bool blocked = !!(first->documentStatus.dwDynamicFlags & TS_SD_READONLY);
+            const bool valid = claimed == expectClaim && consumed == expectClaim &&
+                first->doc.textAttempts == int(written) && first->doc.textWrites == int(written) &&
+                first->doc.selectionAttempts == int(selected) && first->selections == int(selected) &&
+                first->doc.value == (written ? L"AZ" : accent) &&
+                blocked == (when != "disjoint" && when != "writable");
+            std::cout << "STATUS_FLAG " << when << " claimed=" << claimed << " consumed=" << consumed
+                      << " text=" << first->doc.textAttempts << "/" << first->doc.textWrites
+                      << " selection=" << first->doc.selectionAttempts << "/" << first->selections
+                      << " ok=" << valid << "\n";
+            if (!valid) ++statusErrors;
+            first->afterRead = {};
+            first->doc.afterWrite = {};
+            first->documentStatus = {};
+        }
+        check(!statusErrors, "dynamic read-only transitions stop further writes and preserve disjoint-selection protection");
+
         complex();
         bool shifted = false;
         unsigned neighborhoodReads = 0;
