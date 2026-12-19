@@ -6,6 +6,7 @@
 #include <functional>
 struct Document{
     std::function<void(LONG&,LONG&)> afterClone,afterCollapse;
+    std::function<void(LONG,LONG,LONG,LONG)> onEndpoint;
     int textAttempts=0,selectionAttempts=0;
     std::wstring value=L"beforeafter";LONG cursor=6,selectionEnd=-1;bool noFull=false,noRead=false,noSelection=false,ignoreMove=false,writeThenFail=false;std::function<void()> onRead,afterWrite,afterShiftEnd;std::function<void(LONG,LONG)> onRangeRead;bool denyText=false,denyComposition=false,denySelection=false,nullComposition=false;int textWrites=0;};
 class Range final:public RangeStub {
@@ -52,7 +53,9 @@ public:
     }
     HRESULT STDMETHODCALLTYPE CompareEnd(TfEditCookie,ITfRange* value,TfAnchor anchor,LONG* result) override{
         if(!result)return E_POINTER;auto other=dynamic_cast<Range*>(value);if(!other||&other->doc!=&doc||(anchor!=TF_ANCHOR_START&&anchor!=TF_ANCHOR_END))return E_INVALIDARG;
-        LONG point=anchor==TF_ANCHOR_END?other->end:other->start;*result=end<point?-1:end>point?1:0;return S_OK;
+        LONG point=anchor==TF_ANCHOR_END?other->end:other->start;*result=end<point?-1:end>point?1:0;
+        if(doc.onEndpoint)doc.onEndpoint(start,end,other->start,other->end);
+        return S_OK;
     }
 };
 class Composition final:public CompositionStub {
@@ -161,7 +164,26 @@ public:
     std::optional<LONG> proposedInsertionCaret;
     std::function<void()> beforeInsertionQuery;
     TF_SELECTIONSTYLE selectionStyle{TF_AE_NONE,FALSE};
-    HRESULT STDMETHODCALLTYPE GetSelection(TfEditCookie,ULONG,ULONG,TF_SELECTION* out,ULONG* count) override{if(doc.noSelection){out->range=nullptr;*count=0;return E_FAIL;}out->range=new Range(doc,std::min(doc.cursor,doc.selectionEnd<0?doc.cursor:doc.selectionEnd),std::max(doc.cursor,doc.selectionEnd<0?doc.cursor:doc.selectionEnd));out->style=selectionStyle;*count=1;return S_OK;}
+    // A default-selection query cannot reveal a second active range.
+    bool extraRange=false, refuseEnumeration=false, partialEnumeration=false, emptyEnumeration=false;
+    HRESULT STDMETHODCALLTYPE GetSelection(TfEditCookie,ULONG index,ULONG limit,
+                                            TF_SELECTION* out,ULONG* count) override {
+        const bool scan=index==0&&limit==2;
+        *count=0;
+        if(doc.noSelection)return E_FAIL;
+        if(scan&&refuseEnumeration)return E_INVALIDARG;
+        if(scan&&emptyEnumeration)return S_OK;
+        const LONG end=doc.selectionEnd<0?doc.cursor:doc.selectionEnd;
+        out[0].range=new Range(doc,std::min(doc.cursor,end),std::max(doc.cursor,end));
+        out[0].style=selectionStyle;
+        *count=1;
+        if(scan&&extraRange){
+            out[1].range=new Range(doc,0,1);
+            out[1].style=selectionStyle;
+            *count=2;
+        }
+        return scan&&partialEnumeration?S_FALSE:S_OK;
+    }
     HRESULT STDMETHODCALLTYPE RequestEditSession(TfClientId id, ITfEditSession* edit,
                                                   DWORD flags, HRESULT* result) override {
         if(deferSynchronous || (deferred && !(flags&TF_ES_SYNC))){
@@ -274,6 +296,8 @@ struct TextServiceTestAccess {
     static bool chineseMode(TextService* service){return service->chinese;}
     static void terminateComposition(TextService* service){if(service->composition)service->OnCompositionTerminated(99,service->composition);}
     static bool ownCandidateUI(TextService* service){return service->hostShowsOwnUI;}
+    static void expireBatch(TextService* service){if(service->batchDelete)service->batchDelete->expires=0;}
+    static bool batchPreview(TextService* service){return service->batchDelete&&service->batchDelete->prompt;}
     static bool hasVoice(TextService* service){return !service->voiceReview.empty();}
 };
 static int checks=0;

@@ -216,6 +216,24 @@ int main() {
         }
         check(!gapFailures,"only explicit status success permits grapheme backspace while other keys retain routing");
 
+        // Host capability and the actual number of selections are distinct.
+        for (const std::string mode:{"one","two","late","empty","partial","denied"}) {
+            complex();
+            first->documentStatus.dwStaticFlags=TS_SS_DISJOINTSEL;
+            first->extraRange=mode=="two";
+            first->emptyEnumeration=mode=="empty";
+            first->partialEnumeration=mode=="partial";
+            first->refuseEnumeration=mode=="denied";
+            const bool claimed=preflight(first);
+            if(mode=="late")first->extraRange=true;
+            const bool consumed=claimed&&dispatch(first);
+            const bool accept=mode=="one";
+            check(claimed==(accept||mode=="late")&&claimed==consumed&&
+                  first->doc.textAttempts==int(accept)&&first->doc.selectionAttempts==int(accept)&&
+                  first->doc.value==(accept?L"AZ":accent),"only one confirmed selection may receive backspace");
+            first->extraRange=first->emptyEnumeration=first->partialEnumeration=first->refuseEnumeration=false;
+            first->documentStatus={};
+        }
         unsigned statusErrors = 0;
         for (auto stage : {"initial", "after-read", "claimed", "after-write", "disjoint", "writable"}) {
             complex();
@@ -229,7 +247,10 @@ int main() {
             if (when == "initial") readOnly();
             if (when == "after-read") first->afterRead = readOnly;
             if (when == "after-write") first->doc.afterWrite = readOnly;
-            if (when == "disjoint") first->documentStatus.dwStaticFlags = TS_SS_DISJOINTSEL;
+            if (when == "disjoint") {
+                first->documentStatus.dwStaticFlags = TS_SS_DISJOINTSEL;
+                first->extraRange = true;
+            }
             if (when == "writable") {
                 first->documentStatus.dwDynamicFlags = TS_SD_TKBPREDICTIONENABLE;
                 first->documentStatus.dwStaticFlags = TS_SS_NOHIDDENTEXT;
@@ -251,6 +272,7 @@ int main() {
                       << " selection=" << first->doc.selectionAttempts << "/" << first->selections
                       << " ok=" << valid << "\n";
             if (!valid) ++statusErrors;
+            first->extraRange = false;
             first->afterRead = {};
             first->doc.afterWrite = {};
             first->documentStatus = {};

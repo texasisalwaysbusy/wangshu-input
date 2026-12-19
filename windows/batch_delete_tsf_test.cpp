@@ -2,6 +2,7 @@
 #define main unused_basic_tsf
 #include "../tests/tsf_edit_test.cpp"
 #undef main
+#include "../tests/tsf_edit_record.h"
 
 namespace {
 struct Keyboard {
@@ -70,8 +71,14 @@ struct Fixture {
 
 int main() {
     int passed = 0;
+    int failed=0;
     auto test = [&](const char* name, auto checkBehavior) {
-        checkBehavior();
+        try { checkBehavior(); }
+        catch(const std::exception& e){
+            ++failed;
+            std::cerr<<"FAIL "<<name<<" / "<<e.what()<<"\n";
+            return;
+        }
         ++passed;
         std::cout << "PASS " << name << "\n";
     };
@@ -84,6 +91,48 @@ int main() {
                   f.context->doc.textWrites == 0 && f.context->doc.value == L"beforeafter", "no preview write");
             check(f.release() && f.context->doc.value == L"after" && f.context->doc.cursor == 0 &&
                   f.context->doc.textWrites == 1 && !f.release(), "release deletes once");
+        });
+        test("preview stops before reading a field made private by a status callback", []{
+            bool complete = true;
+            for (int leading : {0, 1}) {
+                Fixture f;
+                auto* context = f.context;
+                auto& doc = context->doc;
+                doc.value.assign(5000, L'A');
+                doc.cursor = 4100;
+                bool armed = false, changed = false;
+                int reads = 0, late = 0;
+                doc.onRangeRead = [&](LONG, LONG) {
+                    ++reads;
+                    if (changed) ++late;
+                };
+                context->onInputScope = [&] {
+                    if (armed || !context->fullReads || reads < leading) return;
+                    armed = true;
+                    context->onStatus = [&] {
+                        changed = true;
+                        context->scope = IS_PASSWORD;
+                    };
+                };
+                const bool claimed = f.press();
+                context->onInputScope = {};
+                context->onStatus = {};
+                doc.onRangeRead = {};
+                const bool ok = changed && !claimed && !late && !doc.textAttempts && !doc.selectionAttempts;
+                std::cout << "PREVIEW_SCOPE prior=" << leading << " changed=" << changed
+                          << " late=" << late << " ok=" << ok << "\n";
+                complete = complete && ok;
+            }
+            check(complete, "status-triggered privacy switch before first or next text chunk");
+        });
+        test("expired claim cannot display a preview or delete", []{
+            Fixture f;
+            Keyboard keyboard(true);
+            check(f.preflight(VK_BACK), "claim");
+            TextServiceTestAccess::expireBatch(f.service);
+            check(f.dispatch(VK_BACK) && !TextServiceTestAccess::batchPreview(f.service), "stale prompt");
+            f.release();
+            check(!f.context->doc.textAttempts && !f.context->doc.selectionAttempts, "expired mutation");
         });
         test("undo restores only the removed prefix and original cursor", []{
             Fixture f;
@@ -318,8 +367,141 @@ int main() {
             }
             check(safe, "late batch callbacks must stop protected reads and prevent unconfirmed writes or undo");
         });
+        test("batch mutation respects a host selection made during write or readback", [] {
+            bool safe = true;
+            for (bool undo : {false, true}) {
+                for (int event=0; event<5; ++event) {
+                    Fixture f;
+                    auto& doc=f.context->doc;
+                    check(f.press() && (!undo || f.release()), "prepare batch selection probe");
+                    const int count=f.context->selections, writes=doc.textWrites;
+                    int reads=0;
+                    auto change=[&] {
+                        doc.cursor=2;
+                        if (event==0 || event==2) doc.selectionEnd=4;
+                    };
+                    doc.afterWrite=[&] {
+                        if (event<2) change();
+                        if (event==4) doc.cursor=undo ? 6 : 0;
+                    };
+                    doc.onRangeRead=[&](LONG,LONG) {
+                        if (doc.textWrites>writes && f.context->selections==count && ++reads==1 &&
+                            (event==2 || event==3)) change();
+                    };
+                    const bool key=undo ? f.press('Z') : f.release();
+                    doc.onRangeRead={};
+                    const bool control=event==4;
+                    const bool ok=key && doc.textWrites==writes+1 && doc.value==(undo?L"beforeafter":L"after") &&
+                        f.context->selections==count &&
+                        (control ? doc.cursor==(undo?6:0) : (doc.cursor==2 && doc.selectionEnd==(event%2==0?4:-1) &&
+                         reads==(event<2?0:1) && !f.press('Z')));
+                    std::cout<<"BATCH undo="<<undo<<" event="<<event<<" reads="<<reads
+                             <<" selectionWrites="<<f.context->selections-count<<" ok="<<ok<<"\n";
+                    safe=safe&&ok;
+                }
+            }
+            check(safe,"no stale batch selection or undo after the host moves the caret");
+        });
+        test("batch undo remains bound to the preflight operation", []{
+            bool safe = true;
+            for (int mode = 0; mode < 9; ++mode) {
+                Fixture f;
+                Keyboard keyboard(true);
+                auto* other = new Context;
+                check(f.press() && f.release() && f.preflight('Z', 3), "claim original undo");
+                const bool replacement = mode != 0;
+                auto* target = f.context;
+                if (replacement) {
+                    if (mode != 1) {
+                        f.focus(other);
+                        f.service->OnSetFocus(TRUE);
+                        target = other;
+                        if (mode == 2) {
+                            f.focus(f.context);
+                            f.service->OnSetFocus(TRUE);
+                            target = f.context;
+                        }
+                    }
+                    target->doc.value = L"otherTAIL";
+                    target->doc.cursor = 5;
+                    check(f.preflight(VK_BACK, 1, target) && f.dispatch(VK_BACK, 1, target) &&
+                          f.release(true, target) && target->doc.value == L"TAIL", "delete replacement prefix");
+                }
+                const bool afterRelease = mode == 7 || mode == 8;
+                if (mode == 7) f.preflightUp('Z', target);
+                if (mode == 8) {
+                    BOOL consumed = FALSE;
+                    check(SUCCEEDED(f.service->OnKeyUp(target, 'Z', 2, &consumed)), "explicit release");
+                }
+                const LPARAM message = mode == 5 || mode == 6 ? 4 : 3;
+                if (mode == 0 || mode == 4 || mode == 5 || afterRelease)
+                    check(f.preflight('Z', message, target), "repeat or fresh preflight");
+                const bool fresh = !replacement || afterRelease;
+                const auto writes = target->doc.textWrites;
+                const auto selections = target->selections;
+                const auto fullReads = target->fullReads;
+                const bool consumed = f.dispatch('Z', message, target);
+                const int changed = target->doc.textWrites - writes;
+                bool ok = consumed && changed == int(fresh) &&
+                    target->selections == selections + int(fresh) &&
+                    target->doc.value == (!replacement ? L"beforeafter" : fresh ? L"otherTAIL" : L"TAIL") &&
+                    target->doc.cursor == (!replacement ? 6 : fresh ? 5 : 0) &&
+                    (fresh || target->fullReads == fullReads);
+                if (target != f.context)
+                    ok = ok && f.context->doc.value == L"after" && f.context->doc.textWrites == 1;
+                if (!fresh) {
+                    f.preflightUp('Z', target);
+                    const bool retried = f.preflight('Z', 5, target) && f.dispatch('Z', 5, target);
+                    ok = ok && retried && target->doc.textWrites == writes + 1 &&
+                        target->selections == selections + 1 && target->doc.value == L"otherTAIL" &&
+                        target->doc.cursor == 5;
+                }
+                std::cout << "UNDO_BIND mode=" << mode << " consumed=" << consumed
+                          << " writes=" << changed << " ok=" << ok << "\n";
+                safe = safe && ok;
+                other->Release();
+            }
+            check(safe, "a delayed press cannot restore or discard a different undo");
+        });
+        test("a batch must not span a change in the host selection or authority", []{
+            bool safe=true;
+            for (bool undo:{false,true}) for (const std::string fault:{"second","lost","unknown","loading","roundtrip"}) {
+                Fixture f;
+                auto* c=f.context;
+                auto& doc=c->doc;
+                c->supportsEditSink=true;
+                f.service->OnSetFocus(TRUE);
+                check(f.press() && (!undo||f.release()),"prepare guarded batch");
+                const auto before=doc.value;
+                const int writes=doc.textAttempts, moves=doc.selectionAttempts;
+                bool fired=false;
+                if(fault=="second"){c->extraRange=true;fired=true;}
+                if(fault=="loading"){c->documentStatus.dwDynamicFlags=TS_SD_LOADING;fired=true;}
+                if(fault=="unknown"){c->lockResult=E_FAIL;fired=true;}
+                if(fault=="lost")doc.onRead=[&]{c->writeClient.reset();fired=true;};
+                if(fault=="roundtrip"){
+                    check(c->editSink!=nullptr,"bound synthetic text sink");
+                    auto notify=[&]{
+                        auto record=new SelectionEditRecord(true,nullptr,nullptr);
+                        c->editSink->OnEndEdit(c,99,record);
+                        record->Release();
+                    };
+                    const auto original=doc.cursor;
+                    doc.cursor=1;notify();
+                    doc.cursor=original;notify();
+                    fired=true;
+                }
+                const bool consumed=undo?f.press('Z'):f.release();
+                doc.onRead={};
+                const bool ok=fired&&doc.value==before&&doc.textAttempts==writes&&doc.selectionAttempts==moves;
+                std::cout<<"BATCH_STOP undo="<<undo<<" mode="<<fault<<" consumed="<<consumed
+                         <<" writes="<<doc.textAttempts-writes<<" ok="<<ok<<"\n";
+                safe=safe&&ok;
+            }
+            check(safe,"host changes cannot be hidden by a matching later snapshot");
+        });
         std::cout << passed << " scoped batch deletion checks passed\n";
-        return 0;
+        return failed?1:0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL " << error.what() << "\n";
         return 1;

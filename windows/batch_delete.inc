@@ -7,7 +7,7 @@
     }
 
     bool batchCurrent(ITfContext* context, unsigned long long stamp, unsigned long long epoch) {
-        return batchVisible() && backspaceCurrent(context, stamp, epoch) && batchVisible();
+        return !editNotificationDepth && batchVisible() && backspaceCurrent(context, stamp, epoch, StatusCheck::RequireSuccess) && batchVisible();
     }
 
     void clearBatchDelete() {
@@ -20,13 +20,27 @@
 
     std::shared_ptr<BatchDelete> prepareBatchDelete(ITfContext* context) {
         const auto stamp = revision, epoch = focusEpoch, generation = batchGeneration;
-        auto current = [&]{ return batchCurrent(context, stamp, epoch) && generation == batchGeneration; };
+        // Text or selection can leave and return to the captured position before release.
+        const auto observedEdit = hostEditRevision, notifications = backspaceEditRevision;
+        auto owned = [&]{
+            return !editNotificationDepth && observedEdit == hostEditRevision &&
+                notifications == backspaceEditRevision && generation == batchGeneration &&
+                batchVisible() && ownsBackspace(stamp, epoch);
+        };
+        auto current = [&]{
+            return owned() && batchCurrent(context, stamp, epoch) && owned();
+        };
         if (!current()) return {};
         using wangshu::voice_position::Snapshot;
         Snapshot before;
         const auto result = runSynchronousEdit(context, TF_ES_READ, [&](TfEditCookie cookie) -> HRESULT {
             VoiceGuard guard(context, true);
-            auto allowed = [&]{ return current() && SUCCEEDED(guard.DoEditSession(cookie)) && current(); };
+            // A status or focus query can change the input scope. Only local
+            // ownership checks may follow the last scope check before GetText.
+            auto allowed = [&]{
+                return current() && guard.DoEditSession(cookie) == S_OK &&
+                    current() && guard.DoEditSession(cookie) == S_OK && owned();
+            };
             if (!allowed() ||
                 FAILED(wangshu::voice_position::captureChecked(context, cookie, before, false, allowed)) ||
                 !before.caret || !wangshu::clipboard_edit::boundary(before) || !allowed()) return E_ABORT;
@@ -36,7 +50,7 @@
         context->AddRef();
         auto owner = std::shared_ptr<ITfContext>(context, [](ITfContext* value){ value->Release(); });
         auto prepared = std::make_shared<BatchDelete>(BatchDelete{
-            std::move(owner), std::move(before), std::nullopt, stamp, epoch, GetTickCount64() + 10000});
+            std::move(owner), std::move(before), std::nullopt, stamp, epoch, GetTickCount64() + 10000, observedEdit});
         makeWindow();
         if (!current() || !popup || !SetTimer(popup, BatchDeleteTimer, 250, nullptr)) return {};
         return prepared;
@@ -63,13 +77,20 @@
                 }
             }
             if (key == 'Z') {
-                if (batchUndoClaim && *batchUndoClaim == message) return true;
-                batchUndoClaim.reset();
+                // Repeated inquiries cannot transfer a press to a replacement undo.
+                // Expiring the weak link keeps the key consumed without retaining text.
+                if (batchUndoClaim) {
+                    const auto operation = batchUndoClaim->operation.lock();
+                    if (batchUndoClaim->message != message || !operation ||
+                        operation != batchDelete || operation->owner.get() != context)
+                        batchUndoClaim->operation.reset();
+                    return true;
+                }
                 if (!repeat) batchUndoDown = false;
                 if (batchShortcut() &&
                     ((repeat && batchUndoDown) || (!repeat && batchDelete && batchDelete->undo &&
                     batchDelete->owner.get() == context && GetTickCount64() < batchDelete->expires))) {
-                    batchUndoClaim = message;
+                    batchUndoClaim = BatchUndoClaim{message, batchDelete};
                     return true;
                 }
             }
@@ -99,17 +120,18 @@
             try {
                 auto operation = batchDelete;
                 if (operation && !operation->undo && operation->owner.get() == context && batchShortcut() &&
-                    batchCurrent(context, operation->stamp, operation->epoch) && batchDelete == operation) {
+                    batchCurrent(context, operation->stamp, operation->epoch) && batchDelete == operation &&
+                    operation->observedEdit == hostEditRevision && GetTickCount64() < operation->expires) {
                     clearUppercase();
                     clearVoiceUndo();
                     clearCalculation();
-                    if (batchDelete == operation && popup) {
+                    if (batchDelete == operation && popup && GetTickCount64() < operation->expires) {
                         status = BatchDeleteHint;
                         operation->prompt = true;
                         update();
                         if (popup) UpdateWindow(popup);
                         if (batchDelete == operation && popup && IsWindowVisible(popup) &&
-                            status == BatchDeleteHint) return true;
+                            status == BatchDeleteHint && GetTickCount64() < operation->expires) return true;
                     }
                 }
             } catch (...) {}
@@ -117,10 +139,13 @@
             update();
             return true;
         }
-        if (key == 'Z' && batchUndoClaim && *batchUndoClaim == message) {
-            batchUndoClaim.reset();
+        if (key == 'Z' && batchUndoClaim) {
+            const auto claim = std::exchange(batchUndoClaim, std::nullopt);
             batchUndoDown = true;
-            if (!(message & PreviousKeyDown) && batchShortcut()) applyBatchDelete(context, true);
+            const auto operation = claim->operation.lock();
+            if (claim->message == message && !(message & PreviousKeyDown) && batchShortcut() &&
+                operation && operation == batchDelete && operation->owner.get() == context)
+                applyBatchDelete(context, true);
             return true;
         }
         if (key == VK_ESCAPE && batchEscapeClaim && *batchEscapeClaim == message) {
@@ -139,15 +164,26 @@
     void applyBatchDelete(ITfContext* context, bool undo) noexcept {
         auto operation = batchDelete;
         clearBatchDelete();
-        const auto generation = batchGeneration;
+        const auto generation = batchGeneration, observedEdit = hostEditRevision;
+        const auto notifications = backspaceEditRevision;
         try {
             if (!operation || operation->owner.get() != context || undo != operation->undo.has_value() ||
                 GetTickCount64() >= operation->expires) { update(); return; }
+            if (operation->observedEdit != observedEdit) {
+                status = L"正文或光标已变化，操作已取消";
+                update();
+                return;
+            }
             if (!batchCurrent(context, operation->stamp, operation->epoch)) { update(); return; }
-            auto unexpired = [&]{ return generation == batchGeneration && GetTickCount64() < operation->expires; };
+            auto unexpired = [&]{ return observedEdit == hostEditRevision && generation == batchGeneration && GetTickCount64() < operation->expires; };
             auto current = [&]{ return batchCurrent(context, operation->stamp, operation->epoch) && unexpired(); };
             auto owned = [&]{
-                return batchVisible() && ownsBackspace(operation->stamp, operation->epoch) && unexpired();
+                return !editNotificationDepth && notifications == backspaceEditRevision &&
+                    batchVisible() && ownsBackspace(operation->stamp, operation->epoch) && unexpired();
+            };
+            // InWriteSession can re-enter the service. Check only local ownership after it.
+            auto ownsWrite = [&]{
+                return owned() && holdsWriteLock(context) && owned();
             };
             using wangshu::clipboard_edit::Edit;
             using wangshu::voice_position::Snapshot;
@@ -160,37 +196,42 @@
             bool attempted = false;
             const auto result = runSynchronousEdit(context, TF_ES_READWRITE, [&](TfEditCookie cookie) -> HRESULT {
                 VoiceGuard guard(context, true);
-                auto allowed = [&]{ return current() && SUCCEEDED(guard.DoEditSession(cookie)) && current(); };
+                auto allowed = [&]{
+                    return ownsWrite() && current() && guard.DoEditSession(cookie) == S_OK &&
+                        current() && ownsWrite() && guard.DoEditSession(cookie) == S_OK && owned();
+                };
                 if (!allowed()) return E_ABORT;
                 auto caret = wangshu::grapheme_backspace::collapsedCaret(context, cookie);
+                if (!caret) return E_ABORT;
+                auto anchored = [&]{
+                    return allowed() && wangshu::grapheme_backspace::sameCaret(context, cookie, caret.get()) && owned();
+                };
                 Snapshot before;
-                if (!caret ||
-                    FAILED(wangshu::voice_position::captureChecked(context, cookie, before, false, allowed)) ||
-                    !(before == expected) || !allowed()) return E_ABORT;
-                auto range = wangshu::clipboard_edit::editRangeChecked(caret.get(), cookie, before, edit, allowed);
-                // The host can change the suffix while supplying the prefix or edit range.
-                if (!range ||
-                    !wangshu::grapheme_backspace::confirmTarget(context, cookie, caret.get(), before, allowed) ||
-                    !owned()) return E_ABORT;
+                if (FAILED(wangshu::voice_position::captureChecked(context, cookie, before, false, anchored)) ||
+                    !(before == expected) || !anchored()) return E_ABORT;
+                auto range = wangshu::clipboard_edit::editRangeChecked(caret.get(), cookie, before, edit, anchored);
+                auto target = wangshu::grapheme_backspace::plannedRange(context, cookie, edit.begin, edit.end);
+                if (!range || !target ||
+                    !wangshu::grapheme_backspace::confirmTarget(context, cookie, caret.get(), before, anchored) ||
+                    !wangshu::grapheme_backspace::sameBounds(cookie, range.get(), target.get()) || !owned())
+                    return E_ABORT;
                 attempted = true;
-                if (FAILED(range->SetText(cookie, 0, edit.replacement.c_str(), static_cast<LONG>(edit.replacement.size()))) ||
-                    !allowed()) return E_FAIL;
-                auto placed = wangshu::clipboard_edit::expectedCaretChecked(context, cookie, edit.after, allowed);
-                if (!placed || !allowed()) return E_FAIL;
-                TF_SELECTION selection{placed.get(), {TF_AE_NONE, FALSE}};
-                if (FAILED(context->SetSelection(cookie, 1, &selection)) || !allowed()) return E_FAIL;
+                if (range->SetText(cookie, 0, edit.replacement.c_str(), static_cast<LONG>(edit.replacement.size())) != S_OK ||
+                    !wangshu::clipboard_edit::finishPlacement(context, cookie, caret.get(), edit.after, allowed, owned))
+                    return E_FAIL;
                 Snapshot after;
                 return SUCCEEDED(wangshu::voice_position::captureChecked(context, cookie, after, false, allowed)) &&
-                    after == edit.after && allowed() ? S_OK : E_FAIL;
+                    after == edit.after && allowed() && ownsWrite() ? S_OK : E_FAIL;
             });
             if (!batchCurrent(context, operation->stamp, operation->epoch) || generation != batchGeneration) return;
             invalidatePending();
-            if (result == S_OK && !undo && popup && SetTimer(popup, BatchDeleteTimer, 250, nullptr)) {
+            const bool confirmed = result == S_OK && observedEdit == hostEditRevision;
+            if (confirmed && !undo && popup && SetTimer(popup, BatchDeleteTimer, 250, nullptr)) {
                 batchDelete = std::make_shared<BatchDelete>(BatchDelete{
                     std::move(operation->owner), edit.after, std::move(reverse),
-                    revision, focusEpoch, GetTickCount64() + 20000});
+                    revision, focusEpoch, GetTickCount64() + 20000, observedEdit});
                 status = BatchUndoHint;
-            } else if (result == S_OK) {
+            } else if (confirmed) {
                 status = undo ? L"已撤销本次批量删除" : L"已批量删除";
             } else {
                 status = attempted ? L"编辑器未确认操作结果，请核对正文" : L"正文或光标已变化，操作已取消";

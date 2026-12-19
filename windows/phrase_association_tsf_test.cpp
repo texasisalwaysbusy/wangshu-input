@@ -887,7 +887,348 @@ static int builtinSuite(){
  return failed?1:0;
 }
 
+// Claim one review through preflight. A different review must not inherit the key.
+static int voiceConfirmClaimSuite(){
+    const ScriptedKeyboardState keys;
+    for(WPARAM key:{VK_RETURN,VK_SPACE}){
+        for(int scenario=0;scenario<22;++scenario){
+            Fixture f(true);
+            const LPARAM message=scenario==9?0x40000001:1;
+            const auto original=f.c->doc.value;
+            bool changed=false;
+            auto replace=[&]{
+                changed=TextServiceTestAccess::stageVoice(f.s,f.c,scenario==2?"old":"new");
+            };
+            expect(TextServiceTestAccess::stageVoice(f.s,f.c,"old"));
+            BOOL claimed=FALSE,consumed=FALSE;
+            if(scenario==3)f.c->onStatus=replace;
+            if(scenario<10||scenario>=12)expect(f.s->OnTestKeyDown(f.c,key,message,&claimed)==S_OK&&claimed);
+            if(scenario==1||scenario==2||scenario==4||scenario==6)replace();
+            if(scenario==4||scenario==7)
+                expect(f.s->OnTestKeyDown(f.c,key,message,&claimed)==S_OK&&claimed);
+            if(scenario==5||scenario==10)f.c->onStatus=replace;
+            if(scenario==12||scenario==13)f.c->onStatus=[&]{
+                f.c->onStatus=[&]{
+                    changed=TextServiceTestAccess::stageVoice(f.s,f.c,scenario==12?"new":"old");
+                };
+            };
+            if(scenario>=14){
+                const WPARAM other=key==VK_RETURN?VK_SPACE:VK_RETURN;
+                BOOL extra=FALSE;
+                if(scenario==14||scenario==17||scenario>=20)replace();
+                if(scenario==16||scenario==18||scenario==21)
+                    expect(f.s->OnTestKeyDown(f.c,key,message+1,&extra)==S_OK&&extra);
+                else
+                    expect(f.s->OnTestKeyDown(f.c,other,message,&extra)==S_OK&&extra);
+                if(scenario==15||scenario==16)replace();
+                if(scenario==17||scenario==19){
+                    BOOL up=FALSE;
+                    expect(f.s->OnKeyUp(f.c,other,2,&up)==S_OK);
+                }
+            }
+            if(scenario==6){
+                BOOL up=FALSE;
+                expect(f.s->OnTestKeyUp(f.c,key,2,&up)==S_OK);
+                expect(f.s->OnTestKeyDown(f.c,key,message,&claimed)==S_OK&&claimed);
+            }
+            expect(f.s->OnKeyDown(f.c,key,(scenario==8||scenario==21)?message+1:message,&consumed)==S_OK);
+            const bool fresh=scenario==0||scenario==6||scenario==7||scenario==11||scenario==19;
+            const bool pending=TextServiceTestAccess::hasVoice(f.s);
+            bool ok=consumed&&changed==((scenario>=1&&scenario<=6)||scenario==10||(scenario>=12&&scenario<=17)||scenario>=20)&&
+                (fresh?(!pending&&f.c->doc.textWrites==1&&
+                        f.c->doc.value==original+(scenario==6?L"new":L"old")):
+                       (pending&&!f.c->doc.textWrites&&f.c->doc.value==original));
+            if(scenario==20){
+                BOOL second=FALSE;
+                const WPARAM other=key==VK_RETURN?VK_SPACE:VK_RETURN;
+                ok=ok&&f.s->OnKeyDown(f.c,other,message,&second)==S_OK&&second&&
+                   !TextServiceTestAccess::hasVoice(f.s)&&f.c->doc.textWrites==1&&
+                   f.c->doc.value==original+L"new";
+            }
+            std::cout<<"CONFIRM key="<<key<<" scenario="<<scenario<<" changed="<<changed
+                     <<" writes="<<f.c->doc.textWrites<<" pending="<<pending<<" ok="<<ok<<std::endl;
+            if(!ok)++failed;
+        }
+    }
+    return failed||objectCount?1:0;
+}
+
+static int voiceRangeSuite(){
+    const ScriptedKeyboardState keys;
+    for(const auto key:{VK_RETURN,VK_SPACE})
+    for(const std::string stage:{"single","supported","at-bind","after-bind","after-claim",
+                                "denied","partial","empty","write-read","after-write","read-only","loading","status-failed","status-unknown","direct"}){
+        Fixture f(true);
+        auto* c=f.c;
+        const auto before=c->doc.value;
+        if(stage=="supported"||stage=="at-bind")c->documentStatus.dwStaticFlags=TS_SS_DISJOINTSEL;
+        if(stage=="at-bind")c->extraRange=true;
+        const bool ready=TextServiceTestAccess::stageVoice(f.s,c,"speech");
+        const int readsBefore=c->fullReads;
+        if(stage=="after-bind")c->extraRange=true;
+        if(stage=="denied")c->refuseEnumeration=true;
+        if(stage=="partial")c->partialEnumeration=true;
+        if(stage=="empty")c->emptyEnumeration=true;
+        BOOL claimed=FALSE,consumed=FALSE;
+        bool triggered=false;
+        if(ready){
+            if(stage!="direct")expect(scriptedTestKeyDown(f.s,c,key,&claimed)==S_OK);
+            if(stage=="after-claim")c->extraRange=true;
+            if(stage=="write-read")c->doc.onRead=[&]{c->extraRange=true;triggered=true;};
+            if(stage=="after-write")c->doc.afterWrite=[&]{c->extraRange=true;triggered=true;};
+            if(stage=="read-only"||stage=="direct")c->documentStatus.dwDynamicFlags=TS_SD_READONLY;
+            if(stage=="loading")c->documentStatus.dwDynamicFlags=TS_SD_LOADING;
+            if(stage=="status-failed")c->statusResult=E_FAIL;
+            if(stage=="status-unknown")c->statusResult=S_FALSE;
+            if(claimed||stage=="direct")expect(scriptedKeyDown(f.s,c,key,&consumed)==S_OK);
+        }
+        c->doc.onRead={};c->doc.afterWrite={};
+        const bool accept=stage=="single"||stage=="supported";
+        const bool writes=accept||stage=="after-write";
+        const bool changedDuring=stage=="write-read"||stage=="after-write";
+        const bool initialRejection=stage=="after-bind"||stage=="after-claim"||
+            stage=="denied"||stage=="partial"||stage=="empty";
+        const bool ok=ready==(stage!="at-bind")&&(!ready||
+            (stage=="direct"?(!claimed&&!consumed):(claimed&&consumed)))&&
+            triggered==changedDuring&&(!initialRejection||c->fullReads==readsBefore)&&
+            c->doc.textAttempts==int(writes)&&c->doc.textWrites==int(writes)&&
+            c->doc.selectionAttempts==int(accept)&&c->selections==int(accept)&&
+            c->doc.value==(writes?before+L"speech":before)&&
+            (!accept||!TextServiceTestAccess::hasVoice(f.s));
+        std::cout<<"RANGES "<<stage<<" key="<<key<<" ready="<<ready<<" claim="<<claimed<<" consumed="<<consumed
+            <<" reads="<<c->fullReads-readsBefore<<" attempts="<<c->doc.textAttempts
+            <<" selections="<<c->doc.selectionAttempts<<" triggered="<<triggered<<" ok="<<ok<<std::endl;
+        if(!ok)++failed;
+    }
+    return failed?1:0;
+}
+
+static int voiceEndpointSuite(){
+    const ScriptedKeyboardState keys;
+    for(const auto key:{VK_RETURN,VK_SPACE}){
+        for(const std::string stage:{"plain","at-end","moved","selected","replaced",
+                                     "private","readonly","second","rewritten"}){
+            Fixture f(true);
+            auto* c=f.c;
+            f.text(L"AZ");
+            c->doc.cursor=1;
+            expect(TextServiceTestAccess::stageVoice(f.s,c,"speech"));
+            BOOL claimed=FALSE,consumed=FALSE;
+            expect(scriptedTestKeyDown(f.s,c,key,&claimed)==S_OK&&claimed);
+            bool entered=false;
+            int postReads=0;
+            c->doc.onRangeRead=[&](LONG,LONG){if(entered)++postReads;};
+            c->doc.afterWrite=[&]{
+                entered=true;
+                if(stage=="at-end")c->doc.cursor=7;
+                if(stage=="moved")c->doc.cursor=0;
+                if(stage=="selected"){c->doc.cursor=0;c->doc.selectionEnd=1;}
+                if(stage=="replaced")c->doc.value=L"BspeechZ";
+                if(stage=="rewritten")c->doc.value=L"Aother!Z";
+                if(stage=="private")c->scope=IS_PASSWORD;
+                if(stage=="readonly")c->documentStatus.dwDynamicFlags=TS_SD_READONLY;
+                if(stage=="second")c->extraRange=true;
+            };
+            expect(scriptedKeyDown(f.s,c,key,&consumed)==S_OK);
+            c->doc.onRangeRead={};c->doc.afterWrite={};
+            const bool place=stage=="plain"||stage=="at-end";
+            const auto expected=stage=="replaced"?L"BspeechZ":stage=="rewritten"?L"Aother!Z":L"AspeechZ";
+            const auto cursor=place?7:(stage=="moved"||stage=="selected")?0:1;
+            const bool ok=entered&&consumed&&c->doc.textAttempts==1&&c->doc.textWrites==1&&
+                c->doc.value==expected&&c->doc.cursor==cursor&&c->doc.selectionEnd==(stage=="selected"?1:-1)&&
+                c->doc.selectionAttempts==int(stage=="plain")&&c->selections==int(stage=="plain")&&
+                (stage!="private"||!postReads);
+            std::cout<<"ENDPOINT "<<stage<<" key="<<key<<" commit="<<consumed<<" cursor="<<c->doc.cursor
+                     <<" writes="<<c->doc.textAttempts<<" selections="<<c->doc.selectionAttempts
+                     <<" afterReads="<<postReads<<" ok="<<ok<<std::endl;
+            if(!ok)++failed;
+        }
+    }
+    return failed?1:0;
+}
+
+static int voiceUndoScopeSuite(){
+    const ScriptedKeyboardState keys;
+    for(const std::string mode:{"normal","auto","moved","selected","changed","private-after",
+        "lock-after","readonly-after","multi-after","moved-read","selected-read","change-read",
+        "private-read","lock-read","readonly-read","multi-read","private-check","lock-check",
+        "readonly-check","multi-check","notify","failed-write","rejected","lock-before"}){
+        Fixture f(true,true);
+        auto* c=f.c;
+        auto& doc=c->doc;
+        const std::wstring tail=std::wstring(4200,L'x');
+        const std::wstring before=L"AB"+tail, inserted=L"ABspeech"+tail;
+        f.text(before);
+        doc.cursor=2;
+        expect(TextServiceTestAccess::stageVoice(f.s,c,"speech")&&confirmVoice(f));
+        expect(doc.value==inserted&&doc.cursor==8&&TextServiceTestAccess::canUndoSpeech(f.s));
+        ScriptedKeyboardState modifiers(true,true);
+        BOOL claimed=FALSE,eaten=FALSE;
+        expect(f.s->OnTestKeyDown(c,'Z',0,&claimed)==S_OK&&claimed);
+        const int writes=doc.textWrites, attempts=doc.textAttempts, placements=doc.selectionAttempts;
+        bool fired=false,restricted=false;
+        int staleReads=0;
+        auto inject=[&]{
+            fired=true;
+            if(mode=="auto")doc.cursor=2;
+            if(mode=="moved"||mode=="moved-read")doc.cursor=1;
+            if(mode=="selected"||mode=="selected-read"){doc.cursor=0;doc.selectionEnd=1;}
+            if(mode=="changed"){doc.value[0]=L'Q';}
+            if(mode=="change-read"){doc.value[2]=L'Q';}
+            if(mode=="private-read"||mode=="private-after"||mode=="private-check"){
+                c->scope=IS_PASSWORD;restricted=true;
+            }
+            if(mode=="lock-read"||mode=="lock-after"||mode=="lock-check"){
+                c->writeClient.reset();restricted=true;
+            }
+            if(mode=="readonly-after"||mode=="readonly-read"||mode=="readonly-check"){
+                c->documentStatus.dwDynamicFlags=TS_SD_READONLY;restricted=true;
+            }
+            if(mode=="multi-after"||mode=="multi-read"||mode=="multi-check"){
+                c->extraRange=true;restricted=true;
+            }
+            if(mode=="notify")notifySelection(c,true,true);
+        };
+        if(mode=="lock-before"){c->lockResult=E_FAIL;restricted=fired=true;}
+        if(mode=="failed-write"){doc.writeThenFail=true;fired=true;}
+        if(mode=="rejected"){doc.denyText=true;fired=true;}
+        const bool during=mode.find("-read")!=std::string::npos||mode=="notify";
+        const bool verifying=mode.find("-check")!=std::string::npos;
+        doc.onRangeRead=[&](LONG,LONG){
+            if(restricted)++staleReads;
+            if(!fired&&((during&&doc.textWrites==writes)||(verifying&&doc.textWrites>writes)))inject();
+        };
+        doc.afterWrite=[&]{if(!fired&&!verifying)inject();};
+        expect(f.s->OnKeyDown(c,'Z',0,&eaten)==S_OK);
+        doc.afterWrite={};doc.onRangeRead={};
+        const bool attempt=!during&&mode!="lock-before";
+        const bool applied=attempt&&mode!="rejected";
+        const bool place=mode=="normal";
+        const bool atStart=place||mode=="auto";
+        std::wstring expected=applied?before:inserted;
+        if(mode=="changed")expected[0]=L'Q';
+        if(mode=="change-read")expected[2]=L'Q';
+        const auto cursor=mode=="selected"||mode=="selected-read"?0:
+            mode=="moved"||mode=="moved-read"?1:atStart?2:8;
+        const auto end=mode=="selected"||mode=="selected-read"?1:-1;
+        const bool ok=fired&&claimed&&eaten&&!staleReads&&doc.value==expected&&doc.cursor==cursor&&
+            doc.selectionEnd==end&&doc.textWrites==writes+applied&&doc.textAttempts==attempts+attempt&&
+            doc.selectionAttempts==placements+place&&!TextServiceTestAccess::canUndoSpeech(f.s);
+        std::cout<<"UNDO "<<mode<<" fired="<<fired<<" consumed="<<eaten
+                 <<" writes="<<doc.textWrites-writes<<" attempts="<<doc.textAttempts-attempts
+                 <<" placements="<<doc.selectionAttempts-placements<<" cursor="<<doc.cursor
+                 <<" end="<<doc.selectionEnd<<" staleReads="<<staleReads<<" ok="<<ok<<std::endl;
+        if(!ok)++failed;
+    }
+    return failed||objectCount?1:0;
+}
+
+// A host callback at a matching endpoint may invalidate the edit even if
+// the reported coordinates and text do not change.
+static int voiceReentrySuite(){
+    const ScriptedKeyboardState keys;
+    for(const auto key:{VK_RETURN,VK_SPACE}){
+        {
+            Fixture f(true,true);
+            auto* c=f.c;
+            f.text(L"AZ");
+            c->doc.cursor=1;
+            const WPARAM other=key==VK_SPACE?VK_RETURN:VK_SPACE;
+            expect(TextServiceTestAccess::stageVoice(f.s,c,"old"));
+            BOOL claimed=FALSE,second=FALSE,first=FALSE,late=FALSE;
+            c->doc.afterWrite=[&]{expect(f.s->OnTestKeyDown(c,other,1,&second)==S_OK);};
+            expect(f.s->OnTestKeyDown(c,key,1,&claimed)==S_OK&&claimed);
+            expect(f.s->OnKeyDown(c,key,1,&first)==S_OK&&first);
+            expect(second&&c->doc.value==L"AoldZ"&&c->doc.cursor==4);
+            expect(TextServiceTestAccess::stageVoice(f.s,c,"new"));
+            const auto selections=c->doc.selectionAttempts;
+            expect(f.s->OnKeyDown(c,other,1,&late)==S_OK);
+            const bool ok=late&&TextServiceTestAccess::hasVoice(f.s)&&c->doc.value==L"AoldZ"&&
+                c->doc.textAttempts==1&&c->doc.selectionAttempts==selections;
+            std::cout<<"REENTRY cross-key key="<<key<<" claimed="<<second<<" consumed="<<late
+                     <<" writes="<<c->doc.textWrites<<" ok="<<ok<<std::endl;
+            if(!ok)++failed;
+        }
+        {
+            Fixture f(true,true);
+            auto* c=f.c;
+            f.text(L"AZ");
+            c->doc.cursor=1;
+            expect(TextServiceTestAccess::stageVoice(f.s,c,"speech"));
+            BOOL claimed=FALSE,eaten=FALSE;
+            expect(f.s->OnTestKeyDown(c,key,1,&claimed)==S_OK&&claimed);
+            auto* record=new SelectionEditRecord(true,nullptr,nullptr);
+            record->onSelection=[&]{expect(f.s->OnKeyDown(c,key,1,&eaten)==S_OK);};
+            const auto sink=retain(c->editSink);
+            expect(sink->OnEndEdit(c,99,record)==S_OK);
+            record->Release();
+            const bool ok=eaten&&c->doc.value==L"AZ"&&!c->doc.textAttempts&&!c->doc.selectionAttempts;
+            std::cout<<"REENTRY notification key="<<key<<" consumed="<<eaten
+                     <<" writes="<<c->doc.textWrites<<" ok="<<ok<<std::endl;
+            if(!ok)++failed;
+        }
+        for(const std::string mode:{"endpoint","on-write","on-read","rebind","cancel","other","pressed","late-lock","status","status-read"}){
+            Fixture f(true,true);
+            auto* c=f.c;
+            f.text(L"AZ");
+            c->doc.cursor=1;
+            expect(TextServiceTestAccess::stageVoice(f.s,c,"speech"));
+            BOOL claimed=FALSE,eaten=FALSE;
+            expect(f.s->OnTestKeyDown(c,key,1,&claimed)==S_OK&&claimed);
+            bool fired=false;
+            if(mode=="endpoint"){
+                c->doc.onEndpoint=[&](LONG left,LONG right,LONG a,LONG b){
+                    if(fired||!c->doc.textWrites||left!=7||right!=7||a!=7||b!=7)return;
+                    fired=true;
+                    notifySelection(c,true,true);
+                };
+            }else if(mode=="on-write"){
+                c->doc.afterWrite=[&]{fired=true;notifySelection(c,true,true);};
+            }else if(mode=="on-read"){
+                c->doc.onRead=[&]{fired=true;notifySelection(c,true,true);};
+            }else if(mode=="rebind"){
+                fired=TextServiceTestAccess::stageVoice(f.s,c,"speech");
+            }else if(mode=="cancel"){
+                BOOL escaped=FALSE;
+                expect(scriptedKeyDown(f.s,c,VK_ESCAPE,&escaped)==S_OK&&escaped);
+                fired=!TextServiceTestAccess::hasVoice(f.s);
+            }else if(mode=="other"){
+                fired=true;
+            }else if(mode=="pressed"){
+                fired=true;
+                expect(f.s->OnTestKeyDown(c,key,2,&claimed)==S_OK&&claimed);
+            }else if(mode=="late-lock"){
+                c->doc.onRead=[&]{c->writeClient.reset();fired=true;};
+            }else if(mode=="status"){
+                c->onStatus=[&]{c->documentStatus.dwDynamicFlags=TS_SD_READONLY;fired=true;};
+            }else{
+                c->doc.onRead=[&]{c->documentStatus.dwDynamicFlags=TS_SD_READONLY;fired=true;};
+            }
+            auto* target=mode=="other"?new Context:c;
+            expect(f.s->OnKeyDown(target,key,1,&eaten)==S_OK);
+            const bool applied=mode=="endpoint"||mode=="on-write";
+            const bool ok=fired&&eaten&&c->doc.textAttempts==int(applied)&&c->doc.textWrites==int(applied)&&
+                c->doc.selectionAttempts==0&&c->doc.cursor==1&&c->doc.value==(applied?L"AspeechZ":L"AZ")&&
+                !TextServiceTestAccess::canUndoSpeech(f.s)&&
+                (target==c||(!target->doc.textAttempts&&!target->doc.selectionAttempts))&&
+                (mode!="rebind"||TextServiceTestAccess::hasVoice(f.s));
+            c->doc.onEndpoint={};
+            if(target!=c)target->Release();
+            std::cout<<"REENTRY "<<mode<<" key="<<key<<" fired="<<fired<<" consumed="<<eaten
+                     <<" writes="<<c->doc.textWrites<<" selection="<<c->doc.selectionAttempts
+                     <<" ok="<<ok<<std::endl;
+            if(!ok)++failed;
+        }
+    }
+    return failed||objectCount?1:0;
+}
+
 int main(int argc,char** argv){
+ if(argc==2&&std::string(argv[1])=="--voice-reentry")return voiceReentrySuite();
+ if(argc==2&&std::string(argv[1])=="--voice-confirm-claim")return voiceConfirmClaimSuite();
+ if(argc==2&&std::string(argv[1])=="--voice-ranges")return voiceRangeSuite();
+ if(argc==2&&std::string(argv[1])=="--voice-endpoint")return voiceEndpointSuite();
+ if(argc==2&&std::string(argv[1])=="--voice-undo-scope")return voiceUndoScopeSuite();
  if(argc==2&&std::string(argv[1])=="--late-candidate")return lateCandidateSuite();
  if(argc==2&&std::string(argv[1])=="--builtin")return builtinSuite();
  if(argc==2&&std::string(argv[1])=="--preparation")return preparationSuite();

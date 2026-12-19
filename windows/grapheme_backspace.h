@@ -12,13 +12,9 @@ struct Plan {
 };
 
 inline voice_position::Range collapsedCaret(ITfContext* context,TfEditCookie cookie) {
-    TF_SELECTION selection{};
-    ULONG count=0;
-    const auto result=context->GetSelection(cookie,TF_DEFAULT_SELECTION,1,&selection,&count);
-    voice_position::Range caret(selection.range);
+    auto caret=voice_position::singleSelection(context,cookie);
     LONG relation=1;
-    if (FAILED(result)||count!=1||!caret||selection.style.fInterimChar||
-        FAILED(caret->CompareStart(cookie,caret.get(),TF_ANCHOR_END,&relation))||relation) return {};
+    if (!caret||caret->CompareStart(cookie,caret.get(),TF_ANCHOR_END,&relation)!=S_OK||relation) return {};
     return caret;
 }
 

@@ -117,6 +117,35 @@ inline voice_position::Range expectedCaretChecked(ITfContext* context,TfEditCook
     return caret;
 }
 
+// After a replacement the host may already have positioned the caret.
+// A new selection belongs to the host. Only repair the original position,
+// and only after confirming the result and both ends of the new caret.
+template<class Allowed,class Owned>
+inline bool finishPlacement(ITfContext* context,TfEditCookie cookie,ITfRange* original,
+                            const voice_position::Snapshot& expected,Allowed allowed,Owned owned) {
+    if(!allowed())return false;
+    auto observed=grapheme_backspace::collapsedCaret(context,cookie);
+    if(!observed)return false;
+    auto stable=[&]{
+        return allowed()&&grapheme_backspace::sameCaret(context,cookie,observed.get())&&owned();
+    };
+    auto target=grapheme_backspace::plannedRange(context,cookie,expected.caret,expected.caret);
+    if(!target)return false;
+    LONG relation=1;
+    if(observed->CompareStart(cookie,target.get(),TF_ANCHOR_START,&relation)!=S_OK)return false;
+    const bool automatic=relation==0;
+    if(!automatic&&(observed->CompareStart(cookie,original,TF_ANCHOR_START,&relation)!=S_OK||relation))
+        return false;
+    if(!stable()||!grapheme_backspace::matchesDocument(context,cookie,expected.text,stable))return false;
+    auto verified=grapheme_backspace::plannedRange(context,cookie,expected.caret,expected.caret);
+    // Comparisons can reenter the service. The final ownership test is local.
+    if(!verified||!stable()||!grapheme_backspace::sameBounds(cookie,target.get(),verified.get())||!owned())
+        return false;
+    if(automatic)return grapheme_backspace::sameBounds(cookie,observed.get(),verified.get())&&owned();
+    TF_SELECTION selection{target.get(),{TF_AE_NONE,FALSE}};
+    return context->SetSelection(cookie,1,&selection)==S_OK;
+}
+
 inline voice_position::Range expectedCaret(ITfContext* context,TfEditCookie cookie,
                                             const voice_position::Snapshot& expected) {
     return expectedCaretChecked(context,cookie,expected,[]{return true;});

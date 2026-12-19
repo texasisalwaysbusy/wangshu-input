@@ -4,8 +4,11 @@ r=Path(__file__).resolve().parents[1];source=Path(sys.argv[1]).resolve() if len(
 # Reuse just the extractor definition, without importing a runner with side effects.
 helper=(Path(__file__).resolve().parent/'run_render_checks.py').read_text();ns={};exec(helper[helper.index('def take('):helper.index('fragments=')],ns);take=ns['take']
 s=(source/'windows/text_service.cpp').read_text();parts={n:take(s,sig) for n,sig in {'input':'    static std::string compositionInput(', 'eats':'    bool eats(', 'preedit':'    bool acceptPreeditKey(', 'key':'    HRESULT keyDownImpl(', 'candidate':'    bool sameCandidateComposition('}.items()}
+parts["review"]=s[s.index("    struct ReviewKey {"):s.index("    struct VoiceUndoClaim {")]
+parts["status"]=take(s,"    enum class StatusCheck ")+";"
 code=r'''
 #include <string>
+#include <optional>
 #include <vector>
 #include <memory>
 #include <cstring>
@@ -35,18 +38,24 @@ struct Dictionary{std::vector<Candidate> lookup(const std::string& s){return s==
 struct UI{size_t selection(){return 0;}};
 struct Host {
  bool voiceSapiStarting=false,predictionRequest=false;
- unsigned long long revision=0,focusEpoch=0;
+ unsigned long long revision=0,focusEpoch=0,voiceGeneration=0;
+ unsigned editNotificationDepth=0;
+ ITfContext* voiceTarget=nullptr;
+ '''+parts['status']+parts['review']+r'''
  CandidateProof displayed;
  void startClipboard(ITfContext*){std::abort();}
  bool commit(ITfContext*,const std::string&,bool,const CandidateProof*){std::abort();}
  bool loaded=true,chinese=true,math=false,listening=false,reject=false;std::string buffer,calculation,voiceReview,voiceRecovery;std::wstring status,document;size_t page=0;std::vector<Candidate> candidates;UI* uiCandidates=nullptr;int selects=0,requests=0;Composition owned;Composition* composition=&owned;ITfContext context;ITfContext* composingContext=&context;
- static bool ctrl(){return false;}static bool shift(){return false;}static char character(WPARAM k){return k>=1000?char(k-1000):k==VK_SPACE?' ':0;}bool disabled(ITfContext*){return false;}Dictionary& dictionary(){static Dictionary d;return d;}void clearCalculation(){calculation.clear();}void invalidatePending(){++revision;}void update(){}void startVoice(ITfContext*){std::abort();}bool stopVoice(bool=false){std::abort();}std::vector<Candidate> personalLookup(const std::string&,size_t){return {};}
+ static bool ctrl(){return false;}static bool shift(){return false;}static char character(WPARAM k){return k>=1000?char(k-1000):k==VK_SPACE?' ':0;}bool disabled(ITfContext*,StatusCheck){return false;}Dictionary& dictionary(){static Dictionary d;return d;}void clearCalculation(){calculation.clear();}void invalidatePending(){++revision;}void update(){}void startVoice(ITfContext*){std::abort();}bool stopVoice(bool=false){std::abort();}std::vector<Candidate> personalLookup(const std::string&,size_t){return {};}
  HRESULT request(ITfContext*,const std::wstring& text,bool){requests++;if(reject)return E_FAIL;document=text;return S_OK;}bool commit(ITfContext*,const std::string& value){document=wide(value);buffer.clear();return true;}bool selectCandidate(ITfContext*,size_t,bool=false,const std::string& suffix=""){selects++;document=L"chosen"+wide(suffix);buffer.clear();return true;}
  std::shared_ptr<SelectedPreedit> selectedPreedit;
  std::wstring compositionText;
  bool selectedPreeditMatches(ITfContext*,TfEditCookie,ITfRange*,const std::shared_ptr<SelectedPreedit>&){std::abort();}
  bool sameCompositionRange(ITfContext*,TfEditCookie,ITfRange*,const std::wstring& expected){return expected==document;}
-'''+ '\n'.join(parts.values())+r'''
+'''+ '\n'.join(v for k,v in parts.items() if k not in ('review','status'))+r'''
+ HRESULT keyDownImpl(ITfContext* c,WPARAM k,LPARAM m,BOOL* eat){
+     return keyDownImpl(c,k,m,eat,reviewAt(c,m));
+ }
  void type(char c){BOOL eaten=FALSE;keyDownImpl(&context,1000+static_cast<unsigned char>(c),0,&eaten);}
 };
 int failures=0,checks=0;void check(bool value,const char* name){checks++;if(!value)failures++;std::cout<<(value?"PASS ":"FAIL ")<<name<<"\n";}

@@ -21,6 +21,7 @@ struct CandidateProof{std::string input;bool ranking=false,autoLearn=false;};
 struct VoiceGuard{VoiceGuard(ITfContext*){}HRESULT DoEditSession(int){return S_OK;}};
 struct TextService {
  // The mixed text tests never start a speech or selected-range operation.
+ unsigned editNotificationDepth=0;unsigned long long backspaceEditRevision=0;
  bool voiceWriteStarted=false,voiceUndo=false,voicePosition=false;ITfContext* voiceTarget=nullptr;
  static constexpr auto VoiceUndoHint=L"undo",VoiceWriteUnconfirmedHint=L"unconfirmed";
  bool confirmVoiceWrite(ITfContext*,TfEditCookie,const std::wstring&,unsigned long long,unsigned long long,bool){std::abort();}
@@ -38,7 +39,7 @@ struct TextService {
 '''+ '\n'.join(parts[n] for n in ['input','candidate','complete','accepts','commit'])+r'''
 };
 struct EditSession {
- TextService* service;ITfContext* context;bool executed=false,notify=true,speech=false,guarded=true,finish=true;unsigned long long expectedRevision=11,voiceGeneration=1;CandidateProof proof;std::wstring text=L"chosen OpenAI";
+ TextService* service;ITfContext* context;bool executed=false,notify=true,speech=false,guarded=true,finish=true;unsigned long long expectedRevision=11,voiceGeneration=1,voiceEdits=0;CandidateProof proof;std::wstring text=L"chosen OpenAI";
  explicit EditSession(TextService& s):service(&s),context(&s.context),proof{s.buffer}{}
  HRESULT DoEditSession(TfEditCookie cookie);
 };
