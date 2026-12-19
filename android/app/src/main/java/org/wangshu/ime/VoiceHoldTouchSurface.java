@@ -5,84 +5,243 @@ import android.graphics.Rect;
 import android.view.*;
 import android.widget.FrameLayout;
 
-/** Keep this outer surface attached while the inner keyboard keys are replaced by the voice layer. */
+/** Keep this outer surface attached while the inner keys are replaced by the voice layer. */
 public final class VoiceHoldTouchSurface extends FrameLayout {
-    private VoiceHoldController controller;private View spaceKey,pressedKey;private VoiceHoldController.Token active,owned;
+    private VoiceHoldController controller;
+    private BackspaceGesture eraser;
+    private View spaceKey, eraseKey;
     private VoiceHoldOverlay voiceLayer;
-    private boolean consuming;private int pointer;private long downTime;
-    private BackspaceGesture eraser;private View eraseKey,pressedErase;private boolean erasing;private int erasePointer;private long eraseToken,eraseDownTime;
-    public VoiceHoldTouchSurface(Context context){super(context);}
-    public void controller(VoiceHoldController value){if(controller!=null&&controller!=value)controller.cancel(owned,VoiceHoldController.CancelReason.WINDOW_CHANGED);releasePressed();active=owned=null;consuming=false;controller=value;}
-    public void spaceKey(View value){spaceKey=value;}
-    void voiceLayer(VoiceHoldOverlay value) { voiceLayer = value; }
-    public void backspaceController(BackspaceGesture value){if(eraser!=null)eraser.cancel();endErase();eraser=value;}
-    public void backspaceKey(View value){eraseKey=value;}
-    private boolean over(View key,float x,float y){
-        if(key==null||!key.isShown())return false;
-        Rect visible=new Rect();
-        if(!key.getLocalVisibleRect(visible))return false;
-        try{offsetDescendantRectToMyCoords(key,visible);}
-        catch(IllegalArgumentException detached){return false;}
-        return x>=visible.left&&x<visible.right&&y>=visible.top&&y<visible.bottom;
-    }
-    private boolean overSpace(float x,float y){return over(spaceKey,x,y);}
-    private void endErase(){if(pressedErase!=null)pressedErase.setPressed(false);pressedErase=null;erasing=false;if(getParent()!=null)getParent().requestDisallowInterceptTouchEvent(false);}
-    private void releasePressed(){if(pressedKey!=null){pressedKey.setPressed(false);pressedKey=null;}}
-    private void endCapture(){releasePressed();active=null;consuming=false;}
-    private void releaseVoice(float x, float y, long at) {
-        VoiceHoldController.Token owner = active;
-        VoiceHoldController.State state = controller.state();
-        if (state.phase == VoiceHoldController.Phase.HOLDING && owner != null && owner.equals(state.token)
-                && (voiceLayer == null || !voiceLayer.refreshReleaseRegions(owner, x, y))) {
-            controller.cancel(owner, VoiceHoldController.CancelReason.WINDOW_CHANGED);
-            return;
+    private Contact active;
+    // A released recording can still be waiting for its final result.
+    private VoiceHoldController.Token owned;
+    private long dispatchGeneration;
+    private long lastKeyDown = Long.MIN_VALUE;
+    private boolean retired, detached, hidden;
+
+    private static final class Contact {
+        final long downTime;
+        final int pointer;
+        final BackspaceGesture erase;
+        final VoiceHoldController voice;
+        long eraseToken = -1;
+        VoiceHoldController.Token voiceToken;
+        View pressed;
+
+        Contact(MotionEvent event, BackspaceGesture erase, VoiceHoldController voice) {
+            downTime = event.getDownTime();
+            pointer = event.getPointerId(0);
+            this.erase = erase;
+            this.voice = voice;
         }
-        controller.up(owner, pointer, x, y, at);
+
+        void releaseKey() {
+            View key = pressed;
+            pressed = null;
+            if (key != null) key.setPressed(false);
+        }
+
+        void cancel(VoiceHoldController.CancelReason reason) {
+            if (erase != null) erase.cancel(eraseToken);
+            else voice.cancel(voiceToken, reason);
+        }
     }
-    @Override public boolean dispatchTouchEvent(MotionEvent event){
-        int action=event.getActionMasked();
-        if(erasing&&action==MotionEvent.ACTION_DOWN){if(event.getDownTime()<=eraseDownTime)return true;eraser.cancel(eraseToken);endErase();}
-        if(erasing){
-            if(event.getDownTime()!=eraseDownTime)return true;
-            if(action==MotionEvent.ACTION_CANCEL){eraser.cancel(eraseToken);endErase();return true;}
-            if(action==MotionEvent.ACTION_POINTER_DOWN||action==MotionEvent.ACTION_POINTER_UP){eraser.cancel(eraseToken);if(pressedErase!=null)pressedErase.setPressed(false);return true;}
-            int index=event.findPointerIndex(erasePointer);
-            if(index<0){eraser.cancel(eraseToken);if(action==MotionEvent.ACTION_UP)endErase();return true;}
-            float rawOffsetX=event.getRawX()-event.getX(),rawOffsetY=event.getRawY()-event.getY();
-            if(action==MotionEvent.ACTION_MOVE){for(int h=0;h<event.getHistorySize();h++)eraser.move(eraseToken,erasePointer,event.getHistoricalX(index,h)+rawOffsetX,event.getHistoricalY(index,h)+rawOffsetY);eraser.move(eraseToken,erasePointer,event.getX(index)+rawOffsetX,event.getY(index)+rawOffsetY);return true;}
-            if(action==MotionEvent.ACTION_UP){eraser.up(eraseToken,erasePointer,event.getX(index)+rawOffsetX,event.getY(index)+rawOffsetY);endErase();return true;}
+
+    public VoiceHoldTouchSurface(Context context) { super(context); }
+
+    public void controller(VoiceHoldController value) {
+        if (controller == value) return;
+        VoiceHoldController old = controller;
+        VoiceHoldController.Token token = owned;
+        Contact contact = active;
+        controller = value;
+        owned = null;
+        if (old != null) old.cancel(token, VoiceHoldController.CancelReason.WINDOW_CHANGED);
+        if (contact != null && contact.voice != null) end(contact);
+    }
+
+    public void backspaceController(BackspaceGesture value) {
+        if (eraser == value) return;
+        Contact contact = active;
+        eraser = value;
+        if (contact != null && contact.erase != null) cancel(contact);
+    }
+
+    public void spaceKey(View value) { spaceKey = value; }
+    public void backspaceKey(View value) { eraseKey = value; }
+    void voiceLayer(VoiceHoldOverlay value) { voiceLayer = value; }
+
+    private boolean over(View key, float x, float y) {
+        if (key == null || !key.isShown()) return false;
+        Rect visible = new Rect();
+        if (!key.getLocalVisibleRect(visible)) return false;
+        try { offsetDescendantRectToMyCoords(key, visible); }
+        catch (IllegalArgumentException detached) { return false; }
+        return x >= visible.left && x < visible.right && y >= visible.top && y < visible.bottom;
+    }
+
+    private void end(Contact contact) {
+        // Controller and view callbacks can dispatch another DOWN on this same surface.
+        if (active != contact) return;
+        active = null;
+        contact.releaseKey();
+        if (active == null && getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
+    }
+
+    private void cancel(Contact contact) {
+        try { contact.cancel(VoiceHoldController.CancelReason.POINTER_LOST); }
+        finally { end(contact); }
+    }
+
+    private boolean down(MotionEvent event) {
+        Contact previous = active;
+        // UP releases the key, but cannot make its queued DOWN new again.
+        if (event.getDownTime() <= lastKeyDown) return true;
+        long dispatch = ++dispatchGeneration;
+        if (previous != null) cancel(previous);
+        if (dispatch != dispatchGeneration || retired) return true;
+
+        float x = event.getX(), y = event.getY();
+        boolean deleting = eraser != null && over(eraseKey, x, y);
+        View key = deleting ? eraseKey : spaceKey;
+        if (!deleting && (controller == null || !over(key, x, y))) return super.dispatchTouchEvent(event);
+        if (dispatch != dispatchGeneration || retired) return true;
+
+        Contact contact = new Contact(event, deleting ? eraser : null, deleting ? null : controller);
+        lastKeyDown = contact.downTime;
+        active = contact;
+        boolean accepted;
+        if (deleting) {
+            contact.eraseToken = contact.erase.down(contact.pointer, event.getRawX(), event.getRawY());
+            accepted = contact.eraseToken >= 0;
+        } else {
+            contact.voiceToken = contact.voice.down(contact.pointer, x, y, event.getEventTime());
+            accepted = contact.voiceToken != null || contact.voice.busy();
+        }
+        if (active != contact) {
+            contact.cancel(VoiceHoldController.CancelReason.WINDOW_CHANGED);
             return true;
         }
-        if(action==MotionEvent.ACTION_DOWN&&!consuming&&eraser!=null&&over(eraseKey,event.getX(),event.getY())){
-            long token=eraser.down(event.getPointerId(0),event.getRawX(),event.getRawY());
-            if(token>=0){erasePointer=event.getPointerId(0);eraseToken=token;eraseDownTime=event.getDownTime();erasing=true;pressedErase=eraseKey;pressedErase.setPressed(true);if(getParent()!=null)getParent().requestDisallowInterceptTouchEvent(true);return true;}
-        }
-        if(controller==null)return super.dispatchTouchEvent(event);
-        if(action==MotionEvent.ACTION_DOWN){
-            if(consuming&&event.getDownTime()<downTime)return true; // Older queued DOWN cannot cancel a newer stream.
-            if(consuming&&event.getDownTime()==downTime)return true; // Duplicate DOWN in the same physical stream is inert.
-            if(consuming){controller.cancel(active,VoiceHoldController.CancelReason.POINTER_LOST);endCapture();}
-            if(overSpace(event.getX(),event.getY())){pointer=event.getPointerId(0);VoiceHoldController.Token next=controller.down(pointer,event.getX(),event.getY(),event.getEventTime());if(next!=null||controller.busy()){active=next;if(next!=null)owned=next;consuming=true;downTime=event.getDownTime();pressedKey=spaceKey;pressedKey.setPressed(true);if(getParent()!=null)getParent().requestDisallowInterceptTouchEvent(true);return true;}}
+        if (!accepted) {
+            active = null;
             return super.dispatchTouchEvent(event);
         }
-        if(!consuming)return super.dispatchTouchEvent(event);
-        if(event.getDownTime()!=downTime)return true; // A queued event from an older physical pointer stream cannot end this one.
-        if(action==MotionEvent.ACTION_CANCEL){controller.cancel(active,VoiceHoldController.CancelReason.ACTION_CANCEL);endCapture();return true;}
-        if(action==MotionEvent.ACTION_POINTER_DOWN){controller.additionalPointer(active);releasePressed();return true;}
-        if(action==MotionEvent.ACTION_MOVE){int index=event.findPointerIndex(pointer);if(index<0){controller.cancel(active,VoiceHoldController.CancelReason.POINTER_LOST);releasePressed();}else{for(int h=0;h<event.getHistorySize();h++)controller.move(active,pointer,event.getHistoricalX(index,h),event.getHistoricalY(index,h),event.getHistoricalEventTime(h));controller.move(active,pointer,event.getX(index),event.getY(index),event.getEventTime());}return true;}
-        if(action==MotionEvent.ACTION_POINTER_UP){if(event.getPointerId(event.getActionIndex())==pointer){controller.cancel(active,VoiceHoldController.CancelReason.POINTER_LOST);releasePressed();}return true;}
-        if(action==MotionEvent.ACTION_UP){
-            int index = event.getActionIndex();
-            if (event.getPointerId(index) == pointer) {
-                releaseVoice(event.getX(index), event.getY(index), event.getEventTime());
+        if (contact.voiceToken != null) owned = contact.voiceToken;
+        contact.pressed = key;
+        key.setPressed(true);
+        if (active == contact && getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+        return true;
+    }
+
+    private void releaseVoice(Contact contact, float x, float y, long at) {
+        VoiceHoldController.Token token = contact.voiceToken;
+        VoiceHoldController.State state = contact.voice.state();
+        if (state.phase == VoiceHoldController.Phase.HOLDING && token != null && token.equals(state.token)
+                && (voiceLayer == null || !voiceLayer.refreshReleaseRegions(token, x, y))) {
+            contact.voice.cancel(token, VoiceHoldController.CancelReason.WINDOW_CHANGED);
+            return;
+        }
+        if (active == contact) contact.voice.up(token, contact.pointer, x, y, at);
+    }
+
+    private void move(Contact contact, MotionEvent event, int index) {
+        boolean deleting = contact.erase != null;
+        float dx = deleting ? event.getRawX() - event.getX() : 0;
+        float dy = deleting ? event.getRawY() - event.getY() : 0;
+        int count = event.getHistorySize();
+        for (int i = 0; i <= count && active == contact; ++i) {
+            float x = i == count ? event.getX(index) : event.getHistoricalX(index, i);
+            float y = i == count ? event.getY(index) : event.getHistoricalY(index, i);
+            if (deleting) {
+                contact.erase.move(contact.eraseToken, contact.pointer, x + dx, y + dy);
             } else {
-                controller.cancel(active, VoiceHoldController.CancelReason.POINTER_LOST);
+                long at = i == count ? event.getEventTime() : event.getHistoricalEventTime(i);
+                contact.voice.move(contact.voiceToken, contact.pointer, x, y, at);
             }
-            endCapture();
-            return true;
+        }
+    }
+
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        if (retired || detached || hidden) return true;
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) return down(event);
+        Contact contact = active;
+        if (contact == null) return super.dispatchTouchEvent(event);
+        if (event.getDownTime() != contact.downTime) return true;
+        switch (action) {
+            case MotionEvent.ACTION_CANCEL:
+                try { contact.cancel(VoiceHoldController.CancelReason.ACTION_CANCEL); }
+                finally { end(contact); }
+                break;
+            case MotionEvent.ACTION_POINTER_DOWN:
+                contact.cancel(VoiceHoldController.CancelReason.MULTI_POINTER);
+                contact.releaseKey();
+                break;
+            case MotionEvent.ACTION_POINTER_UP:
+                if (contact.erase != null || event.getPointerId(event.getActionIndex()) == contact.pointer) {
+                    contact.cancel(VoiceHoldController.CancelReason.POINTER_LOST);
+                    contact.releaseKey();
+                }
+                break;
+            case MotionEvent.ACTION_MOVE:
+                int index = event.findPointerIndex(contact.pointer);
+                if (index < 0) {
+                    contact.cancel(VoiceHoldController.CancelReason.POINTER_LOST);
+                    contact.releaseKey();
+                } else {
+                    move(contact, event, index);
+                }
+                break;
+            case MotionEvent.ACTION_UP:
+                try {
+                    int last = event.getActionIndex();
+                    if (event.getPointerId(last) != contact.pointer) {
+                        contact.cancel(VoiceHoldController.CancelReason.POINTER_LOST);
+                    } else if (contact.erase != null) {
+                        contact.erase.up(contact.eraseToken, contact.pointer, event.getRawX(), event.getRawY());
+                    } else {
+                        releaseVoice(contact, event.getX(last), event.getY(last), event.getEventTime());
+                    }
+                } finally {
+                    end(contact);
+                }
+                break;
+            default:
+                break;
         }
         return true;
     }
-    @Override protected void onWindowVisibilityChanged(int visibility){super.onWindowVisibilityChanged(visibility);if(visibility!=VISIBLE){if(controller!=null)controller.cancel(owned,VoiceHoldController.CancelReason.WINDOW_CHANGED);if(eraser!=null)eraser.cancel();endErase();endCapture();}}
-    @Override protected void onDetachedFromWindow(){if(controller!=null)controller.cancel(owned,VoiceHoldController.CancelReason.WINDOW_CHANGED);if(eraser!=null)eraser.cancel();endErase();endCapture();super.onDetachedFromWindow();}
+
+    private void cancelWindow() {
+        ++dispatchGeneration;
+        Contact contact = active;
+        VoiceHoldController.Token token = owned;
+        owned = null;
+        if (controller != null) controller.cancel(token, VoiceHoldController.CancelReason.WINDOW_CHANGED);
+        if (contact != null) {
+            if (contact.erase != null) contact.erase.cancel(contact.eraseToken);
+            end(contact);
+        }
+    }
+
+    void retire() {
+        retired = true;
+        cancelWindow();
+    }
+
+    @Override protected void onWindowVisibilityChanged(int visibility) {
+        hidden = visibility != VISIBLE;
+        if (hidden) cancelWindow();
+        super.onWindowVisibilityChanged(visibility);
+    }
+
+    @Override protected void onAttachedToWindow() {
+        detached = false;
+        super.onAttachedToWindow();
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        detached = true;
+        cancelWindow();
+        super.onDetachedFromWindow();
+    }
 }

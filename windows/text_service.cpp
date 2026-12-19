@@ -308,6 +308,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         bool claimed=false, released=false;
         LPARAM repeatMessage=0;
         unsigned long long repeatOrder=0;
+        std::uint64_t clipboardGeneration=0;
     };
     std::optional<InputKey> pendingKeys[256];
     unsigned long long inputOrder=0;
@@ -360,7 +361,8 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
            press.epoch!=focusEpoch||press.edit!=backspaceEditRevision||
            press.generation!=voiceGeneration||(edited&&!press.claimed))return;
         for(auto& next:pendingKeys){
-            if(!next||!next->claimed||next->ambiguous||next->reviewing||next->owner!=press.owner||
+            if(!next||!next->claimed||next->ambiguous||next->reviewing||next->clipboardGeneration||
+               next->owner!=press.owner||
                next->epoch!=press.epoch||next->edit!=press.edit||next->stamp!=press.stamp||
                next->generation!=press.generation||next->preedit!=press.preedit)continue;
             if(edited&&(next->order<=press.order||next->modifiers!=press.modifiers||
@@ -499,15 +501,8 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         std::uint64_t generation=0,epoch=0,observedEdit=0;
         size_t page=0;
     };
-    struct ClipboardKeyClaim {
-        std::weak_ptr<ClipboardPanel> panel;
-        std::uint64_t generation;
-        WPARAM key;
-        LPARAM message;
-    };
     std::shared_ptr<wangshu::ClipboardStore> clipboardStore;
     std::shared_ptr<ClipboardPanel> clipboardPanel;
-    std::optional<ClipboardKeyClaim> clipboardKeyClaim;
     std::uint64_t clipboardGeneration=0,clipboardMouseGeneration=0;
     size_t clipboardMouseRow=0;
     bool clipboardListening=false;
@@ -2489,7 +2484,7 @@ public:
         clearBatchDelete();batchBackClaim.reset();batchUndoClaim.reset();batchEscapeClaim.reset();
         batchBackDown=batchUndoDown=false;
         for(auto& key:pendingKeys)key.reset();
-        clearUppercase();uppercaseClaim.reset();clearVoiceUndo();voiceUndoClaim.reset();voiceUndoKeyDown=false;clearClipboard();clipboardKeyClaim.reset();clipboardStore.reset();if(learningQueue){learningQueue->close();learningQueue.reset();}seenLearningFailure=seenLearningCancelled=0;backspaceClaim.reset();expiredBackspaceClaim=false;releasedBackspace=false;++revision;pendingRevision=0;caretValid=false;clearCalculation();destroyPredictionWindow();stopVoice();voiceRecovery.clear();bool removeKeys=keysAdvised;keysAdvised=false;if(manager){ITfKeystrokeMgr* keys=nullptr;if(removeKeys&&SUCCEEDED(manager->QueryInterface(IID_ITfKeystrokeMgr,reinterpret_cast<void**>(&keys)))){keys->UnadviseKeyEventSink(client);keys->Release();}if(sinkCookie!=TF_INVALID_COOKIE){ITfSource* source=nullptr;if(SUCCEEDED(manager->QueryInterface(IID_ITfSource,reinterpret_cast<void**>(&source)))){source->UnadviseSink(sinkCookie);source->Release();}}}sinkCookie=TF_INVALID_COOKIE;endCandidateUI();drop(uiManager);activationFlags=0;drop(composition);drop(composingContext);compositionText.clear();drop(manager);client=0;if(popup){DestroyWindow(popup);popup=nullptr;}if(font){DeleteObject(font);font=nullptr;}buffer.clear();personalStore.reset();sharedEngine.reset();noLearn=false;learningWriteFailed=false;learningTimerActive=false;privateInput=false;loaded=false;return S_OK;
+        clearUppercase();uppercaseClaim.reset();clearVoiceUndo();voiceUndoClaim.reset();voiceUndoKeyDown=false;clearClipboard();clipboardStore.reset();if(learningQueue){learningQueue->close();learningQueue.reset();}seenLearningFailure=seenLearningCancelled=0;backspaceClaim.reset();expiredBackspaceClaim=false;releasedBackspace=false;++revision;pendingRevision=0;caretValid=false;clearCalculation();destroyPredictionWindow();stopVoice();voiceRecovery.clear();bool removeKeys=keysAdvised;keysAdvised=false;if(manager){ITfKeystrokeMgr* keys=nullptr;if(removeKeys&&SUCCEEDED(manager->QueryInterface(IID_ITfKeystrokeMgr,reinterpret_cast<void**>(&keys)))){keys->UnadviseKeyEventSink(client);keys->Release();}if(sinkCookie!=TF_INVALID_COOKIE){ITfSource* source=nullptr;if(SUCCEEDED(manager->QueryInterface(IID_ITfSource,reinterpret_cast<void**>(&source)))){source->UnadviseSink(sinkCookie);source->Release();}}}sinkCookie=TF_INVALID_COOKIE;endCandidateUI();drop(uiManager);activationFlags=0;drop(composition);drop(composingContext);compositionText.clear();drop(manager);client=0;if(popup){DestroyWindow(popup);popup=nullptr;}if(font){DeleteObject(font);font=nullptr;}buffer.clear();personalStore.reset();sharedEngine.reset();noLearn=false;learningWriteFailed=false;learningTimerActive=false;privateInput=false;loaded=false;return S_OK;
     }
     HRESULT edit(ITfContext* c,TfEditCookie cookie,const std::wstring& text,bool finish,bool* confirmed=nullptr,
                  const unsigned long long* expectedVoice=nullptr,const UppercaseKey* uppercase=nullptr,
@@ -2717,13 +2712,6 @@ public:
             return S_OK;
         }
         auto press=inputAt(c,k,message);
-        // TSF may ask again before dispatch, after focus or the visible panel
-        // has changed. Keep the original claim until dispatch or key release.
-        if(clipboardKeyClaim&&clipboardKeyClaim->key==k&&clipboardKeyClaim->message==message){
-            *eat=TRUE;
-            return S_OK;
-        }
-        clipboardKeyClaim.reset();
         if(repeatedVoiceConfirmation(c,k)){
             // An inquiry during SetText can be dispatched after a new review opens.
             if(slot){press.ambiguous=true;*slot=press;}
@@ -2748,9 +2736,19 @@ public:
         }
         if(voiceUndo&&!voiceModifier(k)){clearVoiceUndo();update();}
         if(auto panel=clipboardPanel){
-            if(c==panel->owner.get()&&clipboardCurrent(panel,panel->generation)){
-                if(clipboardKey(k)){
-                    clipboardKeyClaim=ClipboardKeyClaim{panel,panel->generation,k,message};
+            const auto generation=panel->generation;
+            if(c==panel->owner.get()&&clipboardCurrent(panel,generation)){
+                if(clipboardKey(k)&&slot){
+                    // Another inquiry must not transfer this press to a new
+                    // document, panel or voice review. Reuse the per-key guard.
+                    if(*slot){
+                        (*slot)->ambiguous=true;
+                    }else{
+                        press.claimed=true;
+                        press.printable=false;
+                        press.clipboardGeneration=generation;
+                        *slot=press;
+                    }
                     *eat=TRUE;
                     return S_OK;
                 }
@@ -2807,7 +2805,6 @@ public:
     HRESULT STDMETHODCALLTYPE OnTestKeyUp(ITfContext* c,WPARAM key,LPARAM,BOOL* eat) override{
         if(!eat)return E_POINTER;
         releaseInput(key);
-        if(clipboardKeyClaim&&clipboardKeyClaim->key==key)clipboardKeyClaim.reset();
         if(editorKeyClaim&&editorKeyClaim->key==key)editorKeyClaim.reset();
         if(key==VK_BACK&&(batchBackDown||batchBackClaim)){*eat=TRUE;return S_OK;}
         if(key=='Z'){batchUndoClaim.reset();batchUndoDown=false;}
@@ -2826,7 +2823,6 @@ public:
     HRESULT STDMETHODCALLTYPE OnKeyUp(ITfContext* c,WPARAM key,LPARAM,BOOL* eat) override{
         if(!eat)return E_POINTER;
         releaseInput(key);
-        if(clipboardKeyClaim&&clipboardKeyClaim->key==key)clipboardKeyClaim.reset();
         if(key==VK_BACK)releaseBackspace();
         if(key==VK_BACK&&(batchBackDown||batchBackClaim)){
             const bool wasDown=std::exchange(batchBackDown,false);
@@ -3012,15 +3008,17 @@ public:
                     if(staleInput(press,c,k,l))repeat.ambiguous=true;
                 }else slot->reset();
             }
-            if(staleInput(press,c,k,l)){*eat=TRUE;return S_OK;}
+            if(!press.clipboardGeneration&&staleInput(press,c,k,l)){*eat=TRUE;return S_OK;}
         }
-        const auto clipboardClaim=std::exchange(clipboardKeyClaim,std::nullopt);
-        if(clipboardClaim&&clipboardClaim->key==k&&clipboardClaim->message==l){
+        if(press.clipboardGeneration){
             *eat=TRUE;
             try{
-                if(auto panel=clipboardClaim->panel.lock()){
-                    if(c==panel->owner.get()&&clipboardCurrent(panel,clipboardClaim->generation))clipboardKeyDown(panel,k);
-                    else if(clipboardPanel==panel&&panel->generation==clipboardClaim->generation){
+                auto panel=clipboardPanel;
+                const auto generation=press.clipboardGeneration;
+                if(panel&&panel->generation==generation){
+                    if(c==panel->owner.get()&&clipboardCurrent(panel,generation)){
+                        if(!staleInput(press,c,k,l))clipboardKeyDown(panel,k);
+                    }else if(clipboardPanel==panel&&panel->generation==generation){
                         clearClipboard();status.clear();update();
                     }
                 }

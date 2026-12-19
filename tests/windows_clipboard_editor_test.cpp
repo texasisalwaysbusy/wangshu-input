@@ -89,6 +89,65 @@ int main(int argc,char** argv) {
             return result;
         };
 
+        bool ownership = true;
+        for (WPARAM key : std::initializer_list<WPARAM>{'1', VK_SPACE, VK_RETURN}) {
+            for (const std::string mode : {"fresh", "again", "next", "next-up", "released",
+                                           "voice-test-up", "voice-up", "voice-other"}) {
+                const bool voice = mode.find("voice-") == 0;
+                if (voice && key == '1') continue;
+                reset();
+                second->doc = Document{};
+                second->doc.value = L"Second";
+                second->doc.cursor = 6;
+                second->scope = IS_DEFAULT;
+                if (!panel() || !preflight(first, key))
+                    throw std::runtime_error("cannot claim the first history action");
+                BOOL eaten = FALSE;
+                if (mode == "voice-test-up" || mode == "released")
+                    service->OnTestKeyUp(first, key, 0, &eaten);
+                if (mode == "voice-up")
+                    service->OnKeyUp(first, key, 0, &eaten);
+                if (mode == "voice-other" && !preflight(first, VK_NEXT))
+                    throw std::runtime_error("cannot queue a page key");
+                focus(second);
+                if (voice) {
+                    if (!TextServiceTestAccess::stageVoice(service, second, "sample"))
+                        throw std::runtime_error("cannot stage synthetic voice");
+                } else {
+                    WindowsClipboardTestAccess::open(service, second);
+                    if (!WindowsClipboardTestAccess::visible(service))
+                        throw std::runtime_error("cannot open the second history");
+                }
+                if (mode == "next" || mode == "next-up") {
+                    if (!preflight(second, VK_NEXT))
+                        throw std::runtime_error("cannot preflight the other key");
+                    if (mode == "next-up") service->OnTestKeyUp(second, VK_NEXT, 0, &eaten);
+                }
+                if (mode == "fresh") service->OnTestKeyUp(second, key, 0, &eaten);
+                const bool repeat = mode == "again" || mode == "next" || mode == "next-up";
+                const bool routed = mode == "fresh" ||
+                    ((!repeat || preflight(second, key)) && dispatch(second, key));
+                const auto lateWrites = second->doc.textWrites;
+                const bool changed = second->doc.value != L"Second";
+                const bool confirmed = voice && second->doc.value == L"Secondsample";
+                const bool intact = first->doc.value == L"Hi AZ" && !first->doc.textAttempts &&
+                    second->doc.value == L"Second" && !second->doc.textAttempts &&
+                    !second->doc.selectionAttempts && second->doc.cursor == 6 &&
+                    (voice ? TextServiceTestAccess::hasVoice(service)
+                           : WindowsClipboardTestAccess::visible(service));
+                service->OnKeyUp(second, VK_NEXT, 0, &eaten);
+                service->OnKeyUp(second, key, 0, &eaten);
+                const bool fresh = intact && press(second, key) && second->doc.textAttempts == 1 &&
+                    second->doc.value == (voice ? L"Secondsample" : L"Second" + wide(sample));
+                const bool ok = routed && intact && fresh;
+                std::cout << "OWNER key=" << key << " mode=" << mode << " consumed=" << routed
+                          << " writes=" << lateWrites << " changed=" << changed << " voiceCommit=" << confirmed
+                          << " intact=" << intact << " fresh=" << fresh << " ok=" << ok << "\n";
+                ownership &= ok;
+            }
+        }
+        second->doc = Document{};
+
         reset();
         bool typed=true;
         for(WPARAM key:std::initializer_list<WPARAM>{VK_OEM_5,VK_OEM_5,'C','L','I','P'})
@@ -509,6 +568,7 @@ int main(int argc,char** argv) {
         first->Release();
         second->Release();
         check(objectCount==0,"clipboard UI and edit sessions release both synthetic editors");
+        check(ownership, "an unrelated key or an early release cannot transfer a clipboard press");
         if (!reliable) return 1;
         std::cout<<"PASS "<<checks<<" clipboard editor assertions\n";
         return 0;
