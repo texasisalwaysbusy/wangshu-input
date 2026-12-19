@@ -35,7 +35,8 @@ public final class WangshuIme extends VoiceContext {
     enum VoiceResultPolicy {RAW}
     static class OfflineVoice {
         interface Listener {void state(String text);default void partial(String text){}default void captureWarning(){}void result(String text);void failure(String text);}
-        static class Task {final Listener listener;int starts,finishes,cancels;Runnable onCancel;Task(Object c,Listener l){listener=l;}void start(){starts++;}void finish(){finishes++;}void cancel(){cancels++;if(onCancel!=null){Runnable r=onCancel;onCancel=null;r.run();}}}
+        static final List<Task> created = new ArrayList<>();
+        static class Task {final Listener listener;int starts,finishes,cancels;Runnable onCancel;Task(Object c,Listener l){listener=l;created.add(this);}void start(){starts++;}void finish(){finishes++;}void cancel(){cancels++;if(onCancel!=null){Runnable r=onCancel;onCancel=null;r.run();}}}
     }
     static class SpeechRecognizer {int cancels,destroys;void cancel(){cancels++;}void destroy(){destroys++;}}
     private final StringBuilder buffer=new StringBuilder();private final Handler keyHandler=new Handler();
@@ -102,6 +103,64 @@ public final class WangshuIme extends VoiceContext {
         h=subject();a=(Editor)h.connection;t=hold(h,VoiceHoldController.RightAction.KEEP_TEXT);OfflineVoice.Task task=h.heldVoice.task;h.cancelVoice();a.commitText("8",1);task.listener.result("late");h.voiceHold.result(t,"late2");check(a.writes==1&&a.text.equals("old|8")&&task.cancels==1&&h.voiceReview==null,"other input cancels once then one ASCII 8 and no late speech");
         h=subject();a=(Editor)h.connection;t=hold(h,VoiceHoldController.RightAction.NEWLINE);h.voiceHold.up(t,1,20,20,700);h.voiceHold.result(t,"discarded");check(a.writes==0&&a.text.equals("old|"),"left discard never deletes earlier host text");
     }
+// Production adapter and controller, synthetic editor and capture only.
+    static void startRaces() {
+        for (String at : new String[]{"identity", "snapshot", "final"}) {
+            for (String action : new String[]{"cancel", "release", "replace"}) {
+                WangshuIme h = subject();
+                Editor e = (Editor) h.connection;
+                OfflineVoice.created.clear();
+                VoiceHoldController.Token old = h.voiceHold.down(1, 150, 180, 0);
+                boolean[] fired = {false};
+                Runnable change = () -> {
+                    fired[0] = true;
+                    if (action.equals("release")) {
+                        h.voiceHold.up(old, 1, 150, 180, 700);
+                    } else {
+                        h.voiceHold.cancel(old, VoiceHoldController.CancelReason.ACTION_CANCEL);
+                        if (action.equals("replace")) hold(h, VoiceHoldController.RightAction.KEEP_TEXT);
+                    }
+                };
+                if (at.equals("identity")) h.onConnection = change;
+                else if (at.equals("snapshot")) e.onRead = change;
+                else e.onRead = () -> h.onConnection = change;
+                h.keyHandler.queued.run();
+
+                boolean replaced = action.equals("replace");
+                VoiceHoldController.State now = h.voiceHold.state();
+                int obsoleteStarts = 0, freshStarts = 0;
+                for (OfflineVoice.Task task : OfflineVoice.created) {
+                    HeldVoice owner = (HeldVoice) task.listener;
+                    if (old.equals(owner.token)) {
+                        obsoleteStarts += task.starts;
+                        task.listener.partial("stale preview");
+                        task.listener.result("stale final");
+                    } else {
+                        freshStarts += task.starts;
+                    }
+                }
+                boolean owned = replaced ? now.phase == VoiceHoldController.Phase.HOLDING &&
+                        !old.equals(now.token) && h.ownedVoice(now.token) != null &&
+                        h.heldVoice.task.cancels == 0 && h.voiceHold.state().preview.isEmpty()
+                        : !h.voiceHold.busy() && h.heldVoice == null;
+                System.out.println("START-CHECK " + at + " " + action + " old=" + obsoleteStarts +
+                        " new=" + freshStarts + " writes=" + e.writes + " phase=" + now.phase);
+                check(fired[0] && obsoleteStarts == 0 && freshStarts == (replaced ? 1 : 0) &&
+                      owned && e.writes == 0 && h.voiceReview == null && "old|".equals(e.text),
+                      "obsolete capture cannot start after " + action + " during " + at);
+                if (owned && replaced) {
+                    OfflineVoice.Task fresh = h.heldVoice.task;
+                    h.voiceHold.up(now.token, 1, 150, 180, 700);
+                    fresh.listener.result("fresh");
+                    check(fresh.finishes == 1 && e.writes == 1 && "old|fresh".equals(e.text) &&
+                          !h.voiceHold.busy() && h.heldVoice == null,
+                          "replacement capture still completes exactly once during " + at);
+                }
+                h.cancelVoice();
+            }
+        }
+    }
+
     static void additionalRaces(){
         WangshuIme h=subject();Editor e=(Editor)h.connection;h.voiceReview="synthetic";h.reviewConnection=e;h.reviewSession=h.inputSession;e.onRead=h::cancelVoice;h.insertVoiceReview(h.voiceReviewRevision);check(e.writes==0&&h.voiceReview==null,"review insertion cannot outlive snapshot cancellation");
         h=subject();e=(Editor)h.connection;h.onConnection=h::cancelVoice;h.showVoiceReview("synthetic","reason",e,h.inputSession,true);check(h.voiceReview==null,"review display cannot outlive identity-read cancellation");
@@ -116,6 +175,6 @@ public final class WangshuIme extends VoiceContext {
             h.attemptVoiceCommit("synthetic",e,before,h.inputSession);check(e.writes==(point.equals("write")?1:0)&&b.writes==0&&h.voiceReview==null,"reentry cannot continue or leak review: "+point);}
         WangshuIme h=subject();Editor e=(Editor)h.connection;VoiceHoldController.Token t=hold(h,VoiceHoldController.RightAction.KEEP_TEXT);h.heldVoice.task.onCancel=h::cancelVoice;release(h,t,"synthetic");check(e.writes==0&&h.voiceReview==null,"reentrant cancellation while releasing capture prevents commit");
     }
-    public static void main(String[] args){snapshots();toolbar();gestures();commitFaults();additionalRaces();System.out.println("RESULT pass="+passed+" fail="+failed+"; synthetic host only, Android/Chrome/microphone NOT_RUN");if(failed>0)System.exit(1);}
+    public static void main(String[] args){startRaces();snapshots();toolbar();gestures();commitFaults();additionalRaces();System.out.println("RESULT pass="+passed+" fail="+failed+"; synthetic host only, Android/Chrome/microphone NOT_RUN");if(failed>0)System.exit(1);}
 }
 class VoiceContext {static class Metrics {float density=1;}static class Resources {Metrics getDisplayMetrics(){return new Metrics();}}Resources getResources(){return new Resources();}}

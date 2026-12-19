@@ -753,9 +753,9 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     public void redraw(){rebuild();}
     public boolean privateInput(){EditorInfo info=getCurrentInputEditorInfo();return password||info==null||(info.imeOptions&EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING)!=0;}
     public SplitSelection.Snapshot snapshot(){try{return snapshotFrom(getCurrentInputConnection());}catch(RuntimeException unavailable){return null;}}
-    private SplitSelection.Snapshot snapshotFrom(InputConnection connection) {
+    private SplitSelection.Snapshot snapshotFrom(InputConnection connection,boolean... unsafeBoundary) {
         try {
-            return privateInput() ? null : connectionSnapshot(connection);
+            return privateInput() ? null : connectionSnapshot(connection,false,unsafeBoundary);
         } catch (RuntimeException unavailable) {
             return null;
         }
@@ -864,9 +864,10 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             &&selected.fuzzy==shownFuzzy&&selected.rules!=null&&selected.rules.equals(shownRules);
     }
     private boolean candidateClickCurrent(CandidateClick selected){
-        if(selected.owner==null||selected.owner!=preeditOwner||!candidateClickFields(selected,false))return false;
+        if(selected.owner==null||selected.owner!=preeditOwner||selected.field==null||selected.field.unsafeBoundary
+                ||!candidateClickFields(selected,false))return false;
         InputConnection now=getCurrentInputConnection();
-        return now==selected.owner&&selected.field!=null&&selected.field.matches(getCurrentInputEditorInfo())
+        return now==selected.owner&&selected.field.matches(getCurrentInputEditorInfo())
                 &&selected.field==preeditField&&now==preeditOwner&&candidateClickFields(selected,false);
     }
     private boolean candidateAfterCommitCurrent(CandidateClick selected){
@@ -1096,7 +1097,9 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         if(preeditOwner==null){
             EntryField field=new EntryField(getCurrentInputEditorInfo());
             if(!textWriteCurrent(selected,selected.raw)||preeditOwner!=null)return;
-            SplitSelection.Snapshot expected=snapshotFrom(selected.owner);
+            boolean[] unsafeBoundary={false};
+            SplitSelection.Snapshot expected=snapshotFrom(selected.owner,unsafeBoundary);
+            field.unsafeBoundary=unsafeBoundary[0];
             if(!textWriteCurrent(selected,selected.raw)||preeditOwner!=null)return;
             preeditSnapshot=expected;
             preeditField=field;
@@ -1113,7 +1116,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     private boolean pendingTargetMatches(InputConnection owner,BooleanSupplier localBinding){
         SplitSelection.Snapshot expected=preeditSnapshot;
         EntryField field=preeditField;
-        if(field!=null&&!field.matches(getCurrentInputEditorInfo()))return false;
+        if(field!=null&&(field.unsafeBoundary||!field.matches(getCurrentInputEditorInfo())))return false;
         // A missing initial snapshot does not justify reading any more text.
         if(expected==null)return field==preeditField&&localBinding.getAsBoolean();
         long selection=emojiSelectionRevision;
@@ -1130,6 +1133,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         final int id,type,options;
         final String field,app;
         final boolean present;
+        boolean unsafeBoundary;
         EntryField(EditorInfo info){
             present=info!=null;
             id=present?info.fieldId:0;
@@ -1536,16 +1540,30 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     private void createVoiceHold(){
         VoiceHoldController.Scheduler timing=(delay,action)->{keyHandler.postDelayed(action,delay);return ()->keyHandler.removeCallbacks(action);};
         voiceHold=new VoiceHoldController(new VoiceHoldController.Host(){
+            private boolean canStartHold(VoiceHoldController.Token token) {
+                VoiceHoldController.State state = voiceHold.state();
+                return state.token == token && state.phase == VoiceHoldController.Phase.HOLDING &&
+                        token.inputSession == inputSession && !password && heldVoice == null &&
+                        offlineTask == null && recognizer == null && voiceReview == null;
+            }
             public boolean beginVoice(VoiceHoldController.Token token){
                 if(BuildConfig.BASIC_TYPING_PREVIEW){toast(PreviewFeatures.VOICE_UNAVAILABLE);return false;}
-                if(token.inputSession!=inputSession||password||offlineTask!=null||recognizer!=null||voiceReview!=null||heldVoice!=null||!VoiceModels.available(WangshuIme.this)||checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)return false;
+                if(!canStartHold(token)||!VoiceModels.available(WangshuIme.this)||
+                        checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)return false;
                 long epoch=voiceEditEpoch;
                 InputConnection editor=getCurrentInputConnection();
-                if(!voiceWriteCurrent(epoch,token.inputSession,editor))return false;
+                if(!voiceWriteCurrent(epoch,token.inputSession,editor)||!canStartHold(token))return false;
                 clearVoiceUndo();
+                if(!canStartHold(token))return false;
                 HeldVoice capture=new HeldVoice(token,editor);
-                if(!voiceWriteCurrent(epoch,token.inputSession,editor)){capture.task.cancel();return false;}
-                heldVoice=capture;capture.task.start();return true;
+                // Reading the editor can cancel, release, or replace this gesture in the same input session.
+                if(!voiceWriteCurrent(epoch,token.inputSession,editor)||!canStartHold(token)){
+                    capture.task.cancel();
+                    return false;
+                }
+                heldVoice=capture;
+                capture.task.start();
+                return true;
             }
             public void finishVoice(VoiceHoldController.Token token){HeldVoice capture=ownedVoice(token);if(capture!=null)capture.task.finish();}
             public void cancelVoice(VoiceHoldController.Token token,VoiceHoldController.CancelReason reason){HeldVoice capture=ownedVoice(token);if(capture!=null){heldVoice=null;capture.task.cancel();}}
@@ -1616,7 +1634,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     static SplitSelection.Snapshot connectionSnapshot(InputConnection editor){
         return connectionSnapshot(editor,false);
     }
-    private static SplitSelection.Snapshot connectionSnapshot(InputConnection editor,boolean rejectComposing){
+    private static SplitSelection.Snapshot connectionSnapshot(InputConnection editor,boolean rejectComposing,boolean... unsafeBoundary){
         if(editor==null)return null;
         try{
             final int maxUnits=32768;
@@ -1636,12 +1654,16 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                     if((styled.getSpanFlags(span)&android.text.Spanned.SPAN_COMPOSING)!=0)return null;
                 }
             }
+            // A complete but unsafe selection must not fall back to an editor
+            // that provides no surrounding text. Only initial preedit asks for this.
+            if(unsafeBoundary.length!=0)unsafeBoundary[0]=true;
             String text = value.toString();
             if (text.length() > maxUnits || start < 0 || end < 0 || start > text.length() ||
                     end > text.length() || !EditorActions.validUtf16(text)) return null;
             android.icu.text.BreakIterator boundary=android.icu.text.BreakIterator.getCharacterInstance(Locale.ROOT);
             boundary.setText(text);
             if(!boundary.isBoundary(start)||!boundary.isBoundary(end))return null;
+            if(unsafeBoundary.length!=0)unsafeBoundary[0]=false;
             return new SplitSelection.Snapshot(text,start,end);
         }catch(RuntimeException unavailable){return null;}
     }

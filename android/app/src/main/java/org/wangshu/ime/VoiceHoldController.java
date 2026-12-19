@@ -75,7 +75,18 @@ public final class VoiceHoldController {
     private void activate(Token owned){
         thread();if(!current(owned)||phase!=Phase.ARMED)return;timer=null;phase=Phase.HOLDING;engineAttempted=true;status="正在准备本地语音…";publish();if(!current(owned)||phase!=Phase.HOLDING)return;
         boolean started;try{started=host.beginVoice(owned);}catch(RuntimeException failure){started=false;}
-        if(current(owned)&&!started){engineAttempted=false;phase=Phase.UNAVAILABLE;status="本地语音暂不可用，未请求权限或转云";host.cancelVoice(owned,CancelReason.START_REJECTED);if(current(owned)){publish();if(current(owned))host.failed(owned,status);}}
+        if(current(owned)&&!started){
+            // A release during beginVoice already consumed UP. No later UP can dismiss UNAVAILABLE.
+            if(phase==Phase.WAITING_RESULT){
+                cancel(CancelReason.START_REJECTED);
+                return;
+            }
+            engineAttempted=false;
+            phase=Phase.UNAVAILABLE;
+            status="本地语音暂不可用，未请求权限或转云";
+            host.cancelVoice(owned,CancelReason.START_REJECTED);
+            if(current(owned)){publish();if(current(owned))host.failed(owned,status);}
+        }
     }
     public void move(Token owned,int id,float px,float py,long at){
         thread();if(!current(owned)||id!=pointer)return;if(!finite(px)||!finite(py)||at<lastEventAt){cancel(CancelReason.POINTER_LOST);return;}lastEventAt=at;x=px;y=py;

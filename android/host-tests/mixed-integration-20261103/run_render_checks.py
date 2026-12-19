@@ -44,7 +44,7 @@ public class RenderChecks extends Base {
  final PreeditSelection preeditSelection=new PreeditSelection();StringBuilder buffer=new StringBuilder();int inputSession,page,refreshes,composingSession;boolean compositionWriteWarned,editing,hostComposing;long emojiSelectionRevision,shownGeneration;
  Connection getCurrentInputConnection(){return owner;}void toast(String s){}void refresh(){refreshes++;}void refreshAfterCandidate(boolean b){refresh();}boolean textWriteCurrent(TextWrite s,String p){return s.owner==owner&&buffer.toString().equals(p);}void rebuild(){}boolean emojiPanelActive(){return false;}void cancelBackspace(){}
  static final class TextWrite {TextWrite(RenderChecks host){this(host.owner,host.buffer.toString());}Connection owner;String raw;TextWrite(Connection c,String s){owner=c;raw=s;}}
- SplitSelection.Snapshot snapshotFrom(Connection c){return hostSnapshot;}
+ SplitSelection.Snapshot snapshotFrom(Connection c,boolean... unsafeBoundary){return hostSnapshot;}
  static boolean sameVoiceSnapshot(SplitSelection.Snapshot a,SplitSelection.Snapshot b){return a!=null&&b!=null&&a.start==b.start&&a.end==b.end&&a.text.equals(b.text);}
  static final class Association {
      int requests;

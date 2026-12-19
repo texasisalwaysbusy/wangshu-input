@@ -330,7 +330,57 @@ public final class ChromeChecks {
    }
   }
  }
+ static void initialBoundaryChecks() {
+  for(String mode:new String[]{"candidate","space","raw","punctuation","enter"}){
+   for(String state:new String[]{"split","split-start","split-end","split-reversed","accent","zwj","flag","malformed","negative","outside","legal","reverse","unavailable"}){
+    String original="A😀Z";
+    int start=2,end=2;
+    boolean split=true;
+    switch(state){
+     case "split-start": end=3;break;
+     case "split-end": start=1;break;
+     case "split-reversed": start=3;break;
+     case "accent": original="Ae\u0301Z";break;
+     case "zwj": original="A👩‍💻Z";start=end=3;break;
+     case "flag": original="A🇨🇳Z";start=end=3;break;
+     case "malformed": original="A\ud800Z";break;
+     case "negative": start=-1;break;
+     case "outside": end=5;break;
+     case "legal": case "unavailable": split=false;start=end=3;break;
+     case "reverse": split=false;start=3;end=1;break;
+    }
+    Connection link=new Connection(original,start);
+    link.end=end;link.omit=state.equals("unavailable");
+    WangshuIme ime=new WangshuIme(link);
+    ime.type("ni");
+    if(mode.equals("candidate")){ime.captureRow();ime.commitRow();}
+    else if(mode.equals("raw"))ime.confirmRaw();
+    else if(mode.equals("space"))ime.confirmSpace();
+    else if(mode.equals("enter"))ime.confirmEnter();
+    else ime.typePunctuation(',');
+    boolean direct=mode.equals("raw");
+    String value=direct?"ni":mode.equals("punctuation")?"你，":"你";
+    String target=split?original:original.substring(0,Math.min(start,end))+value+original.substring(Math.max(start,end));
+    int expected=split?0:mode.equals("punctuation")?2:1;
+    System.out.println("BOUNDARY "+mode+" "+state+" writes="+link.commits+" valid="+EditorActions.validUtf16(link.text));
+    check(link.commits==expected&&target.equals(link.text)&&(!split||(link.start==start&&link.end==end)),
+          "initial cluster "+mode+" "+state);
+   }
+  }
+  Connection link=new Connection("A😀Z",2);
+  WangshuIme ime=new WangshuIme(link);
+  ime.type("n");
+  long stale=ime.shownGeneration;
+  ime.staleCandidate(stale);
+  link.setSelection(3,3);
+  ime.onUpdateSelection(2,2,3,3,-1,-1);
+  ime.type("wo");
+  ime.staleCandidate(stale);
+  ime.confirmRaw();
+  check(link.commits==1&&link.text.equals("A😀woZ"),"new composition starts at a corrected boundary");
+ }
  public static void main(String[] args){
+  initialBoundaryChecks();
   directCandidateLifetimeChecks();
   fieldOwnershipChecks();
   prefixTargetChecks();
