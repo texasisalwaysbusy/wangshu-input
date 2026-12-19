@@ -13,17 +13,29 @@ final class PreeditSelection {
     private long latestNotice;
     private long lastConflict;
     private int reportedCaret = -1;
+    private int reportedEnd = -1;
+    private long lastSelectionConflict;
 
     long noticeRevision() { return latestNotice; }
 
     // A final snapshot cannot tell us whether the editor moved away and
     // returned. Keep the start of the latest uninterrupted run at one caret.
     long beginNotice(int start, int end, boolean changed) {
+        if (reportedCaret != start || reportedEnd != end) lastSelectionConflict = latestNotice;
         if (reportedCaret != start) lastConflict = latestNotice;
         ++latestNotice;
         reportedCaret = start;
+        reportedEnd = end;
+        if (changed || start < 0 || end < 0) lastSelectionConflict = latestNotice;
         if (changed || start < 0 || start != end) lastConflict = latestNotice;
         return latestNotice;
+    }
+
+    // Displayed actions may replace a selection. A repeated report of the
+    // same ordered endpoints is safe, including a reversed selection.
+    boolean stableSelectionSince(long revision, int start, int end) {
+        return revision == latestNotice || (revision >= lastSelectionConflict
+                && reportedCaret == start && reportedEnd == end);
     }
 
     boolean stableCaretSince(long revision, int caret) {

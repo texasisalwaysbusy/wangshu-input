@@ -21,7 +21,7 @@ public final class PanelCallbackChecks {
     static class InputConnection {
         boolean deleteSurroundingText(int before,int after){throw new AssertionError("symbol must not delete");}
     }
-    static class SplitSelection {static class Snapshot {int start;}}
+    static class SplitSelection {static class Snapshot {int start,end;}}
     static class TextWrite {
         final InputConnection owner;
         final int session;
@@ -43,6 +43,7 @@ public final class PanelCallbackChecks {
     final Preferences preferences=new Preferences();
     Preferences getSharedPreferences(String name,int mode){return preferences;}
     int inputSession=1,commits;long emojiViewGeneration=1;
+    final PreeditSelection preeditSelection = new PreeditSelection();
     long emojiSelectionRevision;
     boolean pendingCommitInFlight,candidateChoiceInFlight,inputEntryInFlight;
     PhraseAssociation phraseAssociation;

@@ -5,11 +5,14 @@ import java.util.function.BooleanSupplier;
 final class DisplayedEditorActions {
     static final class InputConnection {
         String text;
-        int caret,writes;
+        int caret,writes,anchor=-1;
         InputConnection(String value){text=value;caret=value.length();}
         boolean commitText(String value,int cursor){
-            text=text.substring(0,caret)+value+text.substring(caret);
-            caret+=value.length();
+            int start = anchor < 0 ? caret : Math.min(anchor, caret);
+            int end = anchor < 0 ? caret : Math.max(anchor, caret);
+            text = text.substring(0, start) + value + text.substring(end);
+            caret = start + value.length();
+            anchor = -1;
             writes++;
             return true;
         }
@@ -27,6 +30,7 @@ final class DisplayedEditorActions {
     final InputConnection second=new InputConnection("SECOND");
     InputConnection editor=first;
     int inputSession=5;
+    final PreeditSelection preeditSelection = new PreeditSelection();
     long emojiViewGeneration=4,emojiSelectionRevision;
     boolean math=true,editing,phrasesOpen,pendingCommitInFlight,candidateChoiceInFlight,inputEntryInFlight;
     Undo beforeCaret=new Undo();
@@ -55,7 +59,7 @@ final class DisplayedEditorActions {
     boolean insertEditorText(InputConnection owner,String value){return owner.commitText(value,1);}
     SplitSelection.Snapshot connectionSnapshot(InputConnection owner,boolean privateGuard){
         if(onRead!=null){Runnable action=onRead;onRead=null;action.run();}
-        return new SplitSelection.Snapshot(owner.text,owner.caret,owner.caret);
+        return new SplitSelection.Snapshot(owner.text,owner.anchor < 0 ? owner.caret : owner.anchor,owner.caret);
     }
     static boolean sameVoiceSnapshot(SplitSelection.Snapshot a,SplitSelection.Snapshot b){
         return a!=null&&b!=null&&a.start==b.start&&a.end==b.end&&a.text.equals(b.text);
@@ -92,6 +96,51 @@ final class DisplayedEditorActions {
         acquire.chooseSymbol("√",5,4,acquire.first);
         check(acquire.first.writes==0&&acquire.second.writes==0,"old connection returned by reentrant getter cannot redirect a symbol");
         if(PRODUCTION_HAS_BOUND_WRITER){
+            for (boolean undo : new boolean[]{false, true}) {
+                for (String notice : new String[]{"match", "repeat", "return", "compose", "active"}) {
+                    DisplayedEditorActions late = new DisplayedEditorActions();
+                    SplitSelection.Snapshot expected = late.connectionSnapshot(late.first, true);
+                    late.onRead = () -> late.onRead = () -> {
+                        if (notice.equals("match")) late.preeditSelection.beginNotice(8, 8, false);
+                        if (notice.equals("repeat") || notice.equals("return"))
+                            late.preeditSelection.beginNotice(1, 1, false);
+                        if (notice.equals("return")) late.preeditSelection.beginNotice(8, 8, false);
+                        if (notice.equals("compose")) {
+                            late.preeditSelection.beginNotice(8, 8, true);
+                            late.preeditSelection.beginNotice(8, 8, false);
+                        }
+                        if (notice.equals("active")) late.composing = true;
+                    };
+                    boolean ok = late.displayed(expected, undo ? "" : "X", undo ? 3 : 0, () -> true);
+                    boolean allow = notice.equals("match");
+                    String wanted = !allow ? "ORIGINAL" : undo ? "ORIGI" : "ORIGINALX";
+                    check(ok == allow && late.first.writes == (allow ? 1 : 0)
+                            && late.first.text.equals(wanted) && !late.pendingCommitInFlight,
+                            "final read " + notice + (undo ? " undo" : " insertion"));
+                }
+            }
+            for (boolean reverse : new boolean[]{false, true}) {
+                for (String notice : new String[]{"quiet", "match", "different", "return", "composing"}) {
+                    DisplayedEditorActions edit = new DisplayedEditorActions();
+                    int start = reverse ? 5 : 2, end = reverse ? 2 : 5;
+                    edit.first.anchor = start;
+                    edit.first.caret = end;
+                    SplitSelection.Snapshot expected = edit.connectionSnapshot(edit.first, true);
+                    edit.composing = notice.equals("composing");
+                    edit.onRead = () -> edit.onRead = () -> {
+                        if (notice.equals("different") || notice.equals("return"))
+                            edit.preeditSelection.beginNotice(start, end + 1, false);
+                        if (notice.equals("match") || notice.equals("return"))
+                            edit.preeditSelection.beginNotice(start, end, false);
+                    };
+                    boolean ok = edit.displayed(expected, "X", 0, () -> true);
+                    boolean allow = notice.equals("quiet") || notice.equals("match");
+                    check(ok == allow && edit.first.writes == (allow ? 1 : 0)
+                            && edit.first.text.equals(allow ? "ORXNAL" : "ORIGINAL")
+                            && !edit.pendingCommitInFlight,
+                            "selection " + start + ".." + end + " " + notice);
+                }
+            }
             DisplayedEditorActions association=new DisplayedEditorActions();
             SplitSelection.Snapshot initial=association.connectionSnapshot(association.first,true);
             check(association.displayed(initial," suffix",0,()->true)&&association.first.text.equals("ORIGINAL suffix")&&

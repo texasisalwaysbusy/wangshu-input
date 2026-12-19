@@ -66,7 +66,7 @@ for name, value in files.items():
     path.write_text(value)
     paths.append(path)
 sources = [src / name for name in ['PersonalPhraseAssociation.java', 'PersonalPhraseSuggestions.java', 'MathAssociation.java', 'ContextMathCandidates.java', 'SplitSelection.java']]
-tests = [root / 'AssociationCancellationChecks.java', root / 'DeadlineCheck.java']
+tests = [root / 'AssociationCancellationChecks.java', root / 'DeadlineCheck.java', root / 'AssociationUndoChecks.java']
 receipt = {'scope': 'Actual controllers and pure providers; synthetic Looper/Handler, clock and editor. Android NOT_RUN',
            'variant': variant,
            'sha256': {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in sources + [src / 'WangshuIme.java', *tests, Path(__file__)]}}

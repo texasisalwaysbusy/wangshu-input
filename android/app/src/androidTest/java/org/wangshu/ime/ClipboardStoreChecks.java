@@ -96,11 +96,38 @@ final class ClipboardStoreChecks {
         }
     }
 
+    private static void reopenEditor(File folder) throws Exception {
+        File file = new File(folder, "clipboard-editor-" + UUID.randomUUID() + ".json");
+        ClipboardStore history = new ClipboardStore(file);
+        long now = System.currentTimeMillis();
+        history.add("older", now - 10 * ClipboardStore.DAY, 30);
+        String older = history.list(now, 30).getJSONObject(0).getString("id");
+        history.add("newer", now, 30);
+        String newer = history.list(now, 30).getJSONObject(0).getString("id");
+        byte[] before = java.nio.file.Files.readAllBytes(file.toPath());
+        try {
+            history.textForEdit(older, 7);
+            throw new AssertionError("expired source was shown");
+        } catch (ClipboardStore.StaleEntryException expected) {
+            check("newer".equals(history.textForEdit(newer, 1))
+                            && Arrays.equals(before, java.nio.file.Files.readAllBytes(file.toPath())),
+                    "editor lookup never prunes its source or unrelated history");
+        }
+        check("older".equals(new ClipboardStore(file).textForEdit(older, 30)),
+                "restored retention permits a read-only lookup of the same source");
+        history.pin(older, true);
+        check("older".equals(history.textForEdit(older, 1)),
+                "a pinned source remains available to the editor");
+        history.remove(older, "older", true);
+        check(history.textForEdit(older, 30) == null,
+                "a missing row is distinct from temporarily expired history");
+    }
     static String run(Instrumentation test)throws Exception {
         count=0;log=new StringBuilder();File path=new File(test.getTargetContext().getFilesDir(),"clipboard-checks-"+UUID.randomUUID()+".json");ClipboardStore store=new ClipboardStore(path);long now=100*ClipboardStore.DAY;
         rejectAmbiguousFile(test.getTargetContext().getCacheDir());
         readLegacyHistory(test.getTargetContext().getCacheDir());
         editRetention(test.getTargetContext().getCacheDir());
+        reopenEditor(test.getTargetContext().getCacheDir());
         ClipData plain=ClipData.newPlainText("synthetic clipboard check","数学 α\nEnglish 👩‍🔬");check(ClipboardStore.allowedText(plain,false,false)==null,"recording disabled refuses clipboard text");check(ClipboardStore.allowedText(plain,true,true)==null,"password or private editor refuses history");check(ClipboardStore.allowedText(plain,true,false).equals("数学 α\nEnglish 👩‍🔬"),"enabled normal editor accepts exact multiline Unicode text");
         ClipData sensitive=ClipData.newPlainText("synthetic sensitive flag","TEST-SECRET");PersistableBundle extras=new PersistableBundle();extras.putBoolean("android.content.extra.IS_SENSITIVE",true);sensitive.getDescription().setExtras(extras);check(ClipboardStore.allowedText(sensitive,true,false)==null,"official sensitive-content flag never enters history");
         ClipData uri=new ClipData(new ClipDescription("synthetic URI",new String[]{"text/plain"}),new ClipData.Item(android.net.Uri.parse("content://example.invalid/not-opened")));check(ClipboardStore.allowedText(uri,true,false)==null,"URI reference refused without resolving content provider");

@@ -34,7 +34,8 @@ generated.write_text(fixture.read_text(encoding='utf-8')
 classes = out / 'classes'
 common = ['java', '-XX:-UsePerfData']
 compile_result = subprocess.run(common + ['-m', 'jdk.compiler/com.sun.tools.javac.Main', '-encoding', 'UTF-8',
-                                         '-d', str(classes), str(generated), str(src / 'SplitSelection.java')])
+                                         '-d', str(classes), str(generated), str(src / 'SplitSelection.java'),
+                                         str(src / 'PreeditSelection.java')])
 test_code = None
 if compile_result.returncode == 0:
     test_code = subprocess.run(common + ['-cp', str(classes), 'org.wangshu.ime.DisplayedEditorActions']).returncode

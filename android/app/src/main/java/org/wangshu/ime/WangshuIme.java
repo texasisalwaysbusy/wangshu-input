@@ -1587,6 +1587,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         pendingCommitInFlight=true;
         try{
             long selection=emojiSelectionRevision;
+            long notice=preeditSelection.noticeRevision();
             TextWrite bound=new TextWrite(this);
             if(bound.owner!=owner||bound.session!=session||!current.getAsBoolean()||!textWriteCurrent(bound,bound.raw))return false;
             cancelBackspace();
@@ -1601,7 +1602,8 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 if(hostReportsComposing())return false;
                 SplitSelection.Snapshot latest=connectionSnapshot(owner,true);
                 if(hostReportsComposing()||!sameVoiceSnapshot(expected,latest)
-                        ||!textWriteFields(bound,bound.raw)||selection!=emojiSelectionRevision)return false;
+                        ||!textWriteFields(bound,bound.raw)||selection!=emojiSelectionRevision
+                        ||!preeditSelection.stableSelectionSince(notice,expected.start,expected.end))return false;
             }
             if(deleteBefore>0)return owner.deleteSurroundingText(deleteBefore,0);
             if(!insertEditorText(owner,value))return false;

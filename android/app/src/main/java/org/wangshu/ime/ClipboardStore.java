@@ -120,6 +120,23 @@ final class ClipboardStore {
         }catch(JSONException error){throw new IOException("历史读取失败",error);}
         throw new StaleEntryException();
     }
+    // Editor recreation must never prune the source or other history. A missing
+    // row is final. An expired one may become visible if the policy is restored.
+    synchronized String textForEdit(String id, int days) throws IOException {
+        ensureReady();
+        try {
+            for (int i = 0; i < rows.length(); i++) {
+                JSONObject row = rows.getJSONObject(i);
+                if (!row.getString("id").equals(id)) continue;
+                String text = row.getString("text");
+                checkLive(id, text, System.currentTimeMillis(), days);
+                return text;
+            }
+            return null;
+        } catch (JSONException invalid) {
+            throw new IOException("历史读取失败", invalid);
+        }
+    }
     synchronized JSONArray list(long now,int days)throws IOException {ensureReady();JSONArray current=visible(now,days);if(current.length()!=rows.length())save(current);return current;}
     synchronized boolean add(String value,long now,int days)throws IOException {
         ensureReady();PersonalStore.text(value,MAX_TEXT,true);JSONArray fresh=visible(now,days),next=new JSONArray();boolean pin=false;String id=UUID.randomUUID().toString();try{for(int i=0;i<fresh.length();i++){JSONObject item=fresh.getJSONObject(i);if(value.equals(item.getString("text"))){pin=item.getBoolean("pinned");id=item.getString("id");now=Math.max(now,item.getLong("at"));}else next.put(item);}if(next.length()>=MAX_ENTRIES){int victim=-1;long oldest=Long.MAX_VALUE;for(int i=0;i<next.length();i++){JSONObject item=next.getJSONObject(i);if(!item.getBoolean("pinned")&&item.getLong("at")<oldest){victim=i;oldest=item.getLong("at");}}if(victim<0)return false;next.remove(victim);}JSONArray ordered=new JSONArray().put(new JSONObject().put("id",id).put("text",value).put("at",now).put("pinned",pin));for(int i=0;i<next.length();i++)ordered.put(next.getJSONObject(i));save(ordered);return true;}catch(JSONException e){throw new IOException("历史保存失败",e);}
