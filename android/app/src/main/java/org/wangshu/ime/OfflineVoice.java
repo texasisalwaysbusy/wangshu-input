@@ -63,11 +63,27 @@ final class OfflineVoice {
     static String transcribe(Context c,float[] samples,int sampleRate){
         synchronized(OfflineVoice.class){OnlineRecognizer r=recognizer(c);OnlineStream s=r.createStream("");try{s.acceptWaveform(samples,sampleRate);s.acceptWaveform(new float[sampleRate/2],sampleRate);s.inputFinished();while(r.isReady(s))r.decode(s);return r.getResult(s).getText().trim();}finally{s.release();}}
     }
-    interface Capture extends AutoCloseable {void start();int read(short[] samples);void stop();void close();}
+    interface Capture extends AutoCloseable {
+        default void validate() { }
+        void start();
+        int read(short[] samples);
+        void stop();
+        void close();
+    }
     interface CaptureFactory {Capture create()throws Exception;}
     private static final class Microphone implements Capture {
         private final AudioRecord audio;
-        @android.annotation.SuppressLint("MissingPermission") Microphone(){int min=AudioRecord.getMinBufferSize(16000,AudioFormat.CHANNEL_IN_MONO,AudioFormat.ENCODING_PCM_16BIT);if(min<=0)throw new IllegalStateException("audio format");audio=new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION,16000,AudioFormat.CHANNEL_IN_MONO,AudioFormat.ENCODING_PCM_16BIT,Math.max(min*2,16000));if(audio.getState()!=AudioRecord.STATE_INITIALIZED){audio.release();throw new IllegalStateException("microphone unavailable");}}
+        @android.annotation.SuppressLint("MissingPermission")
+        Microphone(){
+            int min=AudioRecord.getMinBufferSize(16000,AudioFormat.CHANNEL_IN_MONO,AudioFormat.ENCODING_PCM_16BIT);
+            if(min<=0)throw new IllegalStateException("audio format");
+            audio=new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION,16000,
+                    AudioFormat.CHANNEL_IN_MONO,AudioFormat.ENCODING_PCM_16BIT,Math.max(min*2,16000));
+        }
+        public void validate(){
+            if(audio.getState()!=AudioRecord.STATE_INITIALIZED)
+                throw new IllegalStateException("microphone unavailable");
+        }
         public void start(){
             audio.startRecording();
             if(audio.getRecordingState()!=AudioRecord.RECORDSTATE_RECORDING)
@@ -245,7 +261,7 @@ final class OfflineVoice {
             try{
                 recording.stop();
                 return true;
-            }catch(RuntimeException|LinkageError unconfirmed){
+            }catch(RuntimeException|LinkageError|OutOfMemoryError unconfirmed){
                 captureFault("本地录音停止未确认，请核对系统麦克风指示");
                 return false;
             }
@@ -255,7 +271,7 @@ final class OfflineVoice {
             Capture audio=recording;
             recording=null;
             try{audio.close();}
-            catch(RuntimeException|LinkageError unconfirmed){
+            catch(RuntimeException|LinkageError|OutOfMemoryError unconfirmed){
                 captureReleaseUnconfirmed=true;
                 captureFault(RELEASE_NOT_CONFIRMED);
             }
@@ -335,6 +351,9 @@ final class OfflineVoice {
             watchResource();
             Capture audio=factory.create();
             synchronized(captureLock){recording=audio;}
+            if(cancelled||finish)return "";
+            // The task must own cleanup before validation can fail.
+            audio.validate();
             if(cancelled||finish)return "";
             try(CaptureDecoder decoder=new CaptureDecoder(recognizer)){
                 try{

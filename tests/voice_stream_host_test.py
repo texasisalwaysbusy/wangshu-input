@@ -33,10 +33,38 @@ public static void sleep(long millis){try{Thread.sleep(millis);}catch(Interrupte
     'android/media/MediaRecorder.java': 'package android.media; public class MediaRecorder {public static class AudioSource {public static final int VOICE_RECOGNITION=1;}}',
     'android/media/AudioRecord.java': '''package android.media; public class AudioRecord {
 public static final int STATE_INITIALIZED=1,RECORDSTATE_STOPPED=1,RECORDSTATE_RECORDING=3;
-public AudioRecord(int a,int b,int c,int d,int e){throw new AssertionError("No microphone permitted");}
-public static int getMinBufferSize(int a,int b,int c){return 16000;}public int getState(){return 1;}
-public int getRecordingState(){return RECORDSTATE_STOPPED;}
-public void startRecording(){}public int read(short[] a,int b,int c){return -1;}public void stop(){}public void release(){}}''',
+// Only the dedicated recorder subprocess can arm this synthetic device.
+public static String scenario;
+public static int opens, starts, reads, stops, releases;
+public static final java.util.concurrent.CountDownLatch inRead=new java.util.concurrent.CountDownLatch(1);
+public static final java.util.concurrent.CountDownLatch stopped=new java.util.concurrent.CountDownLatch(1);
+public AudioRecord(int a,int b,int c,int d,int e){
+ if(scenario==null)throw new AssertionError("No microphone permitted");
+ opens++;
+}
+public static int getMinBufferSize(int a,int b,int c){return 16000;}
+public int getState(){return scenario.startsWith("init-")?0:STATE_INITIALIZED;}
+public int getRecordingState(){return stops==0?RECORDSTATE_RECORDING:RECORDSTATE_STOPPED;}
+public void startRecording(){starts++;}
+public int read(short[] a,int b,int c){
+ if(++reads==1)return c;
+ inRead.countDown();
+ try{
+  if(!stopped.await(5,java.util.concurrent.TimeUnit.SECONDS))throw new AssertionError("Missing driver stop");
+ }catch(InterruptedException e){throw new AssertionError(e);}
+ return -3;
+}
+public void stop(){
+ stops++;
+ stopped.countDown();
+ if(scenario.equals("stop-oom"))throw new OutOfMemoryError("synthetic stop");
+}
+public void release(){
+ releases++;
+ if(scenario.equals("init-release"))throw new IllegalStateException("synthetic init cleanup");
+ if(scenario.equals("close-oom"))throw new OutOfMemoryError("synthetic close");
+}
+}''',
     'com/k2fsa/sherpa/onnx/OnlineModelConfig.java': '''package com.k2fsa.sherpa.onnx;
 public class OnlineModelConfig {public void setTokens(String s){}public void setModelType(String s){}
 public void setNumThreads(int n){}public void setProvider(String s){}public OnlineModelConfig getTransducer(){return this;}
@@ -81,6 +109,7 @@ static void verifyForLoad(Context c)throws java.io.IOException{
 static File folder(Context c){return new File("unused-model-double");}}''',
     'org/wangshu/ime/VoiceStreamChecks.java': '''package org.wangshu.ime;
 import android.content.Context;import android.os.Handler;import android.os.SystemClock;
+import android.media.AudioRecord;
 import com.k2fsa.sherpa.onnx.OnlineRecognizer;
 import com.k2fsa.sherpa.onnx.OnlineStream;
 import java.util.concurrent.CountDownLatch;
@@ -655,8 +684,61 @@ public class VoiceStreamChecks {
   require(events.results==0&&events.failures==0&&source.closed,"Cancellation after early preview cannot commit");
   System.out.println("PASS first nonempty capture block and cancellation");
  }
+ static class TerminalEvents extends Events {
+  String error="";
+  @Override public void partial(String text){partials++;}
+  @Override public void result(String text){results++;transcript=text;}
+  @Override public void failure(String text){failures++;error=text;}
+ }
+ static void recorderCase(Context context,String scenario,boolean cancel)throws Exception {
+  boolean badInit=scenario.startsWith("init-");
+  boolean badStop=scenario.equals("stop-oom");
+  boolean badRelease=scenario.equals("init-release")||scenario.equals("close-oom");
+  boolean healthy=scenario.equals("healthy");
+  AudioRecord.scenario=scenario;
+  TerminalEvents first=new TerminalEvents();
+  OfflineVoice.Task task=new OfflineVoice.Task(context,first); // Actual Microphone wrapper.
+  task.start();
+  try {
+   if(!badInit){
+    require(AudioRecord.inRead.await(3,TimeUnit.SECONDS),"Second read entered");
+    task.finish(); // Only the independent stop can release this read.
+   }
+   require(task.awaitStopped(3000),"Recorder worker retired");
+  } finally {
+   AudioRecord.stopped.countDown();
+  }
+  // Cancel after the terminal callback has been posted but before the UI dispatches it.
+  if(cancel){task.cancel();task.cancel();}
+  Source next=new Source();next.fail=true;
+  int[] factories={0};
+  TerminalEvents following=new TerminalEvents();
+  OfflineVoice.Task probe=new OfflineVoice.Task(context,following,()->{factories[0]++;return next;});
+  probe.start();
+  require(probe.awaitStopped(3000),"Next request terminated");
+  Handler.drain();
+  task.cancel();Handler.drain();
+  System.out.println("RECORDER "+scenario+" cancel="+cancel+" results="+first.results+
+      " failures="+first.failures+" warnings="+first.warnings+" stops="+AudioRecord.stops+
+      " releases="+AudioRecord.releases+" nextFactories="+factories[0]);
+  require(AudioRecord.opens==1&&AudioRecord.releases==1&&AudioRecord.starts==(badInit?0:1)
+      &&AudioRecord.reads==(badInit?0:2)&&AudioRecord.stops==(badInit?0:1),"Single owner cleanup");
+  require(first.partials==0&&first.states.isEmpty(),"Retired recording callbacks expired");
+  require(first.results==(!cancel&&healthy?1:0)&&first.failures==(!cancel&&!healthy?1:0)
+      &&first.warnings==(cancel&&(badStop||badRelease)?1:0),"Wrong terminal event or cleanup warning");
+  if(!cancel&&healthy)require("synthetic hypothesis".equals(first.transcript),"Healthy final result");
+  if(!cancel&&badStop)require(first.error.contains("停止未确认"),"Explicit stop failure");
+  if(!cancel&&badRelease)require(first.error.contains("释放未确认"),"Explicit release failure");
+  require(factories[0]==(badRelease?0:1)&&next.starts==factories[0]&&next.closes==factories[0],
+      "Only an unconfirmed release must block reopening");
+  require(following.failures==1&&following.results==0&&following.warnings==0
+      &&following.error.contains("释放未确认")==badRelease,"Independent next request");
+ }
  public static void main(String[] args)throws Exception {
   Context context=new Context();
+  if(args.length==3&&args[0].equals("recorder")){
+   recorderCase(context,args[1],Boolean.parseBoolean(args[2]));return;
+  }
   if(args.length==1&&args[0].equals("watch")){watchCases(context);return;}
   if(args.length==1&&args[0].equals("cancel-close")){cancelledCleanup(context,true);return;}
   if(args.length==0)firstNonempty(context);endDuringStreamCreation(context,true);endDuringStreamCreation(context,false);
@@ -734,6 +816,9 @@ jni_options = ["-Xcheck:jni", f"-Djava.library.path={jni_directory}"] if jni_dir
 # An unconfirmed release permanently blocks the next capture in this process.
 checks = [('VoiceStreamChecks', ['watch']), ('VoicePreviewDeliveryChecks', []), ('VoiceStreamChecks', ['cancel-close']),
           ('VoiceStreamChecks', ['jni'] if jni_directory is not None else [])]
+checks += [('VoiceStreamChecks', ['recorder', scenario, cancel])
+           for scenario in ('healthy', 'init-clean', 'init-release', 'stop-oom', 'close-oom')
+           for cancel in ('false', 'true')]
 failed = []
 for name, extra in checks:
     run = subprocess.run(['java', '-XX:-UsePerfData', *jni_options, '-cp', str(classes), 'org.wangshu.ime.' + name, *extra])
