@@ -447,12 +447,29 @@ int main(int argc,char** argv){
   expect(f.enter()&&f.c->doc.value==L"beforespeechafter"&&f.c->doc.textWrites==1);
   expect(!TextServiceTestAccess::hasVoice(f.s)&&!TextServiceTestAccess::recovery(f.s));
  });
+ test("deferred confirmation without the requested write lock preserves speech and never writes",[]{
+  for(bool foreign:{false,true}){
+   Fixture f;f.stage();f.c->deferred=true;
+   expect(TextServiceTestAccess::click(f.s,f.c,"speech"));
+   if(foreign)f.c->writeClient=204;
+   const auto replies=f.c->flush();
+   f.c->writeClient.reset();
+   expect(replies.size()==1&&FAILED(replies.front()));
+   expect(!TextServiceTestAccess::hasVoice(f.s)&&TextServiceTestAccess::recovery(f.s));
+   expect(f.c->doc.textWrites==0&&f.c->doc.value==L"beforeafter"&&f.c->doc.cursor==6);
+  }
+ });
  test("failed async confirmation cannot be clicked again and Escape releases the next review",[]{
   Fixture f;f.stage();f.c->deferred=true;
   f.c->doc.afterWrite=[&]{f.c->doc.value=L"beforeafter";};
   f.c->doc.writeThenFail=true;
   expect(TextServiceTestAccess::click(f.s,f.c,"speech"));
+  // Only this delayed read-write edit has been granted our TSF client lock.
+  expect(!f.c->writeClient && f.c->queued.size()==1);
+  f.c->writeClient=203;
   const auto replies=f.c->flush();
+  f.c->writeClient.reset();
+  expect(f.c->doc.textWrites==1&&f.c->doc.value==L"beforeafter");
   expect(replies.size()==1&&FAILED(replies.front())&&TextServiceTestAccess::hasVoice(f.s));
   expect(!TextServiceTestAccess::click(f.s,f.c,"speech")&&f.c->flush().empty()&&f.c->doc.textWrites==1);
   BOOL eat=FALSE;
