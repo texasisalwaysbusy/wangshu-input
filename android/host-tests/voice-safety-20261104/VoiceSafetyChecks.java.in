@@ -6,14 +6,15 @@ import java.util.function.BooleanSupplier;
 public final class WangshuIme extends VoiceContext {
     private static final class EditorInfo {
         int fieldId = 1, inputType = 1, imeOptions, actionId;
-        String fieldName = "synthetic", packageName = "test";
+        String fieldName = "synthetic", packageName = "test", link;
     }
     private EditorInfo info = new EditorInfo();
     private EntryField voiceField = new EntryField(info);
     private String voiceConnectionId;
+    private InputConnection voiceCommitOwner;
     // Ordinary external editor. The opted-in editor is covered separately.
     private static final class VoiceEditChannel {
-        static String connection(EditorInfo info) { return null; }
+        static String connection(EditorInfo info) { return info == null ? null : info.link; }
         static String issue(String id, int start) { throw new AssertionError("no editor opt-in"); }
         static boolean send(InputConnection owner, String tag, String value, SplitSelection.Snapshot expected,
                             java.util.function.BooleanSupplier active) {
@@ -517,7 +518,232 @@ public final class WangshuIme extends VoiceContext {
                     voiceNoticeCase(event, when, action);
     }
 
+    // One selection callback is the only evidence of a temporary change.
+    // The same connection, selection, text and old metadata are then reused.
+    static void transientVoiceScope() {
+        for (String path : new String[]{"holding","waiting","review","undo","toolbar","system","dispatch",
+                    "start-read","release-task","release-read"})
+            for (String change : new String[]{"same","equal","unavailable","field","name","package",
+                    "action","password","options","link","connection","disconnected"})
+                for (VoiceHoldController.RightAction side : new VoiceHoldController.RightAction[]{
+                        VoiceHoldController.RightAction.KEEP_TEXT, VoiceHoldController.RightAction.NEWLINE}) {
+                    boolean valid = change.equals("same") || change.equals("equal");
+                    boolean newline = side == VoiceHoldController.RightAction.NEWLINE;
+                    WangshuIme h = subject();
+                    Editor e = (Editor)h.connection;
+                    String label = "transient voice " + path + " " + change + " " + side;
+                    String text = newline ? "voice\n" : "voice";
+                    Runnable signal = () -> {
+                        EditorInfo original = h.info;
+                        EditorInfo next = new EditorInfo();
+                        switch (change) {
+                            case "field" -> next.fieldId++;
+                            case "name" -> next.fieldName = "second";
+                            case "package" -> next.packageName = "other";
+                            case "action" -> next.actionId++;
+                            case "password" -> next.inputType = 129;
+                            case "options" -> next.imeOptions = 0x1000000;
+                            case "link" -> next.link = "next";
+                        }
+                        h.info = change.equals("same") ? original : change.equals("unavailable") ? null : next;
+                        InputConnection bound = h.connection;
+                        if (change.equals("connection")) h.connection = new Editor();
+                        if (change.equals("disconnected")) h.connection = null;
+                        int reads = e.reads;
+                        try {
+                            h.onUpdateSelection(e.start,e.end,e.start,e.end,-1,-1);
+                        } finally {
+                            h.info = original;
+                            h.connection = bound;
+                        }
+                        check(reads == e.reads, label + " no added text read");
+                    };
+                    switch (path) {
+                        case "start-read", "release-task", "release-read" -> {
+                            if (path.equals("start-read")) e.onRead = signal;
+                            VoiceHoldController.Token token = hold(h, side);
+                            OfflineVoice.Task task = h.heldVoice == null ? null : h.heldVoice.task;
+                            if (path.equals("start-read"))
+                                check(valid == (task != null), label + " actual capture ownership");
+                            if (task != null) {
+                                h.voiceHold.up(token, 1, 220, 20, 700);
+                                if (path.equals("release-task")) task.onCancel = signal;
+                                if (path.equals("release-read")) e.onRead = signal;
+                                task.listener.result("voice");
+                                task.listener.result("late");
+                            }
+                            check(e.writes == (valid ? 1 : 0) && h.voiceReview == null
+                                    && e.text.equals("old|" + (valid ? text : ""))
+                                    && !h.voiceHold.busy() && h.heldVoice == null,
+                                    label + " no revived result");
+                        }
+                        case "holding", "waiting" -> {
+                            VoiceHoldController.Token t = hold(h,side);
+                            OfflineVoice.Task task = h.heldVoice.task;
+                            task.listener.partial("draft");
+                            boolean waiting = path.equals("waiting");
+                            if (waiting) h.voiceHold.up(t,1,220,20,700);
+                            signal.run();
+                            check(valid ? h.heldVoice != null && task.cancels == 0 :
+                                    h.heldVoice == null && task.cancels == 1 && !h.voiceHold.busy(),
+                                    label + " immediate retirement");
+                            if (!waiting) h.voiceHold.up(t,1,220,20,700);
+                            task.listener.result("voice");
+                            task.listener.result("late");
+                            check(e.writes == (valid ? 1 : 0) && h.voiceReview == null && h.heldVoice == null
+                                    && e.text.equals("old|" + (valid ? text : "")), label + " late result");
+                        }
+                        case "review" -> {
+                            h.showVoiceReview(text,"test",e,h.inputSession,true);
+                            long rev = h.voiceReviewRevision;
+                            signal.run();
+                            h.insertVoiceReview(rev);
+                            check(e.writes == (valid ? 1 : 0) && h.voiceReview == null
+                                    && e.text.equals("old|" + (valid ? text : "")),label + " stale preview");
+                        }
+                        case "undo" -> {
+                            e.ime = h;
+                            h.attemptVoiceCommit(text,e,connectionSnapshot(e),h.inputSession);
+                            VoiceCommitUndo saved = h.voiceUndo;
+                            check(saved != null && e.writes == 1,label + " prepared");
+                            signal.run();
+                            h.undoVoiceInsertion(saved,h.inputSession,e);
+                            check(e.deletes == (valid ? 1 : 0) && e.text.equals("old|" + (valid ? "" : text)),
+                                    label + " undo lifetime");
+                        }
+                        case "toolbar" -> {
+                            OfflineVoice.Task task = new OfflineVoice.Task(h,null);
+                            h.toolbarVoice = new ToolbarVoice(e,h.inputSession,VoiceResultPolicy.RAW);
+                            h.offlineTask = task;
+                            signal.run();
+                            check(valid ? h.offlineTask == task && task.cancels == 0 :
+                                    h.offlineTask == null && task.cancels == 1,label + " release local");
+                        }
+                        case "system" -> {
+                            SpeechRecognizer task = new SpeechRecognizer();
+                            h.toolbarVoice = new ToolbarVoice(e,h.inputSession,VoiceResultPolicy.RAW);
+                            h.recognizer = task;
+                            signal.run();
+                            check(valid ? h.recognizer == task && task.cancels == 0 :
+                                    h.recognizer == null && task.cancels == 1 && task.destroys == 1,
+                                    label + " release system");
+                        }
+                        case "dispatch" -> {
+                            SplitSelection.Snapshot pos = connectionSnapshot(e);
+                            e.callbackRead=e.reads+1;
+                            e.onRead=signal;
+                            h.attemptVoiceCommit(text,e,pos,h.inputSession);
+                            check(e.writes == (valid ? 1 : 0) && h.voiceReview == null
+                                    && e.text.equals("old|" + (valid ? text : "")),label + " guarded dispatch");
+                        }
+                    }
+                }
+    }
+
+    static void nestedVoiceScope() {
+        for (boolean next : new boolean[]{true,false}) {
+            WangshuIme h = subject();
+            Editor a = (Editor)h.connection;
+            Editor b = new Editor();
+            VoiceHoldController.Token first = hold(h,VoiceHoldController.RightAction.KEEP_TEXT);
+            OfflineVoice.Task old = h.heldVoice.task;
+            old.onCancel = () -> {
+                old.listener.partial("late");
+                old.listener.result("late");
+                if (next) {
+                    h.inputSession++;
+                    h.connection = b;
+                    h.info = new EditorInfo();
+                    h.voiceField = new EntryField(h.info);
+                    h.voiceHold.bindInputSession(h.inputSession);
+                    h.showVoiceReview("fresh","test",b,h.inputSession,true);
+                }
+            };
+            h.info.fieldId++;
+            h.onUpdateSelection(4,4,4,4,-1,-1);
+            h.voiceHold.up(first,1,220,20,700);
+            old.listener.result("late");
+            check(old.cancels==1 && a.writes==0 && b.writes==0 && !h.voiceHold.busy()
+                    && (next ? "fresh".equals(h.voiceReview) : h.voiceReview==null),
+                    "voice target cancellation respects nested session "+next);
+            if (next) {
+                h.insertVoiceReview(h.voiceReviewRevision);
+                check(a.writes==0 && b.writes==1 && b.text.equals("old|fresh"),
+                        "new session remains usable after old cancellation");
+            }
+        }
+    }
+
+    static void nestedReadback() {
+        for(String when:new String[]{"start-read","release-task","release-read","dispatch-read","connection-probe"})
+        for(String field:new String[]{"same","new-session","new-connection"})
+        for(String action:new String[]{"review","hold","finished"}) {
+            WangshuIme h=ownerSubject();
+            Editor first=(Editor)h.connection;
+            Editor next=field.equals("same")?first:new Editor();
+            next.ime=h;
+            String label="NESTED "+when+" "+field+" "+action;
+            boolean[] fired={false};
+            VoiceHoldController.Token[] after={null};
+            Runnable callback=()->{
+                fired[0]=true;
+                if(field.equals("new-session")) {
+                    h.inputSession++;
+                    h.voiceField=null;
+                    h.cancelVoice();
+                    h.info=new EditorInfo();
+                    h.voiceField=new EntryField(h.info);
+                    h.voiceHold.bindInputSession(h.inputSession);
+                } else if(h.voiceHold.busy()) {
+                    h.voiceHold.cancel(VoiceHoldController.CancelReason.USER_ABORT);
+                }
+                h.connection=next;
+                if(action.equals("review"))h.showVoiceReview("fresh","synthetic",next,h.inputSession,true);
+                else {
+                    after[0]=begin(h);
+                    if(action.equals("finished"))finish(h,after[0],"fresh");
+                }
+                h.onUpdateSelection(next.start,next.end,next.start,next.end,-1,-1);
+            };
+            if(when.equals("start-read"))first.onRead=callback;
+            VoiceHoldController.Token old=hold(h,VoiceHoldController.RightAction.KEEP_TEXT);
+            if(!when.equals("start-read")) {
+                OfflineVoice.Task t=h.heldVoice.task;
+                h.voiceHold.up(old,1,220,20,700);
+                if(when.equals("release-task"))t.onCancel=callback;
+                if(when.equals("release-read"))first.onRead=callback;
+                if(when.equals("dispatch-read")){first.callbackRead=first.reads+2;first.onRead=callback;}
+                if(when.equals("connection-probe"))h.onConnection=callback;
+                t.listener.result("stale");t.listener.result("late");
+            }
+            check(fired[0]&&h.voiceCommitOwner==null&&!h.voiceCommitInFlight,label+" no surviving old guard");
+            if(action.equals("hold")&&h.heldVoice!=null)finish(h,after[0],"fresh");
+            if("fresh".equals(h.voiceReview))h.insertVoiceReview(h.voiceReviewRevision);
+            check("old|fresh".equals(next.text)&&next.writes==1&&h.voiceUndo!=null
+                    &&(first==next||first.writes==0)&&h.heldVoice==null&&h.voiceReview==null,label+" fresh only");
+        }
+        for(String moment:new String[]{"after-start","after-release"}) {
+            WangshuIme h=ownerSubject();Editor e=(Editor)h.connection;
+            boolean[] fired={false};
+            Runnable signal=()->{
+                fired[0]=true;
+                h.connection=new Editor();
+                h.onUpdateSelection(e.start,e.end,e.start,e.end,-1,-1);
+                h.connection=e;
+            };
+            if(moment.equals("after-start"))e.onRead=()->h.onConnection=signal;
+            VoiceHoldController.Token t=hold(h,VoiceHoldController.RightAction.KEEP_TEXT);
+            if(h.heldVoice!=null){
+                if(moment.equals("after-release"))e.onRead=()->h.onConnection=signal;
+                finish(h,t,"stale");
+            }
+            check(fired[0]&&e.writes==0&&h.voiceReview==null,"AFTER-READ "+moment);
+        }
+    }
     public static void main(String[] args){
+        nestedReadback();
+        transientVoiceScope();
+        nestedVoiceScope();
         voiceNoticeRaces();
         reusedHold();
         ownership();startRaces();snapshots();toolbar();gestures();commitFaults();additionalRaces();System.out.println("RESULT pass="+passed+" fail="+failed+"; synthetic host only, Android/Chrome/microphone NOT_RUN");if(failed>0)System.exit(1);}

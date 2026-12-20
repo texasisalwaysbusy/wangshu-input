@@ -185,8 +185,14 @@ final class PersonalStore {
     private static JSONObject parseJson(String decoded)throws IOException {
         return parseJson(decoded, false);
     }
+    // Only external imports may carry a single UTF-8 marker. Validate size
+    // and encoding first. Exact previews still bind the original bytes.
+    private static String decodeExternal(byte[] source) throws IOException {
+        String decoded = decode(source);
+        return decoded.startsWith("\uFEFF") ? decoded.substring(1) : decoded;
+    }
     static JSONObject parseExact(byte[] source) throws IOException {
-        return parseJson(decode(source), true);
+        return parseJson(decodeExternal(source), true);
     }
     private static JSONObject parseJson(String decoded, boolean exact) throws IOException {
         new JsonSyntax(decoded).validate();
@@ -248,7 +254,7 @@ final class PersonalStore {
         ImportData(JSONObject value,String name){data=value;format=name;}
     }
     static ImportData importFile(byte[] bytes)throws IOException {
-        String decoded=decode(bytes);if(decoded.startsWith("\uFEFF"))decoded=decoded.substring(1);
+        String decoded = decodeExternal(bytes);
         String trimmed=decoded.trim();if(trimmed.startsWith("{")||trimmed.startsWith("["))return new ImportData(parseJson(decoded),"JSON");
         return new ImportData(parseTsv(decoded),"TSV");
     }

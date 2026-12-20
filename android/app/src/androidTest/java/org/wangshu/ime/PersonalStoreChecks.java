@@ -50,6 +50,27 @@ final class PersonalStoreChecks {
         check(Arrays.equals(empty.export(), new PersonalStore(path).export()),
                 "confirmed complete V2 survives reopening");
         rejects(() -> current.confirmExact(accepted, blank), "duplicate restore confirmation");
+
+        // A marked external backup is valid, but adding or removing its
+        // marker after review must invalidate the confirmation.
+        current.putPhrase(-1, "行一\uFEFF行二", "line");
+        byte[] full = current.confirmBackup(current.prepareBackup(false), false);
+        String json = new String(full, StandardCharsets.UTF_8);
+        byte[] marked = utf8("\uFEFF" + json);
+        byte[] prior = Files.readAllBytes(path.toPath());
+        rejects(() -> current.prepareExact(utf8("\uFEFF\uFEFF" + json)), "duplicate external marker");
+        rejects(() -> current.prepareExact(utf8(" \uFEFF" + json)), "misplaced external marker");
+        rejects(() -> current.prepareExact(utf8("\uFEFF" + new String(empty.export(), StandardCharsets.UTF_8))),
+                "marked V1 cannot replace the local dictionary");
+        PersonalStore.ExactPreview markedPlan = current.prepareExact(marked);
+        rejects(() -> current.confirmExact(markedPlan, full), "removing the marker changes the selected file");
+        check(Arrays.equals(prior, Files.readAllBytes(path.toPath())),
+                "rejected marked previews preserve the current file");
+        PersonalStore target = new PersonalStore(new File(folder, "marked-target.json"));
+        target.confirmExact(target.prepareExact(marked), marked);
+        PersonalStore fresh = new PersonalStore(new File(folder, "marked-target.json"));
+        check(Arrays.equals(full, fresh.confirmBackup(fresh.prepareBackup(false), false)),
+                "marked V2 survives exact restore, reopen and export with embedded marker");
     }
 
     private static void portableBackups(File parent) throws Exception {

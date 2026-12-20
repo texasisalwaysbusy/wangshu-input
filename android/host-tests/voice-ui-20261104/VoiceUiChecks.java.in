@@ -74,6 +74,7 @@ public final class VoiceUiChecks {
         void refresh(){throw new AssertionError("Cancellation must only update status, not refresh candidates/associations");}
         void rebuild(){throw new AssertionError("Cancellation must not rebuild keyboard");}
         /* STATUS */
+        Object voiceCommitOwner;
         /* CANCEL */
         /* SETTINGS */
     }

@@ -3209,11 +3209,8 @@ public:
             }
         };
         BOOL own=FALSE,selectionChanged=FALSE;
-        if(!record || context->InWriteSession(client,&own)!=S_OK){
-            ++backspaceEditRevision;
-            invalidateVoicePosition();
-            return S_OK;
-        }
+        const bool classified=record&&context->InWriteSession(client,&own)==S_OK;
+        if(!classified)own=FALSE;
         const auto previousEdit=backspaceEditRevision;
         if(own){
             ++backspaceEditRevision;
@@ -3226,11 +3223,13 @@ public:
             }
             if(!awaitingLetter)return S_OK;
         }
-        bool known=record->GetSelectionStatus(&selectionChanged)==S_OK;
+        bool known=classified&&record->GetSelectionStatus(&selectionChanged)==S_OK;
         const bool selection=known&&selectionChanged;
-        const bool text=editHasUpdates(record,TF_GTP_INCL_TEXT,nullptr,0,known);
+        const bool text=classified&&editHasUpdates(record,TF_GTP_INCL_TEXT,nullptr,0,known);
         const GUID* scopeProperties[]={&GUID_PROP_INPUTSCOPE};
-        const bool scope=editHasUpdates(record,0,scopeProperties,1,known);
+        bool scopeKnown=classified;
+        const bool scope=classified&&editHasUpdates(record,0,scopeProperties,1,scopeKnown);
+        known=known&&scopeKnown;
         if(own){
             // A known empty notification in our own session cannot retarget
             // text. Keep confirmation, undo and deletion guards independent.
@@ -3244,16 +3243,21 @@ public:
             return S_OK;
         }
         if(!known||selection||text||scope)++backspaceEditRevision;
-        if(!selection&&!text&&!scope){
+        // Losing the old caret is not enough when a field may have become
+        // private. Check only its current scope, never the surrounding text.
+        const bool verifySpeechScope=!scopeKnown&&voiceGeneration==voice&&
+            (voiceTarget==context||(!voiceTarget&&!voiceRecovery.empty()));
+        if(!selection&&!text&&!scope&&!verifySpeechScope){
             if(!known)invalidateVoicePosition();
             return S_OK;
         }
-        auto* foreground=focused();
+        // Do not recurse into a second host query during classification.
+        auto* foreground=verifySpeechScope&&editNotificationDepth>1?nullptr:focused();
         const bool focusedHere=foreground==context;
         drop(foreground);
         if(!stillBound())return S_OK;
         bool ordinary=focusedHere;
-        if(scope){
+        if(scope||verifySpeechScope){
             try{ordinary=observeScopeEdit(context,cookie,binding,focusedHere,voice,undo);}
             catch(...){
                 invalidateVoicePosition();

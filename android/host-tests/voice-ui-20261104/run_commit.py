@@ -18,6 +18,7 @@ namespace = {}
 exec(script[script.index("def take("):script.index("fragments=")], namespace)
 text = source.read_text(encoding="utf-8")
 signatures = [
+    "private void observeVoiceSelection(",
     "private static final class EntryField",
     "static boolean sameVoiceSnapshot(", "static boolean voiceCommitVisible(",
     "private boolean voiceScope(", "private void showVoiceReview(", "private void attemptVoiceCommit(",

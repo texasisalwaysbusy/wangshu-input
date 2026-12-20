@@ -18,6 +18,9 @@ public final class VoiceCommitChecks extends SelectionHost {
     private EditorInfo info = new EditorInfo();
     private EntryField voiceField = new EntryField(info);
     private String voiceConnectionId;
+    private InputConnection voiceCommitOwner;
+    private Hooks toolbarVoice;
+    private boolean hasVoiceWork() { return heldVoice != null || voiceReview != null; }
     // Ordinary external editor. The opted-in editor is covered separately.
     private static final class VoiceEditChannel {
         static String connection(EditorInfo info) { return null; }
@@ -43,6 +46,7 @@ public final class VoiceCommitChecks extends SelectionHost {
         Phase phase() { return null; }
     }
     static final class Hooks {
+        InputConnection connection;
         SplitSelection.Snapshot before;
         boolean contextChanged;
         void request() {}

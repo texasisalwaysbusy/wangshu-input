@@ -38,6 +38,7 @@ public class RenderChecks extends Base {
  static class EditorInfo {int actionId,fieldId,inputType,imeOptions;String fieldName,packageName;}
  EditorInfo getCurrentInputEditorInfo(){return new EditorInfo();}
  EntryField preeditField;
+ void observeVoiceSelection(){} // Active tasks are covered by VoiceSafetyChecks.
  static final class Connection {String document="ORIGINAL";boolean accept=true;int writes,finishes,commits;boolean setComposingText(String value,int p){writes++;if(accept)document=value;return accept;}boolean finishComposingText(){finishes++;return true;}boolean commitText(String value,int p){commits++;return accept;}}
  final Connection owner=new Connection();Connection preeditOwner; SplitSelection.Snapshot preeditSnapshot, hostSnapshot;
  boolean pendingCommitInFlight,candidateChoiceInFlight,inputEntryInFlight;

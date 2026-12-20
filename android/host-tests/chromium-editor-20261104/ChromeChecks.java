@@ -665,7 +665,84 @@ public final class ChromeChecks {
    check(ime.password==sensitive&&link.commits==0,"nested input retains new privacy "+sensitive);
   }
  }
+ static void silentKeys(){
+  for(int type:new int[]{129,145,225,18,129|131072,18|4096}){
+   for(boolean pending:new boolean[]{false,true}){
+    for(boolean visible:new boolean[]{false,true}){
+     for(char code:new char[]{'a','1',',',' '}){
+      String label="silent hardware "+type+" "+pending+" "+visible+" "+(int)code;
+      Connection link=new Connection("AZ",1);
+      WangshuIme ime=new WangshuIme(link);
+      ime.visible=visible;
+      if(visible)ime.rebuild();
+      if(pending)ime.type("ni");
+      Runnable stale=ime.captureKey(0);
+      int reads=link.extractions;
+      ime.testInfo.inputType=type;
+      boolean handled=ime.hardware(code);
+      stale.run();
+      check(handled&&ime.password&&ime.suppressClipboardUntilChange&&ime.buffer.length()==0,
+            label+" protect");
+      check(link.extractions==reads&&link.compositions==0,label+" read");
+      check(link.text.equals("A"+code+"Z")&&link.commits==1,label+" literal");
+      int previousWrites=link.commits;
+      ime.testInfo.inputType=1;
+      ime.onStartInput(ime.testInfo,false);
+      ime.hardware('w');
+      check(!ime.password&&ime.buffer.toString().equals("w")&&link.commits==previousWrites,
+            label+" ordinary");
+     }
+    }
+    Connection link=new Connection("AZ",1);
+    WangshuIme ime=new WangshuIme(link);
+    ime.rebuild();
+    if(pending)ime.type("ni");
+    Runnable stale=ime.captureKey(0);
+    int reads=link.extractions;
+    ime.testInfo.inputType=type;
+    if(pending)stale.run();
+    if(pending)check(ime.password&&ime.buffer.length()==0,"silent stale invalidation "+type);
+    if(pending)check(link.commits==0&&link.text.equals("AZ"),"silent stale button "+type);
+    ime.rebuild();
+    ime.captureKey(0).run();
+    check(ime.password&&ime.buffer.length()==0&&link.commits==1&&link.text.equals("AaZ")&&
+          link.extractions==reads,"silent redrawn button "+type+" "+pending);
+   }
+  }
+  for(int type:new int[]{1,17,2,3}){
+   for(boolean noLearning:new boolean[]{false,true}){
+    Connection link=new Connection("AZ",1);
+    WangshuIme ime=new WangshuIme(link);
+    ime.testInfo.inputType=type;
+    if(noLearning)ime.testInfo.imeOptions=EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+    ime.onStartInput(ime.testInfo,false);
+    ime.hardware('w');
+    check(!ime.password&&ime.privateInput()==noLearning&&
+          (type==2||type==3?link.text.equals("AwZ"):ime.buffer.toString().equals("w")),
+          "silent ordinary class "+type+" "+noLearning);
+   }
+  }
+  for(boolean duringRetirement:new boolean[]{false,true}){
+   Connection left=new Connection("AZ",1),right=new Connection("BY",1);
+   WangshuIme ime=new WangshuIme(left);
+   ime.rebuild();
+   ime.type("ni");
+   ime.testInfo.inputType=129;
+   Runnable switchEditor=()->{
+    ime.connection=right;
+    ime.testInfo.inputType=1;
+    ime.onStartInput(ime.testInfo,false);
+    ime.type("wo");
+   };
+   if(duringRetirement)ime.voiceCancelHook=switchEditor;
+   else ime.beforeAction=switchEditor;
+   ime.hardware('a');
+   check(ime.connection==right&&!ime.password&&ime.buffer.toString().equals("wo")&&
+         left.commits==0&&right.commits==0,"silent nested ownership "+duringRetirement);
+  }
+ }
  public static void main(String[] args){
+  silentKeys();
   nestedInputPrivacy();
   surfaceReentryChecks();
   sensitiveViewChecks();

@@ -13,10 +13,10 @@ struct WindowsPersonalTestAccess {
      if(state=="recovery")s->voiceRecovery="saved";
  }
  static bool voiceFlagsMatch(TextService* s,ITfContext* context,
-                             const std::string& state,bool preserve) {
+                             const std::string& state,bool preserve,bool stale=false) {
      const bool bound=preserve&&state!="recovery";
      return s->voiceTarget==(bound?context:nullptr)&&bool(s->voicePosition)==bound&&
-         (!bound||!s->voicePositionEdited)&&s->listening==(preserve&&state=="recording")&&
+         (!bound||s->voicePositionEdited==stale)&&s->listening==(preserve&&state=="recording")&&
          s->voiceReview==(preserve&&state=="review"?"pending":"")&&
          s->voiceRecovery==(preserve&&state=="recovery"?"saved":"")&&
          !s->localVoice.active()&&!s->recognizer&&!s->recoContext;
@@ -1875,7 +1875,70 @@ static int voiceScopeNoticeSuite(){
     return failed||objectCount?1:0;
 }
 
+// The editor reported an edit but the change details are incomplete.
+// Re-read the current scope only. The text and caret remain unchanged.
+static int voiceUnknownScopeSuite(){
+    for(const std::string state:{"recording","review","recovery"}){
+        for(const std::string field:{"ordinary","private","password"}){
+            for(const std::string mode:{"missing","lock-fail","lock-false","updates-fail",
+                                        "selected","first-focus","second-focus","empty","own"}){
+                const bool known=mode=="empty"||mode=="own";
+                const bool lost=mode=="first-focus"||mode=="second-focus";
+                if((known&&field!="ordinary")||(lost&&field!="private"))continue;
+                Fixture f(true);
+                auto* c=f.c;
+                const auto sink=retain(c->editSink);
+                expect(sink!=nullptr);
+                if(state!="recovery")expect(TextServiceTestAccess::beginVoice(f.s,c));
+                WindowsPersonalTestAccess::seedVoiceFlags(f.s,state);
+                expect(WindowsPersonalTestAccess::voiceFlagsMatch(f.s,c,state,true));
+                const auto writes=c->doc.textAttempts;
+                const auto moves=c->doc.selectionAttempts;
+                const auto reads=c->fullReads;
+                auto* document=f.m->document;
+                auto* record=new SelectionEditRecord(mode=="selected",nullptr,
+                                                     known?nullptr:&c->doc);
+                record->failUpdates=mode=="updates-fail"||mode=="selected"||lost;
+                c->scope=field=="private"?IS_PRIVATE:field=="password"?IS_PASSWORD:IS_DEFAULT;
+                c->ownWriteSession=mode=="own";
+                if(mode=="lock-fail")c->lockResult=E_FAIL;
+                if(mode=="lock-false")c->lockResult=S_FALSE;
+                int queries=0;
+                c->onInputScope=[&]{
+                    ++queries;
+                    if(mode=="second-focus")f.m->document=nullptr;
+                };
+                if(mode=="first-focus")f.m->document=nullptr;
+                const auto status=sink->OnEndEdit(c,99,mode=="missing"?nullptr:record);
+                record->Release();
+                const bool keep=field=="ordinary";
+                auto matches=[&]{
+                    return WindowsPersonalTestAccess::voiceFlagsMatch(f.s,c,state,keep,!known);
+                };
+                const bool immediate=matches();
+                f.m->document=document;
+                c->onInputScope={};
+                c->lockResult=S_OK;
+                c->ownWriteSession=false;
+                c->scope=IS_DEFAULT;
+                notifySelection(c,false,false,true);
+                const bool restored=matches();
+                const bool ok=status==S_OK&&immediate&&restored&&(!known||queries==0)&&
+                    c->doc.value==L"he"&&c->doc.cursor==2&&c->doc.selectionEnd==-1&&
+                    c->doc.textAttempts==writes&&c->doc.selectionAttempts==moves&&c->fullReads==reads;
+                std::cout<<"UNKNOWN state="<<state<<" field="<<field<<" mode="<<mode
+                         <<" queries="<<queries;
+                WindowsPersonalTestAccess::describeVoiceFlags(f.s);
+                std::cout<<" immediate="<<immediate<<" restored="<<restored<<" ok="<<ok<<std::endl;
+                if(!ok)++failed;
+            }
+        }
+    }
+    return failed||objectCount?1:0;
+}
+
 int main(int argc,char** argv){
+ if(argc==2&&std::string(argv[1])=="--voice-unknown-scope")return voiceUnknownScopeSuite();
  if(argc==2&&std::string(argv[1])=="--voice-scope-notices")return voiceScopeNoticeSuite();
  if(argc==2&&std::string(argv[1])=="--voice-bind-notices")return voiceBindNoticeSuite();
  if(argc==2&&std::string(argv[1])=="--incomplete-edit")return incompleteEditSuite();

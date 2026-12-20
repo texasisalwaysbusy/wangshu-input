@@ -96,6 +96,8 @@ public final class MobilePresentationChecks {
     int dp(int n){return n;}boolean compact(){return isCompact;}int keyHeight(){return isCompact?36:48;}
     int candidateTextSizeSp(){return isCompact?18:20;}int getColor(int color){return color;}
     LinearLayout row(){return new LinearLayout();}LinearLayout column(){return new LinearLayout();}
+    // Metadata transitions are exercised in ChromeChecks against the service method.
+    boolean adoptPasswordSurface(){return false;}
     void cancelBackspace(){cancelCount++;if(onCancel!=null)onCancel.run();}
     void cancelHoldForOtherInput(){holdCount++;if(onHold!=null)onHold.run();}
     boolean finishRaw(){return finish;}

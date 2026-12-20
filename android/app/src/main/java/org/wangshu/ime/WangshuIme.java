@@ -106,6 +106,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     private String voiceReviewReason="";
     private boolean reviewCanInsert=true;
     private boolean voiceCommitInFlight;
+    private InputConnection voiceCommitOwner;
     private long voiceReviewRevision;
     private String symbolCategory=SymbolPanelCatalog.DEFAULT_CATEGORY, emojiCategory="笑脸";
     private EmojiCatalog.Kind emojiSearchKind;
@@ -246,6 +247,20 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         // sensitive live editor does, even if the focus hint was omitted.
         EditorInfo live = getCurrentInputEditorInfo();
         if (!focusChanged && (password || live == null || !passwordType(live.inputType))) return;
+        resetFocusedInput(live);
+    }
+
+    // Metadata can change without a lifecycle notification. Retire local
+    // preedit before a hardware key is routed or a new button is bound.
+    private boolean adoptPasswordSurface() {
+        if (password) return false;
+        EditorInfo live = getCurrentInputEditorInfo();
+        if (live == null || !passwordType(live.inputType)) return false;
+        resetFocusedInput(live);
+        return true;
+    }
+
+    private void resetFocusedInput(EditorInfo live) {
         protectInputType(live);
         int session = ++inputSession;
         editing = false;
@@ -522,7 +537,9 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     private Runnable boundKeyAction(Runnable action) {
         KeyTarget target = new KeyTarget();
         return () -> {
-            if (!target.current()) return;
+            if (target.session != inputSession || target.generation != emojiViewGeneration) return;
+            // A button created before the transition must never replay its action.
+            if (adoptPasswordSurface() || !target.current()) return;
             cancelBackspace();
             if (!target.current()) return;
             if (beforeCaret != null) beforeCaret.invalidate();
@@ -552,6 +569,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         resetEmojiSearchView();
         if(!emojiPanelActive()){emojiSearchKind=null;emojiFavoritesOpen=false;}
         if(root==null)return;
+        if (isInputViewShown() && adoptPasswordSurface()) return;
         keySurfaceSession = inputSession;
         keySurfaceField = new EntryField(getCurrentInputEditorInfo());
         rememberEmojiScroll();emojiViewGeneration++;if(voiceHold!=null&&voiceHold.state().showVoiceLayer()){showVoiceHold(voiceHold.state());return;}voiceOverlay=null;if(landscapeViewport!=null)landscapeViewport.setVoiceLayer(null);if(inputSurface!=null){inputSurface.voiceLayer(null);inputSurface.spaceKey(null);inputSurface.backspaceKey(null);}deleteKey=null;root.removeAllViews();root.addView(buildToolbar());
@@ -1797,6 +1815,39 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         discardPreedit();
         return true;
     }
+    // A selection callback can be the only visible evidence of a switch.
+    // Do not let an old result revive when the same metadata returns later.
+    private void observeVoiceSelection() {
+        EntryField target = voiceField;
+        if (target == null || (voiceCommitOwner == null && !voiceCommitInFlight && voiceUndo == null
+                && checkingVoiceUndo == null && !hasVoiceWork())) return;
+        int session = inputSession;
+        long epoch = voiceEditEpoch, revision = voiceReviewRevision;
+        VoiceCommitUndo undo = checkingVoiceUndo != null ? checkingVoiceUndo : voiceUndo;
+        InputConnection current = getCurrentInputConnection();
+        EditorInfo info = getCurrentInputEditorInfo();
+        if (session != inputSession || target != voiceField || epoch != voiceEditEpoch
+                || revision != voiceReviewRevision) return;
+        // No additional document or clipboard reads. Check each live operation
+        // against its captured connection, including the period after release.
+        boolean sameField = target.matches(info)
+                && java.util.Objects.equals(voiceConnectionId, VoiceEditChannel.connection(info));
+        if (sameField && current != null && (heldVoice == null || heldVoice.connection == current)
+                && (toolbarVoice == null || toolbarVoice.connection == current)
+                && (voiceReview == null || reviewConnection == current)
+                && (voiceCommitOwner == null || voiceCommitOwner == current)
+                && (undo == null || undo.belongsTo(current, session))) return;
+        // A different connection invalidates old actions. A subsequent
+        // recording can still bind to its own connection in the same field.
+        if (!sameField) {
+            voiceField = null;
+            voiceConnectionId = null;
+        }
+        pendingVoiceCaret = -1;
+        checkingVoiceUndo = null;
+        cancelVoice();
+    }
+
     @Override public void onUpdateSelection(int oldStart,int oldEnd,int newStart,int newEnd,int candidatesStart,int candidatesEnd){
         // Even a duplicate selection notice can contradict an earlier snapshot.
         // Retire the action before the framework or a UI refresh can reenter.
@@ -1828,6 +1879,8 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         boolean cleared=unreadable && (external || compositionChanged);
         if(cleared)discardPreedit();
         else if(retire)shownGeneration++;
+        observeVoiceSelection();
+        if(session!=inputSession || !preeditSelection.isLatestNotice(notice))return;
         Object field=preeditField;
         super.onUpdateSelection(oldStart,oldEnd,newStart,newEnd,candidatesStart,candidatesEnd);
         if(session!=inputSession || !preeditSelection.isLatestNotice(notice))return;
@@ -1847,13 +1900,23 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     }
     private final EnterSequenceTracker hardwareEnterSequences=new EnterSequenceTracker();
     private static boolean isHardwareEnter(int code){return code==KeyEvent.KEYCODE_ENTER||code==KeyEvent.KEYCODE_NUMPAD_ENTER;}
-    @Override public boolean onKeyDown(int keyCode,KeyEvent event){cancelBackspace();
+    @Override public boolean onKeyDown(int keyCode,KeyEvent event){
+        int session = inputSession;
+        InputConnection owner = getCurrentInputConnection();
+        EntryField field = new EntryField(getCurrentInputEditorInfo());
+        cancelBackspace();
         cancelHoldForOtherInput();
+        if (session != inputSession) return true;
         // A held or duplicated Enter must not confirm a candidate and then execute another action.
         if(isHardwareEnter(keyCode)&&hardwareEnterSequences.owns(event.getDeviceId(),keyCode,event.getDownTime()))return true;
         if(isHardwareEnter(keyCode)&&event.getRepeatCount()>0&&!event.isCtrlPressed()&&!event.isAltPressed())return true;
         if(event.isCtrlPressed()||event.isAltPressed()){if(isHardwareEnter(keyCode)&&event.getRepeatCount()==0)hardwareEnterSequences.abandon(event.getDeviceId(),keyCode);return super.onKeyDown(keyCode,event);}
-        if(getCurrentInputConnection()==null)return super.onKeyDown(keyCode,event);
+        if (owner == null) return super.onKeyDown(keyCode,event);
+        // The same physical key may cross our own protective reset once,
+        // but never a nested editor switch or a second metadata change.
+        if (adoptPasswordSurface()) session++;
+        if (session != inputSession || owner != getCurrentInputConnection()
+                || !field.matches(getCurrentInputEditorInfo()) || session != inputSession) return true;
         EmojiPanel.Search search=emojiSearchView;
         if(search!=null&&emojiPanelActive()&&isInputViewShown()){
             if(keyCode==KeyEvent.KEYCODE_ESCAPE){search.close();return true;}
@@ -2042,13 +2105,20 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 epoch=++voiceEditEpoch;
                 clearVoiceUndo();
                 if(!canStartHold(token)||epoch!=voiceEditEpoch)return false;
-                HeldVoice capture=new HeldVoice(token, editor, notice);
-                // Reading the editor can cancel, release, or replace this gesture in the same input session.
-                if(!voiceWriteCurrent(epoch,token.inputSession,editor)||!canStartHold(token)){
-                    capture.task.cancel();
-                    return false;
+                // The initial snapshot can reenter before heldVoice is published.
+                HeldVoice capture;
+                voiceCommitOwner = editor;
+                try {
+                    capture = new HeldVoice(token, editor, notice);
+                    // Keep checking through the last lookup before handing off.
+                    if (!voiceWriteCurrent(epoch, token.inputSession, editor) || !canStartHold(token)) {
+                        capture.task.cancel();
+                        return false;
+                    }
+                    heldVoice = capture;
+                } finally {
+                    if (voiceCommitOwner == editor) voiceCommitOwner = null;
                 }
-                heldVoice=capture;
                 capture.task.start();
                 return true;
             }
@@ -2060,20 +2130,27 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 if(capture==null)return;
                 long revision=voiceReviewRevision,selection=emojiSelectionRevision,epoch=voiceEditEpoch;
                 heldVoice=null;
-                capture.task.cancel();
-                if(!voiceWriteCurrent(epoch,token.inputSession,capture.connection)||revision!=voiceReviewRevision)return;
-                String value=text+(completion.appendNewline()?"\n":"");
-                if(completion.releasedAt==VoiceHoldController.Target.RIGHT_ACTION&&completion.rightAction==VoiceHoldController.RightAction.CUSTOM){showVoiceReview(value,"自定义动作尚未连接，结果保留供核对",capture.connection,token.inputSession,true);return;}
-                String reason=heldVoiceReviewReason(capture);
-                if(!voiceWriteCurrent(epoch,token.inputSession,capture.connection)||revision!=voiceReviewRevision)return;
-                if (reason == null && (selection != emojiSelectionRevision
-                        || !preeditSelection.stableCaretSince(capture.selectionNotice, capture.before.start))) {
-                    reason = "录音期间输入位置、选区或组合已变化";
+                // The controller has already reset. Keep the original connection
+                // observable through cancellation and readback until dispatch.
+                voiceCommitOwner = capture.connection;
+                try {
+                    capture.task.cancel();
+                    if(!voiceWriteCurrent(epoch,token.inputSession,capture.connection)||revision!=voiceReviewRevision)return;
+                    String value=text+(completion.appendNewline()?"\n":"");
+                    if(completion.releasedAt==VoiceHoldController.Target.RIGHT_ACTION&&completion.rightAction==VoiceHoldController.RightAction.CUSTOM){showVoiceReview(value,"自定义动作尚未连接，结果保留供核对",capture.connection,token.inputSession,true);return;}
+                    String reason=heldVoiceReviewReason(capture);
+                    if(!voiceWriteCurrent(epoch,token.inputSession,capture.connection)||revision!=voiceReviewRevision)return;
+                    if (reason == null && (selection != emojiSelectionRevision
+                            || !preeditSelection.stableCaretSince(capture.selectionNotice, capture.before.start))) {
+                        reason = "录音期间输入位置、选区或组合已变化";
+                    }
+                    // A new recording may finish while an older editor is still returning.
+                    if(reason==null&&voiceCommitInFlight)reason="请核对本次语音的插入位置";
+                    if(reason==null)attemptVoiceCommit(value,capture.connection,capture.before,token.inputSession);
+                    else showVoiceReview(value,reason,capture.connection,token.inputSession,true);
+                } finally {
+                    if (voiceCommitOwner == capture.connection) voiceCommitOwner = null;
                 }
-                // A new recording may finish while an older editor is still returning.
-                if(reason==null&&voiceCommitInFlight)reason="请核对本次语音的插入位置";
-                if(reason==null)attemptVoiceCommit(value,capture.connection,capture.before,token.inputSession);
-                else showVoiceReview(value,reason,capture.connection,token.inputSession,true);
             }
             public void discardPreview(VoiceHoldController.Token token,VoiceHoldController.CancelReason reason){/* No host text was inserted while held, so no host deletion is authorized. */}
             public void update(VoiceHoldController.State state){if(root==null)return;if(state.showVoiceLayer())showVoiceHold(state);else if(voiceOverlay!=null){voiceOverlay=null;rebuild();}}
@@ -2188,6 +2265,8 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     private void showVoiceReview(String text,String reason,InputConnection editor,long session,boolean allowInsert){
         if(text==null||text.isEmpty()||!voiceResultCurrent(editor,session,voiceReviewRevision,voiceEditEpoch))return;
         voiceReviewRevision++;
+        // A newer review supersedes any older read still on the stack.
+        voiceCommitOwner = null;
         voiceReview=text;voiceReviewReason=reason;reviewConnection=editor;reviewSession=(int)session;
         reviewCanInsert=allowInsert;
         rebuild();
@@ -2199,6 +2278,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                                      long session,long revision,boolean manual){
         if(voiceCommitInFlight)return;
         voiceCommitInFlight=true;
+        voiceCommitOwner=editor;
         long notice = preeditSelection.noticeRevision();
         long epoch=voiceEditEpoch;
         boolean dispatched=false;
@@ -2283,6 +2363,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             }
         }finally{
             pendingVoiceCaret = -1;
+            voiceCommitOwner=null;
             voiceCommitInFlight=false;
         }
     }
@@ -2517,6 +2598,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     }
 
     private void cancelVoice(){
+        voiceCommitOwner = null;
         long revision=++voiceReviewRevision;
         toolbarVoice=null;
         HeldVoice held=heldVoice;
