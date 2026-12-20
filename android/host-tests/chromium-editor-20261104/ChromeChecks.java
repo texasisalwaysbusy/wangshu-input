@@ -1100,7 +1100,109 @@ public final class ChromeChecks {
    }
   }
  }
+ static void briefViewChanges() {
+  for (String signal : new String[]{"click", "start", "restart"}) {
+   for (String kind : new String[]{"same", "id", "action", "name", "package", "options", "connection"}) {
+    boolean same = kind.equals("same");
+    for (String path : new String[]{"undo", "prefix", "part", "withdraw", "selection", "tap", "pendingUndo", "pendingPart"}) {
+     PanelEditor e = new PanelEditor();
+     WangshuIme ime = new WangshuIme(e);
+     boolean[] sent = {false};
+     Runnable change = () -> {
+      sent[0] = true;
+      reroute(ime, kind);
+      int reads = e.extractions;
+      if (signal.equals("click")) ime.onViewClicked(false);
+      else ime.onStartInputView(new EditorInfo(), signal.equals("restart"));
+      if (reads != e.extractions) throw new AssertionError("unexpected text read " + path);
+      ime.testInfo.fieldId = 0;
+      ime.testInfo.fieldName = null;
+      ime.testInfo.actionId = 0;
+      ime.testInfo.packageName = null;
+      ime.testInfo.imeOptions = 0;
+      ime.connection = e;
+     };
+     String label = "brief " + signal + " " + kind + " " + path;
+     if (path.equals("undo") || path.equals("pendingUndo")) {
+      if (ime.beforeCaret.deleteBeforeCaret().state != BeforeCaretEditor.State.APPLIED)
+       throw new AssertionError("undo setup");
+      BeforeCaretEditor.UndoTicket ticket = ime.beforeCaret.undoTicket();
+      if (path.equals("pendingUndo")) e.extractHook = change;
+      else change.run();
+      boolean restored = ime.beforeCaret.undo(ticket).state == BeforeCaretEditor.State.APPLIED;
+      check(sent[0] && restored == same && e.commits == (same ? 2 : 1)
+            && e.text.equals(same ? "abcdefZ" : "Z"), label + " writes=" + (e.commits - 1));
+     } else if (path.equals("prefix")) {
+      BeforeCaretEditor.Preview preview = ime.beforeCaret.prepareDelete();
+      if (preview == null) throw new AssertionError("prefix setup");
+      change.run();
+      boolean accepted = ime.beforeCaret.deleteBeforeCaret(preview).state == BeforeCaretEditor.State.APPLIED;
+      check(accepted == same && e.commits == (same ? 1 : 0)
+            && e.text.equals(same ? "Z" : "abcdefZ"), label + " writes=" + e.commits);
+     } else if (path.equals("tap")) {
+      long token = ime.backspaceGesture.down(0,10,10);
+      change.run();
+      ime.backspaceGesture.up(token,0,10,10);
+      check(e.deletes == (same ? 1 : 0) && e.text.equals(same ? "abcdeZ" : "abcdefZ"),
+            label + " deletes=" + e.deletes);
+     } else if (path.equals("selection")) {
+      if (!ime.editorActions.toggle()) throw new AssertionError("select setup");
+      change.run();
+      check(ime.editorActions.selecting == same, label + " active=" + ime.editorActions.selecting);
+     } else {
+      SplitSelection parts = split(ime, ime.splitOwner());
+      boolean undo = !path.equals("part");
+      if (undo && !parts.toggle(1,"x")) throw new AssertionError("split setup");
+      int writes = e.commits;
+      if (path.equals("pendingPart")) e.beginHook = change;
+      else change.run();
+      boolean accepted = parts.toggle(1,"x");
+      check(sent[0] && accepted == same && e.commits == writes + (same ? 1 : 0)
+            && e.text.equals(undo == same ? "abcdefZ" : "abcdefxZ"), label + " writes=" + (e.commits - writes));
+     }
+     if (!same) {
+      e.text = "xy";
+      e.start = e.end = 2;
+      tap(ime);
+      check(e.text.equals("x"), "fresh after " + label);
+     }
+    }
+   }
+  }
+ }
+ static void firstFieldEvidence() {
+  for (boolean view : new boolean[]{false, true}) {
+   for (String mode : new String[]{"equal", "different", "unavailable", "replacement"}) {
+    PanelEditor e = new PanelEditor();
+    WangshuIme ime = new WangshuIme(e);
+    SplitSelection old = split(ime, ime.splitOwner());
+    if (!old.toggle(1, "x")) throw new AssertionError("first split");
+    SplitSelection[] replacement = {null};
+    ime.nextInfo = () -> {
+     EditorInfo entry = new EditorInfo();
+     if (!mode.equals("equal")) entry.fieldId = 9;
+     if (mode.equals("replacement")) {
+      ime.testInfo.fieldId = 5;
+      replacement[0] = split(ime, ime.splitOwner());
+     }
+     return mode.equals("unavailable") ? null : entry;
+    };
+    if (view) ime.onStartInputView(new EditorInfo(), true);
+    else ime.onViewClicked(false);
+    boolean keep = mode.equals("equal");
+    boolean accepted = old.toggle(1, "x");
+    check(ime.nextInfo == null && accepted == keep && e.commits == (keep ? 2 : 1)
+          && e.text.equals(keep ? "abcdefZ" : "abcdefxZ"),
+          "first observation " + view + " " + mode + " commits=" + e.commits);
+    if (replacement[0] != null)
+     check(replacement[0].toggle(2, "y") && e.text.equals("abcdefxyZ"),
+           "nested split remains valid " + view);
+   }
+  }
+ }
  public static void main(String[] args){
+  firstFieldEvidence();
+  briefViewChanges();
   symbolAndEmojiOwnership();
   personalOwnership();
   voiceToBackspace();

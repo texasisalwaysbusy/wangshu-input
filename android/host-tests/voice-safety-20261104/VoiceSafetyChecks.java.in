@@ -167,6 +167,12 @@ public final class WangshuIme extends VoiceContext {
     static final class BackspaceGesture {enum Phase {BULK_PREVIEW} Phase phase(){return null;}}
     static final class Hooks {
         void reset() {}
+        BooleanSupplier binding;
+        BooleanSupplier observedTarget() { return binding; }
+        void observeTarget(BooleanSupplier previous, EditorInfo observed) {}
+        void verifyTarget(BooleanSupplier previous, boolean retired) {
+            if (previous != null && previous == binding && !retired) previous.getAsBoolean();
+        }
         void request(){}
         void selectionChanged(int s,int e,boolean c,boolean m){}
         void selection(int s,int e){}
@@ -1042,7 +1048,26 @@ public final class WangshuIme extends VoiceContext {
         check(previous.destroys == 1 && h.voiceReview == null && "fresh".equals(h.voiceState)
                 && h.offlineTask.cancels == 0, "nested toolbar preview survives old device release");
     }
+    private static void activeBindingClick() {
+        for (boolean view : new boolean[]{false,true}) {
+            for (boolean changed : new boolean[]{false,true}) {
+                WangshuIme h = subject();
+                Editor e = (Editor) h.connection;
+                h.showVoiceReview("voice", "test", e, h.inputSession, true);
+                long rev = h.voiceReviewRevision;
+                h.editorActions.binding = () -> h.getCurrentInputConnection() == e;
+                if (changed) h.connection = new Editor();
+                h.onConnection = () -> h.connection = e;
+                if (view) h.onStartInputView(h.info,true);
+                else h.onViewClicked(false);
+                h.insertVoiceReview(rev);
+                check(e.writes == (changed ? 0 : 1) && h.voiceReview == null,
+                        "active edit target click " + view + " " + changed + " writes=" + e.writes);
+            }
+        }
+    }
     public static void main(String[] args){
+        activeBindingClick();
         toolbarReplacement();
         beforeToolbarCapture();
         toolbarTransition();

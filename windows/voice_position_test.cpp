@@ -323,7 +323,287 @@ static void formatSuite(const std::filesystem::path& folder){
   expect(original.enter()&&original.c->doc.value==L"before两千克，根号。二〇二六年零二月零九日，增长百分之三点五。比分三比二，连胜五场。建于一九八四年，步行六英里。after");
  });
 }
+// Exercise the real popup handler without sending input to a desktop window.
+struct WindowsPersonalTestAccess {
+    static void learningTick(TextService* service) {
+        service->learningTimerActive=true;
+        TextService::WindowProc(service->popup,WM_TIMER,LearningTimer,0);
+        service->learningTimerActive=false;
+    }
+    static void openClipboard(TextService* service,ITfContext* context,
+                              const std::shared_ptr<wangshu::ClipboardStore>& history) {
+        service->clipboardStore=history;
+        service->startClipboard(context);
+    }
+    static HWND popup(TextService* service) { return service->popup; }
+    static void mouse(HWND window, UINT message, int y=56) {
+        TextService::WindowProc(window,message,0,MAKELPARAM(20,y));
+    }
+};
+
+static void speechPointerSuite() {
+    using Access=WindowsPersonalTestAccess;
+    auto paint=[](Fixture& f) {
+        HWND window=Access::popup(f.s);
+        expect(window&&IsWindow(window));
+        InvalidateRect(window,nullptr,FALSE);
+        UpdateWindow(window);
+        return window;
+    };
+    auto key=[](Fixture& f,WPARAM value) {
+        BOOL eaten=FALSE;
+        expect(SUCCEEDED(scriptedTestKeyDown(f.s,f.c,value,&eaten))&&eaten);
+        expect(SUCCEEDED(scriptedKeyDown(f.s,f.c,value,&eaten))&&eaten);
+    };
+    for (auto same : {true,false}) {
+        test(same?"old press cannot accept a second identical review":
+                  "old press cannot accept different speech in the same popup",[&] {
+            Fixture f;
+            f.m->allowOwnUI=true;
+            f.stage();
+            HWND window=paint(f);
+            Access::mouse(window,WM_LBUTTONDOWN);
+            key(f,VK_ESCAPE);
+            const std::string next=same?"speech":"replacement";
+            expect(TextServiceTestAccess::stageVoice(f.s,f.c,next));
+            expect(paint(f)==window);
+            Access::mouse(window,WM_LBUTTONUP);
+            expect(f.c->doc.value==L"beforeafter"&&!f.c->doc.textAttempts&&
+                !f.c->doc.selectionAttempts&&TextServiceTestAccess::hasVoice(f.s));
+            Access::mouse(window,WM_LBUTTONDOWN);
+            Access::mouse(window,WM_LBUTTONUP);
+            expect(f.c->doc.textAttempts==1&&f.c->doc.value==L"before"+wide(next)+L"after");
+        });
+    }
+    for (UINT cancel : {WM_CANCELMODE,WM_CAPTURECHANGED}) {
+        test(cancel==WM_CANCELMODE?"cancelled speech press cannot choose pinyin":
+                                  "capture change cannot redirect speech press to pinyin",[&] {
+            Fixture f;
+            f.m->allowOwnUI=true;
+            f.stage();
+            HWND window=paint(f);
+            Access::mouse(window,WM_LBUTTONDOWN);
+            Access::mouse(window,cancel);
+            key(f,VK_ESCAPE);
+            key(f,'N');
+            key(f,'I');
+            expect(paint(f)==window);
+            const auto attempts=f.c->doc.textAttempts;
+            const auto moves=f.c->doc.selectionAttempts;
+            expect(f.c->doc.value==L"beforeniafter");
+            Access::mouse(window,WM_LBUTTONUP);
+            expect(f.c->doc.value==L"beforeniafter"&&f.c->doc.textAttempts==attempts&&
+                f.c->doc.selectionAttempts==moves);
+            key(f,VK_SPACE);
+            expect(f.c->doc.value==L"before你after"&&f.c->doc.textAttempts==attempts+1);
+        });
+    }
+    test("orphan or header press cannot accept speech and Enter still works",[&] {
+        Fixture f;
+        f.m->allowOwnUI=true;
+        f.stage();
+        HWND window=paint(f);
+        Access::mouse(window,WM_LBUTTONUP);
+        Access::mouse(window,WM_LBUTTONDOWN,18);
+        Access::mouse(window,WM_LBUTTONUP);
+        expect(f.c->doc.value==L"beforeafter"&&!f.c->doc.textAttempts&&!f.c->doc.selectionAttempts);
+        key(f,VK_RETURN);
+        expect(f.c->doc.textAttempts==1&&f.c->doc.value==L"beforespeechafter");
+    });
+}
+
+static void ordinaryPointerSuite() {
+    using Access=WindowsPersonalTestAccess;
+    for (const std::string name : {"extend","reopen","orphan","header","row","cancel","capture",
+                                   "normal","repaint","retry","second-up","timer","nested-cancel","nested-next"}) {
+        const auto label="ordinary candidate gesture "+name;
+        test(label.c_str(),[&] {
+            Fixture f;
+            f.m->allowOwnUI=true;
+            auto key=[&](WPARAM value) {
+                BOOL eaten=FALSE;
+                expect(SUCCEEDED(scriptedTestKeyDown(f.s,f.c,value,&eaten))&&eaten);
+                expect(SUCCEEDED(scriptedKeyDown(f.s,f.c,value,&eaten))&&eaten);
+            };
+            key('N');
+            key('I');
+            const auto window=Access::popup(f.s);
+            auto paint=[&] {
+                expect(window==Access::popup(f.s)&&IsWindow(window));
+                InvalidateRect(window,nullptr,FALSE);
+                UpdateWindow(window);
+            };
+            paint();
+            const bool valid=name=="normal"||name=="repaint"||name=="retry"||name=="second-up"||name=="timer";
+            if (name!="orphan") Access::mouse(window,WM_LBUTTONDOWN,name=="header"?18:name=="row"?88:56);
+            if (name=="timer") Access::learningTick(f.s);
+            if (name=="nested-cancel"||name=="nested-next") {
+                f.c->onStatus=[&] {
+                    Access::mouse(window,name=="nested-next"?WM_LBUTTONDOWN:WM_CANCELMODE);
+                };
+            }
+            if (name=="extend") key('N');
+            if (name=="reopen") { key(VK_ESCAPE);key('N');key('I'); }
+            if (name=="cancel"||name=="retry") Access::mouse(window,WM_CANCELMODE);
+            if (name=="capture") Access::mouse(window,WM_CAPTURECHANGED);
+            if (name=="retry") Access::mouse(window,WM_LBUTTONDOWN);
+            if (name=="repaint"||name=="extend"||name=="reopen") paint();
+            const auto before=f.c->doc.value;
+            const auto cursor=f.c->doc.cursor,selection=f.c->doc.selectionEnd;
+            const auto writes=f.c->doc.textAttempts,moves=f.c->doc.selectionAttempts;
+            expect(before==(name=="extend"?L"beforeninafter":L"beforeniafter"));
+            Access::mouse(window,WM_LBUTTONUP);
+            if (!valid) {
+                expect(f.c->doc.value==before&&f.c->doc.cursor==cursor&&f.c->doc.selectionEnd==selection&&
+                    f.c->doc.textAttempts==writes&&f.c->doc.selectionAttempts==moves);
+                paint();
+                if (name!="nested-next") Access::mouse(window,WM_LBUTTONDOWN);
+                Access::mouse(window,WM_LBUTTONUP);
+            }
+            if (name=="second-up") Access::mouse(window,WM_LBUTTONUP);
+            expect(f.c->doc.textAttempts==writes+1&&f.c->doc.value==
+                (name=="extend"?L"before您after":L"before你after"));
+        });
+    }
+}
+
+static void interruptedPointerSuite() {
+    using Access=WindowsPersonalTestAccess;
+    for (const std::string mode : {"hide", "leave", "cancel", "capture", "replace",
+                                   "read-cancel", "read-replace", "repaint"}) {
+        test(("speech pointer during "+mode).c_str(),[&] {
+            Fixture f;
+            f.m->allowOwnUI=true;
+            f.stage();
+            HWND window=Access::popup(f.s);
+            auto paint=[&] {
+                expect(window&&IsWindow(window));
+                InvalidateRect(window,nullptr,FALSE);
+                UpdateWindow(window);
+            };
+            paint();
+            Access::mouse(window,WM_LBUTTONDOWN);
+            bool interrupted=false;
+            auto interrupt=[&] {
+                interrupted=true;
+                if (mode=="hide") {
+                    expect(f.m->element!=nullptr);
+                    f.m->element->Show(FALSE);
+                    f.m->element->Show(TRUE);
+                    paint();
+                } else if (mode=="leave") Access::mouse(window,WM_MOUSELEAVE);
+                else if (mode=="repaint") paint();
+                else if (mode=="capture") Access::mouse(window,WM_CAPTURECHANGED);
+                else if (mode=="replace"||mode=="read-replace") Access::mouse(window,WM_LBUTTONDOWN);
+                else Access::mouse(window,WM_CANCELMODE);
+            };
+            if (mode=="cancel"||mode=="capture"||mode=="replace") f.c->onStatus=interrupt;
+            else if (mode.rfind("read-",0)==0) f.c->doc.onRead=interrupt;
+            else interrupt();
+            Access::mouse(window,WM_LBUTTONUP);
+            expect(interrupted);
+            if (mode!="repaint") {
+                expect(!f.c->doc.textAttempts&&!f.c->doc.selectionAttempts&&
+                       f.c->doc.value==L"beforeafter"&&TextServiceTestAccess::hasVoice(f.s));
+                if (mode!="replace"&&mode!="read-replace") Access::mouse(window,WM_LBUTTONDOWN);
+                Access::mouse(window,WM_LBUTTONUP);
+            }
+            expect(f.c->doc.value==L"beforespeechafter"&&f.c->doc.textAttempts==1);
+        });
+    }
+    for (const std::string action : {"cancel", "replace", "valid", "after-write"}) {
+        test(("deferred speech pointer "+action).c_str(),[&] {
+            Fixture f;
+            f.m->allowOwnUI=true;
+            f.stage();
+            HWND window=Access::popup(f.s);
+            auto paint=[&] {
+                expect(window&&IsWindow(window));
+                InvalidateRect(window,nullptr,FALSE);
+                UpdateWindow(window);
+            };
+            paint();
+            f.c->deferred=true;
+            Access::mouse(window,WM_LBUTTONDOWN);
+            Access::mouse(window,WM_LBUTTONUP);
+            expect(!f.c->doc.textAttempts);
+            paint();
+            if (action=="cancel") Access::mouse(window,WM_CANCELMODE);
+            if (action=="replace") Access::mouse(window,WM_LBUTTONDOWN);
+            bool afterWrite=false;
+            if (action=="after-write") f.c->doc.afterWrite=[&] {
+                afterWrite=true;
+                Access::mouse(window,WM_CANCELMODE);
+            };
+            expect(!f.c->writeClient&&f.c->queued.size()==1);
+            f.c->writeClient=203; // The synthetic TSF client activated by Fixture.
+            const auto results=f.c->flush();
+            f.c->writeClient.reset();
+            f.c->deferred=false;
+            expect(results.size()==1);
+            if (action=="cancel"||action=="replace") {
+                expect(results[0]==E_ABORT&&!f.c->doc.textAttempts&&!f.c->doc.selectionAttempts&&
+                       f.c->doc.value==L"beforeafter"&&TextServiceTestAccess::hasVoice(f.s));
+                if (action=="cancel") Access::mouse(window,WM_LBUTTONDOWN);
+                Access::mouse(window,WM_LBUTTONUP);
+            } else expect(SUCCEEDED(results[0]));
+            if (action=="after-write") expect(afterWrite);
+            Access::mouse(window,WM_LBUTTONUP);
+            expect(f.c->doc.value==L"beforespeechafter"&&f.c->doc.textAttempts==1);
+        });
+    }
+}
+
+static void clipboardPointerSuite(const std::filesystem::path& folder) {
+    using Access=WindowsPersonalTestAccess;
+    test("unpainted split rows cannot take the previous history click",[&] {
+        Fixture f;
+        f.m->allowOwnUI=true;
+        const auto now=wangshu::WindowsPersonalStore::learningNow();
+        auto store=std::make_shared<wangshu::ClipboardStore>((folder/L"pointer-fixture.dat").wstring(),
+            wangshu::ClipboardStore::Protection{
+                [](const std::string& text){return "TEST:"+text;},
+                [](const std::string& data){return data.substr(5);}});
+        store->configure("",true,7,now);
+        expect(store->record([]{return std::optional<std::string>("Hi there");},now));
+        store->configure(store->read(now).revision,false,7,now);
+        expect(!store->read(now).recording);
+        Access::openClipboard(f.s,f.c,store);
+        HWND window=Access::popup(f.s);
+        expect(window&&IsWindow(window));
+        InvalidateRect(window,nullptr,FALSE);
+        UpdateWindow(window);
+        BOOL eaten=FALSE;
+        expect(SUCCEEDED(scriptedTestKeyDown(f.s,f.c,'2',&eaten))&&eaten);
+        expect(SUCCEEDED(scriptedKeyDown(f.s,f.c,'2',&eaten))&&eaten);
+        Access::mouse(window,WM_LBUTTONDOWN);
+        InvalidateRect(window,nullptr,FALSE);
+        UpdateWindow(window);
+        Access::mouse(window,WM_LBUTTONUP);
+        expect(f.c->doc.value==L"beforeafter"&&!f.c->doc.textAttempts&&!f.c->doc.selectionAttempts);
+        Access::mouse(window,WM_LBUTTONDOWN);
+        Access::mouse(window,WM_LBUTTONUP);
+        expect(f.c->doc.value==L"beforeHiafter"&&f.c->doc.textAttempts==1);
+        InvalidateRect(window,nullptr,FALSE);
+        UpdateWindow(window);
+        Access::mouse(window,WM_LBUTTONDOWN);
+        bool fired=false;
+        f.c->doc.onRead=[&] {
+            fired=true;
+            Access::mouse(window,WM_LBUTTONDOWN);
+        };
+        Access::mouse(window,WM_LBUTTONUP);
+        expect(fired&&f.c->doc.value==L"beforeHiafter"&&f.c->doc.textAttempts==1);
+        Access::mouse(window,WM_LBUTTONUP);
+        expect(f.c->doc.value==L"beforeafter"&&f.c->doc.textAttempts==2);
+    });
+}
+
 int main(int argc,char** argv){
+ interruptedPointerSuite();
+ if(argc==2)clipboardPointerSuite(std::filesystem::path(argv[1]));
+ speechPointerSuite();
+ ordinaryPointerSuite();
  test("unchanged preview commits once",[]{Fixture f;f.stage();expect(f.enter()&&f.c->doc.value==L"beforespeechafter");});
  test("caret moved before original position refuses old speech",[]{Fixture f;f.stage();f.c->doc.cursor=1;f.unchanged();});
  test("caret moved after original position refuses old speech",[]{Fixture f;f.stage();f.c->doc.cursor=10;f.unchanged();});

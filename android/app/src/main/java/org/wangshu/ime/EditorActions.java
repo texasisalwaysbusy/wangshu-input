@@ -16,6 +16,37 @@ final class EditorActions {
     private int generation;
     private FieldTarget target;
 
+    interface FieldGuard extends BooleanSupplier {
+        boolean matches(EditorInfo observed);
+    }
+
+    // Inspect only an existing binding. A nested lookup can publish a new
+    // target which a late callback must not retire on behalf of the old one.
+    BooleanSupplier observedTarget() {
+        return target;
+    }
+
+    void observeTarget(BooleanSupplier previous, EditorInfo observed) {
+        FieldTarget active = target;
+        if (active == null || active != previous) return;
+        if (active.field instanceof FieldGuard && !((FieldGuard) active.field).matches(observed)) {
+            target = null;
+            clearSelection();
+        }
+    }
+
+    // The voice observer must see the first connection lookup. Its cancellation
+    // can be the only evidence of a temporary switch for another pending edit.
+    void verifyTarget(BooleanSupplier previous, boolean retired) {
+        if (previous == null || previous != target) return;
+        if (retired) {
+            target = null;
+            clearSelection();
+        } else {
+            previous.getAsBoolean();
+        }
+    }
+
     // One immutable binding is shared by navigation, a held backspace,
     // its bulk preview and its undo. A retired target never becomes valid again.
     private final class FieldTarget implements BooleanSupplier {

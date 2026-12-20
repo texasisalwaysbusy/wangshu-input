@@ -248,14 +248,18 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         // sensitive live editor does, even if the focus hint was omitted.
         int session = inputSession;
         long epoch = voiceEditEpoch, revision = voiceReviewRevision;
+        BooleanSupplier previous = editorActions.observedTarget();
         EditorInfo live = getCurrentInputEditorInfo();
         if (session != inputSession) return;
         if (focusChanged || (!password && live != null && passwordType(live.inputType))) {
             resetFocusedInput(live);
-        } else if (!password && epoch == voiceEditEpoch && revision == voiceReviewRevision) {
-            // The same view may now refer to another field, even when the
-            // editor did not signal a focus change or move the selection.
-            observeVoiceSelection(true, live);
+        } else if (!password) {
+            // A click may be the only sign of a temporary change of field.
+            editorActions.observeTarget(previous, live);
+            if (session == inputSession && epoch == voiceEditEpoch && revision == voiceReviewRevision) {
+                observeVoiceSelection(true, live);
+            }
+            editorActions.verifyTarget(previous, session != inputSession || epoch != voiceEditEpoch);
         }
     }
 
@@ -286,16 +290,19 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         int opening = inputSession;
         long epoch = voiceEditEpoch, revision = voiceReviewRevision;
         boolean wasPassword = password;
+        BooleanSupplier previous = editorActions.observedTarget();
         protectInputType(hint);
         EditorInfo live = getCurrentInputEditorInfo();
         if (inputSession != opening) return opening;
         protectInputType(live);
         if (!password) {
-            if (epoch == voiceEditEpoch && revision == voiceReviewRevision) {
+            editorActions.observeTarget(previous, live);
+            if (opening == inputSession && epoch == voiceEditEpoch && revision == voiceReviewRevision) {
                 // Metadata can change before or inside onStartInputView while
                 // the view and the framework's original hint stay the same.
                 observeVoiceSelection(true, live);
             }
+            editorActions.verifyTarget(previous, opening != inputSession || epoch != voiceEditEpoch);
             return opening;
         }
         if (wasPassword || keySurfaceSession != inputSession) return opening;
@@ -480,8 +487,15 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     BooleanSupplier editorFieldGuard() {
         int session = inputSession;
         EntryField field = new EntryField(getCurrentInputEditorInfo());
-        return () -> field.present && session == inputSession
-                && field.matches(getCurrentInputEditorInfo()) && session == inputSession;
+        return new EditorActions.FieldGuard() {
+            @Override public boolean matches(EditorInfo observed) {
+                return field.present && session == inputSession && field.matches(observed);
+            }
+
+            @Override public boolean getAsBoolean() {
+                return session == inputSession && matches(getCurrentInputEditorInfo());
+            }
+        };
     }
 
     private void createBackspace(){

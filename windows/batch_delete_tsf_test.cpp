@@ -159,6 +159,134 @@ static int observedSuite() {
     return bad || objectCount ? 1 : 0;
 }
 
+static int overlapSuite() {
+    int failures = 0;
+    for (const std::string mode : {"normal", "direct", "ordered", "repeated", "escaped", "expired",
+            "replace", "old-first", "old-last", "no-old", "direct-overlap", "expired-overlap",
+            "cancel-overlap", "drained", "nested", "twice", "three", "stale-enter", "requery",
+            "wrong-owner", "release-shift", "escape", "timeout", "changed", "repeat-enter", "plain",
+            "released-enter", "mismatched", "restore", "untouched"}) {
+        Fixture f;
+        Keyboard keys(true);
+        auto* c = f.context;
+        auto& doc = c->doc;
+        auto dispatchUp = [&] {
+            BOOL eaten = FALSE;
+            return f.service->OnKeyUp(c, VK_BACK, 2, &eaten) == S_OK && eaten;
+        };
+        auto keyUp = [&] { return f.preflightUp(VK_BACK) && dispatchUp(); };
+        auto clean = [&] { return !doc.textAttempts && !doc.selectionAttempts &&
+            doc.cursor == 6 && doc.value == L"beforeafter"; };
+        auto undo = [&] {
+            return doc.textAttempts == 1 && doc.selectionAttempts == 1 && doc.cursor == 0 &&
+                doc.value == L"after" && f.press('Z') && doc.value == L"beforeafter" &&
+                doc.cursor == 6 && doc.textAttempts == 2 && doc.selectionAttempts == 2;
+        };
+        auto press = [&] { return f.press() && f.preflightUp(VK_BACK); };
+        const bool normal = mode == "normal" || mode == "direct" || mode == "ordered" ||
+            mode == "repeated" || mode == "escaped" || mode == "expired";
+        bool ok = false;
+        bool hint = false;
+        int first = 0;
+        int moves = 0;
+        int reads = 0;
+        if (mode == "untouched") {
+            ok = !f.preflight(VK_RETURN) && clean();
+        } else if (normal) {
+            if (!f.press()) return 2;
+            if (mode == "repeated" && (!f.press(VK_BACK, true, 0x40000001) || !f.preflightUp(VK_BACK))) return 3;
+            if (mode == "escaped" || mode == "expired" || mode == "ordered") {
+                if (mode == "expired") TextServiceTestAccess::expireBatch(f.service);
+                if (mode == "escaped" && !f.press(VK_ESCAPE, false)) return 4;
+                if (mode == "ordered") {
+                    if (!keyUp() || !undo()) return 5;
+                    f.release(true, nullptr, 'Z');
+                    if (!f.press() || !keyUp()) return 6;
+                    ok = doc.textAttempts == 3 && doc.selectionAttempts == 3 && doc.value == L"after";
+                } else if (!keyUp() || !clean() || !f.press()) return 7;
+            }
+            if (mode != "ordered")
+                ok = clean() && (mode == "direct" ? dispatchUp() : keyUp()) && undo();
+        } else {
+            if (mode == "nested") {
+                if (!f.preflight(VK_BACK)) return 8;
+                bool nested = false;
+                c->onStatus = [&]{ nested = f.preflightUp(VK_BACK) && f.press(); };
+                if (!f.dispatch(VK_BACK) || !nested) return 9;
+                c->onStatus = {};
+            } else {
+                if (mode == "direct-overlap" ? !f.press() : !press()) return 10;
+                if (mode == "cancel-overlap" && !f.press(VK_ESCAPE, false)) return 11;
+                if (mode == "expired-overlap") TextServiceTestAccess::expireBatch(f.service);
+                if (mode == "three" && !press()) return 12;
+                if (!f.press()) return 13;
+            }
+            hint = TextServiceTestAccess::batchPreview(f.service);
+            if (mode == "old-first" || mode == "direct-overlap" || mode == "nested") {
+                dispatchUp();
+                if (!clean()) hint = false;
+            }
+            const auto before = c->fullReads;
+            const bool firstClaim = keyUp();
+            first = doc.textAttempts;
+            moves = doc.selectionAttempts;
+            reads = c->fullReads - before;
+            const bool safe = firstClaim && !first && !moves && !reads && clean() && hint;
+            if (mode == "old-last" || mode == "drained" || mode == "three" || mode == "restore")
+                dispatchUp();
+            if (mode == "three") dispatchUp();
+            if (safe && (mode == "twice" || mode == "replace")) {
+                if (mode == "twice") f.press(VK_ESCAPE, false);
+                if (!f.press()) return 14;
+                f.preflightUp(VK_BACK);
+                dispatchUp();
+                dispatchUp();
+            }
+            if (!safe) {
+                ok = false;
+            } else if (mode == "drained") {
+                f.press(VK_ESCAPE, false);
+                ok = safe && clean() && f.press() && keyUp() && undo();
+            } else if (mode == "wrong-owner" || mode == "stale-enter" || mode == "mismatched" ||
+                       mode == "released-enter") {
+                auto* other = new Context;
+                const bool claimed = f.preflight(VK_RETURN, 3);
+                if (mode == "stale-enter") f.press();
+                if (mode == "released-enter") f.preflightUp(VK_RETURN);
+                const bool taken = f.dispatch(VK_RETURN, mode == "mismatched" ? 4 : 3,
+                    mode == "wrong-owner" ? other : c);
+                ok = safe && claimed && taken && clean() && !other->doc.textAttempts;
+                other->Release();
+            } else if (mode == "release-shift" || mode == "escape" || mode == "timeout" ||
+                       mode == "changed" || mode == "repeat-enter" || mode == "plain") {
+                if (mode == "release-shift") f.release(false, nullptr, VK_SHIFT);
+                if (mode == "escape") f.press(VK_ESCAPE, false);
+                if (mode == "timeout") TextServiceTestAccess::expireBatch(f.service);
+                if (mode == "changed") doc.value = L"secondFIELD";
+                const bool taken = f.press(VK_RETURN, mode != "plain", mode == "repeat-enter" ? 0x40000001 : 3);
+                ok = safe && !doc.textAttempts && !doc.selectionAttempts && doc.cursor == 6 &&
+                    doc.value == (mode == "changed" ? L"secondFIELD" : L"beforeafter") &&
+                    ((mode != "plain" && mode != "escape" && mode != "release-shift") || !taken);
+            } else {
+                if (mode == "requery") f.preflight(VK_RETURN, 3);
+                const bool confirmed = f.press(VK_RETURN, true, 3);
+                if (mode == "no-old") dispatchUp();
+                ok = safe && confirmed && undo();
+                if (mode == "restore") {
+                    f.release(true, nullptr, VK_RETURN);
+                    f.release(true, nullptr, 'Z');
+                    ok = ok && f.press() && keyUp() && doc.textAttempts == 3 && doc.value == L"after";
+                }
+            }
+        }
+        std::cout << "OVERLAP mode=" << mode << " preview=" << hint << " first=" << first
+                  << " moves=" << moves << " reads=" << reads << " final=" << doc.textAttempts
+                  << " ok=" << ok << std::endl;
+        if (!ok) ++failures;
+    }
+    return failures;
+}
+
 int main() {
     int passed = 0;
     int failed=0;
@@ -173,6 +301,9 @@ int main() {
         std::cout << "PASS " << name << "\n";
     };
     try {
+        test("a late release cannot approve another batch prompt", []{
+            check(overlapSuite() == 0, "overlap confirmation and recovery");
+        });
         test("an early key-up inquiry cannot approve an unseen batch preview", []{
             for (const bool nested : {false, true}) {
                 Fixture f;

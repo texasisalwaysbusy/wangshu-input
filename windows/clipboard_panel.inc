@@ -167,7 +167,8 @@ void TextService::clipboardCandidates() {
 }
 
 bool TextService::applyClipboard(const std::shared_ptr<ClipboardPanel>& panel,std::uint64_t generation,
-                                const wangshu::ClipboardItem& item,const wangshu::clipboard_edit::Edit& edit,bool& attempted) {
+                                const wangshu::ClipboardItem& item,const wangshu::clipboard_edit::Edit& edit,bool& attempted,
+                                std::uint64_t gesture) {
     const auto store=clipboardStore;
     auto current=[&]{return clipboardCurrent(panel,generation);};
     if (!store||!current()) return false;
@@ -176,7 +177,7 @@ bool TextService::applyClipboard(const std::shared_ptr<ClipboardPanel>& panel,st
     auto owned=[&] {
         return clipboardState(panel->owner.get(),panel->epoch)&&notifications==backspaceEditRevision&&
             panel->observedEdit==hostEditRevision&&store==clipboardStore&&clipboardPanel==panel&&
-            panel->generation==generation&&revision==stamp;
+            panel->generation==generation&&revision==stamp&&(attempted||currentGesture(gesture));
     };
     auto* context=panel->owner.get();
     const auto result=runSynchronousEdit(context,TF_ES_READWRITE,[&](TfEditCookie cookie) {
@@ -223,7 +224,7 @@ bool TextService::selectClipboard(const CandidateProof& expected,size_t index) {
     auto panel=clipboardPanel;
     const auto generation=expected.clipboardGeneration;
     if (!panel||index>=candidates.size()||expected.context!=panel->owner.get()||
-        !clipboardCurrent(panel,generation)) return false;
+        !clipboardCurrent(panel,generation)||!currentGesture(expected.popupGesture)) return false;
     auto close=[&](const wchar_t* message) {
         if (clipboardPanel==panel&&panel->generation==generation) {
             clearClipboard();
@@ -236,6 +237,7 @@ bool TextService::selectClipboard(const CandidateProof& expected,size_t index) {
             close(L"编辑位置已变化，请重新打开剪贴板");
             return false;
         }
+        if (!currentGesture(expected.popupGesture)) return false;
         const auto itemIndex=panel->page*wangshu::clipboard_edit::HistoryPage+index/2;
         if (!panel->splitEntry&&itemIndex>=panel->history.items.size()) return false;
         const auto item=panel->splitEntry?*panel->splitEntry:panel->history.items[itemIndex];
@@ -248,6 +250,7 @@ bool TextService::selectClipboard(const CandidateProof& expected,size_t index) {
             auto text=wide(item.text);
             auto tokens=wangshu::clipboard_edit::split(text);
             if (tokens.empty()||!wangshu::voice_position::textValid(text)) return false;
+            if (!currentGesture(expected.popupGesture)) return false;
             panel->splitEntry=item;
             panel->split={std::move(tokens),{},panel->expected.caret};
             panel->page=0;
@@ -259,7 +262,8 @@ bool TextService::selectClipboard(const CandidateProof& expected,size_t index) {
             ?next.toggle(panel->page*wangshu::clipboard_edit::SplitPage+index,panel->expected)
             :wangshu::clipboard_edit::insert(panel->expected,wide(item.text));
         bool attempted=false;
-        if (!edit||!applyClipboard(panel,generation,item,*edit,attempted)) {
+        if (!edit||!applyClipboard(panel,generation,item,*edit,attempted,expected.popupGesture)) {
+            if (!attempted&&!currentGesture(expected.popupGesture)) return false;
             close(attempted?L"剪贴板写入结果未确认，请核对正文":L"编辑器无法确认剪贴板操作");
             return false;
         }

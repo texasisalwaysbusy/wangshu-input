@@ -70,6 +70,7 @@ static constexpr wchar_t VoiceWriteUnconfirmedHint[]=L"写入结果待核对 · 
 static constexpr wchar_t CursorPanelHint[]=L"← → 移动 · Home/End 首尾 · Enter 选择 · Esc 关闭";
 static constexpr wchar_t SelectionPanelHint[]=L"← → 扩展选区 · Home/End 首尾 · Enter/Esc 收拢";
 static constexpr UINT BatchDeleteTimer=36;
+static constexpr wchar_t BatchConfirmHint[]=L"Ctrl+Shift+Enter 删除光标前全文 · Esc 取消";
 static constexpr wchar_t BatchDeleteHint[]=L"松开退格键删除光标前全部文字 · Esc 取消";
 static constexpr wchar_t BatchUndoHint[]=L"已批量删除 · Ctrl+Shift+Z 撤销本次";
 static constexpr wchar_t UppercaseHint[]=L"下一字母大写 · Ctrl+Shift+U 取消";
@@ -204,7 +205,7 @@ struct CandidateProof {
     std::string input,voice,calculation,personalRevision,learningRevision,learningWord;size_t page=0;unsigned modes=0;
     wangshu::context_math::Kind calculationKind=wangshu::context_math::Kind::Value;
     bool association=false,builtin=false,personal=false,readable=false,ranking=false,rankingReadable=false,autoLearn=false,fuzzy=false,fuzzyShortcut=false;ITfContext* context=nullptr;unsigned long long epoch=0,voiceGeneration=0,calculationGeneration=0;
-    std::uint64_t clipboardGeneration=0;
+    std::uint64_t clipboardGeneration=0,popupGesture=0;
 };
 // A separately reference-counted snapshot may outlive its service in a host.
 // detach() invalidates callbacks and releases editor references before deactivation.
@@ -417,9 +418,23 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     wangshu::PredictionTask::Provider predictionProvider;
     std::shared_ptr<wangshu::PredictionTask> predictionPreparation;
     std::vector<wangshu::Candidate> builtinCandidates;
-    struct PredictionPointer {size_t row;unsigned long long generation;};
-    std::optional<PredictionPointer> predictionPointer;
     unsigned long long paintedPredictionGeneration=0;
+    struct PopupPress {
+        HWND window;
+        size_t row;
+        unsigned long long batch,focus,revision,voice,prediction,clipboard;
+    };
+    std::optional<PopupPress> popupPress;
+    unsigned long long paintedBatch=0;
+    std::uint64_t popupGesture=0;
+    void cancelPopupPress(){
+        popupPress.reset();
+        ++popupGesture;
+    }
+    bool currentGesture(std::uint64_t gesture)const{
+        // Keyboard and host-owned candidate actions have no mouse gesture.
+        return !gesture||gesture==popupGesture;
+    }
     HWND predictionWindow=nullptr;
     struct HostEdit {
         unsigned long long revision, focus, generation;
@@ -485,14 +500,16 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         unsigned long long stamp, epoch, expires, observedEdit, notifications;
         bool prompt=false;
         bool releasedBeforePrompt=false;
+        bool confirmSeparately=false;
     };
     std::shared_ptr<BatchDelete> batchDelete;
     unsigned long long batchGeneration=0;
-    struct BatchUndoClaim {
+    struct BatchKeyClaim {
         LPARAM message;
         std::weak_ptr<BatchDelete> operation;
     };
-    std::optional<BatchUndoClaim> batchUndoClaim;
+    std::optional<BatchKeyClaim> batchUndoClaim, batchConfirmClaim;
+    unsigned pendingBatchReleases=0;
     std::optional<LPARAM> batchBackClaim, batchEscapeClaim;
     bool batchBackDown=false, batchUndoDown=false;
     struct ClipboardPanel {
@@ -506,8 +523,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     };
     std::shared_ptr<wangshu::ClipboardStore> clipboardStore;
     std::shared_ptr<ClipboardPanel> clipboardPanel;
-    std::uint64_t clipboardGeneration=0,clipboardMouseGeneration=0;
-    size_t clipboardMouseRow=0;
+    std::uint64_t clipboardGeneration=0;
     bool clipboardListening=false;
     DWORD clipboardSequence=0;
     bool clipboardState(ITfContext* context,std::uint64_t epoch) const;
@@ -521,7 +537,8 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     void clipboardCandidates();
     bool selectClipboard(const CandidateProof& expected,size_t index);
     bool applyClipboard(const std::shared_ptr<ClipboardPanel>& panel,std::uint64_t generation,
-                        const wangshu::ClipboardItem& item,const wangshu::clipboard_edit::Edit& edit,bool& attempted);
+                        const wangshu::ClipboardItem& item,const wangshu::clipboard_edit::Edit& edit,bool& attempted,
+                        std::uint64_t gesture);
     void syncClipboardListener() noexcept;
     void clipboardChanged() noexcept;
     static bool clipboardKey(WPARAM key);
@@ -779,13 +796,15 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         drop(composingContext);
         compositionText.clear();
     }
-    bool selectCandidate(ITfContext* context,size_t index,bool async=false,const std::string& suffix=""){
+    bool selectCandidate(ITfContext* context,size_t index,bool async=false,
+                         const std::string& suffix="",std::uint64_t gesture=0){
         CandidateProof expected=displayed;
+        expected.popupGesture=gesture;
         const auto stamp=revision,batch=candidateBatch;
         if(index>=candidates.size())return false;
         const auto candidate=candidates[index];
         const bool valid=validCandidate(context,expected);
-        if(stamp!=revision||batch!=candidateBatch)return false;
+        if(stamp!=revision||batch!=candidateBatch||!currentGesture(gesture))return false;
         if(!valid){status=L"候选或个人词库已变化，请核对刷新后的候选再选择";update();return false;}
         if(expected.clipboardGeneration)return suffix.empty()&&selectClipboard(expected,index);
         if(!expected.calculation.empty())return selectCalculation(context,expected,expected.builtin?candidate.text:expected.calculation,async);
@@ -868,12 +887,19 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         HRESULT result=E_FAIL,h=context->RequestEditSession(client,edit,TF_ES_SYNC|TF_ES_READ,&result);edit->Release();return FAILED(h)?h:result;
     }
     void candidateMenu(HWND window,LPARAM location){
-        if(!hostShowsOwnUI||buffer.empty()||candidates.empty()||!voiceReview.empty())return;
+        if(!hostShowsOwnUI||buffer.empty()||candidates.empty()||!voiceReview.empty()||
+           !paintedBatch||paintedBatch!=candidateBatch)return;
+        const auto batch=candidateBatch;
         POINT screen{GET_X_LPARAM(location),GET_Y_LPARAM(location)};if(screen.x==-1&&screen.y==-1)GetCursorPos(&screen);POINT local=screen;ScreenToClient(window,&local);
-        size_t index=local.y>=44?static_cast<size_t>((local.y-44)/30):0;if(index>=candidates.size())index=0;
+        const bool keyboard=GET_X_LPARAM(location)==-1&&GET_Y_LPARAM(location)==-1;
+        if(!keyboard&&local.y<44)return;
+        const size_t index=keyboard?(uiCandidates?uiCandidates->selection():0):static_cast<size_t>((local.y-44)/30);
+        if(index>=candidates.size())return;
         auto release=[](ITfContext* value){if(value)value->Release();};std::unique_ptr<ITfContext,decltype(release)> context(focused(),release);
-        if(!context||!learningScope(context.get(),displayed))return;
-        CandidateProof menuProof=displayed;std::string menuWord=candidates[index].text;
+        if(!context||batch!=candidateBatch||index>=candidates.size())return;
+        CandidateProof menuProof=displayed;
+        if(!learningScope(context.get(),menuProof)||batch!=candidateBatch||index>=candidates.size())return;
+        std::string menuWord=candidates[index].text;
         struct Menu {HMENU value=CreatePopupMenu();~Menu(){if(value)DestroyMenu(value);}} menu;
         if(!menu.value)return;bool valid=false,fixed=false;
         try{wangshu::LearningData::candidateKey(buffer);wangshu::LearningData::candidateText(menuWord);auto fresh=personalStore->readLearningFresh();fixed=fresh.data.pinned(buffer,menuWord);valid=true;}catch(...){}
@@ -909,47 +935,75 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             return 0;
         }
         if(m==WM_CLIPBOARDUPDATE){self->AddRef();self->clipboardChanged();self->Release();return 0;}
-        if(m==WM_LBUTTONDOWN){
-            self->predictionPointer.reset();
-            if(!self->builtinCandidates.empty()){
-                const auto row=GET_Y_LPARAM(b)>=44?static_cast<size_t>((GET_Y_LPARAM(b)-44)/30):size_t(-1);
-                self->predictionPointer=PredictionPointer{row,self->paintedPredictionGeneration};
-            }
+        if((m==WM_SHOWWINDOW&&!a)||m==WM_CANCELMODE||m==WM_CAPTURECHANGED||
+           m==WM_CONTEXTMENU||m==WM_LBUTTONDOWN||(m==WM_MOUSELEAVE&&self->popupPress)){
+            self->cancelPopupPress();
+            if(m==WM_SHOWWINDOW)self->paintedBatch=0;
         }
-        if(m==WM_LBUTTONDOWN&&self->clipboardPanel){
-            const auto row=(GET_Y_LPARAM(b)-44)/30;
-            self->clipboardMouseGeneration=GET_Y_LPARAM(b)>=44&&static_cast<size_t>(row)<self->candidates.size()
-                ?self->clipboardPanel->generation:0;
-            self->clipboardMouseRow=static_cast<size_t>(row);
+        if(m==WM_LBUTTONDOWN){
+            const int y=GET_Y_LPARAM(b);
+            if(y<44)return 0;
+            const auto row=static_cast<size_t>((y-44)/30);
+            if(row>=self->candidates.size())return 0;
+            if(!self->builtinCandidates.empty()){
+                if(!self->paintedPredictionGeneration||
+                   self->paintedPredictionGeneration!=self->calculationGeneration)return 0;
+            }else if(!self->paintedBatch||self->paintedBatch!=self->candidateBatch)return 0;
+            if(self->clipboardPanel&&
+               self->clipboardPanel->generation!=self->displayed.clipboardGeneration)return 0;
+            // Keep the identity of the displayed row, never its text.
+            self->popupPress=PopupPress{w,row,self->candidateBatch,self->focusEpoch,self->revision,
+                self->voiceGeneration,self->paintedPredictionGeneration,self->displayed.clipboardGeneration};
+            if(w==self->popup){
+                TRACKMOUSEEVENT tracking{sizeof(TRACKMOUSEEVENT),TME_LEAVE,w,0};
+                TrackMouseEvent(&tracking);
+            }
             return 0;
         }
-        if(m==WM_LBUTTONDOWN)self->clipboardMouseGeneration=0;
         if(m==WM_CONTEXTMENU){try{self->candidateMenu(w,b);}catch(...){/* Menu failure never inserts text or resets data. */}return 0;}
         if(m==WM_PAINT){self->paint(w);return 0;}
         if(m==WM_LBUTTONUP){
-            const auto row=(GET_Y_LPARAM(b)-44)/30;
-            const auto generation=std::exchange(self->clipboardMouseGeneration,0);
-            const auto prediction=std::exchange(self->predictionPointer,{});
-            if(self->clipboardPanel||generation){
+            const auto press=std::exchange(self->popupPress,{});
+            const int y=GET_Y_LPARAM(b);
+            if(!press||press->window!=w||y<44||press->row!=static_cast<size_t>((y-44)/30))return 0;
+            const auto service=retain(self);
+            const auto gesture=self->popupGesture;
+            auto current=[&]{
+                if(gesture!=self->popupGesture||press->row>=self->candidates.size()||
+                   press->batch!=self->candidateBatch||press->focus!=self->focusEpoch||
+                   press->revision!=self->revision||press->voice!=self->voiceGeneration)return false;
+                if(press->prediction)return !self->builtinCandidates.empty()&&
+                    press->prediction==self->calculationGeneration&&
+                    press->prediction==self->paintedPredictionGeneration;
+                if(!self->builtinCandidates.empty()||press->batch!=self->paintedBatch)return false;
+                if(press->clipboard)return self->clipboardPanel&&
+                    press->clipboard==self->clipboardPanel->generation&&
+                    press->clipboard==self->displayed.clipboardGeneration;
+                return !self->clipboardPanel;
+            };
+            if(!current())return 0;
+            if(press->clipboard){
                 try{
-                    if(self->clipboardPanel&&generation==self->clipboardPanel->generation&&
-                        GET_Y_LPARAM(b)>=44&&self->clipboardMouseRow==static_cast<size_t>(row))
-                        self->selectClipboard(self->displayed,static_cast<size_t>(row));
+                    auto proof=self->displayed;
+                    proof.popupGesture=gesture;
+                    self->selectClipboard(proof,press->row);
                 }catch(...){}
                 return 0;
             }
-            if((prediction||!self->builtinCandidates.empty())&&
-                    (!prediction||self->builtinCandidates.empty()||GET_Y_LPARAM(b)<44||
-                     prediction->row!=static_cast<size_t>(row)||
-                     prediction->generation!=self->calculationGeneration||
-                     prediction->generation!=self->paintedPredictionGeneration))return 0;
-            if(GET_Y_LPARAM(b)>=44&&static_cast<size_t>(row)<self->candidates.size()){
-                ITfContext* c=self->focused();
-                if(c){self->selectCandidate(c,static_cast<size_t>(row),true);c->Release();}
+            // Asking the host for focus can itself cancel or replace the click.
+            ITfContext* c=self->focused();
+            if(c){
+                if(current())self->selectCandidate(c,press->row,true,{},gesture);
+                c->Release();
             }
             return 0;
         }
-        if(m==WM_TIMER&&a==LearningTimer){if(self->learningTimerActive)self->update();return 0;}
+        if(m==WM_TIMER&&a==LearningTimer){
+            // A background status tick cannot replace a row being pressed.
+            // Selection still checks the actual personal-data revision.
+            if(self->learningTimerActive&&!self->popupPress)self->update();
+            return 0;
+        }
         if(m==WM_TIMER&&a==VoiceTimer){self->pollVoice();return 0;}
         if(m==WM_TIMER&&a==VoiceUndoTimer){
             if(!self->voiceUndo||GetTickCount64()>=self->voiceUndo->expires){self->clearVoiceUndo();self->update();}
@@ -1106,6 +1160,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             L"望舒 · "+wide(buffer)+(math?L"  数学":L"")+(listening?(localVoice.state==VoiceProcess::Finishing||localVoice.state==VoiceProcess::WaitingForExit?L"  语音处理中":L"  本地聆听中"):L"")+(noLearn?L"  不学习":L"")+(privateInput?L"  隐私保护":L"");TextOutW(dc,10,8,title.c_str(),static_cast<int>(title.size()));
         const auto& preview=localVoice.preview();
         const bool showSpeech=!preview.empty()||!voiceReview.empty();
+        const auto batch=preview.empty()&&!candidates.empty()?candidateBatch:0;
         if(showSpeech){
             RECT box{10,44,540,174};
             auto text=preview.empty()?wide(voiceReview):L"实时预览："+preview;
@@ -1133,6 +1188,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         }
         TextOutW(dc,10,showSpeech?184:48+static_cast<int>(candidates.size())*30,hint.c_str(),static_cast<int>(hint.size()));SelectObject(dc,old);EndPaint(w,&p);
         paintedPredictionGeneration=showSpeech||builtinCandidates.empty()?0:calculationGeneration;
+        paintedBatch=batch;
     }
     void endCandidateUI(bool invalidateBatch=true){
         if(invalidateBatch){drop(candidateContext);displayed.context=nullptr;}
@@ -1189,7 +1245,16 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         if(uiCandidates==element.get())endCandidateUI(false);
         if(registered)registry->EndUIElement(id);
     }
-    bool showCandidateUI(BOOL show){hostShowsOwnUI=show!=FALSE&&!(activationFlags&(TF_TMAE_SECUREMODE|TF_TMAE_UIELEMENTENABLEDONLY));if(popup)ShowWindow(popup,hostShowsOwnUI?SW_SHOWNOACTIVATE:SW_HIDE);syncClipboardListener();return hostShowsOwnUI;}
+    bool showCandidateUI(BOOL show){
+        hostShowsOwnUI=show!=FALSE&&!(activationFlags&(TF_TMAE_SECUREMODE|TF_TMAE_UIELEMENTENABLEDONLY));
+        if(!hostShowsOwnUI){
+            cancelPopupPress();
+            paintedBatch=paintedPredictionGeneration=0;
+        }
+        if(popup)ShowWindow(popup,hostShowsOwnUI?SW_SHOWNOACTIVATE:SW_HIDE);
+        syncClipboardListener();
+        return hostShowsOwnUI;
+    }
     HRESULT hostCandidateAction(CandidateElement* source,bool abort){
         if(editNotificationDepth&&selectedPreedit)return E_ABORT;
         const DWORD id=uiId;
@@ -1610,7 +1675,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     bool selectCalculation(ITfContext* c,const CandidateProof& proof,std::string value,bool async){
         // The host can dispatch a candidate action before its edit notice
         // has told us whether the displayed position has expired.
-        if(editNotificationDepth||value.empty()||!validCandidate(c,proof)||
+        if(editNotificationDepth||value.empty()||!validCandidate(c,proof)||!currentGesture(proof.popupGesture)||
            proof.calculationGeneration!=calculationGeneration)return false;
         stopPrediction();
         auto token=++revision;pendingRevision=0;auto session=new(std::nothrow)CalculationSession(this,c,proof,std::move(value),token);if(!session)return false;
@@ -1644,7 +1709,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         // candidate again after all insertion and privacy queries.
         wangshu::voice_position::Snapshot finalPosition;
         h=wangshu::voice_position::capture(c,cookie,finalPosition);
-        if(FAILED(h)||!current()||!(finalPosition==*before))return E_ABORT;
+        if(FAILED(h)||!current()||!(finalPosition==*before)||!currentGesture(proof.popupGesture))return E_ABORT;
         auto text=wide(value);h=range->SetText(cookie,0,text.c_str(),static_cast<LONG>(text.size()));
         // A confirmed applied write is never replayed, even if the host changed
         // focus/session during it. Do not move old carets or clear newer UI.
@@ -2525,18 +2590,21 @@ public:
         if(predictionPreparation)predictionPreparation->cancel();
         predictionPreparation.reset();
         predictionProvider={};
-        predictionPointer.reset();
         paintedPredictionGeneration=0;
+        paintedBatch=0;
+        cancelPopupPress();
         clearSelectedPreedit();
         clearEditorPanel();editorKeyClaim.reset();
         clearBatchDelete();batchBackClaim.reset();batchUndoClaim.reset();batchEscapeClaim.reset();
         batchBackDown=batchUndoDown=false;
+        batchConfirmClaim.reset();
+        pendingBatchReleases=0;
         for(auto& key:pendingKeys)key.reset();
         clearUppercase();uppercaseClaim.reset();clearVoiceUndo();voiceUndoClaim.reset();voiceUndoKeyDown=false;clearClipboard();clipboardStore.reset();if(learningQueue){learningQueue->close();learningQueue.reset();}seenLearningFailure=seenLearningCancelled=0;backspaceClaim.reset();expiredBackspaceClaim=false;releasedBackspace=false;++revision;pendingRevision=0;caretValid=false;clearCalculation();destroyPredictionWindow();stopVoice();voiceRecovery.clear();bool removeKeys=keysAdvised;keysAdvised=false;if(manager){ITfKeystrokeMgr* keys=nullptr;if(removeKeys&&SUCCEEDED(manager->QueryInterface(IID_ITfKeystrokeMgr,reinterpret_cast<void**>(&keys)))){keys->UnadviseKeyEventSink(client);keys->Release();}if(sinkCookie!=TF_INVALID_COOKIE){ITfSource* source=nullptr;if(SUCCEEDED(manager->QueryInterface(IID_ITfSource,reinterpret_cast<void**>(&source)))){source->UnadviseSink(sinkCookie);source->Release();}}}sinkCookie=TF_INVALID_COOKIE;endCandidateUI();drop(uiManager);activationFlags=0;drop(composition);drop(composingContext);compositionText.clear();drop(manager);client=0;if(popup){DestroyWindow(popup);popup=nullptr;}if(font){DeleteObject(font);font=nullptr;}buffer.clear();personalStore.reset();sharedEngine.reset();noLearn=false;learningWriteFailed=false;learningTimerActive=false;privateInput=false;loaded=false;return S_OK;
     }
     HRESULT edit(ITfContext* c,TfEditCookie cookie,const std::wstring& text,bool finish,bool* confirmed=nullptr,
                  const unsigned long long* expectedVoice=nullptr,const UppercaseKey* uppercase=nullptr,
-                 const unsigned long long* uppercaseRevision=nullptr){
+                 const unsigned long long* uppercaseRevision=nullptr,CandidateProof* action=nullptr){
         if(confirmed)*confirmed=false;bool selectionPlaced=false,endAccepted=true;
         if(composingContext&&composingContext!=c)return E_UNEXPECTED;
         const auto local=selectedPreedit;
@@ -2546,7 +2614,8 @@ public:
         auto* editComposition=composition;
         auto* editContext=composingContext;
         auto sameEdit=[&]{
-            return revision==stamp&&focusEpoch==epoch&&selectedPreedit==local&&
+            return (!action||currentGesture(action->popupGesture))&&revision==stamp&&
+                focusEpoch==epoch&&selectedPreedit==local&&
                 composingContext==editContext&&composition==editComposition&&
                 (!expectedVoice||(!editNotificationDepth&&voiceEdits==backspaceEditRevision&&
                     *expectedVoice==voiceGeneration&&c==voiceTarget&&voicePosition));
@@ -2676,6 +2745,8 @@ public:
             // accepting SetText. This review must never dispatch a second write.
             voiceWriteStarted=true;
         }
+        // Once dispatched, finish checking the write even if a new click arrives.
+        if(action)action->popupGesture=0;
         // A synchronous commit can nest inside a deletion or its undo. It can
         // replace equal-length text and restore the caret before OnEndEdit.
         // Retire the in-flight edit before SetText, even if the host writes
@@ -2886,6 +2957,7 @@ public:
             *eat=TRUE;
             return S_OK;
         }
+        if(key==VK_RETURN&&batchConfirmClaim)batchConfirmClaim->operation.reset();
         if(key=='Z'){batchUndoClaim.reset();batchUndoDown=false;}
         if(voiceModifier(key)&&batchDelete&&!batchDelete->undo){clearBatchDelete();update();}
         if(uppercaseClaim&&uppercaseClaim->key==key)uppercaseClaim.reset();
@@ -2904,14 +2976,24 @@ public:
         releaseInput(key);
         if(key==VK_BACK)releaseBackspace();
         if(key==VK_BACK&&(batchBackDown||batchBackClaim)){
-            const bool wasDown=std::exchange(batchBackDown,false);
+            const bool wasDown=batchBackDown;
+            if(wasDown&&pendingBatchReleases&&pendingBatchReleases!=~0u)--pendingBatchReleases;
+            batchBackDown=wasDown&&pendingBatchReleases;
             batchBackClaim.reset();
+            // A release cannot identify its press once two presses overlap.
+            // Keep this prompt tied to a separate confirmation, even after
+            // both releases arrive. Only a new press may resume normal mode.
+            if(batchDelete&&batchDelete->confirmSeparately){
+                *eat=TRUE;
+                return S_OK;
+            }
             if(wasDown&&batchShortcut()&&batchDelete&&batchDelete->prompt&&status==BatchDeleteHint&&popup&&IsWindowVisible(popup))
                 applyBatchDelete(c,false);
             else if(batchDelete&&!batchDelete->undo){clearBatchDelete();update();}
             *eat=TRUE;
             return S_OK;
         }
+        if(key==VK_RETURN&&batchConfirmClaim)batchConfirmClaim->operation.reset();
         if(key=='Z'){batchUndoClaim.reset();batchUndoDown=false;}
         if(voiceModifier(key)&&batchDelete&&!batchDelete->undo){clearBatchDelete();update();}
         if(uppercaseClaim&&uppercaseClaim->key==key)uppercaseClaim.reset();
@@ -3485,9 +3567,9 @@ HRESULT EditSession::DoEditSession(TfEditCookie cookie){
         else if(!personalScope)result=E_ABORT;
         else if(guarded&&(!service->validCandidate(context,proof)||
                 !service->sameCandidateComposition(context,cookie,proof)))result=E_ABORT;
-        else if(expectedRevision!=service->revision)result=E_ABORT;
+        else if(expectedRevision!=service->revision||!service->currentGesture(proof.popupGesture))result=E_ABORT;
         else result=service->edit(context,cookie,text,finish,guarded&&proof.autoLearn?&confirmed:nullptr,
-                                  speech?&voiceGeneration:nullptr);
+                                  speech?&voiceGeneration:nullptr,nullptr,nullptr,guarded?&proof:nullptr);
         if(speech&&result==E_ACCESSDENIED&&service->privateInput&&currentVoice()){
             service->voiceRecovery.clear();
             service->stopVoice();
@@ -3499,7 +3581,15 @@ HRESULT EditSession::DoEditSession(TfEditCookie cookie){
         }
         if(SUCCEEDED(result)&&confirmed)service->recordConfirmedSelection(context,proof,expectedRevision);
     }catch(const std::bad_alloc&){result=E_OUTOFMEMORY;}catch(...){result=E_FAIL;}
-    if(notify)try{service->completeAsync(expectedRevision,result);}catch(...){/* Do not propagate exceptions across COM. */}return result;
+    if(notify&&result==E_ABORT&&service->acceptsAsync(expectedRevision)&&
+       !service->currentGesture(proof.popupGesture)&&!service->voiceWriteStarted){
+        // A cancelled click did not change the list. Keep it usable immediately.
+        service->pendingRevision=0;
+        if(service->status==L"正在等待编辑器插入，候选和拼音仍保留"){
+            service->status.clear();
+            if(service->popup)InvalidateRect(service->popup,nullptr,FALSE);
+        }
+    }else if(notify)try{service->completeAsync(expectedRevision,result);}catch(...){/* Do not propagate exceptions across COM. */}return result;
 }
 CalculationSession::CalculationSession(TextService* owner,ITfContext* target,CandidateProof captured,std::string selected,unsigned long long token):service(owner),context(target),proof(std::move(captured)),value(std::move(selected)),revision(token){service->AddRef();context->AddRef();}
 CalculationSession::~CalculationSession(){context->Release();service->Release();}

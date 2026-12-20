@@ -53,6 +53,7 @@ stubs={
 }
 files=[]
 stubs['org/wangshu/ime/WangshuIme.java']=stubs['org/wangshu/ime/WangshuIme.java'].replace('ACCESSOR',accessor)
+stubs['android/view/inputmethod/EditorInfo.java']='package android.view.inputmethod;public class EditorInfo {}'
 for name,value in stubs.items():
  target=out/'stubs'/name;target.parent.mkdir(parents=True,exist_ok=True);target.write_text(value,encoding='utf-8');files.append(target)
 files += [editor_copy,*[src/name for name in ('BeforeCaretEditor.java','EmojiSelection.java',

@@ -15,7 +15,14 @@
         if (!batchDelete) return;
         batchDelete.reset();
         if (popup) KillTimer(popup, BatchDeleteTimer);
-        if (status == BatchDeleteHint || status == BatchUndoHint) status.clear();
+        if (status == BatchDeleteHint || status == BatchConfirmHint || status == BatchUndoHint)
+            status.clear();
+    }
+
+    bool batchCanConfirm(ITfContext* context) const {
+        return batchDelete && batchDelete->confirmSeparately && batchDelete->prompt &&
+            batchDelete->owner.get() == context && status == BatchConfirmHint && batchShortcut() &&
+            batchVisible() && popup && IsWindowVisible(popup) && GetTickCount64() < batchDelete->expires;
     }
 
     std::shared_ptr<BatchDelete> prepareBatchDelete(ITfContext* context) {
@@ -76,6 +83,25 @@
                     }
                 }
             }
+            if (key == VK_RETURN) {
+                if (batchConfirmClaim) {
+                    const auto operation = batchConfirmClaim->operation.lock();
+                    // A host can omit dispatch entirely after a key-up inquiry.
+                    // Do not intercept a new unrelated Enter after cancellation.
+                    if (!batchDelete && !operation && !repeat) {
+                        batchConfirmClaim.reset();
+                        return false;
+                    }
+                    if (batchConfirmClaim->message != message || !operation ||
+                        operation != batchDelete || !batchCanConfirm(context))
+                        batchConfirmClaim->operation.reset();
+                    return true;
+                }
+                if (batchCanConfirm(context)) {
+                    batchConfirmClaim = BatchKeyClaim{message, batchDelete};
+                    return true;
+                }
+            }
             if (key == 'Z') {
                 // Repeated inquiries cannot transfer a press to a replacement undo.
                 // Expiring the weak link keeps the key consumed without retaining text.
@@ -90,14 +116,14 @@
                 if (batchShortcut() &&
                     ((repeat && batchUndoDown) || (!repeat && batchDelete && batchDelete->undo &&
                     batchDelete->owner.get() == context && GetTickCount64() < batchDelete->expires))) {
-                    batchUndoClaim = BatchUndoClaim{message, batchDelete};
+                    batchUndoClaim = BatchKeyClaim{message, batchDelete};
                     return true;
                 }
             }
             if (key == VK_ESCAPE) {
                 if (batchEscapeClaim && *batchEscapeClaim == message) return true;
                 batchEscapeClaim.reset();
-                if (batchBackDown && batchDelete && !batchDelete->undo) {
+                if (batchDelete && !batchDelete->undo && (batchBackDown || batchDelete->confirmSeparately)) {
                     batchEscapeClaim = message;
                     return true;
                 }
@@ -117,8 +143,11 @@
             batchBackClaim.reset();
             if (message & PreviousKeyDown) return true;
             batchBackDown = true;
+            // Track dispatches only. Repeated inquiries and auto-repeat are
+            // not additional physical presses. Saturate instead of wrapping.
+            if (pendingBatchReleases != ~0u) ++pendingBatchReleases;
+            auto operation = batchDelete;
             try {
-                auto operation = batchDelete;
                 if (operation && !operation->undo && operation->owner.get() == context && batchShortcut() &&
                     batchCurrent(context, operation->stamp, operation->epoch) && batchDelete == operation &&
                     operation->observedEdit == hostEditRevision && operation->notifications == backspaceEditRevision &&
@@ -128,12 +157,14 @@
                     clearCalculation();
                     if (batchDelete == operation && !operation->releasedBeforePrompt &&
                         popup && GetTickCount64() < operation->expires) {
-                        status = BatchDeleteHint;
+                        operation->confirmSeparately = pendingBatchReleases > 1;
+                        const auto hint = operation->confirmSeparately ? BatchConfirmHint : BatchDeleteHint;
+                        status = hint;
                         update();
                         if (popup) UpdateWindow(popup);
                         // Arm the release only after the preview has been shown.
                         if (batchDelete == operation && !operation->releasedBeforePrompt &&
-                            popup && IsWindowVisible(popup) && status == BatchDeleteHint &&
+                            popup && IsWindowVisible(popup) && status == hint &&
                             GetTickCount64() < operation->expires) {
                             operation->prompt = true;
                             return true;
@@ -141,8 +172,18 @@
                     }
                 }
             } catch (...) {}
-            clearBatchDelete();
-            update();
+            if (batchDelete == operation) {
+                clearBatchDelete();
+                update();
+            }
+            return true;
+        }
+        if (key == VK_RETURN && batchConfirmClaim) {
+            const auto claim = std::exchange(batchConfirmClaim, std::nullopt);
+            const auto operation = claim->operation.lock();
+            if (claim->message == message && !(message & PreviousKeyDown) &&
+                operation && operation == batchDelete && batchCanConfirm(context))
+                applyBatchDelete(context, false);
             return true;
         }
         if (key == 'Z' && batchUndoClaim) {
