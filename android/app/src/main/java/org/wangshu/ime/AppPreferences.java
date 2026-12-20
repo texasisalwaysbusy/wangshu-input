@@ -266,6 +266,25 @@ final class AppPreferences {
     static byte[] snapshot(Context context)throws IOException {
         synchronized(LOCK){return SettingsBackup.encode(key->{Group group=(Group)open(context,key.group);if(!group.store.writable())throw new IOException("设置保存或完整性未确认；写入及导出已暂停，请先自行重启后核对");Object value=group.effective(key.name);return value==null?key.fallback:value;});}
     }
+    interface RestoreConfirmation {
+        boolean current();
+    }
+
+    static final class ConfirmationExpired extends IOException {}
+
+    // Check page ownership after waiting for other settings or clipboard operations.
+    // The check only reads lifecycle state. Never open a document while holding LOCK.
+    static File restoreConfirmed(Context context, byte[] expected, Map<SettingsBackup.Key,Object> incoming,
+                                 RecoveryPreview recovery, RestoreConfirmation confirmation) throws IOException {
+        if (!confirmation.current()) throw new ConfirmationExpired();
+        synchronized (LOCK) {
+            if (!confirmation.current()) throw new ConfirmationExpired();
+            if (recovery != null) return recover(context, recovery);
+            restore(context, expected, incoming);
+            return null;
+        }
+    }
+
     static void restore(Context context,byte[] expected,Map<SettingsBackup.Key,Object> incoming)throws IOException {
         synchronized(LOCK){if(!Arrays.equals(expected,snapshot(context)))throw new IOException("预览后本机设置已变化，请重新选择文件并核对");
             // Validate again through the production codec before constructing the single transaction.

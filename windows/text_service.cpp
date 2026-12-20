@@ -536,14 +536,15 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     std::shared_ptr<SelectedPreedit> selectedPreedit;
     struct PreeditOwner {
         ITfContext* context = nullptr;
-        unsigned long long epoch = 0;
+        unsigned long long epoch = 0, edit = 0;
     };
     PreeditOwner preeditRequest;
     struct PreeditRequest {
         PreeditOwner& active;
         const PreeditOwner previous;
-        PreeditRequest(PreeditOwner& slot, ITfContext* target, unsigned long long generation)
-            : active(slot), previous(slot) { active = {target, generation}; }
+        PreeditRequest(PreeditOwner& slot, ITfContext* target, unsigned long long generation,
+                       unsigned long long edit)
+            : active(slot), previous(slot) { active = {target, generation, edit}; }
         ~PreeditRequest() { active = previous; }
         PreeditRequest(const PreeditRequest&) = delete;
         PreeditRequest& operator=(const PreeditRequest&) = delete;
@@ -747,6 +748,29 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 !currentSelectionMatches(context,cookie,target)||!current())return false;
         return SUCCEEDED(wangshu::voice_position::read(cookie,target,actual))&&
             actual==*selected->original&&currentSelectionMatches(context,cookie,target)&&current();
+    }
+    // Selection preedit has not modified the document. Once the original
+    // selection is no longer proven, discard only this local operation.
+    void retireSelectedPreedit(ITfContext* context, std::shared_ptr<SelectedPreedit> prior){
+        if(!prior||prior!=selectedPreedit||composingContext!=context)return;
+        auto* owner=std::exchange(composingContext,nullptr);
+        auto* candidate=std::exchange(candidateContext,nullptr);
+        selectedPreedit.reset();
+        compositionText.clear();
+        buffer.clear();
+        page=0;
+        ++revision;
+        pendingRevision=0;
+        status.clear();
+        ++candidateBatch;
+        candidates.clear();
+        displayed=CandidateProof{};
+        // Disconnect the old UI immediately. End its registration after
+        // notification delivery, before publishing any subsequent candidate.
+        if(uiCandidates)uiCandidates->detach();
+        if(textEditAllowed())postScopeRefresh();
+        drop(candidate);
+        drop(owner);
     }
     void clearSelectedPreedit(){
         if(!selectedPreedit)return;
@@ -962,6 +986,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 clearVoiceUndo();
             }
         }
+        if(context)retireSelectedPreedit(context,selectedPreedit);
         if(source)source->UnadviseSink(cookie);
         drop(source);
         drop(context);
@@ -1118,6 +1143,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     }
     void syncCandidateUI(){
         if(notifyingUI)return;
+        if(uiCandidates&&!uiCandidates->owner)endCandidateUI(false);
         if(!manager||candidates.empty()||(buffer.empty()&&voiceReview.empty()&&calculation.empty()&&!clipboardPanel)){endCandidateUI();return;}
         if(activationFlags&(TF_TMAE_SECUREMODE|TF_TMAE_CONSOLE)){endCandidateUI(false);return;}
         struct Notification{
@@ -1164,6 +1190,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     }
     bool showCandidateUI(BOOL show){hostShowsOwnUI=show!=FALSE&&!(activationFlags&(TF_TMAE_SECUREMODE|TF_TMAE_UIELEMENTENABLEDONLY));if(popup)ShowWindow(popup,hostShowsOwnUI?SW_SHOWNOACTIVATE:SW_HIDE);syncClipboardListener();return hostShowsOwnUI;}
     HRESULT hostCandidateAction(CandidateElement* source,bool abort){
+        if(editNotificationDepth&&selectedPreedit)return E_ABORT;
         const DWORD id=uiId;
         const UINT index=source->selected;
         const auto stamp=revision,batch=source->batch;
@@ -1258,7 +1285,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         const auto stamp=revision;
         // The first key may be interrupted before TSF returns a composition.
         std::optional<PreeditRequest> dispatch;
-        if(!finish)dispatch.emplace(preeditRequest,c,focusEpoch);
+        if(!finish)dispatch.emplace(preeditRequest,c,focusEpoch,hostEditRevision);
         const auto generation=voiceGeneration;
         const bool reviewing=!voiceReview.empty();
         if(!c||disabled(c,reviewing?StatusCheck::RequireSuccess:StatusCheck::Usual))return E_FAIL;
@@ -2603,7 +2630,17 @@ public:
                 auto* top=focused();
                 const bool elsewhere=top&&top!=c;
                 drop(top);
-                if(elsewhere||!sameEdit())return E_ABORT;
+                if(!sameEdit())return E_ABORT;
+                // An edit or lost observation during the first range read
+                // predates selectedPreedit. Do not publish a stale proof or
+                // pass the original keystroke through to the new selection.
+                if(preeditRequest.context==c&&preeditRequest.edit!=hostEditRevision){
+                    buffer.clear();
+                    page=0;
+                    ++revision;
+                    return E_ABORT;
+                }
+                if(elsewhere)return E_ABORT;
                 selectedPreedit=std::move(pending);
                 composingContext=c;c->AddRef();
                 compositionText.swap(nextCompositionText);
@@ -3259,6 +3296,7 @@ public:
         const auto binding=textEditBinding;
         const auto voice=voiceGeneration,undo=voiceUndoGeneration;
         const auto generation=calculationGeneration;
+        const auto priorSelection=selectedPreedit;
         auto retireSuggestion=[&]{
             // A reentrant request may have published another candidate with
             // the very same text. Only the previous proof has expired.
@@ -3315,6 +3353,7 @@ public:
             return S_OK;
         }
         if(!known||selection||text||scope)++backspaceEditRevision;
+        if(!known||selection||text)retireSelectedPreedit(context,priorSelection);
         // Losing the old caret is not enough when a field may have become
         // private. Check only its current scope, never the surrounding text.
         const bool speech=voiceGeneration==voice&&
@@ -3342,20 +3381,36 @@ public:
             try{ordinary=observeScopeEdit(context,cookie,binding,focusedHere,voice,undo);}
             catch(...){
                 if(!stillBound())return interrupted();
+                retireSelectedPreedit(context,priorSelection);
                 invalidateVoicePosition();
                 retireSuggestion();
                 return S_OK;
             }
             if(!stillBound())return interrupted();
         }
-        if(ordinary&&known&&!selection&&!text)return S_OK;
+        if(ordinary&&known&&!selection&&!text){
+            // Only the input scope changed. A confirmed ordinary scope
+            // preserves queued typing for the very same local selection.
+            if(scope&&priorSelection&&priorSelection==selectedPreedit&&composingContext==context&&
+               editNotificationDepth==1&&backspaceEditRevision==previousEdit+1){
+                for(unsigned key=0;key<256;++key){
+                    auto& press=pendingKeys[key];
+                    if(!press||!press->claimed||press->ambiguous||press->reviewing||!press->preedit||
+                       press->owner!=context||press->edit!=previousEdit||press->stamp!=revision)continue;
+                    if(press->printable||key==VK_SPACE||key==VK_RETURN||(key>='1'&&key<='9'))
+                        press->edit=backspaceEditRevision;
+                }
+            }
+            return S_OK;
+        }
+        if(!ordinary)retireSelectedPreedit(context,priorSelection);
 
         invalidateVoicePosition();
         if(!focusedHere||(!selection&&!text)||!stillBound()){
             retireSuggestion();
             return S_OK;
         }
-        if(!canRefreshHostEdit())return S_OK;
+        if(priorSelection||!canRefreshHostEdit())return S_OK;
         if(generation!=calculationGeneration&&suggestionOwnedBy(context,calculationGeneration))return S_OK;
         // Invalidate the current candidate proof immediately. The existing
         // read path runs after TSF releases the edit notification lock.
@@ -3410,7 +3465,10 @@ HRESULT EditSession::DoEditSession(TfEditCookie cookie){
             VoiceGuard guard(context);
             voiceAllowed=guard.DoEditSession(cookie);
         }
-        bool personalScope=speech||!guarded||!proof.ranking||service->personalizationAllowed(context,cookie);
+        // Do not let a queued choice run before the source notification
+        // has established whether its local selection is still current.
+        const bool personalScope=!(service->editNotificationDepth&&service->selectedPreedit)&&
+            (speech||!guarded||!proof.ranking||service->personalizationAllowed(context,cookie));
         if(speech&&(!currentVoice()||service->voiceWriteStarted))result=E_ABORT;
         else if(speech&&FAILED(voiceAllowed)){
             if(voiceAllowed==E_ACCESSDENIED)service->updateInputPrivacy(true);

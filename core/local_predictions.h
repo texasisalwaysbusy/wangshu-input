@@ -155,6 +155,21 @@ inline std::u16string_view eligibleLine(std::u16string_view before,std::u16strin
  }
  return line;
 }
+// Call only after eligibleLine has checked the entire input. Keep both
+// English next-word paths inside the same final clause.
+inline std::u16string_view trailingEnglishClause(std::u16string_view line) {
+    const auto cut = line.find_last_of(u",;，；");
+    if (cut != std::u16string_view::npos) {
+        if (cut == 0 || (!letter(line[cut - 1]) &&
+                         !han(line[cut - 1]))) return {};
+        const bool ascii = line[cut] == u',' || line[cut] == u';';
+        line.remove_prefix(cut + 1);
+        if (ascii && (line.empty() || line.front() != u' ')) return {};
+    }
+    const auto start = line.find_first_not_of(u" \t");
+    return start == std::u16string_view::npos ? std::u16string_view{} : line.substr(start);
+}
+
 inline std::vector<Result> suggest(std::u16string_view before,std::u16string_view after,bool english,size_t limit=4,bool* matched=nullptr){
     const auto line = eligibleLine(before, after, limit);
     if (line.size() < 2) return {};
@@ -179,9 +194,17 @@ inline std::vector<Result> suggest(std::u16string_view before,std::u16string_vie
     for(size_t end=offsets[token]+1;end<=offsets[token+1]&&end<sentence.size();++end){
      size_t count=end-start;if(count>line.size()||count<2)continue;
      auto typed=line.substr(line.size()-count);if(!boundary(line,line.size()-count)||!equalFold(typed,std::u16string_view(sentence).substr(start,count)))continue;
-     // English examples are only offered for an explicitly typed example prefix.
-     // A generic suffix such as an article must not preempt corpus context.
-     if(english&&(startToken!=0||count!=line.size()))continue;
+     // A generic suffix must not preempt corpus context. At the end of a
+     // new clause, accept only a complete prefix of an English example
+     // with at least three finished word units. Keep short and partial
+     // matches, mixed examples and interior carets on the whole-line rule.
+     if (english) {
+         if (startToken != 0) continue;
+         if (count != line.size() &&
+             (example.language != 1 || !after.empty() || token < 2 ||
+              end != offsets[token + 1] || typed.back() != u' ' ||
+              count != trailingEnglishClause(line).size())) continue;
+     }
      // A completed English word without a typed separating space is not a
      // next-word trigger. Punctuation-only continuation is also suppressed.
      char16_t next=sentence[end];if(next==u' '||separator(next)||(!letter(next)&&!han(next)))continue;

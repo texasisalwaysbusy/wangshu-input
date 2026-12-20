@@ -830,6 +830,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         emojiOuterScroll=tabs;emojiScrollSession=inputSession;emojiScrollSymbol=symbolCategory;emojiScrollCategory=symbolCategory.equals("颜文字")?"颜文字":emojiCategory;
         if(emojiPanelActive()){
             final int session=inputSession;final long generation=emojiViewGeneration,selection=emojiSelectionRevision;final InputConnection editor=getCurrentInputConnection();
+            final BooleanSupplier panelField = editorActions.captureTarget();
             EmojiCatalog.Kind kind=symbolCategory.equals("颜文字")?EmojiCatalog.Kind.KAOMOJI:EmojiCatalog.Kind.EMOJI;
             String selected=kind==EmojiCatalog.Kind.KAOMOJI?"颜文字":emojiCategory;
             final boolean searching=emojiSearchKind==kind;
@@ -837,12 +838,13 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             final boolean showingFavorites=emojiFavoritesOpen&&favoritesAllowed&&!searching;
             final PersonalStore.FavoriteSnapshot favorites=showingFavorites?emojiFavorites():null;
             EmojiSelection.Host guard=new EmojiSelection.Host(){
-                public long session(){return inputSession;}public long generation(){return emojiViewGeneration;}public long selectionRevision(){return emojiSelectionRevision;}public Object connection(){return getCurrentInputConnection();}public boolean active(){return emojiPanelActive();}
+                public long session(){return inputSession;}public long generation(){return emojiViewGeneration;}public long selectionRevision(){return emojiSelectionRevision;}public Object connection(){return getCurrentInputConnection();}public boolean active(){return emojiPanelActive() && panelField.getAsBoolean();}
                 public boolean send(Object expected,String text){
+                    if (!panelField.getAsBoolean()) return false;
                     cancelBackspace();if(beforeCaret!=null)beforeCaret.invalidate();cancelHoldForOtherInput();if(hasVoiceWork())cancelVoice();
                     if(showingFavorites&&(favorites==null||privateInput()||personalRevision()!=favorites.revision))return false;
                     if(session!=inputSession||generation!=emojiViewGeneration||selection!=emojiSelectionRevision||editor==null||expected!=editor||editor!=getCurrentInputConnection()||!emojiPanelActive()||!isInputViewShown()||session!=inputSession||generation!=emojiViewGeneration||selection!=emojiSelectionRevision)return false;
-                    return editor.commitText(text,1);
+                    return panelField.getAsBoolean() && editor.commitText(text,1);
                 }
             };
             EmojiSelection.Token token=EmojiSelection.capture(guard);
@@ -913,13 +915,16 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         Button button=button(symbol,()->{});
         button.setContentDescription(builtin?alias+" "+symbol:symbol+" \\"+alias);
         // Override the generic pre-action wrapper: reject a stale view before cancellation.
-        button.setOnClickListener(v->chooseSymbol(symbol,session,generation,owner));
+        BooleanSupplier field = editorActions.captureTarget();
+        button.setOnClickListener(v -> chooseSymbol(symbol, session, generation, owner, field));
         return button;
     }
-    private void chooseSymbol(String value,int session,long generation,InputConnection owner){
-        if(session!=inputSession||generation!=emojiViewGeneration)return;
-        if(!writeDisplayedAction(owner,session,null,
-                ()->isInputViewShown()&&generation==emojiViewGeneration&&math&&!editing&&!phrasesOpen,value,0))
+    private void chooseSymbol(String value, int session, long generation, InputConnection owner,
+                              BooleanSupplier field) {
+        if (session != inputSession || generation != emojiViewGeneration || !field.getAsBoolean()) return;
+        if (!writeDisplayedAction(owner, session, null,
+                () -> isInputViewShown() && generation == emojiViewGeneration
+                        && math && !editing && !phrasesOpen && field.getAsBoolean(), value, 0))
             toast("输入状态或结果未确认，请核对编辑器；未自动重试");
     }
     /** A delayed layout callback cannot move a newer session or rebuilt panel. */
@@ -1089,7 +1094,9 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             // Cleanup can change the selection or text even while the connection stays the same.
             if(!SplitSelection.Snapshot.matches(snapshotSplit(candidate),before.text,before.start,before.end)||
                     selection!=emojiSelectionRevision||buffer.length()!=0)return false;
-            if(!((SplitOwner)candidate).sourceCurrent())return false;
+            if (!((SplitOwner) candidate).sourceCurrent() || !splitCurrent(candidate)
+                    || selection != emojiSelectionRevision || buffer.length() != 0
+                    || hostReportsComposing()) return false;
             return editor.commitText(value,1)&&
                     SplitSelection.Snapshot.matches(snapshotSplit(candidate),expected,caret,caret);
         }catch(RuntimeException uncertain){
@@ -1117,20 +1124,45 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     private static final class SplitOwner {
         final int session;
         final InputConnection connection;
-        final java.util.function.BooleanSupplier clipboard;
-        SplitOwner(int s,InputConnection c){this(s,c,null);}
-        SplitOwner(int s,InputConnection c,java.util.function.BooleanSupplier check){
-            session=s;connection=c;clipboard=check;
+        final java.util.function.BooleanSupplier target, clipboard;
+
+        SplitOwner(int session, InputConnection connection,
+                   java.util.function.BooleanSupplier target, java.util.function.BooleanSupplier clipboard) {
+            this.session = session;
+            this.connection = connection;
+            this.target = target;
+            this.clipboard = clipboard;
         }
-        boolean sourceCurrent(){return clipboard==null||clipboard.getAsBoolean();}
+
+        boolean sourceCurrent() { return clipboard == null || clipboard.getAsBoolean(); }
     }
-    public Object bindClipboard(Object candidate,java.util.function.BooleanSupplier check){
-        if(!(candidate instanceof SplitOwner))return null;
-        SplitOwner owner=(SplitOwner)candidate;
-        return new SplitOwner(owner.session,owner.connection,check);
+
+    public Object bindClipboard(Object candidate, java.util.function.BooleanSupplier check) {
+        if (!(candidate instanceof SplitOwner) || check == null) return null;
+        SplitOwner owner = (SplitOwner) candidate;
+        // Binding a history row must never replace the field that displayed it.
+        return new SplitOwner(owner.session, owner.connection, owner.target, check);
     }
-    public Object splitOwner(){try{int session=inputSession;InputConnection connection=getCurrentInputConnection();SplitOwner owner=new SplitOwner(session,connection);return splitCurrent(owner)?owner:null;}catch(RuntimeException unavailable){return null;}}
-    public boolean splitCurrent(Object candidate){if(!(candidate instanceof SplitOwner))return false;SplitOwner owner=(SplitOwner)candidate;if(owner.connection==null||owner.session!=inputSession||privateInput())return false;InputConnection current=getCurrentInputConnection();return owner.connection==current&&owner.session==inputSession&&!privateInput()&&owner.session==inputSession;}
+
+    public Object splitOwner() {
+        try {
+            int session = inputSession;
+            java.util.function.BooleanSupplier target = editorActions.captureTarget();
+            SplitOwner owner = new SplitOwner(session, getCurrentInputConnection(), target, null);
+            return splitCurrent(owner) ? owner : null;
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
+    }
+
+    public boolean splitCurrent(Object candidate) {
+        if (!(candidate instanceof SplitOwner)) return false;
+        SplitOwner owner = (SplitOwner) candidate;
+        return owner.connection != null && owner.session == inputSession
+                && owner.target.getAsBoolean() && !privateInput()
+                && owner.connection == getCurrentInputConnection()
+                && owner.session == inputSession && owner.target.getAsBoolean();
+    }
     public SplitSelection.Snapshot snapshotSplit(Object candidate) {
         if (!splitCurrent(candidate)) return null;
         SplitSelection.Snapshot snapshot = writableSnapshot(((SplitOwner)candidate).connection);
@@ -1151,7 +1183,9 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             if (!connection.setSelection(start, end) ||
                     !SplitSelection.Snapshot.matches(snapshotSplit(candidate), before.text, start, end))
                 return false;
-            if (!((SplitOwner)candidate).sourceCurrent()) return false;
+            long selection = emojiSelectionRevision;
+            if (!((SplitOwner) candidate).sourceCurrent() || !splitCurrent(candidate)
+                    || selection != emojiSelectionRevision || hostReportsComposing()) return false;
             if (!connection.commitText(value, 1) || !splitCurrent(candidate)) return false;
             int committedCaret = start + value.length();
             if (caretAfter != committedCaret) {

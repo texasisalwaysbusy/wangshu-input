@@ -2472,7 +2472,320 @@ static int suggestionDuringNoticeSuite(){
     return failures||objectCount?1:0;
 }
 
+// An equal-looking selection after a host edit no longer belongs to the
+// old local preedit. Neither a queued confirmation nor the previous UI may
+// replace it. Ordinary empty notifications still permit one confirmation.
+static int selectedNoticeSuite(){
+    const ScriptedKeyboardState neutral;
+    int failures=0;
+    for(bool queued:{false,true}){
+        for(const std::string mode:{"plain","empty","own","ordinary","moved","returned","edited",
+                                    "missing","unknown","private","password","rebound","other","fresh"}){
+            Fixture f(true);
+            auto* c=f.c;
+            auto& doc=c->doc;
+            f.text(L"AfooBfooC");doc.cursor=1;doc.selectionEnd=4;
+            auto type=[&]{
+                for(WPARAM k:{'N','I'}){
+                    BOOL taken=FALSE;
+                    expect(scriptedKeyDown(f.s,c,k,&taken)==S_OK&&taken);
+                }
+                expect(TextServiceTestAccess::pendingText(f.s)=="ni"&&doc.textAttempts==0);
+            };
+            type();
+            auto* old=f.ui();
+            if(queued){
+                c->deferred=true;
+                expect(SUCCEEDED(old->Finalize()));
+                c->deferred=false;
+            }
+            const bool keep=mode=="plain"||mode=="empty"||mode=="own"||mode=="ordinary";
+            const auto moves=doc.selectionAttempts;
+            int reads=0;
+            doc.onRangeRead=[&](LONG,LONG){++reads;};
+            if(mode=="empty"||mode=="own"){
+                c->ownWriteSession=mode=="own";
+                notifySelection(c,mode=="own",mode=="own");
+                c->ownWriteSession=false;
+            }else if(mode=="ordinary"||mode=="private"||mode=="password"){
+                c->scope=mode=="private"?IS_PRIVATE:mode=="password"?IS_PASSWORD:IS_DEFAULT;
+                notifySelection(c,false,false,true);
+                c->scope=IS_DEFAULT;
+                if(mode!="ordinary")notifySelection(c,false,false,true);
+            }else if(mode=="moved"||mode=="returned"||mode=="fresh"){
+                doc.cursor=5;doc.selectionEnd=8;
+                notifySelection(c);
+                if(mode!="moved"){
+                    doc.cursor=1;doc.selectionEnd=4;
+                    notifySelection(c);
+                }
+            }else if(mode=="edited"){
+                doc.value=L"AnewBfooC";notifySelection(c,false,true);
+                doc.value=L"AfooBfooC";notifySelection(c,false,true);
+            }else if(mode=="missing"||mode=="unknown"){
+                auto sink=retain(c->editSink);
+                auto* record=new SelectionEditRecord(false,nullptr,nullptr);
+                record->failUpdates=true;
+                expect(sink->OnEndEdit(c,99,mode=="missing"?nullptr:record)==S_OK);
+                record->Release();
+            }else if(mode=="rebound"||mode=="other"){
+                auto* document=f.m->document;
+                auto* other=mode=="other"?new Context:nullptr;
+                notifySelection(c,true,false,false,[&]{
+                    if(other)other->supportsEditSink=true;
+                    f.m->document=other?new DocumentManager(other):nullptr;
+                    expect(f.s->OnSetFocus(TRUE)==S_OK&&!c->editSink);
+                    auto* transient=f.m->document;
+                    f.m->document=document;
+                    expect(f.s->OnSetFocus(TRUE)==S_OK&&c->editSink);
+                    if(other){
+                        expect(!other->doc.textAttempts&&!other->editSink);
+                        transient->Release();
+                        other->Release();
+                    }
+                });
+            }
+            doc.onRangeRead={};
+            const auto current=TextServiceTestAccess::pendingText(f.s);
+            const bool retired=current.empty();
+            const bool fresh=mode=="fresh"&&retired;
+            if(fresh)type(); // before the previous UI invalidation message is delivered
+            if(queued)c->flush();
+            else old->Finalize();
+            old->Release();
+            dispatchHostChanges();
+            const auto attempts=doc.textAttempts;
+            const bool inserted=doc.value==L"A你BfooC"&&doc.cursor==2&&doc.selectionEnd==-1;
+            const bool preserved=doc.value==L"AfooBfooC"&&doc.cursor==(mode=="moved"?5:1)&&
+                doc.selectionEnd==(mode=="moved"?8:4)&&doc.selectionAttempts==moves;
+            bool ok=!reads&&(keep?current=="ni"&&attempts==1&&inserted:
+                retired&&attempts==0&&preserved&&!f.m->element);
+            if(mode=="fresh"){
+                ok=fresh&&!reads&&attempts==0&&preserved&&f.m->element&&
+                    TextServiceTestAccess::pendingText(f.s)=="ni"&&SUCCEEDED(f.choose())&&
+                    doc.textAttempts==1&&doc.value==L"A你BfooC"&&doc.cursor==2&&doc.selectionEnd==-1;
+            }
+            std::cout<<"SELECTION queued="<<queued<<" mode="<<mode
+                     <<" retired="<<retired<<" reads="<<reads<<" attempts="<<attempts
+                     <<" fresh="<<fresh<<" ok="<<ok<<std::endl;
+            if(!ok)++failures;
+        }
+    }
+    return failures||objectCount?1:0;
+}
+
+static int selectedNestedSuite(){
+    const ScriptedKeyboardState neutral;
+    int failures=0;
+    for(bool queued:{false,true}){
+        for(const std::string mode:{"during-empty","during-selection","detached"}){
+            Fixture f(true);
+            auto* c=f.c;
+            auto& doc=c->doc;
+            f.text(L"AfooZ");doc.cursor=1;doc.selectionEnd=4;
+            for(WPARAM k:{'N','I'}){
+                BOOL taken=FALSE;
+                expect(scriptedKeyDown(f.s,c,k,&taken)==S_OK&&taken);
+            }
+            auto* old=f.ui();
+            if(queued){
+                c->deferred=true;
+                expect(SUCCEEDED(old->Finalize()));
+                c->deferred=false;
+            }
+            int reads=0;
+            doc.onRangeRead=[&](LONG,LONG){++reads;};
+            auto confirm=[&]{if(queued)c->flush();else old->Finalize();};
+            if(mode=="detached"){
+                auto* saved=f.m->document;
+                f.m->document=nullptr;
+                expect(f.s->OnSetFocus(TRUE)==S_OK&&!c->editSink);
+                f.m->document=saved;
+                expect(f.s->OnSetFocus(TRUE)==S_OK&&c->editSink);
+                confirm();
+            }else notifySelection(c,mode=="during-selection",false,false,confirm);
+            old->Release();
+            doc.onRangeRead={};
+            dispatchHostChanges();
+            const auto attempts=doc.textAttempts;
+            bool ok=!reads&&!attempts&&doc.value==L"AfooZ"&&doc.cursor==1&&doc.selectionEnd==4;
+            if(mode=="during-empty"){
+                ok=ok&&TextServiceTestAccess::pendingText(f.s)=="ni"&&f.m->element&&
+                    SUCCEEDED(f.choose())&&doc.value==L"A你Z"&&doc.textAttempts==1;
+            }else ok=ok&&TextServiceTestAccess::pendingText(f.s).empty()&&!f.m->element;
+            std::cout<<"NESTED queued="<<queued<<" mode="<<mode
+                     <<" reads="<<reads<<" attempts="<<attempts<<" ok="<<ok<<std::endl;
+            if(!ok)++failures;
+        }
+    }
+    return failures||objectCount?1:0;
+}
+
+// Scripted key tests use the synthetic TSF state throughout each case.
+static int selectedQueueSuite(){
+    const ScriptedKeyboardState neutral;
+    int failures=0;
+    for(const WPARAM key:{WPARAM('I'),WPARAM(VK_SPACE),WPARAM(VK_RETURN),WPARAM('1')}){
+        for(const std::string mode:{"plain","empty","ordinary","own-empty","returned",
+                                    "edited","missing","private","rebound","fresh","nested","pair","pair-scope"}){
+            const bool pair=mode=="pair"||mode=="pair-scope";
+            if((pair||mode=="own-empty")&&key!='I')continue;
+            Fixture f(true);
+            auto* c=f.c;
+            auto& doc=c->doc;
+            f.text(L"AfooBfooC");doc.cursor=1;doc.selectionEnd=4;
+            const bool letter=key=='I';
+            auto type=[&]{
+                BOOL taken=FALSE;
+                expect(f.s->OnKeyDown(c,'N',1,&taken)==S_OK&&taken);
+                if(!letter)expect(f.s->OnKeyDown(c,'I',1,&taken)==S_OK&&taken);
+                expect(TextServiceTestAccess::pendingText(f.s)==(letter?"n":"ni")&&!doc.textAttempts);
+            };
+            type();
+            auto* opened=f.ui();
+            const auto old=retain(opened);
+            opened->Release();
+            BOOL taken=FALSE;
+            expect(f.s->OnTestKeyDown(c,key,1,&taken)==S_OK&&taken);
+            if(pair)expect(f.s->OnTestKeyDown(c,VK_SPACE,1,&taken)==S_OK&&taken);
+            const bool keep=pair||mode=="plain"||mode=="empty"||mode=="ordinary"||mode=="own-empty";
+            const bool fresh=mode=="fresh"||mode=="nested";
+            const auto beforeMoves=doc.selectionAttempts;
+            if(mode=="ordinary"||mode=="private"||mode=="pair-scope"){
+                c->scope=mode=="private"?IS_PRIVATE:IS_DEFAULT;
+                notifySelection(c,false,false,true);
+                c->scope=IS_DEFAULT;
+            }else if(mode=="empty"||mode=="own-empty"){
+                c->ownWriteSession=mode=="own-empty";
+                notifySelection(c,false,false);
+                c->ownWriteSession=false;
+            }else if(mode=="returned"||mode=="fresh"){
+                doc.cursor=5;doc.selectionEnd=8;notifySelection(c);
+                doc.cursor=1;doc.selectionEnd=4;notifySelection(c);
+            }else if(mode=="edited"){
+                doc.value=L"AbarBfooC";notifySelection(c,false,true);
+                doc.value=L"AfooBfooC";notifySelection(c,false,true);
+            }else if(mode=="nested"){
+                notifySelection(c,false,false,true,[&]{
+                    doc.cursor=5;doc.selectionEnd=8;notifySelection(c);
+                    doc.cursor=1;doc.selectionEnd=4;notifySelection(c);
+                });
+            }else if(mode=="missing")expect(c->editSink->OnEndEdit(c,99,nullptr)==S_OK);
+            else if(mode=="rebound"){
+                auto* document=f.m->document;
+                f.m->document=nullptr;
+                expect(f.s->OnSetFocus(TRUE)==S_OK&&!c->editSink);
+                f.m->document=document;
+                expect(f.s->OnSetFocus(TRUE)==S_OK&&c->editSink);
+            }
+            if(fresh)type();
+            const auto result=f.s->OnKeyDown(c,key,1,&taken);
+            if(pair)expect(f.s->OnKeyDown(c,VK_SPACE,1,&taken)==S_OK&&taken);
+            dispatchHostChanges();
+            const auto current=TextServiceTestAccess::pendingText(f.s);
+            const bool write=keep&&(!letter||pair);
+            const auto expected=write?(key==VK_RETURN?L"AniBfooC":L"A你BfooC"):L"AfooBfooC";
+            const auto pending=fresh?(letter?"n":"ni"):keep&&letter&&!pair?"ni":"";
+            const bool ok=result==S_OK&&taken&&current==pending&&doc.textAttempts==int(write)&&
+                doc.value==expected&&(write||(doc.selectionAttempts==beforeMoves&&doc.cursor==1&&doc.selectionEnd==4))&&
+                (!fresh||(FAILED(old->Finalize())&&f.m->element&&SUCCEEDED(f.choose())&&doc.textAttempts==1));
+            std::cout<<"SELKEY key="<<key<<" mode="<<mode<<" pending="<<current
+                     <<" writes="<<doc.textAttempts<<" consumed="<<taken<<" ok="<<ok<<std::endl;
+            if(!ok)++failures;
+        }
+    }
+    return failures||objectCount?1:0;
+}
+
+// A callback can interrupt the first read, before the selection proof has
+// been published, as well as the final read before writing the selection.
+static int selectionReadSuite(){
+    const ScriptedKeyboardState neutral;
+    int failures=0;
+    for(const bool binding:{true,false}){
+        for(const std::string mode:{"steady","empty","missing","failed","rebound","away"}){
+            Fixture f(true);
+            auto* c=f.c;
+            auto& doc=c->doc;
+            f.text(L"AfooBfooC");doc.cursor=1;doc.selectionEnd=4;
+            const bool keep=mode=="steady"||mode=="empty";
+            BOOL consumed=FALSE;
+            auto type=[&]{
+                expect(f.s->OnKeyDown(c,'N',1,&consumed)==S_OK);
+            };
+            auto* document=f.m->document;
+            auto* other=mode=="away"?new Context:nullptr;
+            auto* alternate=other?new DocumentManager(other):nullptr;
+            if(other){
+                other->supportsEditSink=true;
+                other->documentManager=alternate;
+            }
+            if(!binding)type();
+            int calls=0;
+            doc.onRangeRead=[&](LONG,LONG){
+                if(calls)return;
+                ++calls;
+                if(mode=="steady")return;
+                if(mode=="empty"){notifySelection(c,false,false);return;}
+                if(mode=="rebound"||other){
+                    f.m->document=alternate;
+                    expect(f.s->OnSetFocus(TRUE)==S_OK&&!c->editSink);
+                }
+                doc.value=L"AbarBfooC";
+                doc.value=L"AfooBfooC";
+                if(other)return;
+                if(mode=="rebound"){
+                    f.m->document=document;
+                    expect(f.s->OnSetFocus(TRUE)==S_OK&&c->editSink);
+                }else if(mode=="failed"){
+                    c->lockResult=E_FAIL;
+                    notifySelection(c,false,true);
+                    c->lockResult=S_OK;
+                }else expect(c->editSink->OnEndEdit(c,99,nullptr)==S_OK);
+            };
+            if(binding)type();
+            if(binding&&other){
+                f.m->document=document;
+                expect(f.s->OnSetFocus(TRUE)==S_OK&&c->editSink);
+            }
+            const auto moves=doc.selectionAttempts;
+            const bool chosen=f.m->element&&SUCCEEDED(f.choose());
+            doc.onRangeRead={};
+            if(other){
+                f.m->document=document;
+                expect(f.s->OnSetFocus(TRUE)==S_OK&&c->editSink&&!other->editSink);
+                expect(!other->doc.textAttempts&&!other->doc.selectionAttempts);
+                alternate->Release();
+                other->Release();
+            }
+            dispatchHostChanges();
+            const bool original=consumed&&calls==1&&chosen==keep&&doc.textAttempts==int(keep)&&
+                (keep||(doc.value==L"AfooBfooC"&&doc.cursor==1&&doc.selectionEnd==4&&
+                        moves==doc.selectionAttempts));
+            const bool delivered=consumed;
+            const auto writes=doc.textAttempts;
+            bool fresh=keep;
+            if(!keep&&!chosen&&TextServiceTestAccess::pendingText(f.s).empty()){
+                type();
+                BOOL eaten=FALSE;
+                fresh=consumed&&f.s->OnKeyDown(c,'I',1,&eaten)==S_OK&&eaten&&f.m->element&&
+                    SUCCEEDED(f.choose())&&doc.value==L"A你BfooC"&&doc.textAttempts==1;
+            }
+            const bool ok=original&&fresh;
+            std::cout<<"SELREAD binding="<<binding<<" mode="<<mode<<" calls="<<calls
+                     <<" chosen="<<chosen<<" writes="<<writes<<" consumed="<<delivered
+                     <<" fresh="<<fresh<<" ok="<<ok<<std::endl;
+            if(!ok)++failures;
+        }
+    }
+    return failures||objectCount?1:0;
+}
+
 int main(int argc,char** argv){
+ if(argc==2&&std::string(argv[1])=="--selection-queue")return selectedQueueSuite();
+ if(argc==2&&std::string(argv[1])=="--selection-read")return selectionReadSuite();
+ if(argc==2&&std::string(argv[1])=="--selected-notices")return selectedNoticeSuite();
+ if(argc==2&&std::string(argv[1])=="--selected-nested")return selectedNestedSuite();
  if(argc==2&&std::string(argv[1])=="--suggestion-during-notice")return suggestionDuringNoticeSuite();
  if(argc==2&&std::string(argv[1])=="--suggestion-pending")return suggestionPendingSuite();
  if(argc==2&&std::string(argv[1])=="--suggestion-owner")return suggestionOwnerSuite();

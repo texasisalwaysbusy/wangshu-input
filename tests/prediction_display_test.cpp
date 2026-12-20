@@ -146,6 +146,67 @@ int main(int argc,char** argv){
         for (const auto& input : {"see. the p", "see/the p", "https://x/see the p"})
             require(engine.predictForDisplay(input, "", true).empty(),
                     "the additional index cannot cross a sentence boundary or sensitive prefix");
+        // The last clause should retain its own long-history ranking.
+        const auto terminal = engine.predictForDisplay("it is going to ", "", true);
+        require(!terminal.empty() && terminal.front().text == "rain", "terminal next-word reference");
+        for (const auto& lead : {"   ", "\t", "By the way, ", "Note; ", "中文，", "中文； ", "Then, later, "}) {
+            const std::string prefix(lead);
+            require(same(terminal, engine.predictForDisplay(prefix + "it is going to ", "", true)),
+                    "trailing English clause keeps its next-word ranking");
+            require(same(fromCorpus, engine.predictForDisplay(prefix + "You can see the p", "", true)),
+                    "clause ranking does not change typed prefixes");
+            for (const auto& item : engine.predictForDisplay(prefix + "it is going to ", ", rain", true))
+                require(item.text != "rain", "clause ranking cannot restore a right-side duplicate");
+        }
+        require(same(terminal, engine.predictForDisplay("As noted, IT IS GOING TO ", "", true)),
+                "retain the whole line's capitalization rule");
+        require(same(engine.predictForDisplay("IT IS GOING TO ", "", true),
+                     engine.predictForDisplay("AS NOTED, IT IS GOING TO ", "", true)),
+                "all caps remains all caps");
+        for (const auto& lead : {"https://example.org, ", "user@domain, ", "3, "})
+            require(engine.predictForDisplay(std::string(lead) + "it is going to ", "", true).empty(),
+                    "unsafe whole-line prefix is still refused");
+        for (const auto& lead : {"Note,", "Note;", "Note,, "})
+            require(!same(terminal, engine.predictForDisplay(std::string(lead) + "it is going to ", "", true)),
+                    "no new ranking for joined or repeated ASCII punctuation");
+        require(same(engine.predictForDisplay("going to ", "", true),
+                     engine.predictForDisplay("it is, going to ", "", true)),
+                "do not borrow the previous clause to fill the three-word minimum");
+        // Cover the whole English editorial inventory, including shared
+        // prefixes. A partial, short or right-occupied match stays contextual.
+        unsigned clauseExamples = 0;
+        for (const auto& row : wangshu::local_prediction::examples()) {
+            if (row.language != 1) continue;
+            std::u16string prefix;
+            for (size_t word = 0; word < row.units.size(); ++word) {
+                prefix += row.units[word];
+                if (prefix.empty() || prefix.back() != u' ') continue;
+                const auto bare = engine.predictForDisplay(wangshu::utf8(prefix), "", true);
+                for (std::u16string_view lead : {u"Note, ", u"\t", u"前文；"}) {
+                    const auto clause = std::u16string(lead) + prefix;
+                    const auto visible = engine.predictForDisplay(wangshu::utf8(clause), "", true);
+                    if (word >= 2) {
+                        require(same(bare, visible), "a complete English clause keeps example priority");
+                        if (!wangshu::local_prediction::suggest(prefix, {}, true).empty()) ++clauseExamples;
+                    } else {
+                        require(wangshu::local_prediction::suggest(clause, {}, true).empty(),
+                                "a short clause cannot take over corpus ranking");
+                    }
+                    for (auto right : {u" ", u", more"})
+                        require(wangshu::local_prediction::suggest(clause, right, true).empty(),
+                                "occupied right context keeps whole-line example rule");
+                    for (const auto& item : wangshu::local_prediction::suggest(clause, {}, false))
+                        require(wangshu::local_prediction::examples().at(item.row - 1).language != 1,
+                                "Chinese mode may keep mixed rows but cannot take English examples");
+                }
+            }
+        }
+        require(clauseExamples > 0, "the editorial next-word path was reached");
+        for (auto input : {u"Note, I would li", u"Note,I would like ", u"Note,, I would like ",
+                           u"Note, they say I would like ", u"user@host, I would like ",
+                           u"Note, 今天的 meeting ", u"Note, 我们可以用 Python "})
+            require(wangshu::local_prediction::suggest(input, {}, true).empty(),
+                    "no partial, embedded, unsafe or mixed editorial match");
         require(engine.predictForDisplay("一个小","时").empty(),"interior caret remains refused");
         for(const auto& item:engine.predictForDisplay("一个小","，时"))
             require(item.text!="时","existing adjacent completion not repeated");

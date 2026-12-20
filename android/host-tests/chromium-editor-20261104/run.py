@@ -33,7 +33,19 @@ assert listener.endswith(');')
 sigs += [key for key in ['private static boolean passwordType(', 'private void protectInputType(', 'private int refreshInputProtection('] if key in service]
 sigs += ['@Override public boolean onKeyDown(', 'private static boolean isHardwareEnter(']
 sigs += [key for key in ['private void resetFocusedInput(', 'private boolean adoptPasswordSurface('] if key in service]
+sigs += ['public boolean insert(Object candidate,', 'private static final class SplitOwner ',
+         'public Object bindClipboard(', 'public Object splitOwner()', 'public boolean splitCurrent(',
+         'public SplitSelection.Snapshot snapshotSplit(', 'public boolean replaceSplit(']
+sigs += ['private Button symbolButton(', 'private void chooseSymbol(', 'private boolean writeDisplayedAction(']
 fragments={sig:take(service,sig) for sig in sigs}
+# Compile the actual EmojiSelection adapter with simulated UI and favorites.
+math=take(service,'private void mathKeys()')
+begin=math.index('EmojiSelection.Host guard=')
+finish=math.index('EmojiSelection.Token token=EmojiSelection.capture(guard);',begin)
+binding=math[math.index('final int session=inputSession;'):math.index('EmojiCatalog.Kind kind=')]
+fragments['captured emoji adapter']=binding+math[begin:finish]+'EmojiSelection.Token token=EmojiSelection.capture(guard);'
+emoji=fragments.pop('captured emoji adapter')
+
 
 # Reuse explicit Android stubs, never production replacements for the editing classes.
 tree=ast.parse((here.parent/'editor-boundary-20261103/run.py').read_text());stubs=ast.literal_eval(next(n.value for n in tree.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='stubs' for t in n.targets)))
@@ -61,13 +73,13 @@ surface_guard='if (isInputViewShown() && adoptPasswordSurface()) return;'
 if 'adoptPasswordSurface(' in service:
  assert surface_guard in rebuild
 else:surface_guard=''
-stubs['org/wangshu/ime/WangshuIme.java']=(here/'Service.java.in').read_text().replace('SURFACE_GUARD',surface_guard).replace('PANEL_SELECTION',panel_selection).replace('PRESS_LISTENER',listener).replace('PRODUCTION_METHODS','\n'.join(fragments.values()))
+stubs['org/wangshu/ime/WangshuIme.java']=(here/'Service.java.in').read_text().replace('SURFACE_GUARD',surface_guard).replace('PANEL_SELECTION',panel_selection).replace('EMOJI_ADAPTER',emoji).replace('PRESS_LISTENER',listener).replace('PRODUCTION_METHODS','\n'.join(fragments.values()))
 files=[]
 for name,text in stubs.items():
  p=out/'stubs'/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(text);files.append(p)
-files += [src/name for name in ['EditorActions.java','BeforeCaretEditor.java','BackspaceGesture.java','MixedComposition.java','SplitSelection.java','PendingTextCommit.java','EnterPolicy.java','EnterSequenceTracker.java','FuzzyPinyin.java','PreeditSelection.java']]
+files += [src/name for name in ['EditorActions.java','BeforeCaretEditor.java','BackspaceGesture.java','MixedComposition.java','SplitSelection.java','EmojiSelection.java','PendingTextCommit.java','EnterPolicy.java','EnterSequenceTracker.java','FuzzyPinyin.java','PreeditSelection.java']]
 files += [here/'ChromeChecks.java']
-receipt={'scope':'Production classes and verbatim extracted service methods, simulated callbacks and snapshots. Java regex \\X replaces Android ICU. Android APK/UI/Binder/Chrome/device NOT_RUN. Device failure is not independently reproduced.','source_sha256':{str(p.relative_to(src)):hashlib.sha256(p.read_bytes()).hexdigest() for p in files if p.is_relative_to(src)},'service_sha256':hashlib.sha256(service.encode()).hexdigest(),'listener_sha256':hashlib.sha256(listener.encode()).hexdigest(),'method_sha256':{k:hashlib.sha256(v.encode()).hexdigest() for k,v in fragments.items()},'test_sha256':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in here.iterdir() if p.is_file()},'commands':[],'success':False}
+receipt={'scope':'Production classes and verbatim extracted service methods, simulated callbacks and snapshots. Java regex \\X replaces Android ICU. Android APK/UI/Binder/Chrome/device NOT_RUN. Device failure is not independently reproduced.','source_sha256':{str(p.relative_to(src)):hashlib.sha256(p.read_bytes()).hexdigest() for p in files if p.is_relative_to(src)},'service_sha256':hashlib.sha256(service.encode()).hexdigest(),'emoji_sha256':hashlib.sha256(emoji.encode()).hexdigest(),'listener_sha256':hashlib.sha256(listener.encode()).hexdigest(),'method_sha256':{k:hashlib.sha256(v.encode()).hexdigest() for k,v in fragments.items()},'test_sha256':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in here.iterdir() if p.is_file()},'commands':[],'success':False}
 for label,cmd in [('compile',['java','-m','jdk.compiler/com.sun.tools.javac.Main','-encoding','UTF-8','-d',out/'classes',*files]),('run',['java','-cp',out/'classes','org.wangshu.ime.ChromeChecks'])]:
  result=subprocess.run(list(map(str,cmd)),capture_output=True,text=True);(out/(label+'.txt')).write_text(result.stdout+result.stderr);print(result.stdout+result.stderr,end='');receipt['commands'].append({'label':label,'command':list(map(str,cmd)),'returncode':result.returncode})
  if result.returncode:break

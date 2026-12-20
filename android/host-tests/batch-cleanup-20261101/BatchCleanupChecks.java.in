@@ -25,7 +25,15 @@ public final class BatchCleanupChecks {
     boolean hasVoiceWork() { return voiceCleanup != null; }
     void cancelVoice() { Runnable callback = voiceCleanup; voiceCleanup = null; callback.run(); }
     void refresh() {}
-    static final class EditorActions {
+    // This adapter fixture models connection and session changes. ChromeChecks
+    // exercises the real EditorActions field binding for a reused connection.
+    final EditorActions editorActions = new EditorActions();
+    final class EditorActions {
+        java.util.function.BooleanSupplier captureTarget() {
+            int session = inputSession;
+            InputConnection captured = getCurrentInputConnection();
+            return () -> session == inputSession && captured == getCurrentInputConnection();
+        }
         /* ACTUAL_UTF16_CHECK */
     }
     static final class ExtractedTextRequest {

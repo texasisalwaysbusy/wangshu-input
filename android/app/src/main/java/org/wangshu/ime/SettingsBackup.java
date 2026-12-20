@@ -169,7 +169,12 @@ final class SettingsBackup {
     }
     static byte[] read(InputStream stream)throws IOException {
         if(stream==null)throw new IOException("无法打开所选设置文件");ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] block=new byte[4096];int size;
-        while((size=stream.read(block))!=-1){if(out.size()+size>MAX_BYTES)throw new IOException("设置文件超过 64 KiB");out.write(block,0,size);}return out.toByteArray();
+        while ((size = stream.read(block)) != -1) {
+            if (size <= 0 || size > block.length) throw new IOException("无法完整读取所选设置文件");
+            if (out.size() + size > MAX_BYTES) throw new IOException("设置文件超过 64 KiB");
+            out.write(block, 0, size);
+        }
+        return out.toByteArray();
     }
     private SettingsBackup(){}
 }

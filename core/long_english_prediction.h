@@ -134,8 +134,11 @@ inline Result candidate(Id id, int count, bool uppercase) {
 }
 
 inline std::vector<Result> rerank(std::u16string_view line, std::vector<Result> baseline, size_t limit) {
-    if (!ordinaryWords(line)) return baseline;
     const bool uppercase = allCaps(line);
+    if (!ordinaryWords(line)) {
+        line = local_prediction::trailingEnglishClause(line);
+        if (!ordinaryWords(line)) return baseline;
+    }
     std::array<Id, 6> history{};
     size_t available = 0;
     while (available < history.size()) {

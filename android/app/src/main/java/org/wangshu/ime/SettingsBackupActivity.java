@@ -17,6 +17,7 @@ public final class SettingsBackupActivity extends Activity {
     private int pickerRequest;
     private int pickerKind;
     private volatile long generation;
+    private volatile long pauseSequence;
     private volatile boolean closed;
     private AlertDialog previewDialog;
     private boolean foreground;
@@ -89,7 +90,7 @@ public final class SettingsBackupActivity extends Activity {
                 ContentResolver provider = getContentResolver();
                 if (!live() || operation != generation) return;
                 byte[] bytes;try(InputStream stream=provider.openInputStream(uri)){bytes=SettingsBackup.read(stream);}
-                preparePreview(bytes,operation);
+                preparePreview(bytes,operation,uri);
             }
         }catch(Exception error){runOnUiThread(()->failed(operation,"文件操作未完成："+(error instanceof IOException?error.getMessage():"请检查文件权限或存储空间")));}});
     }
@@ -97,20 +98,20 @@ public final class SettingsBackupActivity extends Activity {
         if(!available())return;
         if(AppPreferences.writable(this)){status.setText("本地设置未暂停，无需故障修复。默认修复不会自动执行。");return;}
         busy=true;long operation=++generation;status.setText("正在核对故障状态，尚未修改设置…");
-        io.execute(()->{try{preparePreview(SettingsBackup.encode(key->key.fallback),operation);}catch(Exception error){runOnUiThread(()->failed(operation,error instanceof IOException?error.getMessage():"无法预览修复，尚未修改设置。"));}});
+        io.execute(()->{try{preparePreview(SettingsBackup.encode(key->key.fallback),operation,null);}catch(Exception error){runOnUiThread(()->failed(operation,error instanceof IOException?error.getMessage():"无法预览修复，尚未修改设置。"));}});
     }
-    private void preparePreview(byte[] bytes,long operation)throws IOException {
+    private void preparePreview(byte[] bytes,long operation,android.net.Uri source)throws IOException {
         if(SettingsBackup.isPortable(bytes)){
             if(!AppPreferences.writable(this))throw new IOException("共用设置只能合并到可读的本机设置。请先使用完整 Android 备份修复。");
             byte[] before=AppPreferences.snapshot(this);
             Map<SettingsBackup.Key,Object> incoming=SettingsBackup.mergePortable(bytes,before);
-            runOnUiThread(()->offerPreview(operation,()->preview(incoming,before,null,operation,true)));
+            runOnUiThread(()->offerPreview(operation,()->preview(incoming,before,null,operation,true,source,bytes)));
             return;
         }
         Map<SettingsBackup.Key,Object> incoming=SettingsBackup.decode(bytes);
         AppPreferences.RecoveryPreview recovery=AppPreferences.writable(this)?null:AppPreferences.previewRecovery(this,bytes);
         byte[] before=recovery==null?AppPreferences.snapshot(this):null;
-        runOnUiThread(()->offerPreview(operation,()->preview(incoming,before,recovery,operation,false)));
+        runOnUiThread(()->offerPreview(operation,()->preview(incoming,before,recovery,operation,false,source,bytes)));
     }
     private void offerPreview(long operation, Runnable showPreview) {
         if (operation != generation || !live()) return;
@@ -129,7 +130,8 @@ public final class SettingsBackupActivity extends Activity {
         if(key.name.equals("voiceOutputMode"))return VoiceResultPolicy.fromSetting((Integer)value).label;
         if(value instanceof Boolean)return (Boolean)value?"开":"关";return value.toString();
     }
-    private void preview(Map<SettingsBackup.Key,Object> incoming,byte[] before,AppPreferences.RecoveryPreview recovery,long operation,boolean portable){
+    private void preview(Map<SettingsBackup.Key,Object> incoming,byte[] before,AppPreferences.RecoveryPreview recovery,long operation,
+                         boolean portable,android.net.Uri source,byte[] reviewed){
         StringBuilder details=new StringBuilder();int changes=0;
         // Use the frozen preview snapshot, not current preferences, for the old-value display.
         Map<SettingsBackup.Key,Object> previous;
@@ -146,7 +148,10 @@ public final class SettingsBackupActivity extends Activity {
                     .append(" → ").append(describe(key,item.getValue())).append("\n\n");
             }
         }
-        if(portable&&changes==0){status.setText("文件中的共用设置与本机一致，未写入。");return;}
+        if(recovery==null&&changes==0){
+            status.setText(portable?"文件中的共用设置与本机一致，未写入。":"备份中的设置与本机一致，未写入。");
+            return;
+        }
         status.setText("已验证，等待确认；设置尚未修改。");
         TextView text=new TextView(this);text.setTextIsSelectable(true);text.setTextColor(getColor(R.color.ink));text.setPadding(dp(20),dp(12),dp(20),dp(12));
         String note=portable?"已验证文件中的共用设置，有 "+changes+" 项不同。其余 Android 设置保留。\n\n":
@@ -157,7 +162,7 @@ public final class SettingsBackupActivity extends Activity {
         ScrollView scroll=new ScrollView(this);scroll.addView(text);
         previewDialog=new AlertDialog.Builder(this).setTitle(portable?"预览共用设置":recovery==null?"还原设置预览":"故障修复预览")
             .setView(scroll).setNegativeButton("取消",(dialog,which)->cancelPreview(dialog))
-            .setPositiveButton(portable?"确认合并":recovery==null?"确认整组还原":"保留证据并确认修复",(dialog,which)->restore(dialog,incoming,before,recovery,operation))
+            .setPositiveButton(portable?"确认合并":recovery==null?"确认整组还原":"保留证据并确认修复",(dialog,which)->restore(dialog,incoming,before,recovery,operation,source,reviewed))
             .setOnCancelListener(this::cancelPreview).create();
         previewDialog.setOnDismissListener(dialog -> {
             if (previewDialog == dialog) previewDialog = null;
@@ -176,17 +181,43 @@ public final class SettingsBackupActivity extends Activity {
         status.setText("已取消，设置未修改。");
     }
 
+    // A document provider can change the same URI while the confirmation is open.
+    private void checkSource(android.net.Uri source, byte[] reviewed) throws IOException {
+        if (source == null) return; // Local defaults have no external document.
+        boolean matches;
+        try (InputStream stream = getContentResolver().openInputStream(source)) {
+            matches = Arrays.equals(reviewed, SettingsBackup.read(stream));
+        } catch (IOException | RuntimeException unavailable) {
+            throw new IOException("无法重新核对所选文件，请重新选择并预览。设置未修改。");
+        }
+        if (!matches) throw new IOException("所选文件在预览后已变化，请重新选择并预览。设置未修改。");
+    }
+
     private void restore(DialogInterface dialog,Map<SettingsBackup.Key,Object> incoming,byte[] before,
-                         AppPreferences.RecoveryPreview recovery,long operation){
+                         AppPreferences.RecoveryPreview recovery,long operation,
+                         android.net.Uri source,byte[] reviewed){
         AlertDialog current = previewDialog;
         if (current == null || current != dialog || !current.isShowing()
             || !foreground || busy || !live() || operation != generation) return;
         busy = true;
+        long acceptedAt = pauseSequence;
         dismissPreview();
         status.setText(recovery==null?"正在整组保存设置…":"正在保留故障证据并修复；请等待结果…");
         io.execute(()->{try{
+            if (operation != generation || !live()) return;
+            if (acceptedAt == pauseSequence) checkSource(source, reviewed);
             File evidence;
-            if(recovery==null){AppPreferences.restore(this,before,incoming);evidence=null;}else evidence=AppPreferences.recover(this,recovery);
+            try {
+                evidence = AppPreferences.restoreConfirmed(this, before, incoming, recovery,
+                        () -> operation == generation && live() && acceptedAt == pauseSequence);
+            } catch (AppPreferences.ConfirmationExpired expired) {
+                runOnUiThread(() -> {
+                    if (operation != generation || !live()) return;
+                    busy = false;
+                    status.setText("已离开确认页面，请重新预览。设置未修改。");
+                });
+                return;
+            }
             runOnUiThread(()->{if(operation==generation&&live()){busy=false;status.setText(evidence==null?
                 "整组设置已保存并在本次进程读回一致。请重开键盘；设备重启后的持久性仍需实际核对。自动学习和剪贴板记录开关未改变。":
                 "修复已保存并在本次进程读回一致。故障副本留在本应用私有目录："+evidence.getName()+"。本次进程继续暂停，请自行重启应用及输入法后核对；设备持久性仍需实际核对。自动学习及剪贴板记录已关闭，须分别重新确认开启。");}});
@@ -209,6 +240,7 @@ public final class SettingsBackupActivity extends Activity {
     }
 
     @Override protected void onPause() {
+        pauseSequence++;
         foreground = false;
         if (previewDialog != null) cancelPreview(previewDialog);
         super.onPause();

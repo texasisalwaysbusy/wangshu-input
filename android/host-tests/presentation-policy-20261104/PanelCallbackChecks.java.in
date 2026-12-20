@@ -4,6 +4,9 @@ import java.util.function.BooleanSupplier;
 
 /** Actual source methods; synthetic framework scheduling and editor identity. */
 public final class PanelCallbackChecks {
+    // This fixture isolates view scheduling. ChromeChecks covers field ownership.
+    static final class Actions {BooleanSupplier captureTarget(){return () -> true;}}
+    final Actions editorActions = new Actions();
     static class View {
         interface OnLayoutChangeListener {void onLayoutChange(View v,int l,int t,int r,int b,int ol,int ot,int or,int ob);}
         OnLayoutChangeListener listener;Runnable posted;int left,right;

@@ -81,19 +81,19 @@ final class DisplayedEditorActions {
     }
     public static void main(String[] args)throws Exception {
         DisplayedEditorActions f=new DisplayedEditorActions();
-        f.chooseSymbol("√",5,4,f.first);
+        f.chooseSymbol("√",5,4,f.first,()->true);
         check(f.first.text.equals("ORIGINAL√")&&f.first.writes==1&&f.second.writes==0,"current symbol writes to the original editor once");
         DisplayedEditorActions cleanup=new DisplayedEditorActions();
         cleanup.onCancel=cleanup::switchField;
-        cleanup.chooseSymbol("√",5,4,cleanup.first);
+        cleanup.chooseSymbol("√",5,4,cleanup.first,()->true);
         check(cleanup.first.writes==0&&cleanup.second.writes==0,"field switch inside symbol cleanup prevents any write");
         DisplayedEditorActions move=new DisplayedEditorActions();
         move.onCancel=()->{move.first.caret=2;move.emojiSelectionRevision++;};
-        move.chooseSymbol("√",5,4,move.first);
+        move.chooseSymbol("√",5,4,move.first,()->true);
         check(move.first.writes==0&&move.first.caret==2,"caret change inside symbol cleanup protects the new position");
         DisplayedEditorActions acquire=new DisplayedEditorActions();
         acquire.onConnection=acquire::switchField;
-        acquire.chooseSymbol("√",5,4,acquire.first);
+        acquire.chooseSymbol("√",5,4,acquire.first,()->true);
         check(acquire.first.writes==0&&acquire.second.writes==0,"old connection returned by reentrant getter cannot redirect a symbol");
         if(PRODUCTION_HAS_BOUND_WRITER){
             for (boolean undo : new boolean[]{false, true}) {

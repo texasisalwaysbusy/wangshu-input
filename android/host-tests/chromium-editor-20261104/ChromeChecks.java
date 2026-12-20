@@ -989,7 +989,120 @@ public final class ChromeChecks {
    }
   }
  }
+ static final class PanelEditor extends Connection {
+  int batches, ends, positions;
+  Runnable beginHook, selectionHook;
+  PanelEditor(){super("abcdefZ",6);}
+  @Override public boolean beginBatchEdit(){
+   batches++;
+   if(beginHook!=null){Runnable r=beginHook;beginHook=null;r.run();}
+   return true;
+  }
+  @Override public boolean setSelection(int a,int b){
+   positions++;super.setSelection(a,b);
+   if(selectionHook!=null){Runnable r=selectionHook;selectionHook=null;r.run();}
+   return true;
+  }
+  @Override public boolean endBatchEdit(){ends++;return true;}
+ }
+ static SplitSelection split(WangshuIme ime,Object owner) {
+  return new SplitSelection(new SplitSelection.Editor(){
+   public boolean current(){return ime.splitCurrent(owner);}
+   public SplitSelection.Snapshot read(){return ime.snapshotSplit(owner);}
+   public boolean replace(SplitSelection.Snapshot before,int a,int b,String s,int next){
+    return ime.replaceSplit(owner,before,a,b,s,next);
+   }
+  });
+ }
+ static void panelChange(WangshuIme ime,PanelEditor e,String kind){
+  switch(kind){
+   case "editType":ime.testInfo.inputType=2;break;
+   case "actionOption":ime.testInfo.imeOptions=EditorInfo.IME_ACTION_GO;break;
+   case "transient":
+    ime.testInfo.fieldId++;
+    ime.onUpdateSelection(e.start,e.end,e.start,e.end,-1,-1);
+    ime.testInfo.fieldId--;
+    break;
+   case "equivalent":
+    ime.onUpdateSelection(e.start,e.end,e.start,e.end,-1,-1);
+    break;
+   case "rebind":ime.onStartInput(ime.testInfo,true);break;
+   default:reroute(ime,kind);
+  }
+ }
+ static void personalOwnership(){
+  for(String kind:new String[]{"same","equivalent","id","action","name","package","editType","actionOption","transient","rebind","connection","type","options"}){
+   for(String at:new String[]{"shown","read","source","cancel","begin","position"}){
+    for(String op:new String[]{"phrase","history","split","withdraw"}){
+     boolean raw=op.equals("phrase")||op.equals("history"),undo=op.equals("withdraw");
+     if(raw&&(at.equals("begin")||at.equals("position"))||!raw&&at.equals("cancel"))continue;
+     if(at.equals("source")&&!op.equals("history")&&!op.equals("split"))continue;
+     PanelEditor e=new PanelEditor();
+     WangshuIme ime=new WangshuIme(e);
+     Object shown=ime.splitOwner();
+     Runnable event=()->panelChange(ime,e,kind);
+     int[] probes={0};
+     Object owner=(op.equals("history")||op.equals("split"))?ime.bindClipboard(shown,()->{
+      if(++probes[0]==1&&at.equals("source"))event.run();
+      return true;
+     }):shown;
+     SplitSelection parts=raw?null:split(ime,owner);
+     if(undo&&!parts.toggle(1,"x"))throw new AssertionError("initial split");
+     String old=e.text;
+     int reads=e.extractions,positions=e.positions,writes=e.commits;
+     if(at.equals("shown"))event.run();
+     if(at.equals("read"))e.extractHook=event;
+     if(at.equals("source")&&!op.equals("history")&&undo)throw new AssertionError("withdrawal source");
+     if(at.equals("cancel")){ime.voiceWork=true;ime.voiceCancelHook=event;}
+     if(at.equals("begin"))e.beginHook=event;
+     if(at.equals("position"))e.selectionHook=event;
+     boolean normal=kind.equals("same")||kind.equals("equivalent");
+     boolean accepted=raw?ime.insert(owner,"x"):parts.toggle(1,"x");
+     boolean safe=accepted==normal&&e.text.equals(normal?(undo?"abcdefZ":"abcdefxZ"):old)
+       &&e.commits==writes+(normal?1:0)&&e.batches==e.ends;
+     if(!normal&&at.equals("shown"))safe&=e.extractions==reads&&e.positions==positions;
+     if(ime.connection!=e)safe&=((Connection)ime.connection).commits==0;
+     check(safe,"personal "+op+" "+kind+" at="+at+" ok="+accepted+" writes="+(e.commits-writes)
+          +" reads="+(e.extractions-reads)+" body="+e.text);
+    }
+   }
+  }
+ }
+ static void symbolAndEmojiOwnership(){
+  for(String example:new String[]{"symbol","emoji","favorite"}){
+   for(String kind:new String[]{"same","equivalent","id","name","action","package","editType","actionOption","type","options","connection","transient"}){
+    for(boolean during:new boolean[]{false,true}){
+     PanelEditor e=new PanelEditor();
+     WangshuIme ime=new WangshuIme(e);
+     ime.math=true;
+     Runnable tap=ime.capturePanelAction(example);
+     Runnable update=()->panelChange(ime,e,kind);
+     ime.voiceWork=true;
+     if(during)ime.voiceCancelHook=update;
+     else update.run();
+     tap.run();
+     boolean same=kind.equals("same")||kind.equals("equivalent");
+     String text=example.equals("symbol")?"α":"🌲";
+     boolean valid=e.commits==(same?1:0)&&e.text.equals(same?"abcdef"+text+"Z":"abcdefZ")
+          &&(ime.connection==e||((Connection)ime.connection).commits==0);
+     check(valid,"rendered "+example+" "+kind+" duringCancel="+during+" writes="+e.commits);
+     if(!same&&!during){
+      check(ime.voiceWork,"obsolete "+example+" leaves replacement capture alone "+kind);
+     }
+     if(!same&&!kind.equals("type")&&!kind.equals("options")){
+      Connection here=(Connection)ime.connection;
+      int writes=here.commits;
+      ime.emojiViewGeneration++;
+      ime.capturePanelAction(example).run();
+      check(here.commits==writes+1,"fresh "+example+" after "+kind+" duringCancel="+during);
+     }
+    }
+   }
+  }
+ }
  public static void main(String[] args){
+  symbolAndEmojiOwnership();
+  personalOwnership();
   voiceToBackspace();
   transientFieldChecks();
   cancellationDuringGesture();

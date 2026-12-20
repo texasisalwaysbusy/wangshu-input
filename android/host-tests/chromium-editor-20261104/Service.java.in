@@ -40,7 +40,7 @@ final class WangshuIme extends BaseService {
  static class VoiceUndo{boolean atCaret(int a,int b){return false;}}VoiceUndo voiceUndo,checkingVoiceUndo;EntryField voiceField;int pendingVoiceCaret=-1;void clearVoiceUndo(){voiceUndo=null;}
  void clearEmojiSearch(){} // Out of scope: the editor scenarios never enter the emoji panel.
  void stopClipboard(){}void syncClipboard(){}boolean voiceWork;Runnable voiceCancelHook;void cancelVoice(){voiceWork=false;if(voiceCancelHook!=null){Runnable r=voiceCancelHook;voiceCancelHook=null;r.run();}}boolean hasVoiceWork(){return voiceWork;}int keySurfaceSession=-1;
- EntryField keySurfaceField;void rebuild(){SURFACE_GUARD keySurfaceSession=inputSession;keySurfaceField=new EntryField(getCurrentInputEditorInfo());refresh();}void refresh(){shownGeneration++;shownInput=buffer.toString();shownSession=inputSession;shownModes=candidateModes();shownPage=page;shownDictionaryReady=DataFiles.ready;current=noCandidates?new String[0]:new String[]{"你","fixture"};}void refreshAfterCandidate(boolean b){refresh();}String message="";void toast(String s){message=s;}boolean hintVisible;void showDeleteHint(boolean b){hintVisible=b;}boolean emojiPanelActive(){return false;}int candidateModes(){return english?1:0;}int dp(int x){return x;}
+ EntryField keySurfaceField;void rebuild(){SURFACE_GUARD keySurfaceSession=inputSession;keySurfaceField=new EntryField(getCurrentInputEditorInfo());refresh();}void refresh(){shownGeneration++;shownInput=buffer.toString();shownSession=inputSession;shownModes=candidateModes();shownPage=page;shownDictionaryReady=DataFiles.ready;current=noCandidates?new String[0]:new String[]{"你","fixture"};}void refreshAfterCandidate(boolean b){refresh();}String message="";void toast(String s){message=s;}boolean hintVisible;void showDeleteHint(boolean b){hintVisible=b;}boolean emojiPanelActive(){return testEmoji;}int candidateModes(){return english?1:0;}int dp(int x){return x;}
  WangshuIme(InputConnection c){connection=c;createBackspace();EditorInfo info=new EditorInfo();ExtractedText initial=c.getExtractedText(new ExtractedTextRequest(),0);if(initial!=null){info.initialSelStart=initial.selectionStart;info.initialSelEnd=initial.selectionEnd;}onStartInput(info,false);}
  void appendPending(String s){buffer.append(s);updateEntryComposition(new TextWrite(this));}
  boolean fullSnapshot(){return snapshotFrom(connection)!=null;}
@@ -66,7 +66,26 @@ final class WangshuIme extends BaseService {
  boolean isInputViewShown(){return visible;}
  Runnable beforeAction;
  void cancelHoldForOtherInput(){if(beforeAction!=null){Runnable r=beforeAction;beforeAction=null;r.run();}}
+ boolean testEmoji;
+ static class Favorites {long revision=1;}
+ long personalRevision(){return 1;}
+ Button button(String name,Runnable body){
+  Button b=new Button(); b.setOnClickListener(v->body.run()); return b;
+ }
+ Runnable capturePanelAction(String kind){
+  testEmoji=!kind.equals("symbol");
+  if(!testEmoji) {
+   Button symbol=symbolButton("α","alpha",true,inputSession,emojiViewGeneration,connection);
+   return ()->symbol.callback.run(symbol);
+  }
+  boolean showingFavorites=kind.equals("favorite");
+  Favorites favorites=new Favorites();
+  EMOJI_ADAPTER
+  return ()->EmojiSelection.select(guard,token,"🌲");
+ }
  static class Button {
+  void setContentDescription(String value){}
+
   interface Click {void run(Button view);}
   Click callback;
   void setOnClickListener(Click current){callback=current;}
