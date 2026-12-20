@@ -54,12 +54,21 @@ public class RenderChecks extends Base {
      void selectionChanged(int a,int b,boolean composing,boolean refresh){if(refresh)request();}
  } Association mathAssociation,phraseAssociation;
  static final class VoiceUndo {boolean atCaret(int a,int b){return false;}}VoiceUndo voiceUndo,checkingVoiceUndo;int pendingVoiceCaret=-1;void clearVoiceUndo(){}
- static final class Undo {boolean hasUndo(){return false;}void invalidate(){}}Undo beforeCaret=new Undo();boolean hasVoiceWork(){return false;}void cancelVoice(){}
- static final class BackspaceGesture {long currentToken(){return 0;}static final class DeleteResult {DeleteResult(boolean a,boolean b){}}enum Phase {BULK_PREVIEW,IDLE}Phase phase(){return Phase.IDLE;}}BackspaceGesture backspaceGesture;
+ static final class Undo {boolean observeSelection(int a,int b,boolean span){return false;}boolean hasUndo(){return false;}void invalidate(){}}Undo beforeCaret=new Undo();boolean hasVoiceWork(){return false;}void cancelVoice(){}
+ static final class BackspaceGesture {long currentToken(){return 0;}DeleteResult lastRepeat(){return null;}
+  static final class DeleteResult {
+   String textAfter;int caretAfter;
+   DeleteResult(boolean a,boolean b){}
+   DeleteResult(boolean a,boolean b,String text,int caret){}
+  }
+  enum Phase {BULK_PREVIEW,IDLE,REPEATING}Phase phase(){return Phase.IDLE;}}BackspaceGesture backspaceGesture;
+ boolean privateInput(){throw new AssertionError("unexpected repeat");}
  static final class EditorActions {
   // Render tests never start voice work. Fail if this contract changes.
   BooleanSupplier captureTarget(){throw new AssertionError("unexpected voice capture in render test");}
-  boolean selecting;static final class Failure {String message="unavailable";}static final class Deletion {boolean accepted=true,changed,newline;Failure failure;}Deletion deleteDetails(boolean b){return new Deletion();}void selection(int a,int b){}}EditorActions editorActions=new EditorActions();
+  boolean selecting;static final class Failure {String message="unavailable";}static final class Deletion {boolean accepted=true,changed,newline;Failure failure;String textAfter;int caretAfter;}
+  Deletion deleteDetails(boolean b){return new Deletion();}
+  Deletion deleteDetails(boolean b,String text,int caret){throw new AssertionError("unexpected repeat");}void selection(int a,int b){}}EditorActions editorActions=new EditorActions();
  static final class Snapshot {int start,end;}static final class HeldVoice {Snapshot before;boolean contextChanged;}HeldVoice heldVoice;
  interface InputConnection {} // replaced below to use the fake typed connection
 '''+ '\n'.join(fragments.values()).replace('InputConnection c=getCurrentInputConnection()','Connection c=getCurrentInputConnection()').replace('InputConnection connection=getCurrentInputConnection()','Connection connection=getCurrentInputConnection()').replace('InputConnection owner,','Connection owner,')+'''

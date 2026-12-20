@@ -159,6 +159,86 @@ static int observedSuite() {
     return bad || objectCount ? 1 : 0;
 }
 
+static int pendingConfirmationSuite() {
+    int failed = 0;
+    for (const std::string mode : {"normal", "escape", "shift", "ctrl", "focus", "replacement",
+                                   "replace-cancel", "claim", "old-escape", "duplicate", "settled", "escape-after-write", "enter-after-write"}) {
+        for (const std::string timing : {"status", "read"}) {
+            const bool post = mode == "settled" || mode == "escape-after-write" || mode == "enter-after-write";
+            if ((mode == "normal" || mode == "old-escape" || post) && timing == "read") continue;
+            Fixture f;
+            Keyboard keys(true);
+            auto* c = f.context;
+            auto& doc = c->doc;
+            auto push = [&] { return f.press() && f.preflightUp(VK_BACK); };
+            auto confirm = [&] { return f.press(VK_RETURN, true, 3); };
+            auto restore = [&] {
+                return doc.textAttempts == 1 && doc.selectionAttempts == 1 && doc.value == L"after" &&
+                    doc.cursor == 0 && f.press('Z') && doc.textAttempts == 2 && doc.selectionAttempts == 2 &&
+                    doc.value == L"beforeafter" && doc.cursor == 6;
+            };
+            auto untouched = [&] {
+                return !doc.textAttempts && !doc.selectionAttempts && doc.value == L"beforeafter" && doc.cursor == 6;
+            };
+            if (!push() || !f.press() || !f.release() || !TextServiceTestAccess::batchPreview(f.service))
+                return 2;
+            bool fired = false, accepted = false, nested = false;
+            auto disturb = [&] {
+                if (fired) return;
+                fired = true;
+                if (mode == "escape") nested = f.press(VK_ESCAPE, false);
+                if (mode == "shift") f.release(false, nullptr, VK_SHIFT);
+                if (mode == "ctrl") f.release(false, nullptr, VK_CONTROL);
+                if (mode == "focus") f.service->OnSetFocus(FALSE);
+                if (mode == "replacement" || mode == "replace-cancel") {
+                    nested = f.press();
+                    if (mode == "replace-cancel") nested = nested && f.press(VK_ESCAPE, false);
+                }
+                if (mode == "claim") nested = f.preflight(VK_BACK);
+                if (mode == "duplicate" || mode == "enter-after-write") nested = confirm();
+                if (mode == "escape-after-write") nested = f.press(VK_ESCAPE, false);
+            };
+            if (mode == "old-escape") {
+                if (!f.preflight(VK_ESCAPE, 5) || !f.press()) return 3;
+                accepted = f.dispatch(VK_ESCAPE, 5);
+            } else {
+                if (!f.preflight(VK_RETURN, 3)) return 4;
+                if (post) doc.afterWrite = disturb;
+                else if (timing == "read") doc.onRead = disturb;
+                else c->onStatus = disturb;
+                accepted = f.dispatch(VK_RETURN, 3);
+                c->onStatus = {};
+                doc.onRead = {};
+                doc.afterWrite = {};
+            }
+            const int writes = doc.textAttempts, moves = doc.selectionAttempts;
+            const bool preview = TextServiceTestAccess::batchPreview(f.service);
+            const bool positive = mode == "normal" || post || mode == "duplicate";
+            bool ok = accepted && (mode == "old-escape" || fired);
+            if (positive) {
+                ok = ok && !preview && restore();
+                if (mode == "escape-after-write" || mode == "enter-after-write") ok = ok && nested;
+            } else {
+                ok = ok && untouched();
+                if (mode == "replacement" || mode == "old-escape") {
+                    ok = ok && (nested || mode == "old-escape") && preview && confirm() && restore();
+                } else if (mode == "claim") {
+                    ok = ok && nested && f.dispatch(VK_BACK) && confirm() && restore();
+                } else if (mode != "focus") {
+                    if (mode == "escape" || mode == "replace-cancel") ok = ok && nested;
+                    ok = ok && !preview && f.press() && confirm() && restore();
+                }
+            }
+            std::cout << "PENDING_CONFIRM mode=" << mode << " at=" << timing << " callback=" << fired
+                      << " accepted=" << accepted << " nested=" << nested << " writes=" << writes
+                      << " moves=" << moves << " preview=" << preview << " final=" << doc.textAttempts
+                      << " ok=" << ok << std::endl;
+            if (!ok) ++failed;
+        }
+    }
+    return failed;
+}
+
 static int overlapSuite() {
     int failures = 0;
     for (const std::string mode : {"normal", "direct", "ordered", "repeated", "escaped", "expired",
@@ -301,6 +381,9 @@ int main() {
         std::cout << "PASS " << name << "\n";
     };
     try {
+        test("confirmation yields to cancellation or a new operation before mutation", []{
+            check(pendingConfirmationSuite() == 0, "pending batch confirmation");
+        });
         test("a late release cannot approve another batch prompt", []{
             check(overlapSuite() == 0, "overlap confirmation and recovery");
         });

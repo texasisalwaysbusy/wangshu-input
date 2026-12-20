@@ -15,7 +15,19 @@ public final class BackspaceGesture {
     }
     public static final class DeleteResult {
         public final boolean deleted,newline;
-        public DeleteResult(boolean changed,boolean line){deleted=changed;newline=line;}
+        final String textAfter;
+        final int caretAfter;
+
+        public DeleteResult(boolean changed, boolean line) {
+            this(changed, line, null, -1);
+        }
+
+        DeleteResult(boolean changed, boolean line, String text, int caret) {
+            deleted = changed;
+            newline = line;
+            textAfter = text;
+            caretAfter = caret;
+        }
     }
     public enum Phase { IDLE, ARMED, REPEATING, BULK_PREVIEW }
     private final Host host; private final Scheduler scheduler;
@@ -26,6 +38,15 @@ public final class BackspaceGesture {
     private boolean previewActive;private long previewOwner=-1;
     private BooleanSupplier pressedTarget;
     private Handle pending;
+    // Keep only the last verified result for this press. A new timer or
+    // preview must not adopt an editor position it happens to find later.
+    private DeleteResult lastRepeat;
+    private long deletingToken = -1;
+
+    DeleteResult lastRepeat() {
+        thread();
+        return lastRepeat;
+    }
     public BackspaceGesture(Host host,Scheduler scheduler,long holdMillis,float upwardThreshold,float sideSlop){
         this(host,scheduler,holdMillis,upwardThreshold,sideSlop,Math.min(8,Math.min(upwardThreshold,sideSlop)));
     }
@@ -66,10 +87,20 @@ public final class BackspaceGesture {
     private void repeat(long token,long timer){
         thread();if(!bound||token!=generation||timer!=timerGeneration||(phase!=Phase.ARMED&&phase!=Phase.REPEATING))return;
         timerGeneration++;pending=null;phase=Phase.REPEATING;
-        if (!sameTarget(token)) return;
-        DeleteResult result=host.deleteOne(session);
+        // Checking the field may enter preview, then resume with a fresh
+        // timer. Neither transition allows the old timer to spend a delete.
+        long validation = timerGeneration;
+        if (!sameTarget(token) || phase != Phase.REPEATING || timerGeneration != validation) return;
+        DeleteResult result;
+        deletingToken = token;
+        try {
+            result = host.deleteOne(session);
+        } finally {
+            if (deletingToken == token) deletingToken = -1;
+        }
         if(!bound||token!=generation||phase!=Phase.REPEATING)return;
         if(result==null||!result.deleted){cancel();return;}deleted=true;
+        lastRepeat = result;
         if(result.newline){slowChars=2;steps=0;}else if(slowChars>0){slowChars--;if(slowChars==0)steps=1;}else steps++;
         schedule(delay(),token);
     }
@@ -79,6 +110,10 @@ public final class BackspaceGesture {
         thread();if(!current(token,id))return;
         if(!finite(x)||!finite(y)){cancel();return;}
         if(phase==Phase.ARMED){float dx=x-downX,dy=y-downY;if(dx*dx+dy*dy>touchSlopSquared)cancel();return;}
+        if (deletingToken == token) {
+            cancel(token);
+            return;
+        }
         if(target(x,y)){
             if(phase!=Phase.BULK_PREVIEW){if(!sameTarget(token))return;stopTimer();phase=Phase.BULK_PREVIEW;previewActive=true;previewOwner=token;host.preview(true);}
         }else if(phase==Phase.BULK_PREVIEW){
@@ -93,6 +128,7 @@ public final class BackspaceGesture {
         if(bulk){
             // Preserve the host's preview snapshot until its one release action.
             // Invalidate timers first; only then clear the preview and its text.
+            lastRepeat = null;
             stopTimer();phase=Phase.IDLE;pressedTarget=null;generation++;
             try{if(bound&&session==input)host.deleteBeforeCaret(input);}finally{clearPreview(token);}
             return;
@@ -100,5 +136,14 @@ public final class BackspaceGesture {
         cancel();if(bound&&session==input&&tap&&!deleted)host.deleteOne(input);
     }
     public void cancel(long token){thread();if(token==generation)cancel();}
-    public void cancel(){thread();stopTimer();long owner=previewOwner;phase=Phase.IDLE;pressedTarget=null;generation++;clearPreview(owner);}
+    public void cancel() {
+        thread();
+        lastRepeat = null;
+        stopTimer();
+        long owner = previewOwner;
+        phase = Phase.IDLE;
+        pressedTarget = null;
+        generation++;
+        clearPreview(owner);
+    }
 }

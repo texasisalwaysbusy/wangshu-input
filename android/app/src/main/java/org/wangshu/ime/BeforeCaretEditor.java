@@ -59,17 +59,63 @@ public final class BeforeCaretEditor {
     public static final class Preview {
         private final InputSession owner;private final Snapshot before;private final long generation;
         private Preview(InputSession owner,Snapshot before,long generation){this.owner=owner;this.before=before;this.generation=generation;}
+
+        boolean follows(String text, int caret) {
+            return before.start == caret && before.end == caret && before.text.equals(text);
+        }
     }
     private final Provider provider;
     private long generation;
     private Undo undo;
+
+    // A callback can arrive inside a host read, even after the gesture went
+    // idle or undo consumed its ticket. Track only offsets, never host text.
+    private int expectedStart = -1, expectedEnd = -1;
+    private int lastStart, lastEnd;
+    private long notices, matchingNotices;
+
+    private void expect(int start, int end) {
+        expectedStart = start;
+        expectedEnd = end;
+    }
+
+    synchronized boolean observeSelection(int start, int end, boolean composing) {
+        notices++;
+        boolean usable = !composing && start >= 0 && end >= 0;
+        matchingNotices = !usable ? 0
+                : start == lastStart && end == lastEnd ? matchingNotices + 1 : 1;
+        lastStart = start;
+        lastEnd = end;
+        if (expectedStart < 0 || (usable && start == expectedStart && end == expectedEnd)) {
+            return false;
+        }
+        invalidate();
+        return true;
+    }
+
+    // Before the first snapshot returns we do not yet know the anchor.
+    // Every notification since capture began must agree, including duplicates.
+    private boolean agreesSince(long mark, Snapshot value) {
+        return mark == notices || (notices - mark <= matchingNotices
+                && value.start == lastStart && value.end == lastEnd);
+    }
+
+    synchronized void dismiss(Preview preview) {
+        if (preview != null && preview.generation == generation && undo == null) {
+            invalidate();
+        }
+    }
 
     public BeforeCaretEditor(Provider provider) {
         if(provider==null)throw new IllegalArgumentException("Provider required");
         this.provider=provider;
     }
     /** Drops references only: Java immutable String storage cannot promise a zeroized heap. */
-    public synchronized void invalidate(){generation++;undo=null;}
+    public synchronized void invalidate() {
+        generation++;
+        undo = null;
+        expect(-1, -1);
+    }
     public synchronized UndoTicket undoTicket(){return undo!=null&&undo.generation==generation?undo.ticket:null;}
     public synchronized boolean hasUndo(){return undoTicket()!=null;}
     private Result result(State state,Reason reason){return new Result(state,reason,hasUndo());}
@@ -115,8 +161,13 @@ public final class BeforeCaretEditor {
     }
     public synchronized Preview prepareDelete(){
         if(Looper.myLooper()!=Looper.getMainLooper())return null;
-        long epoch=generation;InputSession owner=current();Snapshot before=read(owner,epoch);
-        return before!=null&&before.start==before.end?new Preview(owner,before,epoch):null;
+        long mark = notices;
+        long epoch = generation;
+        InputSession owner = current();
+        Snapshot before = read(owner, epoch);
+        if (before == null || before.start != before.end || !agreesSince(mark, before)) return null;
+        expect(before.start, before.end);
+        return new Preview(owner, before, epoch);
     }
     /** Side-effect-free guard when moving back from a bulk preview to ordinary repeat. */
     public synchronized boolean matchesPreview(Preview expected){
@@ -126,6 +177,7 @@ public final class BeforeCaretEditor {
     public synchronized Result deleteBeforeCaret(){return deleteBeforeCaret(null);}
     public synchronized Result deleteBeforeCaret(Preview expected){
         if(Looper.myLooper()!=Looper.getMainLooper())return result(State.REJECTED,Reason.WRONG_THREAD);
+        long mark = notices;
         long priorGeneration=generation;
         if(expected!=null&&expected.generation!=priorGeneration)return result(State.REJECTED,Reason.STALE_HOST);
         // Carry the preview's field through release, batch selection, commit and undo.
@@ -133,18 +185,21 @@ public final class BeforeCaretEditor {
         if(!active(owner,priorGeneration))return result(State.REJECTED,
                 expected==null?Reason.UNAVAILABLE_OR_PRIVATE:Reason.STALE_HOST);
         Snapshot before=read(owner,priorGeneration);if(before==null)return result(State.REJECTED,Reason.UNSAFE_SNAPSHOT);
+        if(!agreesSince(mark,before))return result(State.REJECTED,Reason.STALE_HOST);
         if(expected!=null&&!expected.before.same(before))return result(State.REJECTED,Reason.STALE_HOST);
         if(before.start!=before.end)return result(State.REJECTED,Reason.NON_COLLAPSED_SELECTION);
         if(before.start==0)return result(State.NO_OP,Reason.AT_START);
         String prefix=before.text.substring(0,before.start),suffix=before.text.substring(before.start);
         undo=null;
         long epoch=++generation;
+        expect(before.start, before.end);
         Result applied=replace(owner,epoch,before,0,before.start,"",new Snapshot(suffix,0,0));
         if(applied.state==State.APPLIED){
             if(!active(owner,epoch))return result(State.UNCERTAIN,Reason.WRITE_NOT_VERIFIED);
             undo=new Undo(owner,prefix,suffix,epoch);
             return result(State.APPLIED,Reason.VERIFIED);
         }
+        if (epoch == generation) expect(-1, -1);
         return applied;
     }
     public synchronized Result undo(){return undo(undoTicket());}
@@ -155,11 +210,18 @@ public final class BeforeCaretEditor {
         if(saved.ticket!=ticket||saved.generation!=generation)return result(State.REJECTED,Reason.STALE_HOST);
         undo=null;
         long epoch=++generation;
-        if(!active(saved.owner,epoch))return result(State.REJECTED,Reason.UNAVAILABLE_OR_PRIVATE);
-        Snapshot expected=new Snapshot(saved.suffix,0,0),actual=read(saved.owner,epoch);
-        if(!expected.same(actual))return result(State.REJECTED,Reason.STALE_HOST);
-        String restored=saved.prefix+saved.suffix;
-        return replace(saved.owner,epoch,actual,0,0,saved.prefix,new Snapshot(restored,saved.prefix.length(),saved.prefix.length()));
+        expect(0, 0);
+        try {
+            if (!active(saved.owner, epoch)) return result(State.REJECTED, Reason.UNAVAILABLE_OR_PRIVATE);
+            Snapshot expected = new Snapshot(saved.suffix, 0, 0);
+            Snapshot actual = read(saved.owner, epoch);
+            if (!expected.same(actual)) return result(State.REJECTED, Reason.STALE_HOST);
+            String restored = saved.prefix + saved.suffix;
+            int caret = saved.prefix.length();
+            return replace(saved.owner, epoch, actual, 0, 0, saved.prefix, new Snapshot(restored, caret, caret));
+        } finally {
+            if (epoch == generation) expect(-1, -1);
+        }
     }
     private Result replace(InputSession owner,long epoch,Snapshot before,int start,int end,String value,Snapshot after){
         InputConnection connection=owner.connection;
@@ -170,6 +232,7 @@ public final class BeforeCaretEditor {
             if(!connection.beginBatchEdit())reason=Reason.BATCH_REJECTED;
             else if(!before.same(read(owner,epoch)))reason=Reason.STALE_HOST;
             else{
+                expect(start, end);
                 selectionSent=true;
                 selectionAccepted=connection.setSelection(start,end);
                 if(!selectionAccepted)reason=Reason.SELECTION_REJECTED;
@@ -177,6 +240,7 @@ public final class BeforeCaretEditor {
                 else{
                     // The immediately preceding read checks text, selection, IC and session.
                     // The platform offers no atomic condition-and-write API between these calls.
+                    expect(after.start, after.end);
                     commitSent=true;commitAccepted=connection.commitText(value,1);
                     if(!commitAccepted)reason=Reason.COMMIT_REJECTED;
                 }

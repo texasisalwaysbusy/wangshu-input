@@ -37,6 +37,7 @@ sigs += ['public boolean insert(Object candidate,', 'private static final class 
          'public Object bindClipboard(', 'public Object splitOwner()', 'public boolean splitCurrent(',
          'public SplitSelection.Snapshot snapshotSplit(', 'public boolean replaceSplit(']
 sigs += ['private Button symbolButton(', 'private void chooseSymbol(', 'private boolean writeDisplayedAction(']
+sigs.append('private void undoBeforeCaret(')
 fragments={sig:take(service,sig) for sig in sigs}
 # Compile the actual EmojiSelection adapter with simulated UI and favorites.
 math=take(service,'private void mathKeys()')

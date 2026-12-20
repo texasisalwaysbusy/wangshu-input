@@ -12,6 +12,8 @@
 
     void clearBatchDelete() {
         ++batchGeneration;
+        checkingBatch.reset();
+        writingBatch.reset();
         if (!batchDelete) return;
         batchDelete.reset();
         if (popup) KillTimer(popup, BatchDeleteTimer);
@@ -75,7 +77,12 @@
                 }
                 if (!repeat) batchBackDown = false;
                 if (!repeat && batchShortcut()) {
-                    if (batchDelete) { clearBatchDelete(); update(); }
+                    // A new press supersedes an in-flight confirmation, even
+                    // after the visible preview has been taken off the panel.
+                    if (batchDelete || !checkingBatch.expired()) {
+                        clearBatchDelete();
+                        update();
+                    }
                     if (auto prepared = prepareBatchDelete(context)) {
                         batchDelete = std::move(prepared);
                         batchBackClaim = message;
@@ -121,10 +128,16 @@
                 }
             }
             if (key == VK_ESCAPE) {
-                if (batchEscapeClaim && *batchEscapeClaim == message) return true;
+                if (batchEscapeClaim && batchEscapeClaim->message == message) return true;
                 batchEscapeClaim.reset();
-                if (batchDelete && !batchDelete->undo && (batchBackDown || batchDelete->confirmSeparately)) {
-                    batchEscapeClaim = message;
+                const auto operation = batchDelete ? batchDelete : checkingBatch.lock();
+                if (operation && !operation->undo && (batchBackDown || operation->confirmSeparately)) {
+                    batchEscapeClaim = BatchKeyClaim{message, operation};
+                    // Dispatch can be deferred until the host query returns.
+                    if (!batchDelete) {
+                        clearBatchDelete();
+                        update();
+                    }
                     return true;
                 }
             }
@@ -195,10 +208,14 @@
                 applyBatchDelete(context, true);
             return true;
         }
-        if (key == VK_ESCAPE && batchEscapeClaim && *batchEscapeClaim == message) {
-            batchEscapeClaim.reset();
-            clearBatchDelete();
-            update();
+        if (key == VK_ESCAPE && batchEscapeClaim) {
+            const auto claim = std::exchange(batchEscapeClaim, std::nullopt);
+            const auto operation = claim->operation.lock();
+            if (claim->message == message && operation && operation->owner.get() == context &&
+                (operation == batchDelete || operation == checkingBatch.lock())) {
+                clearBatchDelete();
+                update();
+            }
             return true;
         }
         if (batchDelete && !voiceModifier(key)) {
@@ -223,7 +240,13 @@
                 update();
                 return;
             }
-            if (!batchCurrent(context, operation->stamp, operation->epoch)) { update(); return; }
+            // Keep cancellation live through the last host query. This weak
+            // link cannot retain a snapshot after the synchronous call ends.
+            if (operation->confirmSeparately) checkingBatch = operation;
+            if (!batchCurrent(context, operation->stamp, operation->epoch)) {
+                if (generation == batchGeneration) update();
+                return;
+            }
             auto unexpired = [&]{ return observedEdit == hostEditRevision && generation == batchGeneration && GetTickCount64() < operation->expires; };
             auto current = [&]{ return batchCurrent(context, operation->stamp, operation->epoch) && unexpired(); };
             auto owned = [&]{
@@ -267,6 +290,11 @@
                     !wangshu::grapheme_backspace::sameCaret(context, cookie, caret.get()) ||
                     !wangshu::grapheme_backspace::sameBounds(cookie, range.get(), target.get()) || !owned())
                     return E_ABORT;
+                if (operation->confirmSeparately) {
+                    if (checkingBatch.lock() != operation || !popup || !IsWindowVisible(popup) ||
+                        !batchShortcut()) return E_ABORT;
+                    writingBatch = std::move(checkingBatch);
+                }
                 attempted = true;
                 if (range->SetText(cookie, 0, edit.replacement.c_str(), static_cast<LONG>(edit.replacement.size())) != S_OK ||
                     !wangshu::clipboard_edit::finishPlacement(context, cookie, caret.get(), edit.after, allowed, owned))

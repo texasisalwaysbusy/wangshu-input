@@ -134,7 +134,7 @@ public final class WangshuIme extends VoiceContext {
     private void loadVoiceHoldSettings(){}private int checkSelfPermission(String p){return 0;}private void space(){}private void toast(String s){lastToast=s;}
     private void rebuild(){rebuilds++;}private void showVoiceHold(VoiceHoldController.State s){voiceOverlay=new View();}
     private void refresh(){refreshCompositionStatus();}
-    static final class BeforeCaretEditor {static class UndoTicket {} UndoTicket undoTicket(){return null;}}
+    static final class BeforeCaretEditor {boolean observeSelection(int a,int b,boolean span){return false;}static class UndoTicket {} UndoTicket undoTicket(){return null;}}
     private BeforeCaretEditor beforeCaret;
     private void undoBeforeCaret(BeforeCaretEditor.UndoTicket u){}
     private boolean english,numbers,editing;

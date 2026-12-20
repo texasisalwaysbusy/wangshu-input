@@ -20,8 +20,12 @@ class BaseService {
  public void onStartInputView(EditorInfo info,boolean restarting){
   if(viewStartHook!=null){Runnable hook=viewStartHook;viewStartHook=null;hook.run();}
  }
- public void onWindowHidden(){}public void onUpdateSelection(int a,int b,int c,int d,int e,int f){}}
+ public void onWindowHidden(){}Runnable selectionHook;
+ public void onUpdateSelection(int a,int b,int c,int d,int e,int f){
+  if(selectionHook!=null){Runnable hook=selectionHook;selectionHook=null;hook.run();}
+ }}
 final class WangshuIme extends BaseService {
+ void pressBulkUndo(BeforeCaretEditor.UndoTicket ticket){undoBeforeCaret(ticket);}
  final EnterSequenceTracker hardwareEnterSequences=new EnterSequenceTracker();
  static class EmojiPanel{static class Search{void close(){}void backspace(){}void chooseFirst(){}void append(int c){}}}
  EmojiPanel.Search emojiSearchView;

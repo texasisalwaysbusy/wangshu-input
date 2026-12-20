@@ -508,9 +508,10 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         LPARAM message;
         std::weak_ptr<BatchDelete> operation;
     };
-    std::optional<BatchKeyClaim> batchUndoClaim, batchConfirmClaim;
+    std::optional<BatchKeyClaim> batchUndoClaim, batchConfirmClaim, batchEscapeClaim;
+    std::weak_ptr<BatchDelete> checkingBatch, writingBatch;
     unsigned pendingBatchReleases=0;
-    std::optional<LPARAM> batchBackClaim, batchEscapeClaim;
+    std::optional<LPARAM> batchBackClaim;
     bool batchBackDown=false, batchUndoDown=false;
     struct ClipboardPanel {
         std::shared_ptr<ITfContext> owner;
@@ -2811,7 +2812,15 @@ public:
         else{detachTextEditSink();focusLost();}
         return S_OK;
     }
-    bool repeatedVoiceConfirmation(ITfContext* context,WPARAM key) const{
+    bool repeatedConfirmation(ITfContext* context,WPARAM key) const{
+        if(key==VK_RETURN||key==VK_ESCAPE){
+            // SetText has started. Reentrant confirmation or cancellation
+            // must not interrupt placement and the matching readback.
+            const auto writing=writingBatch.lock();
+            if(writing&&writing->owner.get()==context)return true;
+            const auto checking=checkingBatch.lock();
+            if(key==VK_RETURN&&checking&&checking->owner.get()==context)return true;
+        }
         return voiceWriteStarted&&context==voiceTarget&&
             (key==VK_RETURN||key==VK_SPACE||(key=='V'&&ctrl()&&shift()));
     }
@@ -2856,8 +2865,8 @@ public:
             return S_OK;
         }
         auto press=inputAt(c,k,message);
-        if(repeatedVoiceConfirmation(c,k)){
-            // An inquiry during SetText can be dispatched after a new review opens.
+        if(repeatedConfirmation(c,k)){
+            // A nested inquiry can arrive after another review or preview opens.
             if(slot){press.ambiguous=true;*slot=press;}
             *eat=TRUE;
             return S_OK;
@@ -2959,7 +2968,10 @@ public:
         }
         if(key==VK_RETURN&&batchConfirmClaim)batchConfirmClaim->operation.reset();
         if(key=='Z'){batchUndoClaim.reset();batchUndoDown=false;}
-        if(voiceModifier(key)&&batchDelete&&!batchDelete->undo){clearBatchDelete();update();}
+        if(voiceModifier(key)&&((batchDelete&&!batchDelete->undo)||!checkingBatch.expired())){
+            clearBatchDelete();
+            update();
+        }
         if(uppercaseClaim&&uppercaseClaim->key==key)uppercaseClaim.reset();
         if(key=='Z'){voiceUndoClaim.reset();voiceUndoKeyDown=false;}
         if(key==VK_BACK)releaseBackspace();
@@ -2995,7 +3007,10 @@ public:
         }
         if(key==VK_RETURN&&batchConfirmClaim)batchConfirmClaim->operation.reset();
         if(key=='Z'){batchUndoClaim.reset();batchUndoDown=false;}
-        if(voiceModifier(key)&&batchDelete&&!batchDelete->undo){clearBatchDelete();update();}
+        if(voiceModifier(key)&&((batchDelete&&!batchDelete->undo)||!checkingBatch.expired())){
+            clearBatchDelete();
+            update();
+        }
         if(uppercaseClaim&&uppercaseClaim->key==key)uppercaseClaim.reset();
         if(key=='Z'){voiceUndoClaim.reset();voiceUndoKeyDown=false;}
         *eat=FALSE;return S_OK;
@@ -3186,7 +3201,7 @@ public:
             }catch(...){clearClipboard();status=L"剪贴板操作已停止，请核对正文";update();}
             return S_OK;
         }
-        if(repeatedVoiceConfirmation(c,k)){*eat=TRUE;return S_OK;}
+        if(repeatedConfirmation(c,k)){*eat=TRUE;return S_OK;}
         if(dispatchEditorKey(c,k,l)){*eat=TRUE;return S_OK;}
         if(editorPanel&&voiceModifier(k)){*eat=FALSE;return S_OK;}
         if(dispatchBatchKey(c,k,l)){*eat=TRUE;return S_OK;}

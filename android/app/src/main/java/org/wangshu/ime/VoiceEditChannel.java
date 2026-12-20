@@ -68,6 +68,21 @@ final class VoiceEditChannel {
         private final BooleanSupplier current;
         private final long sent;
         private boolean used;
+        private BooleanSupplier result;
+
+        // Only the receiving view may supply a result, after performing the edit.
+        // The check lives no longer than the synchronous command.
+        boolean completed(BooleanSupplier check) {
+            if (!used || pending.get() != this || result != null || !check.getAsBoolean()) return false;
+            result = check;
+            return true;
+        }
+
+        private boolean confirmed() {
+            // The deadline applies before execution. A slow return after a
+            // completed edit must not convert a verified write into a retry.
+            return pending.get() == this && result != null && result.getAsBoolean();
+        }
 
         Operation(String tag, String text, SplitSelection.Snapshot expected, BooleanSupplier current) {
             this.tag = tag;
@@ -97,9 +112,11 @@ final class VoiceEditChannel {
         pending.set(op);
         try {
             boolean sent = editor.performPrivateCommand(text == null ? UNDO : INSERT, args);
-            // A valid claim is necessary. The caller still verifies the actual edit.
-            return sent && op.used;
+            // A transport acknowledgement alone does not certify an edit. A
+            // forwarding connection may also have changed the field on return.
+            return sent && op.confirmed();
         } finally {
+            op.result = null;
             pending.remove();
         }
     }

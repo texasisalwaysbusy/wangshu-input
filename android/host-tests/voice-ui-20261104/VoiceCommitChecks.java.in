@@ -56,6 +56,8 @@ public final class VoiceCommitChecks extends SelectionHost {
     }
     private final Hooks editorActions = new Hooks();
     private Hooks mathAssociation, phraseAssociation, personalPanel, heldVoice;
+    static final class BulkEditor { boolean observeSelection(int a,int b,boolean span){return false;} }
+    private BulkEditor beforeCaret;
     private BackspaceGesture backspaceGesture;
     private boolean reconcilePreeditSelection() { throw new AssertionError("No preedit"); }
     private void cancelBackspace() {}

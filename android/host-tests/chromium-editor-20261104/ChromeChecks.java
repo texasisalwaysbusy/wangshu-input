@@ -40,6 +40,258 @@ public final class ChromeChecks {
    throw new AssertionError("repeat did not start");
   return token;
  }
+ static void repeatOwnershipChecks() {
+  for (String mode : new String[] {"preview", "resume", "cancel", "private", "pending", "end"}) {
+   PanelEditor e = new PanelEditor();
+   WangshuIme ime = new WangshuIme(e);
+   BackspaceGesture g = ime.backspaceGesture;
+   if (mode.equals("private")) ime.password = true;
+   if (mode.equals("pending")) ime.buffer.append("a");
+   long token = repeat(ime);
+   if (mode.equals("preview") || mode.equals("resume")) {
+    ime.connectionHook = () -> {
+     g.move(token,0,10,0);
+     if (mode.equals("resume")) g.move(token,0,10,100);
+    };
+    ime.keyHandler.tick();
+    check(e.text.equals("abcdeZ") && e.deletes == 1 && e.commits == 0,
+          "nested move during repeat validation " + mode);
+    if (mode.equals("resume")) {
+     ime.keyHandler.tick();
+     check(e.text.equals("abcdZ") && e.deletes == 2, "fresh timer survives return");
+    }
+   } else if (mode.equals("cancel")) {
+    g.cancel(token);
+   } else if (mode.equals("end")) {
+    ime.onFinishInput();
+   } else {
+    check(g.lastRepeat() == null || g.lastRepeat().textAfter == null, "no repeat text " + mode);
+    g.move(token,0,10,0);
+    g.up(token,0,10,0);
+    check(e.text.equals(mode.equals("pending") ? "abcdefZ" : "abcdeZ") && e.commits == 0
+          && !ime.beforeCaret.hasUndo(), "no bulk " + mode);
+   }
+   if (mode.equals("preview")) g.up(token,0,10,0);
+   if (mode.equals("resume")) g.cancel(token);
+   check(g.lastRepeat() == null, "release repeat context " + mode);
+  }
+ }
+ static void repeatTimerChecks() {
+  for (String change : new String[] {"right", "left", "prefix", "suffix", "echo"}) {
+   for (boolean notify : new boolean[] {false, true}) {
+    PanelEditor e = new PanelEditor();
+    WangshuIme ime = new WangshuIme(e);
+    BackspaceGesture g = ime.backspaceGesture;
+    long token = repeat(ime);
+    int deletes = e.deletes;
+    boolean echo = change.equals("echo");
+    if (change.equals("right")) e.start = e.end = 6;
+    if (change.equals("left")) e.start = e.end = 4;
+    if (change.equals("prefix")) e.text = "AbcdeZ";
+    if (change.equals("suffix")) e.text = "abcdez";
+    if (notify) ime.onUpdateSelection(echo ? 6 : 5,echo ? 6 : 5,e.start,e.end,-1,-1);
+    String original = e.text;
+    int caret = e.start;
+    ime.keyHandler.tick();
+    check(echo ? e.text.equals("abcdZ") && e.deletes == deletes + 1
+               : e.text.equals(original) && e.deletes == deletes && e.start == caret && e.end == caret
+                   && g.phase() == BackspaceGesture.Phase.IDLE,
+          "repeat timer " + change + "/" + notify);
+    g.move(token,0,10,0);
+    g.up(token,0,10,0);
+    check(echo ? e.text.equals("Z") && ime.beforeCaret.hasUndo()
+               : e.text.equals(original) && !ime.beforeCaret.hasUndo(), "repeat to bulk " + change + "/" + notify);
+   }
+  }
+ }
+ static void repeatAnchorChecks() {
+  for (String stage : new String[] {"before", "entry", "capture"}) {
+   for (String change : new String[] {"right", "left", "prefix", "suffix", "echo"}) {
+    for (boolean notify : new boolean[] {false, true}) {
+     PanelEditor e = new PanelEditor();
+     WangshuIme ime = new WangshuIme(e);
+     BackspaceGesture g = ime.backspaceGesture;
+     long token = repeat(ime);
+     int writes = e.commits, deletes = e.deletes;
+     boolean echo = change.equals("echo");
+     boolean[] ran = {false};
+     Runnable move = () -> {
+      ran[0] = true;
+      if (change.equals("right")) e.start = e.end = 6;
+      if (change.equals("left")) e.start = e.end = 4;
+      if (change.equals("prefix")) e.text = "AbcdeZ";
+      if (change.equals("suffix")) e.text = "abcdez";
+      if (notify) ime.onUpdateSelection(echo ? 6 : 5,echo ? 6 : 5,e.start,e.end,-1,-1);
+     };
+     if (stage.equals("before")) move.run();
+     else ime.connectionHook = new Runnable() {
+      public void run() {
+       if (stage.equals("capture") && g.phase() != BackspaceGesture.Phase.BULK_PREVIEW) {
+        ime.connectionHook = this;
+        return;
+       }
+       move.run();
+      }
+     };
+     g.move(token,0,10,0);
+     String original = e.text;
+     int caret = e.start;
+     g.up(token,0,10,0);
+     String label = stage + "/" + change + "/" + notify;
+     System.out.println("OBS repeat anchor " + label + " text=" + e.text + " commits=" + (e.commits-writes));
+     check(ran[0] && e.deletes == deletes && !ime.hintVisible && e.batches == e.ends
+           && (echo ? e.text.equals("Z") && e.commits == writes + 1 && ime.beforeCaret.hasUndo()
+               : e.text.equals(original) && e.commits == writes && !ime.beforeCaret.hasUndo()
+                      && e.start == caret && e.end == caret), "repeat anchor " + label);
+    }
+   }
+  }
+ }
+ static void bulkNoticeChecks() {
+  // The first held repeat has already removed "f". The pending operation
+  // owns only "abcde" and must never consume the right-hand "Z".
+  for (String step : new String[] {"capture", "armed", "super", "return", "release",
+          "begin", "select", "lastRead", "written", "undo", "undoRead", "undoBegin", "undoSelect"}) {
+   for (boolean span : new boolean[] {false, true}) {
+    PanelEditor e = new PanelEditor();
+    WangshuIme ime = new WangshuIme(e);
+    BackspaceGesture g = ime.backspaceGesture;
+    long token = repeat(ime);
+    Runnable conflict = () -> {
+     int a = e.start, b = e.end;
+     if (span) ime.onUpdateSelection(a,b,a,b,0,1);
+     else ime.onUpdateSelection(1,1,1,1,-1,-1);
+     ime.onUpdateSelection(a,b,a,b,-1,-1);
+    };
+    if (step.equals("capture")) e.extractHook = conflict;
+    g.move(token,0,10,0);
+    boolean undo = step.startsWith("undo");
+    if (undo) {
+     g.up(token,0,10,0);
+     if (!e.text.equals("Z") || !ime.beforeCaret.hasUndo()) throw new AssertionError("undo setup");
+    }
+    int writes = e.commits, deletes = e.deletes;
+    BeforeCaretEditor.UndoTicket ticket = ime.beforeCaret.undoTicket();
+    switch (step) {
+     case "armed": case "undo": conflict.run(); break;
+     case "super":
+      ime.selectionHook = () -> g.up(token,0,10,0);
+      ime.onUpdateSelection(5,5,span ? 5 : 1,span ? 5 : 1,span ? 0 : -1,span ? 1 : -1);
+      break;
+     case "return":
+      e.extractHook = conflict;
+      g.move(token,0,10,100);
+      if (g.phase() == BackspaceGesture.Phase.REPEATING) ime.keyHandler.tick();
+      break;
+     case "release": case "undoRead": e.extractHook = conflict; break;
+     case "begin": case "undoBegin": e.beginHook = conflict; break;
+     case "select": case "undoSelect": e.selectionHook = conflict; break;
+     case "lastRead": e.selectionHook = () -> e.extractHook = conflict; break;
+     case "written": e.commitHook = conflict; break;
+    }
+    if (undo) ime.pressBulkUndo(ticket);
+    else g.up(token,0,10,0);
+    boolean written = step.equals("written");
+    String want = written || undo ? "Z" : "abcdeZ";
+    check(e.text.equals(want) && e.commits == writes + (written ? 1 : 0)
+          && e.deletes == deletes && !ime.beforeCaret.hasUndo() && !ime.hintVisible
+          && e.batches == e.ends, "bulk conflict " + step + (span ? " span" : " position"));
+   }
+  }
+  for (boolean undo : new boolean[] {false, true}) {
+   PanelEditor e = new PanelEditor();
+   WangshuIme ime = new WangshuIme(e);
+   long token = repeat(ime);
+   ime.backspaceGesture.move(token,0,10,0);
+   if (undo) ime.backspaceGesture.up(token,0,10,0);
+   int writes = e.commits;
+   // getExtractedText copied the selected range, but the live editor changed
+   // the range and told the IME before returning the old value.
+   e.selectionHook = () -> e.extractHook = () -> {
+    int oldStart = e.start, oldEnd = e.end;
+    e.start = undo ? 1 : 5;
+    e.end = undo ? 1 : 6;
+    ime.onUpdateSelection(oldStart,oldEnd,e.start,e.end,-1,-1);
+   };
+   if (undo) ime.pressBulkUndo(ime.beforeCaret.undoTicket());
+   else ime.backspaceGesture.up(token,0,10,0);
+   System.out.println("OBS bulk live range undo=" + undo + " text=" + e.text
+         + " writes=" + (e.commits-writes) + " selection=" + e.start + "," + e.end);
+   check(e.text.equals(undo ? "Z" : "abcdeZ") && e.commits == writes
+         && e.start == (undo ? 1 : 5) && e.end == (undo ? 1 : 6)
+         && e.batches == e.ends && !ime.beforeCaret.hasUndo(),
+         "bulk live change during final read undo=" + undo);
+  }
+  for (boolean span : new boolean[] {false, true}) {
+   PanelEditor e = new PanelEditor();
+   WangshuIme ime = new WangshuIme(e);
+   BackspaceGesture g = ime.backspaceGesture;
+   long token = repeat(ime);
+   g.move(token,0,10,0);
+   g.up(token,0,10,0);
+   BeforeCaretEditor.UndoTicket ticket = ime.beforeCaret.undoTicket();
+   if (ticket == null) throw new AssertionError("missing ticket");
+   int writes = e.commits;
+   ime.selectionHook = () -> ime.pressBulkUndo(ticket);
+   if (span) ime.onUpdateSelection(0,0,0,0,0,1);
+   else ime.onUpdateSelection(0,0,1,1,-1,-1);
+   check(e.text.equals("Z") && e.commits == writes && !ime.beforeCaret.hasUndo(),
+         "bulk conflict before reentrant undo span=" + span);
+  }
+  for (boolean conflict : new boolean[] {false, true}) {
+   PanelEditor e = new PanelEditor();
+   WangshuIme ime = new WangshuIme(e);
+   BackspaceGesture g = ime.backspaceGesture;
+   long token = repeat(ime);
+   e.extractHook = () -> {
+    if (conflict) ime.onUpdateSelection(4,4,4,4,-1,-1);
+    ime.onUpdateSelection(6,6,5,5,-1,-1);
+    ime.onUpdateSelection(5,5,5,5,-1,-1);
+   };
+   g.move(token,0,10,0);
+   g.up(token,0,10,0);
+   check(e.text.equals(conflict ? "abcdeZ" : "Z") && ime.beforeCaret.hasUndo() != conflict,
+         "bulk notices in capture conflict=" + conflict);
+  }
+  {
+   PanelEditor e = new PanelEditor();
+   WangshuIme ime = new WangshuIme(e);
+   BackspaceGesture g = ime.backspaceGesture;
+   long token = repeat(ime);
+   g.move(token,0,10,0);
+   ime.onUpdateSelection(5,5,4,4,-1,-1);
+   g.up(token,0,10,0);
+   long next = repeat(ime);
+   g.move(next,0,10,0);
+   g.up(next,0,10,0);
+   ime.pressBulkUndo(ime.beforeCaret.undoTicket());
+   check(e.text.equals("abcdZ") && !ime.beforeCaret.hasUndo(),
+         "bulk new gesture and exact undo after retired preview");
+  }
+  for (String ack : new String[] {"none", "duplicate", "delayed", "synchronous", "merged"}) {
+   PanelEditor e = new PanelEditor();
+   WangshuIme ime = new WangshuIme(e);
+   long token = repeat(ime);
+   ime.backspaceGesture.move(token,0,10,0);
+   if (ack.equals("duplicate")) ime.onUpdateSelection(5,5,5,5,-1,-1);
+   if (ack.equals("delayed")) ime.onUpdateSelection(6,6,5,5,-1,-1);
+   if (ack.equals("synchronous")) {
+    e.selectionHook = () -> ime.onUpdateSelection(5,5,0,5,-1,-1);
+    e.commitHook = () -> ime.onUpdateSelection(0,5,0,0,-1,-1);
+   }
+   ime.backspaceGesture.up(token,0,10,0);
+   if (ack.equals("merged")) ime.onUpdateSelection(5,5,0,0,-1,-1);
+   BeforeCaretEditor.UndoTicket ticket = ime.beforeCaret.undoTicket();
+   boolean applied = e.text.equals("Z") && ticket != null;
+   if (ack.equals("synchronous")) {
+    e.selectionHook = () -> ime.onUpdateSelection(0,0,0,0,-1,-1);
+    e.commitHook = () -> ime.onUpdateSelection(0,0,5,5,-1,-1);
+   }
+   boolean restored = ime.beforeCaret.undo(ticket).state == BeforeCaretEditor.State.APPLIED;
+   check(applied && restored && e.text.equals("abcdeZ") && e.start == 5 && e.end == 5
+         && !ime.beforeCaret.hasUndo() && e.batches == e.ends, "bulk acknowledgement " + ack);
+  }
+ }
  static void bulkPreviewChecks() {
   for(String mode:new String[]{"move","switch","missing","replace","release","resume","changed","newRepeat","replaceOnReturn"}) {
    Connection editor=new Connection("abcdefZ",6);
@@ -1223,6 +1475,10 @@ public final class ChromeChecks {
   prefixTargetChecks();
   continuationChecks();
   bulkPreviewChecks();
+  repeatOwnershipChecks();
+  repeatTimerChecks();
+  repeatAnchorChecks();
+  bulkNoticeChecks();
   Connection nearLimit=new Connection("a".repeat(32768),1);
   nearLimit.honorExtractionHints=true;
   WangshuIme bounded=new WangshuIme(nearLimit);

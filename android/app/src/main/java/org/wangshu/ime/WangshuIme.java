@@ -521,10 +521,12 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 BackspaceGesture gesture = backspaceGesture;
                 long token = gesture.currentToken();
                 if (visible) {
+                    BackspaceGesture.DeleteResult last = gesture.lastRepeat();
                     BeforeCaretEditor.Preview prepared = beforeCaret.prepareDelete();
                     if (revision != previewRevision || gesture != backspaceGesture ||
                             gesture.currentToken() != token || gesture.phase() != BackspaceGesture.Phase.BULK_PREVIEW) return;
-                    if (prepared == null) {
+                    if (prepared == null || last == null || !prepared.follows(last.textAfter, last.caretAfter)) {
+                        beforeCaret.dismiss(prepared);
                         gesture.cancel(token);
                         return;
                     }
@@ -535,6 +537,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 boolean repeating = gesture.phase() == BackspaceGesture.Phase.REPEATING;
                 boolean stop = repeating && !beforeCaret.matchesPreview(prefixPreview);
                 if (revision != previewRevision || gesture != backspaceGesture) return;
+                beforeCaret.dismiss(prefixPreview);
                 prefixPreview = null;
                 showDeleteHint(false);
                 if (stop && revision == previewRevision && gesture == backspaceGesture &&
@@ -1861,10 +1864,21 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             if(buffer.length()==0){preeditOwner=null;preeditField=null;preeditSnapshot=null;}
             refresh();
             return new BackspaceGesture.DeleteResult(true,false);}
-        EditorActions.Deletion result=editorActions.deleteDetails(false);
+        BackspaceGesture.DeleteResult last = backspaceGesture == null ? null : backspaceGesture.lastRepeat();
+        EditorActions.Deletion result = last == null ? editorActions.deleteDetails(false)
+                : editorActions.deleteDetails(false, last.textAfter, last.caretAfter);
         if(!result.accepted)toast(result.failure.message+"。请核对原文");
         if(selected&&editing)rebuild();else if(hadUndo)refresh();
-        return new BackspaceGesture.DeleteResult(result.changed,result.newline);
+        String text = null;
+        if (result.changed && backspaceGesture != null
+                && backspaceGesture.phase() == BackspaceGesture.Phase.REPEATING) {
+            try {
+                if (!privateInput()) text = result.textAfter;
+            } catch (RuntimeException unavailable) {
+                // Never retain text for an unidentified field.
+            }
+        }
+        return new BackspaceGesture.DeleteResult(result.changed, result.newline, text, result.caretAfter);
     }
     private void enter(){enter(false);}
     private void enter(boolean forceNewline){
@@ -1973,6 +1987,8 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         // Retire the action before the framework or a UI refresh can reenter.
         boolean conflictingSpan = candidatesStart != candidatesEnd
                 && (candidatesStart >= 0 || candidatesEnd >= 0);
+        boolean retiredBulk = beforeCaret != null
+                && beforeCaret.observeSelection(newStart, newEnd, conflictingSpan);
         if (pendingVoiceCaret >= 0 && (newStart != pendingVoiceCaret || newEnd != pendingVoiceCaret
                 || conflictingSpan)) {
             pendingVoiceCaret = -1;
@@ -1999,6 +2015,11 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         boolean cleared=unreadable && (external || compositionChanged);
         if(cleared)discardPreedit();
         else if(retire)shownGeneration++;
+        if (retiredBulk && backspaceGesture != null
+                && backspaceGesture.phase() == BackspaceGesture.Phase.BULK_PREVIEW) {
+            cancelBackspace();
+            if (session != inputSession || !preeditSelection.isLatestNotice(notice)) return;
+        }
         observeVoiceSelection(false, null);
         if(session!=inputSession || !preeditSelection.isLatestNotice(notice))return;
         Object field=preeditField;
@@ -2015,9 +2036,8 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         }
         if(phraseAssociation!=null)phraseAssociation.selectionChanged(newStart,newEnd,composing,moved);
         editorActions.selection(newStart,newEnd);
-        if(moved&&backspaceGesture!=null&&backspaceGesture.phase()==BackspaceGesture.Phase.BULK_PREVIEW)cancelBackspace();
         if(heldVoice!=null&&heldVoice.before!=null&&(newStart!=heldVoice.before.start||newEnd!=heldVoice.before.end))heldVoice.contextChanged=true;
-        if (cleared || retire || retiredUndo) refresh();
+        if (cleared || retire || retiredUndo || retiredBulk) refresh();
         if(moved&&((personalPanel!=null&&personalPanel.splitSelectionChanged())||emojiPanelActive()))rebuild();
     }
     private final EnterSequenceTracker hardwareEnterSequences=new EnterSequenceTracker();
@@ -2135,8 +2155,12 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                     units -> {
                         // Observe conflicting notifications during validation, including
                         // in the last lookup, even if text responses are cached.
+                        // A delayed acknowledgement can report the original move to the
+                        // inserted caret. Only our own field checks the exact receipt,
+                        // insertion and live caret again on the editing thread.
                         BooleanSupplier unchanged = () -> current.getAsBoolean()
-                                && selection == emojiSelectionRevision && checkingVoiceUndo == undo;
+                                && checkingVoiceUndo == undo
+                                && (selection == emojiSelectionRevision || undo.receipt != null);
                         if (!verifyVoiceTarget(undo, owner, unchanged)) return false;
                         if (!undo.leftMatches(owner.getTextBeforeCursor(undo.leftRequest(), 0))
                                 || !unchanged.getAsBoolean()) return false;
@@ -2146,8 +2170,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                             return VoiceEditChannel.send(owner, undo.receipt, null, undo.insertedDocument(),
                                     () -> checkingVoiceUndo == undo && inputSession == session && !password
                                             && voiceReviewRevision == revision && voiceEditEpoch == epoch
-                                            && emojiSelectionRevision == selection && buffer.length() == 0
-                                            && !hostReportsComposing());
+                                            && buffer.length() == 0 && !hostReportsComposing());
                         }
                         checkingVoiceUndo = null;
                         return owner.deleteSurroundingText(units, 0);

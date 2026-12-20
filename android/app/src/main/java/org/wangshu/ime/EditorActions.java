@@ -241,17 +241,31 @@ final class EditorActions {
     static final class Deletion {
         final boolean accepted,changed,newline;
         final DeleteFailure failure;
-        Deletion(boolean accepted,boolean changed,boolean newline){
-            this.accepted=accepted;this.changed=changed;this.newline=newline;
-            failure=accepted?null:DeleteFailure.WRITE;
+        final String textAfter;
+        final int caretAfter;
+
+        Deletion(String textAfter, int caretAfter, boolean newline) {
+            this.textAfter = textAfter;
+            this.caretAfter = caretAfter;
+            this.newline = newline;
+            accepted = true;
+            changed = textAfter != null;
+            failure = null;
         }
-        Deletion(DeleteFailure failure){
-            accepted=changed=newline=false;
-            this.failure=failure;
+
+        Deletion(DeleteFailure failure) {
+            accepted = changed = newline = false;
+            this.failure = failure;
+            textAfter = null;
+            caretAfter = -1;
         }
     }
     boolean delete(boolean forward){return deleteDetails(forward).accepted;}
-    Deletion deleteDetails(boolean forward){
+    Deletion deleteDetails(boolean forward) {
+        return deleteDetails(forward, null, -1);
+    }
+
+    Deletion deleteDetails(boolean forward, String previousText, int previousCaret) {
         Owner owner=begin();if(owner==null)return new Deletion(DeleteFailure.OWNER);
         try{
             // Separate surrounding/selected-text APIs may withhold or truncate data,
@@ -259,10 +273,14 @@ final class EditorActions {
             // can establish both selection endpoints and Unicode grapheme context.
             ExtractedText value=snapshot(owner);if(value==null)return new Deletion(DeleteFailure.SNAPSHOT);
             String text=value.text.toString();int start=Math.min(value.selectionStart,value.selectionEnd),end=Math.max(value.selectionStart,value.selectionEnd);
+            if ((previousCaret >= 0 && (start != previousCaret || end != previousCaret))
+                    || (previousText != null && !previousText.equals(text))) {
+                return new Deletion(DeleteFailure.CHANGED);
+            }
             BreakIterator boundary=BreakIterator.getCharacterInstance(Locale.ROOT);boundary.setText(text);
             if(!boundary.isBoundary(start)||!boundary.isBoundary(end))return new Deletion(DeleteFailure.GRAPHEME);
             int next=start!=end?end:forward?boundary.following(end):boundary.preceding(start);
-            if(next==BreakIterator.DONE)return current(owner)?new Deletion(true,false,false):new Deletion(DeleteFailure.OWNER);
+            if(next==BreakIterator.DONE)return current(owner)?new Deletion(null, -1, false):new Deletion(DeleteFailure.OWNER);
             if(!current(owner))return new Deletion(DeleteFailure.OWNER);
             // Composing markers need not survive cross-process styled-text copies.
             // Acknowledge ending composition, then require unchanged text/selection;
@@ -292,7 +310,7 @@ final class EditorActions {
             String expected=text.substring(0,from)+text.substring(to);
             if(!verifyAfterWrite(owner,expected,from,from,true))return new Deletion(DeleteFailure.READBACK);
             String removed=text.substring(from,to);
-            return new Deletion(true,true,removed.indexOf('\n')>=0||removed.indexOf('\r')>=0);
+            return new Deletion(expected, from, removed.indexOf('\n') >= 0 || removed.indexOf('\r') >= 0);
         }catch(RuntimeException uncertain){return new Deletion(DeleteFailure.WRITE);}finally{busy=false;}
     }
     boolean menu(int id){

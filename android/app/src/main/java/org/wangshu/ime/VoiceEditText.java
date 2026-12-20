@@ -106,6 +106,30 @@ final class VoiceEditText extends EditText {
             super.closeConnection();
         }
 
+        // Check the actual replacement and both untouched sides without
+        // copying the entire field. Offsets and callback counts are UTF-16.
+        private boolean matchesEdit(Editable content, String original, int from, int to, String value) {
+            int delta = value.length() - (to - from);
+            if (content.length() != original.length() + delta) return false;
+            for (int i = 0; i < from; i++) {
+                if (content.charAt(i) != original.charAt(i)) return false;
+            }
+            for (int i = 0; i < value.length(); i++) {
+                if (content.charAt(from + i) != value.charAt(i)) return false;
+            }
+            for (int i = to; i < original.length(); i++) {
+                if (content.charAt(i + delta) != original.charAt(i)) return false;
+            }
+            return true;
+        }
+
+        private boolean completed(VoiceEditChannel.Operation op, Editable content, long before,
+                                  int from, int to, String value) {
+            return op.completed(() -> revision == before + 1 && live(content, from + value.length())
+                    && changedStart == from && removed == to - from && inserted == value.length()
+                    && matchesEdit(content, op.expected.text, from, to, value));
+        }
+
         private boolean insert(VoiceEditChannel.Operation op) {
             Editable content = getText();
             int start = getSelectionStart();
@@ -113,20 +137,15 @@ final class VoiceEditText extends EditText {
             if (!VoiceEditChannel.matches(op.tag, key, start, lastChange) || !live(content, start)
                     || plain.isEmpty() || plain.length() > 32768 - content.length()
                     || !op.claim(content, start)) return false;
-            int size = content.length();
-            int destination = start + plain.length();
             forget();
             long before = revision;
-            boolean accepted = super.commitText(plain, 1);
-            if (accepted && revision == before + 1 && live(content, destination)
-                    && changedStart == start && removed == 0 && inserted == plain.length()
-                    && content.length() == size + plain.length()
-                    && plain.contentEquals(content.subSequence(start, destination))) {
-                begin = start;
-                end = destination;
-                receipt = op.tag;
+            if (!super.commitText(plain, 1) || !completed(op, content, before, start, start, plain)) {
+                return false;
             }
-            return accepted;
+            begin = start;
+            end = start + plain.length();
+            receipt = op.tag;
+            return true;
         }
 
         @Override public boolean performPrivateCommand(String action, Bundle args) {
@@ -140,8 +159,10 @@ final class VoiceEditText extends EditText {
             Editable content = getText();
             if (!live(content, end) || begin < 0 || begin >= end || end > content.length()
                     || !op.claim(content, end)) return false;
-            content.delete(begin, end);
-            return true;
+            int from = begin, to = end;
+            long before = revision;
+            content.delete(from, to);
+            return completed(op, content, before, from, to, "");
         }
     }
 

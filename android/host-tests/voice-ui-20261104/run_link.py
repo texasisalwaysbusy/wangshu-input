@@ -69,11 +69,17 @@ public class SpannableString implements Spanned {
     "text/Editable": """
 public class Editable implements CharSequence {
     public String text="AZ";
-    public int composing=-1, deletes;
+    public int composing=-1, deletes, deleteStart, deleteLength, replacement;
+    public String mode = "";
     public Runnable onDelete;
     public Editable delete(int s,int e){
         deletes++;
-        text=text.substring(0,s)+text.substring(e);
+        if (mode.equals("ignore")) return this;
+        deleteStart=s;
+        deleteLength=e-s;
+        replacement=mode.equals("filter") ? 1 : 0;
+        text=text.substring(0,s)+(replacement>0 ? "?" : "")+text.substring(e);
+        if (mode.equals("context")) text="B"+text.substring(1);
         onDelete.run();
         return this;
     }
@@ -124,9 +130,10 @@ public class EditText {
     public boolean misreport;
     public EditText(android.content.Context context){
         document.onDelete=()->{
-            start=end=1;
-            onTextChanged(document,1,2,0);
-            onSelectionChanged(1,1);
+            start=end=document.deleteStart+document.replacement;
+            int from=document.mode.equals("altered-range") ? 0 : document.deleteStart;
+            onTextChanged(document,from,document.deleteLength,document.replacement);
+            onSelectionChanged(start,end);
         };
     }
     public boolean isAttachedToWindow(){return attached;}
@@ -154,8 +161,12 @@ public class EditText {
         return (text,pos)->{
             if(!(text instanceof String))annotated++;
             int n=start;
+            if (document.mode.equals("ignore")) return true;
+            if (document.mode.equals("filter")) text="示例";
             document.text=document.text.substring(0,n)+text+document.text.substring(end);
-            onTextChanged(document,misreport?0:n,end-n,text.length());
+            if (document.mode.equals("context")) document.text="B"+document.text.substring(1);
+            boolean wrong = misreport || document.mode.equals("altered-range");
+            onTextChanged(document,wrong?0:n,end-n,text.length());
             select(n+text.length(),n+text.length());
             return true;
         };
