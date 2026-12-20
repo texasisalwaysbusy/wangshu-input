@@ -6,23 +6,67 @@ import android.os.Looper;
 import android.view.KeyEvent;
 import android.view.inputmethod.*;
 import java.util.Locale;
+import java.util.function.BooleanSupplier;
 
 /** Bounded ephemeral navigation. Each action is bound to one connection/session; no retries. */
 final class EditorActions {
     private static final int MAX_SNAPSHOT=100000;
     private final WangshuIme ime;
     boolean selecting;
-    private int generation,stateSession;
-    private InputConnection stateConnection;
+    private int generation;
+    private FieldTarget target;
+
+    // One immutable binding is shared by navigation, a held backspace,
+    // its bulk preview and its undo. A retired target never becomes valid again.
+    private final class FieldTarget implements BooleanSupplier {
+        final int session = ime.editorSession();
+        final BooleanSupplier field = ime.editorFieldGuard();
+        final InputConnection connection = ime.getCurrentInputConnection();
+
+        @Override public boolean getAsBoolean() {
+            if (target != this) return false;
+            try {
+                if (session == ime.editorSession() && connection != null
+                        && connection == ime.getCurrentInputConnection() && field.getAsBoolean()
+                        && session == ime.editorSession() && target == this) return true;
+            } catch (RuntimeException unavailable) { /* Fail closed for this binding only. */ }
+            if (target == this) {
+                target = null;
+                clearSelection();
+            }
+            return false;
+        }
+    }
+
+    BooleanSupplier captureTarget() {
+        FieldTarget prior = target;
+        if (prior != null && prior.getAsBoolean()) return prior;
+        if (target != null) return () -> false; // A nested lookup already published a new target.
+        FieldTarget next = new FieldTarget();
+        if (target != null || next.session != ime.editorSession()) return () -> false;
+        target = next;
+        return next;
+    }
     private boolean busy;
     private long selectionRevision;private int notifiedStart=-1,notifiedEnd=-1;
     private static final class Owner {
         final InputConnection connection;final int session,generation;final long selection;
-        Owner(InputConnection c,int s,int g,long r){connection=c;session=s;generation=g;selection=r;}
+        final BooleanSupplier field;
+        Owner(InputConnection c,int s,int g,long r,BooleanSupplier field){
+            connection=c;session=s;generation=g;selection=r;this.field=field;
+        }
+        Owner atSelection(long revision) {
+            return new Owner(connection,session,generation,revision,field);
+        }
     }
     EditorActions(WangshuIme service){ime=service;}
     private void clearSelection(){selecting=false;}
-    void reset(){generation++;clearSelection();stateConnection=null;}
+    void reset(){
+        generation++;
+        clearSelection();
+        // Resetting selection after a successful batch must preserve its own undo.
+        if (target != null && target.session != ime.editorSession()) target = null;
+    }
     // Length of the most recent run of identical selection callbacks.
     private long matchingSelectionCount;
     void selection(int start,int end){
@@ -30,10 +74,12 @@ final class EditorActions {
         selectionRevision++;
         notifiedStart = start;
         notifiedEnd = end;
+        // Even a duplicate selection may be the only notice of a field switch.
+        if (target != null) target.getAsBoolean();
     }
     private boolean sameOwner(Owner owner){
         return owner!=null&&owner.connection!=null&&owner.generation==generation
-            &&owner.session==ime.editorSession()&&owner.connection==ime.getCurrentInputConnection()
+            &&owner.session==ime.editorSession()&&owner.field.getAsBoolean()
             &&owner.session==ime.editorSession()&&owner.generation==generation;
     }
     private boolean current(Owner owner){return sameOwner(owner)&&owner.selection==selectionRevision;}
@@ -41,9 +87,10 @@ final class EditorActions {
         if(Looper.myLooper()!=Looper.getMainLooper()||busy)return null;busy=true;
         try{
             int epoch=generation,session=ime.editorSession();long revision=selectionRevision;
-            Owner owner=new Owner(ime.getCurrentInputConnection(),session,epoch,revision);
+            BooleanSupplier field=captureTarget();
+            if(!field.getAsBoolean()){busy=false;return null;}
+            Owner owner=new Owner(target.connection,session,epoch,revision,field);
             if(!current(owner)){busy=false;return null;}
-            if(stateConnection!=owner.connection||stateSession!=owner.session){clearSelection();stateConnection=owner.connection;stateSession=owner.session;}
             return owner;
         }catch(RuntimeException unavailable){busy=false;return null;}
     }
@@ -87,7 +134,7 @@ final class EditorActions {
     }
     private boolean verifyAfterWrite(Owner owner,String expected,int start,int end,boolean rejectComposing){
         if(!sameOwner(owner))return false;
-        Owner readbackOwner=new Owner(owner.connection,owner.session,owner.generation,selectionRevision);
+        Owner readbackOwner=owner.atSelection(selectionRevision);
         ExtractedText observed=snapshot(readbackOwner,rejectComposing);
         return observed!=null&&observed.selectionStart==start&&observed.selectionEnd==end
                 &&expected.contentEquals(observed.text)&&current(readbackOwner);
@@ -199,7 +246,7 @@ final class EditorActions {
                      selectionRevision - owner.selection > matchingSelectionCount)) {
                 return new Deletion(DeleteFailure.CHANGED);
             }
-            owner=new Owner(owner.connection,owner.session,owner.generation,selectionRevision);
+            owner=owner.atSelection(selectionRevision);
             ExtractedText after=snapshot(owner,true);
             if(after==null||value.selectionStart!=after.selectionStart||value.selectionEnd!=after.selectionEnd||!text.equals(after.text.toString())||!current(owner))return new Deletion(DeleteFailure.CHANGED);
             boolean selected=start!=end;

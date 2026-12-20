@@ -14,8 +14,9 @@ public final class PersonalActivity extends Activity {
     @Override public android.content.SharedPreferences getSharedPreferences(String name,int mode){return AppPreferences.managed(name)?AppPreferences.open(this,name):super.getSharedPreferences(name,mode);}
 
     private String tab="words";
-    private LinearLayout panel;
-    private PersonalStore store;
+    // A tab change may replace the panel while the worker reads a document.
+    private volatile LinearLayout panel;
+    private volatile PersonalStore store;
     private final java.util.concurrent.ExecutorService io=java.util.concurrent.Executors.newSingleThreadExecutor();
     private boolean busy;
     private TextView operationStatus;
@@ -122,7 +123,7 @@ public final class PersonalActivity extends Activity {
     private PersonalStore.BackupPlan pendingExport;
     private int pendingExportRequest;
     private boolean pendingExportLegacy;
-    private int preparationGeneration;
+    private volatile int preparationGeneration;
     private volatile boolean exportClosed;
 
     private int pendingReadRequest;
@@ -262,22 +263,85 @@ public final class PersonalActivity extends Activity {
         button(panel,"重新读取",()->{if(!busy)openStore();});
         button(panel,"返回",this::finish);
     }
-    private void prepareRecovery(android.net.Uri uri){
-        if(busy||isFinishing()||isDestroyed())return;
+    private void prepareRecovery(android.net.Uri uri) {
+        if (busy || exportClosed || isFinishing() || isDestroyed()) return;
         closeDataPreview();
-        busy=true;status("正在核对可恢复的副本…");
-        io.execute(()->{
-            try{
-                PersonalRecoveryFiles.Plan plan=PersonalStore.prepareRecovery(this,uri==null?null:importBytes(uri));
-                runOnUiThread(()->showRecoveryPreview(plan));
-            }catch(IOException|SecurityException failure){
-                runOnUiThread(()->{
-                    busy=false;status("预览未完成，原文件未修改。");
-                    error(failure instanceof IOException?failure.getMessage():"无法读取所选备份，请检查文件权限。");
+        DataSelection selected = new DataSelection(uri);
+        busy = true;
+        status("正在核对可恢复的副本…");
+        io.execute(() -> {
+            try {
+                PersonalRecoveryFiles.Plan plan = PersonalStore.prepareRecovery(this, selected.read());
+                runOnUiThread(() -> {
+                    busy = false;
+                    if (selected.current()) showRecoveryPreview(plan, selected);
+                });
+            } catch (IOException | RuntimeException failure) {
+                runOnUiThread(() -> {
+                    busy = false;
+                    if (!selected.current()) return;
+                    status("预览未完成，原文件未修改。");
+                    error(failure instanceof IOException ? failure.getMessage() : "无法读取所选备份，请检查文件权限。");
                 });
             }
         });
     }
+
+    // One review owns one selection. Keep its original bytes only in memory.
+    // Provider I/O stays on the worker, outside the personal store lock.
+    private final class DataSelection {
+        final android.net.Uri uri;
+        final int generation = preparationGeneration;
+        final LinearLayout owner = panel;
+        final PersonalStore source = store;
+        private byte[] reviewed;
+
+        DataSelection(android.net.Uri uri) { this.uri = uri; }
+
+        byte[] readForPage() throws IOException {
+            if (closed()) throw new SelectionChanged();
+            byte[] bytes = uri == null ? null : importBytes(uri);
+            if (closed()) throw new SelectionChanged();
+            return bytes;
+        }
+
+        byte[] read() throws IOException {
+            reviewed = readForPage();
+            return reviewed;
+        }
+
+        private boolean closed() {
+            return exportClosed || generation != preparationGeneration || owner != panel
+                    || source != store || isFinishing() || isDestroyed();
+        }
+
+        boolean current() {
+            return foreground && !closed();
+        }
+
+        void verify() throws SelectionChanged {
+            if (closed()) throw new SelectionChanged();
+            if (uri == null) return; // Local recovery validates its own file identities and bytes.
+            final byte[] again;
+            try {
+                again = readForPage();
+            } catch (IOException | RuntimeException unreadable) {
+                throw new SelectionChanged();
+            }
+            if (closed() || !java.util.Arrays.equals(reviewed, again)) throw new SelectionChanged();
+        }
+    }
+
+    private static final class SelectionChanged extends IOException {}
+
+    private void selectionChanged() {
+        runOnUiThread(() -> {
+            busy = false;
+            if (!exportClosed && !isFinishing() && !isDestroyed())
+                status("页面或文件已变化，或所选文件无法读取。本次未写入，请重新预览。");
+        });
+    }
+
     private void closeDataPreview() {
         AlertDialog previous = activeDataPreview;
         activeDataPreview = null;
@@ -299,7 +363,7 @@ public final class PersonalActivity extends Activity {
         preview.setOnDismissListener(this::takeDataPreview);
         preview.show();
     }
-    private void showRecoveryPreview(PersonalRecoveryFiles.Plan plan){
+    private void showRecoveryPreview(PersonalRecoveryFiles.Plan plan, DataSelection selected){
         busy=false;
         if(isFinishing()||isDestroyed())return;
         status("等待确认，原文件未修改。");
@@ -308,15 +372,16 @@ public final class PersonalActivity extends Activity {
                 .setMessage(plan.source+"含 "+plan.words+" 个词条、"+plan.phrases+
                         " 条常用语、"+plan.favorites+" 项收藏。确认后以这份副本恢复使用，故障原件另存于应用的私有目录。")
                 .setNegativeButton("取消",(dialog,which)->{if(takeDataPreview(dialog))status(canceled);})
-                .setPositiveButton("确认恢复",(dialog,which)->{if(takeDataPreview(dialog))confirmRecovery(plan);})
+                .setPositiveButton("确认恢复",(dialog,which)->{if(takeDataPreview(dialog))confirmRecovery(plan, selected);})
                 .create();
         showDataPreview(preview,canceled);
     }
-    private void confirmRecovery(PersonalRecoveryFiles.Plan plan){
-        if(busy||isFinishing()||isDestroyed())return;
+    private void confirmRecovery(PersonalRecoveryFiles.Plan plan, DataSelection selected) {
+        if (busy || !selected.current()) return;
         busy=true;status("正在保留故障文件并恢复…");
         io.execute(()->{
             try{
+                selected.verify();
                 File archive=PersonalStore.recover(this,plan);
                 runOnUiThread(()->{
                     busy=false;
@@ -324,7 +389,9 @@ public final class PersonalActivity extends Activity {
                     status("恢复已完成。故障原件保存在 "+archive.getName()+"。");
                     openStore();
                 });
-            }catch(IOException|SecurityException failure){
+            } catch (SelectionChanged changed) {
+                selectionChanged();
+            } catch (IOException | SecurityException failure) {
                 runOnUiThread(()->{
                     busy=false;status("恢复未确认，请重新预览或读取。");
                     error(failure instanceof PersonalStore.StaleDataException?failure.getMessage():
@@ -453,9 +520,10 @@ public final class PersonalActivity extends Activity {
 
     @Override protected void onPause() {
         ++preparationGeneration;
-        if (exactPreview != null) {
+        if (activeDataPreview != null) {
+            boolean exact = exactPreview != null;
             closeDataPreview();
-            status("替换预览已关闭，请重新选择备份。");
+            status(exact ? "替换预览已关闭，请重新选择备份。" : "预览已关闭，请重新核对数据。");
         }
         foreground = false;
         EntryEditor editor = activeEntryEditor;
@@ -485,16 +553,15 @@ public final class PersonalActivity extends Activity {
     }
     private void prepareExact(android.net.Uri uri, LinearLayout owner) {
         if (owner == null || owner != panel || store == null || busy) return;
-        int generation = preparationGeneration;
-        PersonalStore source = store;
+        DataSelection selected = new DataSelection(uri);
         busy = true;
         status("正在核对完整 V2 备份，尚未写入。");
         io.execute(() -> {
             try {
-                PersonalStore.ExactPreview plan = source.prepareExact(importBytes(uri));
+                PersonalStore.ExactPreview plan = selected.source.prepareExact(selected.readForPage());
                 runOnUiThread(() -> {
                     busy = false;
-                    if (generation != preparationGeneration || !foreground || isFinishing() || isDestroyed() || owner != panel || source != store) return;
+                    if (!selected.current()) return;
                     String canceled = "已取消替换，本机数据未修改。";
                     status("完整备份已核对，等待确认。");
                     AlertDialog preview = new AlertDialog.Builder(this).setTitle("确认替换本机个人数据？")
@@ -506,9 +573,8 @@ public final class PersonalActivity extends Activity {
                                 if (takeDataPreview(dialog)) status(canceled);
                             })
                             .setPositiveButton("确认替换", (dialog, which) -> {
-                                if (takeDataPreview(dialog) && foreground && !busy && !isFinishing()
-                                        && !isDestroyed() && owner == panel && source == store)
-                                    confirmExact(source, plan, uri);
+                                if (takeDataPreview(dialog) && !busy && selected.current())
+                                    confirmExact(selected, plan);
                             }).create();
                     showDataPreview(preview, canceled);
                     exactPreview = preview;
@@ -516,7 +582,7 @@ public final class PersonalActivity extends Activity {
             } catch (IOException | RuntimeException ex) {
                 runOnUiThread(() -> {
                     busy = false;
-                    if (generation == preparationGeneration && foreground && !isFinishing() && !isDestroyed() && owner == panel) {
+                    if (selected.current()) {
                         status("完整备份预览失败，未替换。");
                         error(ex instanceof IOException ? ex.getMessage() : "请重新选择可读的完整 V2 备份。");
                     }
@@ -525,16 +591,19 @@ public final class PersonalActivity extends Activity {
         });
     }
 
-    private void confirmExact(PersonalStore source, PersonalStore.ExactPreview plan, android.net.Uri uri) {
+    private void confirmExact(DataSelection selected, PersonalStore.ExactPreview plan) {
         busy = true;
         status("正在复核并保留原文件，请稍候。");
         io.execute(() -> {
             String result;
             try {
-                byte[] reread = importBytes(uri);
-                if (exportClosed || isFinishing() || isDestroyed()) return;
-                File archive = source.confirmExact(plan, reread);
+                // ExactPreview already retains and compares the bytes it reviewed.
+                byte[] reread = selected.readForPage();
+                File archive = selected.source.confirmExact(plan, reread);
                 result = "已按完整备份替换。原文件保留在应用内 " + archive.getName() + "。";
+            } catch (SelectionChanged changed) {
+                selectionChanged();
+                return;
             } catch (PersonalStore.StaleDataException stale) {
                 result = "备份或本机数据已变化，请核对当前内容并重新预览。";
             } catch (IOException | RuntimeException failure) {
@@ -550,7 +619,7 @@ public final class PersonalActivity extends Activity {
         });
     }
 
-    private void importPreview(String format,PersonalStore.ImportPreview plan){
+    private void importPreview(String format, PersonalStore.ImportPreview plan, DataSelection selected){
         busy=false;
         status("已验证 "+format+" 文件，等待确认；尚未写入。");
         String canceled = "已取消导入，本机数据未修改。";
@@ -559,15 +628,43 @@ public final class PersonalActivity extends Activity {
                         " 条常用语、"+plan.addedFavorites+" 项收藏。\n合并后将有 "+plan.wordCount+" 个词条、"+plan.phraseCount+
                         " 条常用语、"+plan.favoriteCount+" 项收藏。保留已有顺序。拼音忽略大小写和单引号，同音不同词保留，重复记录只保留一份。本机个人数据变化后，请重新预览。")
                 .setNegativeButton("取消",(dialog,which)->{if(takeDataPreview(dialog))status(canceled);})
-                .setPositiveButton("确认合并",(dialog,which)->{if(takeDataPreview(dialog))confirmMerge(plan);})
+                .setPositiveButton("确认合并",(dialog,which)->{if(takeDataPreview(dialog))confirmMerge(plan, selected);})
                 .create();
         showDataPreview(preview,canceled);
     }
-    private void confirmMerge(PersonalStore.ImportPreview plan){
-        if(busy||isFinishing()||isDestroyed())return;busy=true;status("正在合并保存，请稍候…");
-        io.execute(()->{try{store.confirmImport(plan);runOnUiThread(()->{busy=false;if(isFinishing()||isDestroyed())return;status("合并已完成，词库与常用语已保存在本机。");show();});}
-            catch(PersonalStore.StaleDataException stale){runOnUiThread(()->{busy=false;if(isFinishing()||isDestroyed())return;status("本机个人数据已变化，本次导入未写入。请重新选择并预览文件。");show();});}
-            catch(IOException e){runOnUiThread(()->{busy=false;status(e instanceof PersonalStore.UnconfirmedSaveException?e.getMessage():"合并未完成，请检查本机存储。");error(e instanceof PersonalStore.UnconfirmedSaveException?e.getMessage():"未能完成合并，请检查容量或本机存储空间。");});}});
+    private void confirmMerge(PersonalStore.ImportPreview plan, DataSelection selected) {
+        if (busy || !selected.current()) return;
+        busy = true;
+        status("正在合并保存，请稍候…");
+        io.execute(() -> {
+            try {
+                selected.verify();
+                selected.source.confirmImport(plan);
+                runOnUiThread(() -> {
+                    busy = false;
+                    if (isFinishing() || isDestroyed()) return;
+                    status("合并已完成，词库与常用语已保存在本机。");
+                    show();
+                });
+            } catch (SelectionChanged changed) {
+                selectionChanged();
+            } catch (PersonalStore.StaleDataException stale) {
+                runOnUiThread(() -> {
+                    busy = false;
+                    if (isFinishing() || isDestroyed()) return;
+                    status("本机个人数据已变化，本次导入未写入。请重新选择并预览文件。");
+                    show();
+                });
+            } catch (IOException failure) {
+                runOnUiThread(() -> {
+                    busy = false;
+                    if (isFinishing() || isDestroyed()) return;
+                    boolean uncertain = failure instanceof PersonalStore.UnconfirmedSaveException;
+                    status(uncertain ? failure.getMessage() : "合并未完成，请检查本机存储。");
+                    error(uncertain ? failure.getMessage() : "未能完成合并，请检查容量或本机存储空间。");
+                });
+            }
+        });
     }
     @Override protected void onActivityResult(int code, int result, Intent intent) {
         super.onActivityResult(code, result, intent);
@@ -597,13 +694,17 @@ public final class PersonalActivity extends Activity {
         }
         if (request == RECOVER) { prepareRecovery(uri); return; }
         if (request == EXACT) { prepareExact(uri, panel); return; }
+        DataSelection review = request == IMPORT ? new DataSelection(uri) : null;
         busy = true;
         status(request == IMPORT ? "正在验证导入文件，尚未写入…" : "正在写入所选备份文件…");
         io.execute(()->{try{
             if(request==IMPORT){
-                PersonalStore.ImportData parsed=PersonalStore.importFile(importBytes(uri));
-                PersonalStore.ImportPreview plan=store.prepareImport(parsed.data);
-                runOnUiThread(()->{if(isFinishing()||isDestroyed()){busy=false;return;}importPreview(parsed.format,plan);});
+                PersonalStore.ImportData parsed = PersonalStore.importFile(review.read());
+                PersonalStore.ImportPreview plan = review.source.prepareImport(parsed.data);
+                runOnUiThread(() -> {
+                    busy = false;
+                    if (review.current()) importPreview(parsed.format, plan, review);
+                });
             }
             else {
                 if (exportClosed || isFinishing() || isDestroyed()) return;
@@ -616,6 +717,7 @@ public final class PersonalActivity extends Activity {
             }
         }catch(Exception e){runOnUiThread(()->{
             busy=false;
+            if (review != null && !review.current()) return;
             status("文件操作未完成，个人数据未替换。");
             if (request != IMPORT && e instanceof PersonalStore.StaleDataException)
                 error("所选备份内容已变化，未写入个人数据。请重新核对并选择文件。");

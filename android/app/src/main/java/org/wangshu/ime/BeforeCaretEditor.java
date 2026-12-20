@@ -7,6 +7,7 @@ import android.view.inputmethod.ExtractedText;
 import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputConnection;
 import java.util.Locale;
+import java.util.function.BooleanSupplier;
 
 /**
  * Bounded, ephemeral delete-before-caret transaction. No gesture/UI or service fields.
@@ -20,8 +21,12 @@ public final class BeforeCaretEditor {
         public final InputConnection connection;
         public final long id;
         public final boolean privateInput;
+        private final BooleanSupplier field;
         public InputSession(InputConnection connection,long id,boolean privateInput) {
-            this.connection=connection;this.id=id;this.privateInput=privateInput;
+            this(connection,id,privateInput,()->true);
+        }
+        InputSession(InputConnection connection,long id,boolean privateInput,BooleanSupplier field) {
+            this.connection=connection;this.id=id;this.privateInput=privateInput;this.field=field;
         }
     }
     public enum State { APPLIED, NO_OP, REJECTED, UNCERTAIN }
@@ -71,7 +76,11 @@ public final class BeforeCaretEditor {
     private InputSession current(){try{return provider.current();}catch(RuntimeException unavailable){return null;}}
     private boolean active(InputSession owner,long epoch){
         if(epoch!=generation||owner==null||owner.connection==null||owner.privateInput)return false;
-        InputSession now=current();return now!=null&&!now.privateInput&&now.connection==owner.connection&&now.id==owner.id&&epoch==generation;
+        InputSession now=current();
+        try {
+            return now!=null&&!now.privateInput&&now.connection==owner.connection&&now.id==owner.id
+                    &&owner.field.getAsBoolean()&&epoch==generation;
+        } catch (RuntimeException unavailable) { return false; }
     }
     private static boolean validUtf16(String text){
         for(int i=0;i<text.length();i++){
@@ -112,17 +121,17 @@ public final class BeforeCaretEditor {
     /** Side-effect-free guard when moving back from a bulk preview to ordinary repeat. */
     public synchronized boolean matchesPreview(Preview expected){
         if(expected==null||Looper.myLooper()!=Looper.getMainLooper()||expected.generation!=generation)return false;
-        InputSession owner=current();Snapshot now=read(owner,expected.generation);
-        return now!=null&&expected.owner.connection==owner.connection&&expected.owner.id==owner.id&&expected.before.same(now);
+        return expected.before.same(read(expected.owner,expected.generation));
     }
     public synchronized Result deleteBeforeCaret(){return deleteBeforeCaret(null);}
     public synchronized Result deleteBeforeCaret(Preview expected){
         if(Looper.myLooper()!=Looper.getMainLooper())return result(State.REJECTED,Reason.WRONG_THREAD);
         long priorGeneration=generation;
         if(expected!=null&&expected.generation!=priorGeneration)return result(State.REJECTED,Reason.STALE_HOST);
-        InputSession owner=current();if(!active(owner,priorGeneration))return result(State.REJECTED,Reason.UNAVAILABLE_OR_PRIVATE);
-        if(expected!=null&&(expected.owner.connection!=owner.connection||expected.owner.id!=owner.id))
-            return result(State.REJECTED,Reason.STALE_HOST);
+        // Carry the preview's field through release, batch selection, commit and undo.
+        InputSession owner=expected==null?current():expected.owner;
+        if(!active(owner,priorGeneration))return result(State.REJECTED,
+                expected==null?Reason.UNAVAILABLE_OR_PRIVATE:Reason.STALE_HOST);
         Snapshot before=read(owner,priorGeneration);if(before==null)return result(State.REJECTED,Reason.UNSAFE_SNAPSHOT);
         if(expected!=null&&!expected.before.same(before))return result(State.REJECTED,Reason.STALE_HOST);
         if(before.start!=before.end)return result(State.REJECTED,Reason.NON_COLLAPSED_SELECTION);

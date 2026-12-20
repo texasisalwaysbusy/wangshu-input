@@ -5,6 +5,11 @@
 #undef main
 #include <functional>
 struct WindowsPersonalTestAccess {
+ static std::shared_ptr<const void> suggestionRequest(TextService* s){
+     return s->predictionRequest;
+ }
+ static void requestSyntheticSuggestions(TextService* s, ITfContext* c){s->requestCalculation(c,false);}
+ static bool protectedScope(TextService* s){return s->privateInput;}
  // The fixture never constructs a recognizer or starts a capture process.
  // These are three separate lifecycles, not a combined impossible state.
  static void seedVoiceFlags(TextService* s,const std::string& state) {
@@ -1937,7 +1942,543 @@ static int voiceUnknownScopeSuite(){
     return failed||objectCount?1:0;
 }
 
+// Same final document and caret do not prove continuous observation. A
+// foreground refresh can detach our sink while GetSelectionStatus reenters.
+static int interruptedBindingSuite(){
+    const ScriptedKeyboardState neutral;
+    int failures=0;
+    for(const std::string path:{"undo","claimed","bound","binding"}){
+        for(const std::string mode:{"empty","steady","reported","rebound","unavailable","other","fresh"}){
+            if(path=="binding"&&mode=="fresh")continue;
+            Fixture f(true);
+            auto* c=f.c;
+            auto& doc=c->doc;
+            const bool undo=path=="undo"||path=="claimed";
+            const bool keep=mode=="empty"||mode=="steady"||mode=="fresh";
+            const bool claimed=path=="claimed";
+            if(undo){
+                f.text(L"henew");
+                WindowsPersonalTestAccess::seedAcknowledgedSpeech(f.s,c);
+            }else if(path=="bound")expect(TextServiceTestAccess::beginVoice(f.s,c));
+            if(claimed){
+                const ScriptedKeyboardState modifiers(true,true);
+                BOOL eat=FALSE;
+                expect(f.s->OnTestKeyDown(c,'Z',1,&eat)==S_OK&&eat);
+            }
+            const auto before=doc.value;
+            const auto cursor=doc.cursor;
+            const auto attempts=doc.textAttempts;
+            const auto selections=doc.selectionAttempts;
+            auto* document=f.m->document;
+            int callbacks=0;
+            auto notify=[&]{
+                const bool text=mode!="empty"&&mode!="steady";
+                notifySelection(c,false,text,false,[&]{
+                    ++callbacks;
+                    if(mode=="empty"||mode=="reported")return;
+                    auto* other=mode=="other"?new Context:nullptr;
+                    if(other){
+                        other->supportsEditSink=true;
+                        f.m->document=new DocumentManager(other);
+                        other->documentManager=f.m->document;
+                    }else if(mode!="steady")f.m->document=nullptr;
+                    expect(f.s->OnSetFocus(TRUE)==S_OK);
+                    if(mode!="steady"){
+                        expect(!c->editSink);
+                        doc.value.assign(before.size(),L'X');
+                        doc.value=before;
+                        doc.cursor=cursor;
+                    }
+                    if(other){
+                        auto* alternate=f.m->document;
+                        f.m->document=document;
+                        expect(f.s->OnSetFocus(TRUE)==S_OK);
+                        expect(!other->editSink&&!other->doc.textAttempts);
+                        alternate->Release();
+                        other->Release();
+                    }else if(mode!="unavailable"){
+                        f.m->document=document;
+                        expect(f.s->OnSetFocus(TRUE)==S_OK);
+                    }
+                    if(mode=="fresh"){
+                        if(undo)WindowsPersonalTestAccess::seedAcknowledgedSpeech(f.s,c);
+                        else expect(TextServiceTestAccess::beginVoice(f.s,c));
+                    }
+                });
+            };
+            bool created=false;
+            if(path=="binding"){
+                doc.onRead=notify;
+                created=TextServiceTestAccess::beginVoice(f.s,c);
+                doc.onRead={};
+            }else notify();
+            if(mode=="unavailable"){
+                f.m->document=document;
+                expect(f.s->OnSetFocus(TRUE)==S_OK);
+            }
+            const auto reads=c->fullReads;
+            const bool present=undo?TextServiceTestAccess::canUndoSpeech(f.s):
+                WindowsPersonalTestAccess::voiceBound(f.s,c);
+            if(claimed){
+                const ScriptedKeyboardState modifiers(true,true);
+                BOOL eat=FALSE;
+                expect(f.s->OnKeyDown(c,'Z',1,&eat)==S_OK&&eat);
+            }else if(undo)WindowsPersonalTestAccess::dispatchUndo(f.s,c);
+            const bool write=undo&&keep&&!(claimed&&mode=="fresh");
+            const auto changes=doc.textAttempts-attempts;
+            const bool ok=callbacks==1&&c->editSink&&present==keep&&
+                (path!="binding"||created==keep)&&changes==int(write)&&
+                doc.value==(write?L"he":before)&&doc.cursor==(write?2:cursor)&&
+                (write||(doc.selectionAttempts==selections&&c->fullReads==reads));
+            std::cout<<"REBOUND path="<<path<<" mode="<<mode
+                     <<" events="<<callbacks<<" present="<<present<<" created="<<created
+                     <<" writes="<<changes<<" ok="<<ok<<std::endl;
+            if(!ok)++failures;
+        }
+    }
+    return failures||objectCount?1:0;
+}
+
+// The scope can change while the edit sink is being replaced. Test the
+// session itself, not only whether its previous insertion point is stale.
+static int interruptedScopeSuite(){
+    int failures=0;
+    for(const std::string state:{"recording","review","recovery"}){
+        for(const std::string field:{"ordinary","private","password"}){
+            for(const std::string mode:{"steady","rebound","partial","during-scope","missing",
+                                        "unavailable","fresh"}){
+                const bool fresh=mode=="fresh", lost=mode=="unavailable";
+                if(fresh&&field!="private")continue;
+                const bool steady=mode=="steady";
+                const bool during=mode=="during-scope"||mode=="missing";
+                const bool keep=field=="ordinary"&&!lost;
+                Fixture f(true);
+                auto* c=f.c;
+                auto& doc=c->doc;
+                const auto sink=retain(c->editSink);
+                expect(sink!=nullptr);
+                if(state!="recovery")expect(TextServiceTestAccess::beginVoice(f.s,c));
+                WindowsPersonalTestAccess::seedVoiceFlags(f.s,state);
+                expect(WindowsPersonalTestAccess::voiceFlagsMatch(f.s,c,state,true));
+                auto* document=f.m->document;
+                const auto writes=doc.textAttempts, moves=doc.selectionAttempts;
+                const auto reads=c->fullReads;
+                int callbacks=0, queries=0;
+                c->scope=field=="private"?IS_PRIVATE:field=="password"?IS_PASSWORD:IS_DEFAULT;
+                auto refresh=[&]{
+                    if(callbacks)return;
+                    ++callbacks;
+                    if(!steady)f.m->document=nullptr;
+                    expect(f.s->OnSetFocus(TRUE)==S_OK);
+                    if(!steady)expect(!c->editSink);
+                    if(!lost&&!steady){
+                        f.m->document=document;
+                        expect(f.s->OnSetFocus(TRUE)==S_OK&&c->editSink);
+                    }
+                    if(fresh){
+                        c->scope=IS_DEFAULT;
+                        expect(TextServiceTestAccess::beginVoice(f.s,c));
+                        WindowsPersonalTestAccess::seedVoiceFlags(f.s,"review");
+                    }
+                };
+                c->onInputScope=[&]{
+                    ++queries;
+                    if(during)refresh();
+                };
+                auto* record=new SelectionEditRecord(false,nullptr,&doc);
+                record->failUpdates=mode=="partial";
+                if(!during)record->onSelection=refresh;
+                const auto status=sink->OnEndEdit(c,99,mode=="missing"?nullptr:record);
+                record->Release();
+                auto matches=[&]{
+                    return WindowsPersonalTestAccess::voiceFlagsMatch(
+                        f.s,c,fresh?"review":state,keep||fresh,!fresh&&!steady);
+                };
+                const bool immediate=matches();
+                c->onInputScope={};
+                if(lost){
+                    f.m->document=document;
+                    expect(f.s->OnSetFocus(TRUE)==S_OK);
+                }
+                c->scope=IS_DEFAULT;
+                notifySelection(c,false,false,true);
+                const bool restored=matches();
+                const bool ok=status==S_OK&&callbacks==1&&immediate&&restored&&
+                    doc.value==L"he"&&doc.cursor==2&&doc.selectionEnd==-1&&
+                    doc.textAttempts==writes&&doc.selectionAttempts==moves&&
+                    (fresh||c->fullReads==reads);
+                std::cout<<"INTSCOPE state="<<state<<" field="<<field<<" mode="<<mode
+                         <<" queries="<<queries<<" reads="<<(c->fullReads-reads);
+                WindowsPersonalTestAccess::describeVoiceFlags(f.s);
+                std::cout<<" immediate="<<immediate<<" restored="<<restored<<" ok="<<ok<<std::endl;
+                if(!ok)++failures;
+            }
+        }
+    }
+    // An ordinary text edit is not a scope change. A second interruption
+    // during the one retry, however, cannot establish an ordinary scope.
+    for(const std::string state:{"recording","review","recovery"}){
+        for(const std::string mode:{"text-only","repeat","switch","next"}){
+            Fixture f(true);
+            auto* c=f.c;
+            if(state!="recovery")expect(TextServiceTestAccess::beginVoice(f.s,c));
+            WindowsPersonalTestAccess::seedVoiceFlags(f.s,state);
+            const auto writes=c->doc.textAttempts, moves=c->doc.selectionAttempts;
+            const auto reads=c->fullReads;
+            const bool text=mode=="text-only", repeat=mode=="repeat", fresh=mode=="next";
+            auto* document=f.m->document;
+            auto* other=mode=="switch"||fresh?new Context:nullptr;
+            auto* alternate=other?new DocumentManager(other):nullptr;
+            if(other){
+                other->supportsEditSink=true;
+                other->documentManager=alternate;
+            }
+            int changes=0, queries=0;
+            auto refresh=[&]{
+                ++changes;
+                f.m->document=alternate;
+                expect(f.s->OnSetFocus(TRUE)==S_OK&&!c->editSink);
+                if(!other){
+                    f.m->document=document;
+                    expect(f.s->OnSetFocus(TRUE)==S_OK&&c->editSink);
+                }else if(fresh){
+                    expect(TextServiceTestAccess::beginVoice(f.s,other));
+                    WindowsPersonalTestAccess::seedVoiceFlags(f.s,"review");
+                }
+            };
+            c->scope=other?IS_PRIVATE:IS_DEFAULT;
+            c->onInputScope=[&]{
+                ++queries;
+                if(repeat&&queries<=3)refresh();
+            };
+            notifySelection(c,false,text,!text,[&]{if(!repeat)refresh();});
+            c->onInputScope={};
+            const bool kept=WindowsPersonalTestAccess::voiceFlagsMatch(
+                f.s,fresh?other:c,fresh?"review":state,text||fresh,text);
+            const bool ok=kept&&changes==(repeat?2:1)&&queries==(repeat?2:0)&&
+                c->doc.textAttempts==writes&&c->doc.selectionAttempts==moves&&c->fullReads==reads&&
+                c->doc.value==L"he"&&c->doc.cursor==2&&c->doc.selectionEnd==-1&&
+                (!other||(other->editSink&&!other->doc.textAttempts&&!other->doc.selectionAttempts&&
+                          other->fullReads==int(fresh)));
+            std::cout<<"INTSCOPE state="<<state<<" field="<<(other?"alternate":"ordinary")
+                     <<" mode="<<mode<<" queries="<<queries<<" changes="<<changes;
+            WindowsPersonalTestAccess::describeVoiceFlags(f.s);
+            std::cout<<" ok="<<ok<<std::endl;
+            if(!ok)++failures;
+            if(other){
+                f.m->document=document;
+                expect(f.s->OnSetFocus(TRUE)==S_OK&&!other->editSink);
+                alternate->Release();
+                other->Release();
+            }
+        }
+    }
+    return failures||objectCount?1:0;
+}
+
+static int suggestionProbe64(){
+    int failures=0;
+    for(const std::string mode:{"ordinary","private","password","private-return","text"}){
+        for(const std::string stage:{"steady","rebound","during-scope"}){
+            const bool text=mode=="text", during=stage=="during-scope";
+            if(text&&during)continue;
+            Fixture f(true);
+            f.enabled();
+            auto* c=f.c;
+            WindowsPersonalTestAccess::requestSyntheticSuggestions(f.s,c);
+            if(!f.m->element||f.first()!=L"llo"){
+                std::cout<<"SETUP no synthetic candidate"<<std::endl;
+                return 1;
+            }
+            auto* opened=f.ui();
+            const auto old=retain(opened);
+            opened->Release();
+            const auto writes=c->doc.textAttempts, moves=c->doc.selectionAttempts;
+            const auto reads=c->fullReads;
+            const bool rebound=stage!="steady";
+            const bool keep=mode=="ordinary";
+            const bool restricted=mode=="private"||mode=="password";
+            auto* document=f.m->document;
+            int changes=0, queries=0;
+            auto refresh=[&]{
+                if(changes)return;
+                ++changes;
+                if(rebound)f.m->document=nullptr;
+                expect(f.s->OnSetFocus(TRUE)==S_OK);
+                if(text||mode=="private-return"){
+                    c->doc.value=L"xx";
+                    c->doc.value=L"he";
+                }
+                if(rebound){
+                    expect(!c->editSink);
+                    f.m->document=document;
+                    expect(f.s->OnSetFocus(TRUE)==S_OK&&c->editSink);
+                }
+            };
+            c->scope=mode=="password"?IS_PASSWORD:keep||text?IS_DEFAULT:IS_PRIVATE;
+            c->onInputScope=[&]{
+                ++queries;
+                if(during)refresh();
+            };
+            notifySelection(c,false,text,!text,[&]{if(!during)refresh();});
+            c->onInputScope={};
+            const bool marked=WindowsPersonalTestAccess::protectedScope(f.s);
+            const auto notifyReads=c->fullReads-reads;
+            if(mode=="private-return"){
+                c->scope=IS_DEFAULT;
+                notifySelection(c,false,false,true);
+            }
+            dispatchHostChanges();
+            const bool visible=bool(f.m->element);
+            const HRESULT result=old->Finalize();
+            const bool ok=changes==1&&(!restricted||marked)&&(!restricted||!visible)&&
+                (keep?SUCCEEDED(result)&&c->doc.textAttempts>writes&&c->doc.value==L"hello":
+                      FAILED(result)&&c->doc.textAttempts==writes&&c->doc.selectionAttempts==moves&&c->doc.value==L"he");
+            std::cout<<"SUGGEST mode="<<mode<<" stage="<<stage<<" queries="<<queries
+                     <<" markedPrivate="<<marked<<" visible="<<visible<<" accepted="<<SUCCEEDED(result)
+                     <<" readsInNotice="<<notifyReads<<" writes="<<c->doc.textAttempts-writes
+                     <<" size="<<c->doc.value.size()<<" ok="<<ok<<std::endl;
+            if(!ok)++failures;
+        }
+    }
+    return failures||objectCount?1:0;
+}
+
+// A later notification must not retire a replacement suggestion, even
+// if the replacement has identical spelling and the same document owner.
+static int suggestionOwnerSuite(){
+    int failures=0;
+    for(const std::string mode:{"ordinary","private","selection","text","partial"}){
+        for(const std::string stage:{"same","other","next","gone","again","steady","continuous"}){
+            const bool continuous=stage=="continuous", same=stage=="same"||continuous;
+            const bool next=stage=="next", fresh=same||next;
+            const bool alternate=stage=="other"||next, again=stage=="again";
+            const bool steady=stage=="steady"||continuous, lost=stage=="gone";
+            const bool selected=mode=="selection", text=mode=="text", partial=mode=="partial";
+            if(again&&(selected||text))continue;
+            Fixture f(true);
+            f.enabled();
+            auto* c=f.c;
+            WindowsPersonalTestAccess::requestSyntheticSuggestions(f.s,c);
+            expect(f.m->element&&f.first()==L"llo");
+            auto* opened=f.ui();
+            const auto old=retain(opened);
+            opened->Release();
+            const auto writes=c->doc.textAttempts, moves=c->doc.selectionAttempts;
+            const auto reads=c->fullReads;
+            auto* document=f.m->document;
+            auto* other=alternate?new Context:nullptr;
+            auto* replacement=other?new DocumentManager(other):nullptr;
+            if(other){
+                other->supportsEditSink=true;
+                other->documentManager=replacement;
+                other->doc.value=L"he";
+                other->doc.cursor=2;
+            }
+            auto published=retain(static_cast<ITfCandidateListUIElementBehavior*>(nullptr));
+            int changes=0, queries=0;
+            auto refresh=[&]{
+                ++changes;
+                if(!steady)f.m->document=replacement;
+                expect(f.s->OnSetFocus(TRUE)==S_OK);
+                if(!steady)expect(!c->editSink);
+                if(selected)c->doc.cursor=0;
+                if(text||partial)c->doc.value=L"xx";
+                c->doc.value=L"he";
+                c->doc.cursor=2;
+                if(!alternate&&!lost&&!steady){
+                    f.m->document=document;
+                    expect(f.s->OnSetFocus(TRUE)==S_OK&&c->editSink);
+                }
+                if(fresh){
+                    if(same)c->scope=IS_DEFAULT;
+                    WindowsPersonalTestAccess::requestSyntheticSuggestions(f.s,next?other:c);
+                    if(f.m->element)published.reset(f.ui());
+                }
+            };
+            c->scope=mode=="private"?IS_PRIVATE:IS_DEFAULT;
+            c->onInputScope=[&]{
+                ++queries;
+                if(again&&queries<=3)refresh();
+            };
+            const auto sink=retain(c->editSink);
+            auto* record=new SelectionEditRecord(selected,text?&c->doc:nullptr,
+                                                 selected||text?nullptr:&c->doc);
+            record->failUpdates=partial;
+            if(!again)record->onSelection=refresh;
+            const auto status=sink->OnEndEdit(c,99,record);
+            record->Release();
+            c->onInputScope={};
+            const auto noExtraReads=same||c->fullReads==reads;
+            dispatchHostChanges();
+            const bool visible=bool(f.m->element);
+            const bool keep=steady&&!fresh&&mode=="ordinary";
+            const bool privateNow=WindowsPersonalTestAccess::protectedScope(f.s);
+            const bool held=!fresh||(visible&&f.first()==L"llo"&&!privateNow);
+            if((alternate&&!next)||lost){
+                f.m->document=document;
+                expect(f.s->OnSetFocus(TRUE)==S_OK);
+            }
+            if(mode=="private"&&!fresh){
+                c->scope=IS_DEFAULT;
+                notifySelection(c,false,false,true);
+                dispatchHostChanges();
+            }
+            const auto accepted=SUCCEEDED(old->Finalize());
+            const bool replacementOk=!fresh||(held&&published&&SUCCEEDED(published->Finalize()));
+            const bool insert=keep||same;
+            const bool ok=status==S_OK&&noExtraReads&&changes==(again?2:1)&&
+                (!again||queries==2)&&accepted==keep&&replacementOk&&held&&
+                (fresh||steady||!visible)&&c->doc.textAttempts==writes+int(insert)&&
+                c->doc.value==(insert?L"hello":L"he")&&c->doc.cursor==(insert?5:2)&&
+                (insert||c->doc.selectionAttempts==moves)&&
+                (!other||(other->doc.value==(next?L"hello":L"he")&&
+                          other->doc.textAttempts==int(next)&&(!other->fullReads||next)));
+            std::cout<<"OWNER mode="<<mode<<" stage="<<stage<<" changes="<<changes
+                     <<" queries="<<queries<<" visible="<<visible<<" private="<<privateNow
+                     <<" old="<<accepted<<" replacement="<<replacementOk
+                     <<" writes="<<c->doc.textAttempts-writes
+                     <<" elsewhere="<<(other?other->doc.textAttempts:0)<<" ok="<<ok<<std::endl;
+            if(!ok)++failures;
+            if(other){
+                f.m->document=document;
+                expect(f.s->OnSetFocus(TRUE)==S_OK&&!other->editSink);
+                replacement->Release();
+                other->Release();
+            }
+        }
+    }
+    return failures||objectCount?1:0;
+}
+
+// Exercise requests before their timer fires. No prediction model is
+// needed to check ownership of the pending English suggestion.
+static int suggestionPendingSuite(){
+    int failures=0;
+    for(const std::string mode:{"ordinary","private","password","selection","text",
+                                "partial","missing","fresh"}){
+        Fixture f(true);
+        f.builtin();
+        WindowsPersonalTestAccess::english(f.s);
+        auto* c=f.c;
+        WindowsPersonalTestAccess::requestSyntheticSuggestions(f.s,c);
+        const auto previous=WindowsPersonalTestAccess::suggestionRequest(f.s);
+        expect(previous!=nullptr);
+        const bool fresh=mode=="fresh", missing=mode=="missing";
+        const bool text=mode=="text"||fresh, selected=mode=="selection";
+        const bool restricted=mode=="private"||mode=="password";
+        auto* document=f.m->document;
+        int changes=0;
+        auto refresh=[&]{
+            if(changes)return;
+            ++changes;
+            f.m->document=nullptr;
+            expect(f.s->OnSetFocus(TRUE)==S_OK&&!c->editSink);
+            f.m->document=document;
+            expect(f.s->OnSetFocus(TRUE)==S_OK&&c->editSink);
+            if(fresh)WindowsPersonalTestAccess::requestSyntheticSuggestions(f.s,c);
+        };
+        c->scope=mode=="private"?IS_PRIVATE:mode=="password"?IS_PASSWORD:IS_DEFAULT;
+        const auto reads=c->fullReads;
+        if(missing)c->onInputScope=refresh;
+        const auto sink=retain(c->editSink);
+        auto* record=new SelectionEditRecord(selected,text?&c->doc:nullptr,
+                                             selected||text?nullptr:&c->doc);
+        record->failUpdates=mode=="partial";
+        if(!missing)record->onSelection=refresh;
+        const auto status=sink->OnEndEdit(c,99,missing?nullptr:record);
+        record->Release();
+        c->onInputScope={};
+        const auto pending=WindowsPersonalTestAccess::suggestionRequest(f.s);
+        const bool ok=status==S_OK&&changes==1&&
+            (fresh?pending&&pending!=previous:mode=="ordinary"?pending==previous:!pending)&&
+            WindowsPersonalTestAccess::protectedScope(f.s)==restricted&&
+            c->fullReads==reads&&!c->doc.textAttempts&&!c->doc.selectionAttempts&&
+            c->doc.value==L"he"&&c->doc.cursor==2;
+        std::cout<<"PENDING mode="<<mode<<" changes="<<changes<<" old="<<(pending==previous)
+                 <<" pending="<<bool(pending)<<" ok="<<ok<<std::endl;
+        if(!ok)++failures;
+    }
+    return failures||objectCount?1:0;
+}
+
+// A host may dispatch a stale suggestion action while classifying an edit.
+// Test immediate execution and a queued async callback independently.
+static int suggestionDuringNoticeSuite(){
+    int failures=0;
+    for(const std::string mode:{"ordinary","text","selection","partial","rebound","private"}){
+        for(const std::string delivery:{"immediate","queued","early"}){
+            const bool early=delivery=="early", defer=delivery!="immediate";
+            Fixture f(true);
+            f.enabled();
+            auto* c=f.c;
+            WindowsPersonalTestAccess::requestSyntheticSuggestions(f.s,c);
+            expect(f.m->element&&f.first()==L"llo");
+            auto* opened=f.ui();
+            const auto old=retain(opened);
+            opened->Release();
+            const auto writes=c->doc.textAttempts, moves=c->doc.selectionAttempts;
+            const auto reads=c->fullReads;
+            auto* document=f.m->document;
+            const bool ordinary=mode=="ordinary";
+            const bool text=mode=="text"||mode=="rebound";
+            const bool selected=mode=="selection";
+            const bool priv=mode=="private";
+            const auto sink=retain(c->editSink);
+            auto* record=new SelectionEditRecord(selected,text?&c->doc:nullptr,priv?&c->doc:nullptr);
+            record->failUpdates=mode=="partial";
+            c->scope=priv?IS_PRIVATE:IS_DEFAULT;
+            c->deferred=defer;
+            int attempts=0;
+            HRESULT action=E_UNEXPECTED;
+            auto confirm=[&]{
+                ++attempts;
+                action=old->Finalize();
+            };
+            if(early)confirm();
+            if(!ordinary)record->onSelection=[&]{
+                if(mode=="rebound"){
+                    f.m->document=nullptr;
+                    expect(f.s->OnSetFocus(TRUE)==S_OK&&!c->editSink);
+                }
+                if(selected)c->doc.cursor=0;
+                if(text||mode=="partial")c->doc.value=L"xx";
+                c->doc.value=L"he";
+                c->doc.cursor=2;
+                if(mode=="rebound"){
+                    f.m->document=document;
+                    expect(f.s->OnSetFocus(TRUE)==S_OK&&c->editSink);
+                }
+                if(early)expect(c->flush().size()==1);
+                else confirm();
+            };
+            const auto status=sink->OnEndEdit(c,99,record);
+            record->Release();
+            const auto during=c->doc.textAttempts-writes;
+            const auto inspected=c->fullReads-reads;
+            if(ordinary&&!early)confirm();
+            c->deferred=false;
+            const auto queued=c->flush();
+            const bool ok=status==S_OK&&attempts==1&&during==0&&inspected==0&&
+                c->doc.textAttempts==writes+int(ordinary)&&
+                c->doc.value==(ordinary?L"hello":L"he")&&c->doc.cursor==(ordinary?5:2)&&
+                (ordinary?SUCCEEDED(action):c->doc.selectionAttempts==moves);
+            std::cout<<"LATE mode="<<mode<<" delivery="<<delivery<<" claimed="<<SUCCEEDED(action)
+                     <<" during="<<during<<" queued="<<queued.size()<<" reads="<<inspected
+                     <<" writes="<<c->doc.textAttempts-writes<<" ok="<<ok<<std::endl;
+            if(!ok)++failures;
+        }
+    }
+    return failures||objectCount?1:0;
+}
+
 int main(int argc,char** argv){
+ if(argc==2&&std::string(argv[1])=="--suggestion-during-notice")return suggestionDuringNoticeSuite();
+ if(argc==2&&std::string(argv[1])=="--suggestion-pending")return suggestionPendingSuite();
+ if(argc==2&&std::string(argv[1])=="--suggestion-owner")return suggestionOwnerSuite();
+ if(argc==2&&std::string(argv[1])=="--suggestion-probe")return suggestionProbe64();
+ if(argc==2&&std::string(argv[1])=="--interrupted-scope")return interruptedScopeSuite();
+ if(argc==2&&std::string(argv[1])=="--interrupted-binding")return interruptedBindingSuite();
  if(argc==2&&std::string(argv[1])=="--voice-unknown-scope")return voiceUnknownScopeSuite();
  if(argc==2&&std::string(argv[1])=="--voice-scope-notices")return voiceScopeNoticeSuite();
  if(argc==2&&std::string(argv[1])=="--voice-bind-notices")return voiceBindNoticeSuite();

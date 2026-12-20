@@ -454,9 +454,23 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         if(display!=null)for(PersonalPhraseAssociation.Choice choice:display.choices){Button value=button(choice.label+" · "+choice.suffix,()->phraseAssociation.accept(display,choice));value.setPadding(dp(12),0,dp(12),0);value.setMinWidth(dp(120));value.setContentDescription(choice.label+" "+choice.suffix);values.addView(value,new LinearLayout.LayoutParams(-2,dp(keyHeight())));}
         HorizontalScrollView scroll=new HorizontalScrollView(this);scroll.addView(values,new ViewGroup.LayoutParams(-2,dp(keyHeight())));phraseSuggestionBar.addView(scroll,new LinearLayout.LayoutParams(-1,dp(keyHeight())));phraseSuggestionBar.setVisibility(View.VISIBLE);
     }
+    // A browser may reuse a connection and keep the same selection across fields.
+    // Capture immutable metadata at the start, never a mutable EditorInfo reference.
+    BooleanSupplier editorFieldGuard() {
+        int session = inputSession;
+        EntryField field = new EntryField(getCurrentInputEditorInfo());
+        return () -> field.present && session == inputSession
+                && field.matches(getCurrentInputEditorInfo()) && session == inputSession;
+    }
+
     private void createBackspace(){
-        beforeCaret=new BeforeCaretEditor(()->new BeforeCaretEditor.InputSession(getCurrentInputConnection(),inputSession,privateInput()||buffer.length()>0));
+        beforeCaret = new BeforeCaretEditor(() -> new BeforeCaretEditor.InputSession(
+                getCurrentInputConnection(), inputSession, privateInput() || buffer.length() > 0,
+                editorActions.captureTarget()));
         backspaceGesture=new BackspaceGesture(new BackspaceGesture.Host(){
+            @Override public BooleanSupplier captureTarget() {
+                return editorActions.captureTarget();
+            }
             public BackspaceGesture.DeleteResult deleteOne(long session){if(session!=inputSession)return new BackspaceGesture.DeleteResult(false,false);return backspaceStep();}
             public boolean deleteBeforeCaret(long session){
                 if(session!=inputSession)return false;
@@ -1748,7 +1762,32 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     private BackspaceGesture.DeleteResult backspaceStep(){
         if(pendingCommitInFlight||candidateChoiceInFlight||inputEntryInFlight)return new BackspaceGesture.DeleteResult(false,false);
         boolean hadUndo=beforeCaret!=null&&beforeCaret.hasUndo(),selected=editorActions.selecting;
-        if(beforeCaret!=null)beforeCaret.invalidate();if(hasVoiceWork())cancelVoice();
+        if(beforeCaret!=null)beforeCaret.invalidate();
+        if (hasVoiceWork()) {
+            // Stopping a capture may synchronously enter a different editor.
+            // Never spend the old press on its text or pending composition.
+            int session = inputSession;
+            long notice = preeditSelection.noticeRevision();
+            long generation = shownGeneration;
+            String pending = buffer.toString();
+            BackspaceGesture pressed = backspaceGesture;
+            long token = pressed == null ? -1 : pressed.currentToken();
+            BooleanSupplier target;
+            try {
+                target = editorActions.captureTarget();
+            } catch (RuntimeException unavailable) {
+                return new BackspaceGesture.DeleteResult(false, false);
+            }
+            if (session != inputSession || pressed != backspaceGesture
+                    || (pressed != null && token != pressed.currentToken())) {
+                return new BackspaceGesture.DeleteResult(false, false);
+            }
+            cancelVoice();
+            if (!target.getAsBoolean() || session != inputSession || hasVoiceWork()
+                    || pressed != backspaceGesture || (pressed != null && token != pressed.currentToken())
+                    || notice != preeditSelection.noticeRevision() || generation != shownGeneration
+                    || !pending.contentEquals(buffer)) return new BackspaceGesture.DeleteResult(false,false);
+        }
         if(buffer.length()>0){buffer.deleteCharAt(buffer.length()-1);page=0;
             if(buffer.length()==0){preeditOwner=null;preeditField=null;preeditSnapshot=null;}
             refresh();

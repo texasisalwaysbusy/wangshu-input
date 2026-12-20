@@ -948,6 +948,20 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         auto* source=std::exchange(textEditSource,nullptr);
         auto* context=std::exchange(textEditContext,nullptr);
         const auto cookie=std::exchange(textEditCookie,TF_INVALID_COOKIE);
+        // A focus refresh can detach this sink inside OnEndEdit, before
+        // the pending notification is classified. Even if the same field
+        // returns, edits made while detached cannot be attributed to us.
+        std::unique_ptr<VoiceUndo> retiredUndo;
+        if(context){
+            ++hostEditRevision; // Also invalidate a snapshot still being read.
+            if(voiceTarget==context)voicePositionEdited=true;
+            if(voiceUndo&&voiceUndo->owner.get()==context){
+                // Keep the old reference alive across unadvising. A nested
+                // callback may already be installing a new undo operation.
+                retiredUndo=std::move(voiceUndo);
+                clearVoiceUndo();
+            }
+        }
         if(source)source->UnadviseSink(cookie);
         drop(source);
         drop(context);
@@ -1566,7 +1580,10 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         status=association?L"本地常用语联想：点击候选追加；空格/Enter仍交给输入框":answerKind==wangshu::context_math::Kind::Substitution?L"点击代入候选追加表达式；尚未求出数值，Enter/空格仍交给输入框":L"点击计算候选追加精确结果；Enter/空格仍交给输入框";update();
     }catch(...){clearCalculation();update();}}
     bool selectCalculation(ITfContext* c,const CandidateProof& proof,std::string value,bool async){
-        if(value.empty()||!validCandidate(c,proof)||proof.calculationGeneration!=calculationGeneration)return false;
+        // The host can dispatch a candidate action before its edit notice
+        // has told us whether the displayed position has expired.
+        if(editNotificationDepth||value.empty()||!validCandidate(c,proof)||
+           proof.calculationGeneration!=calculationGeneration)return false;
         stopPrediction();
         auto token=++revision;pendingRevision=0;auto session=new(std::nothrow)CalculationSession(this,c,proof,std::move(value),token);if(!session)return false;
         HRESULT result=E_FAIL,h=c->RequestEditSession(client,session,(async?TF_ES_ASYNCDONTCARE:TF_ES_SYNC)|TF_ES_READWRITE,&result);session->Release();
@@ -1577,7 +1594,8 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                              const std::string& value,unsigned long long token){
         auto before=calculationPosition;
         auto current=[&]{
-            return before&&token==revision&&proof.calculationGeneration==calculationGeneration&&
+            // A previously queued edit can also run inside that notification.
+            return !editNotificationDepth&&before&&token==revision&&proof.calculationGeneration==calculationGeneration&&
                 before==calculationPosition&&c==calculationTarget&&!composition&&buffer.empty()&&
                 !listening&&voiceReview.empty();
         };
@@ -3178,10 +3196,56 @@ public:
                 status=stopped?L"隐私输入框已取消语音":VoiceStopPendingHint;
             }
         }
+        postScopeRefresh();
+        return !restricted&&stillChanging();
+    }
+
+    void postScopeRefresh(){
         if(!popup||!PostMessageW(popup,HostEditMessage,0,0)){
             if(ensurePredictionWindow())PostMessageW(predictionWindow,ScopeRefreshMessage,0,0);
         }
-        return !restricted&&stillChanging();
+    }
+
+    bool suggestionOwnedBy(ITfContext* context,unsigned long long generation) const{
+        return generation==calculationGeneration&&(calculationTarget==context||
+            (predictionRequest&&predictionRequest->target.get()==context));
+    }
+
+    // A foreground refresh can replace the edit sink while a scope
+    // notification is being classified. Retry once for the same field.
+    bool interruptedScope(ITfContext* context,TfEditCookie cookie,unsigned long long voice,
+                          unsigned long long undo,unsigned long long generation){
+        auto speech=[&]{
+            return voiceGeneration==voice&&
+                (voiceTarget==context||(!voiceTarget&&!voiceRecovery.empty()));
+        };
+        auto affected=[&]{return speech()||suggestionOwnedBy(context,generation);};
+        if(!affected())return false;
+        const auto retry=textEditBinding;
+        auto attached=[&]{
+            return textEditBinding==retry&&textEditContext==context&&textEditAllowed();
+        };
+        if(editNotificationDepth==1&&attached()){
+            auto* foreground=focused();
+            const bool same=foreground==context;
+            drop(foreground);
+            if(same&&attached()&&affected()&&voiceGeneration==voice&&voiceUndoGeneration==undo){
+                try{
+                    if(observeScopeEdit(context,cookie,retry,true,voice,undo))return true;
+                }catch(...){/* Treat an unverified scope as restricted for this session. */}
+            }
+        }
+        // The field or the foreground may have changed again. Do not
+        // apply the old field's privacy settings to a different editor.
+        if(!speech())return false;
+        voiceRecovery.clear();
+        if(voiceTarget==context){
+            const bool stopped=stopVoice();
+            if(voiceGeneration!=voice+1)return false;
+            status=stopped?L"无法确认输入范围，已取消语音":VoiceStopPendingHint;
+        }
+        if(popup)PostMessageW(popup,HostEditMessage,0,0);
+        return false;
     }
 
     HRESULT STDMETHODCALLTYPE OnEndEdit(ITfContext* context,TfEditCookie cookie,ITfEditRecord* record) override{
@@ -3194,6 +3258,14 @@ public:
         } guard(editNotificationDepth);
         const auto binding=textEditBinding;
         const auto voice=voiceGeneration,undo=voiceUndoGeneration;
+        const auto generation=calculationGeneration;
+        auto retireSuggestion=[&]{
+            // A reentrant request may have published another candidate with
+            // the very same text. Only the previous proof has expired.
+            if(!suggestionOwnedBy(context,generation))return;
+            clearCalculation(false);
+            postScopeRefresh();
+        };
         auto stillBound=[&]{
             return textEditBinding==binding&&textEditContext==context&&textEditAllowed();
         };
@@ -3245,31 +3317,46 @@ public:
         if(!known||selection||text||scope)++backspaceEditRevision;
         // Losing the old caret is not enough when a field may have become
         // private. Check only its current scope, never the surrounding text.
-        const bool verifySpeechScope=!scopeKnown&&voiceGeneration==voice&&
+        const bool speech=voiceGeneration==voice&&
             (voiceTarget==context||(!voiceTarget&&!voiceRecovery.empty()));
-        if(!selection&&!text&&!scope&&!verifySpeechScope){
-            if(!known)invalidateVoicePosition();
+        const bool verifyScope=scope||(!scopeKnown&&(speech||suggestionOwnedBy(context,generation)));
+        if(!selection&&!text&&!verifyScope){
+            if(!known){
+                invalidateVoicePosition();
+                retireSuggestion();
+            }
             return S_OK;
         }
         // Do not recurse into a second host query during classification.
-        auto* foreground=verifySpeechScope&&editNotificationDepth>1?nullptr:focused();
+        auto* foreground=verifyScope&&!scopeKnown&&editNotificationDepth>1?nullptr:focused();
         const bool focusedHere=foreground==context;
         drop(foreground);
-        if(!stillBound())return S_OK;
+        auto interrupted=[&]{
+            const bool ordinary=verifyScope&&interruptedScope(context,cookie,voice,undo,generation);
+            if(!ordinary||!known||selection||text)retireSuggestion();
+            return S_OK;
+        };
+        if(!stillBound())return interrupted();
         bool ordinary=focusedHere;
-        if(scope||verifySpeechScope){
+        if(verifyScope){
             try{ordinary=observeScopeEdit(context,cookie,binding,focusedHere,voice,undo);}
             catch(...){
+                if(!stillBound())return interrupted();
                 invalidateVoicePosition();
+                retireSuggestion();
                 return S_OK;
             }
-            if(!stillBound())return S_OK;
+            if(!stillBound())return interrupted();
         }
         if(ordinary&&known&&!selection&&!text)return S_OK;
 
         invalidateVoicePosition();
-        if(!focusedHere||(!selection&&!text)||!stillBound())return S_OK;
+        if(!focusedHere||(!selection&&!text)||!stillBound()){
+            retireSuggestion();
+            return S_OK;
+        }
         if(!canRefreshHostEdit())return S_OK;
+        if(generation!=calculationGeneration&&suggestionOwnedBy(context,calculationGeneration))return S_OK;
         // Invalidate the current candidate proof immediately. The existing
         // read path runs after TSF releases the edit notification lock.
         const auto previousGeneration=calculationGeneration;

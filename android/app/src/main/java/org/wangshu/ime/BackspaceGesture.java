@@ -1,10 +1,13 @@
 package org.wangshu.ime;
 
+import java.util.function.BooleanSupplier;
+
 /** Original owner-thread state machine. Host deletes one visible grapheme, never UTF-16 units. */
 public final class BackspaceGesture {
     public interface Handle { void cancel(); }
     public interface Scheduler { Handle after(long milliseconds,Runnable action); }
     public interface Host {
+        default BooleanSupplier captureTarget() { return () -> true; }
         DeleteResult deleteOne(long session);
         /** Validate unchanged editor/session and a collapsed, bounded snapshot before deleting. */
         boolean deleteBeforeCaret(long session);
@@ -21,6 +24,7 @@ public final class BackspaceGesture {
     private long session,generation,timerGeneration; private int pointer,steps,slowChars;
     private boolean bound,deleted; private float downX,downY; private Phase phase=Phase.IDLE;
     private boolean previewActive;private long previewOwner=-1;
+    private BooleanSupplier pressedTarget;
     private Handle pending;
     public BackspaceGesture(Host host,Scheduler scheduler,long holdMillis,float upwardThreshold,float sideSlop){
         this(host,scheduler,holdMillis,upwardThreshold,sideSlop,Math.min(8,Math.min(upwardThreshold,sideSlop)));
@@ -39,15 +43,30 @@ public final class BackspaceGesture {
     public long down(int id,float x,float y){
         thread();if(!bound||phase!=Phase.IDLE||!finite(x)||!finite(y))return -1;
         pointer=id;downX=x;downY=y;steps=slowChars=0;deleted=false;phase=Phase.ARMED;long token=++generation;
+        BooleanSupplier field;
+        try { field=host.captureTarget(); }
+        catch (RuntimeException unavailable) { cancel(token);return -1; }
+        if (!current(token,id)) return -1;
+        pressedTarget=field;
         schedule(holdMillis,token);return token;
     }
     private boolean current(long token,int id){return bound&&token==generation&&pointer==id&&phase!=Phase.IDLE;}
+    private boolean sameTarget(long token) {
+        BooleanSupplier field=pressedTarget;
+        try {
+            if (field!=null && field.getAsBoolean())
+                return token==generation && field==pressedTarget && phase!=Phase.IDLE;
+        } catch (RuntimeException unavailable) { /* Retire only this gesture. */ }
+        cancel(token);
+        return false;
+    }
     private void stopTimer(){timerGeneration++;if(pending!=null){pending.cancel();pending=null;}}
     private void schedule(long milliseconds,long token){stopTimer();long timer=timerGeneration;pending=scheduler.after(milliseconds,()->repeat(token,timer));}
     private long delay(){return slowChars>0?220:Math.max(45,220-steps*25);}
     private void repeat(long token,long timer){
         thread();if(!bound||token!=generation||timer!=timerGeneration||(phase!=Phase.ARMED&&phase!=Phase.REPEATING))return;
         timerGeneration++;pending=null;phase=Phase.REPEATING;
+        if (!sameTarget(token)) return;
         DeleteResult result=host.deleteOne(session);
         if(!bound||token!=generation||phase!=Phase.REPEATING)return;
         if(result==null||!result.deleted){cancel();return;}deleted=true;
@@ -61,7 +80,7 @@ public final class BackspaceGesture {
         if(!finite(x)||!finite(y)){cancel();return;}
         if(phase==Phase.ARMED){float dx=x-downX,dy=y-downY;if(dx*dx+dy*dy>touchSlopSquared)cancel();return;}
         if(target(x,y)){
-            if(phase!=Phase.BULK_PREVIEW){stopTimer();phase=Phase.BULK_PREVIEW;previewActive=true;previewOwner=token;host.preview(true);}
+            if(phase!=Phase.BULK_PREVIEW){if(!sameTarget(token))return;stopTimer();phase=Phase.BULK_PREVIEW;previewActive=true;previewOwner=token;host.preview(true);}
         }else if(phase==Phase.BULK_PREVIEW){
             phase=Phase.REPEATING;clearPreview(token);if(current(token,id))schedule(220,token);
         }
@@ -69,16 +88,17 @@ public final class BackspaceGesture {
     public void up(long token,int id,float x,float y){
         thread();if(!current(token,id))return;
         float dx=x-downX,dy=y-downY;Phase finalPhase=phase;boolean bulk=finalPhase==Phase.BULK_PREVIEW&&target(x,y),tap=finalPhase==Phase.ARMED&&finite(x)&&finite(y)&&dx*dx+dy*dy<=touchSlopSquared;
+        if ((bulk||tap)&&!sameTarget(token)) return;
         long input=session;
         if(bulk){
             // Preserve the host's preview snapshot until its one release action.
             // Invalidate timers first; only then clear the preview and its text.
-            stopTimer();phase=Phase.IDLE;generation++;
+            stopTimer();phase=Phase.IDLE;pressedTarget=null;generation++;
             try{if(bound&&session==input)host.deleteBeforeCaret(input);}finally{clearPreview(token);}
             return;
         }
         cancel();if(bound&&session==input&&tap&&!deleted)host.deleteOne(input);
     }
     public void cancel(long token){thread();if(token==generation)cancel();}
-    public void cancel(){thread();stopTimer();long owner=previewOwner;phase=Phase.IDLE;generation++;clearPreview(owner);}
+    public void cancel(){thread();stopTimer();long owner=previewOwner;phase=Phase.IDLE;pressedTarget=null;generation++;clearPreview(owner);}
 }

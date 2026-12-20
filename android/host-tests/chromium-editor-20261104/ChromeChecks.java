@@ -741,7 +741,259 @@ public final class ChromeChecks {
          left.commits==0&&right.commits==0,"silent nested ownership "+duringRetirement);
   }
  }
+ static final class RoutedEditor extends Connection {
+  Runnable batchHook, selectionHook, afterDelete;
+  RoutedEditor() { super("abcdefZ",6); }
+  @Override public boolean beginBatchEdit() {
+   if(batchHook!=null){ Runnable h=batchHook; batchHook=null; h.run(); }
+   return true;
+  }
+  @Override public boolean setSelection(int a,int b) {
+   boolean ok=super.setSelection(a,b);
+   if(selectionHook!=null){ Runnable h=selectionHook; selectionHook=null; h.run(); }
+   return ok;
+  }
+  @Override public boolean deleteSurroundingText(int left,int right) {
+   boolean ok=super.deleteSurroundingText(left,right);
+   if(afterDelete!=null){ Runnable h=afterDelete; afterDelete=null; h.run(); }
+   return ok;
+  }
+ }
+ static void reroute(WangshuIme ime, String kind) {
+  EditorInfo info=ime.testInfo;
+  switch(kind) {
+   case "same":break;
+   case "id":info.fieldId=3;break;
+   case "name":info.fieldName="second";break;
+   case "package":info.packageName="another.fixture";break;
+   case "action":info.actionId=23;break;
+   case "type":info.inputType=129;break;
+   case "options":info.imeOptions=EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;break;
+   case "connection":ime.connection=new RoutedEditor();break;
+   default: throw new AssertionError(kind);
+  }
+ }
+ static void scopedEdits() {
+  for(String kind:new String[]{"same","id","name","action","package","type","options","connection"}) {
+   boolean same=kind.equals("same");
+   for(String when:new String[]{"tap","hold","repeat","preview","release","resume"}) {
+    RoutedEditor c=new RoutedEditor();
+    WangshuIme ime=new WangshuIme(c);
+    BackspaceGesture gesture=ime.backspaceGesture;
+    boolean initial=when.equals("tap")||when.equals("hold");
+    long token=initial?gesture.down(0,10,100):repeat(ime);
+    if(when.equals("release")||when.equals("resume"))gesture.move(token,0,10,0);
+    int reads=c.extractions;
+    reroute(ime,kind);
+    switch(when) {
+     case "tap":gesture.up(token,0,10,100);break;
+     case "hold":case "repeat":ime.keyHandler.tick();break;
+     case "preview":gesture.move(token,0,10,0);break;
+     case "release":gesture.up(token,0,10,0);break;
+     case "resume":gesture.move(token,0,10,100);break;
+    }
+    String expected=initial?"abcdefZ":"abcdeZ";
+    if(same) {
+     if(initial)expected="abcdeZ";
+     if(when.equals("repeat"))expected="abcdZ";
+     if(when.equals("release"))expected="Z";
+    }
+    Connection live=(Connection)ime.connection;
+    check(c.text.equals(expected)&&(live==c||live.text.equals("abcdefZ"))
+          && (same?ime.hintVisible==when.equals("preview")
+            :(!ime.hintVisible && gesture.phase()==BackspaceGesture.Phase.IDLE && reads==c.extractions
+              && (live==c||live.extractions==0))),
+          "scope gesture "+kind+" "+when);
+   }
+   for(String when:new String[]{"first","finish","last","selected","forward","move","postwrite"}) {
+    RoutedEditor c=new RoutedEditor();
+    WangshuIme ime=new WangshuIme(c);
+    Runnable change=()->reroute(ime,kind);
+    if(when.equals("selected"))c.start=3;
+    if(when.equals("first")||when.equals("move"))c.extractHook=change;
+    else if(when.equals("last"))c.finishHook=()->c.extractHook=change;
+    else if(when.equals("postwrite"))c.afterDelete=change;
+    else c.finishHook=change;
+    boolean ok=when.equals("move")?ime.editorActions.move(-1,false):ime.editorActions.delete(when.equals("forward"));
+    String expected="abcdefZ";
+    if(same||when.equals("postwrite")) {
+     if(when.equals("forward"))expected="abcdef";
+     else if(when.equals("selected"))expected="abcZ";
+     else if(!when.equals("move"))expected="abcdeZ";
+    }
+    check(ok==same&&c.text.equals(expected)&&(same||!when.equals("move")||c.start==6)
+          &&(same||!when.equals("postwrite")||c.extractions==3),
+          "scope edit "+kind+" "+when);
+   }
+   for(String when:new String[]{"preview","batch","selected","undo","undoBatch","postwrite"}) {
+    RoutedEditor c=new RoutedEditor();
+    WangshuIme ime=new WangshuIme(c);
+    Runnable change=()->reroute(ime,kind);
+    BeforeCaretEditor bulk=ime.beforeCaret;
+    BeforeCaretEditor.Preview ticket=bulk.prepareDelete();
+    boolean restore=when.startsWith("undo");
+    if(when.equals("preview"))change.run();
+    if(when.equals("batch"))c.batchHook=change;
+    if(when.equals("selected"))c.selectionHook=change;
+    if(when.equals("postwrite"))c.commitHook=change;
+    BeforeCaretEditor.Result result=bulk.deleteBeforeCaret(ticket);
+    if(restore) {
+     if(when.equals("undo"))change.run();else c.batchHook=change;
+     result=bulk.undo();
+    }
+    boolean applied=result.state==BeforeCaretEditor.State.APPLIED;
+    String expected=(same?!restore:restore||when.equals("postwrite"))?"Z":"abcdefZ";
+    check(applied==same&&c.text.equals(expected)&&(!bulk.hasUndo()||same&&!restore)
+          &&c.commits==(same?(restore?2:1):(restore||when.equals("postwrite")?1:0)),
+          "scope bulk "+kind+" "+when);
+   }
+  }
+ }
+ static void cancellationDuringGesture() {
+  for(boolean hold:new boolean[]{false,true}) {
+   for(String kind:new String[]{"same","id","name","package","action","type","options","connection","session","transient","newGesture","newVoice"}) {
+    RoutedEditor link=new RoutedEditor();
+    WangshuIme ime=new WangshuIme(link);
+    BackspaceGesture gesture=ime.backspaceGesture;
+    long token=gesture.down(0,10,100);
+    boolean[] cancelled={false};
+    ime.voiceWork=true;
+    ime.voiceCancelHook=()->{
+     cancelled[0]=true;
+     if(kind.equals("newGesture")) {
+      gesture.cancel();
+      if(gesture.down(0,10,100)<0)throw new AssertionError("replacement gesture rejected");
+     }
+     else if(kind.equals("newVoice"))ime.voiceWork=true;
+     else if(kind.equals("session"))ime.onStartInput(ime.testInfo,false);
+     else if(kind.equals("transient")) {
+      ime.testInfo.fieldId++;
+      ime.onUpdateSelection(6,6,6,6,-1,-1);
+      ime.testInfo.fieldId--;
+     } else reroute(ime,kind);
+    };
+    if(hold)ime.keyHandler.tick();
+    else gesture.up(token,0,10,100);
+    boolean same=kind.equals("same");
+    RoutedEditor current=(RoutedEditor)ime.connection;
+    System.out.println("CANCEL_STEP hold="+hold+" kind="+kind+" cancelled="+cancelled[0]
+          +" original="+link.text+" current="+current.text+" deletes="+current.deletes);
+    check(cancelled[0]&&link.deletes==(same?1:0)&&link.text.equals(same?"abcdeZ":"abcdefZ")
+          &&(current==link||(current.deletes==0&&current.text.equals("abcdefZ"))),
+          "voice cancellation keeps original backspace target hold="+hold+" field="+kind);
+    if(kind.equals("newGesture")) {
+     check(gesture.phase()==BackspaceGesture.Phase.ARMED,"replacement backspace remains armed "+hold);
+     int before=link.deletes;
+     gesture.up(gesture.currentToken(),0,10,100);
+     check(link.deletes==before+1,"replacement gesture deletes once "+hold);
+    } else if(kind.equals("newVoice")) {
+     check(ime.voiceWork,"replacement voice remains active "+hold);
+    } else if(kind.equals("id")||kind.equals("connection")||kind.equals("transient")) {
+     gesture.cancel();
+     int before=current.deletes;
+     long next=gesture.down(0,10,100);
+     gesture.up(next,0,10,100);
+     check(current.deletes==before+1,"new backspace remains available "+hold+" field="+kind);
+    }
+   }
+  }
+ }
+ static void transientFieldChecks() {
+  for(String kind:new String[]{"same","id","name","action","package","type","options","connection"}) {
+   boolean same=kind.equals("same");
+   for(String when:new String[]{"tap","repeat","release","undo","finish","select"}) {
+    RoutedEditor c=new RoutedEditor();
+    WangshuIme ime=new WangshuIme(c);
+    Runnable briefChange=()->{
+     reroute(ime,kind);
+     ime.onUpdateSelection(c.start,c.end,c.start,c.end,-1,-1);
+     ime.testInfo.fieldId=0;
+     ime.testInfo.fieldName=null;
+     ime.testInfo.actionId=0;
+     ime.testInfo.packageName=null;
+     ime.testInfo.inputType=1;
+     ime.testInfo.imeOptions=0;
+     ime.connection=c;
+    };
+    if(when.equals("finish")) {
+     c.finishHook=briefChange;
+     boolean accepted=ime.editorActions.delete(false);
+     check(accepted==same&&c.deletes==(same?1:0),"temporary finish "+kind);
+    } else if(when.equals("select")) {
+     if(!ime.editorActions.toggle())throw new AssertionError("selection not armed");
+     briefChange.run();
+     check(ime.editorActions.selecting==same,"temporary select "+kind);
+    } else if(when.equals("undo")) {
+     if(ime.beforeCaret.deleteBeforeCaret().state!=BeforeCaretEditor.State.APPLIED)
+      throw new AssertionError("bulk not accepted");
+     BeforeCaretEditor.UndoTicket ticket=ime.beforeCaret.undoTicket();
+     briefChange.run();
+     boolean accepted=ime.beforeCaret.undo(ticket).state==BeforeCaretEditor.State.APPLIED;
+     check(accepted==same&&c.text.equals(same?"abcdefZ":"Z"),"temporary undo "+kind);
+    } else {
+     BackspaceGesture gesture=ime.backspaceGesture;
+     long token=when.equals("tap")?gesture.down(0,10,100):repeat(ime);
+     if(when.equals("release"))gesture.move(token,0,10,0);
+     briefChange.run();
+     if(when.equals("tap"))gesture.up(token,0,10,100);
+     else if(when.equals("repeat"))ime.keyHandler.tick();
+     else gesture.up(token,0,10,0);
+     String expected=when.equals("tap")?"abcdefZ":"abcdeZ";
+     if(same)expected=when.equals("tap")?"abcdeZ":when.equals("repeat")?"abcdZ":"Z";
+     check(c.text.equals(expected)&&!ime.hintVisible,"temporary "+when+" "+kind);
+     gesture.cancel();
+    }
+    if(!same) {
+     c.text="xy";c.start=c.end=2;
+     tap(ime);
+     check(c.text.equals("x"),"fresh "+when+" "+kind);
+    }
+   }
+  }
+ }
+ static void voiceToBackspace() {
+  for(String event:new String[]{"same","switch","restore","id","connection","preedit","move","awayAndBack","newTask"}) {
+   for(boolean pending:new boolean[]{false,true}) {
+    for(boolean held:new boolean[]{false,true}) {
+     RoutedEditor a=new RoutedEditor(), b=new RoutedEditor();
+     WangshuIme ime=new WangshuIme(a);
+     if(pending)ime.type("ni");
+     ime.voiceWork=true;
+     String[] observed={null};
+     ime.voiceCancelHook=()->{
+      switch(event){
+       case "same":break;
+       case "switch":ime.connection=b;ime.onStartInput(ime.testInfo,false);break;
+       case "restore":ime.onStartInput(ime.testInfo,true);break;
+       case "id":ime.testInfo.fieldId=88;break;
+       case "connection":ime.connection=b;break;
+       case "preedit":ime.appendPending("x");break;
+       case "move":a.setSelection(4,4);ime.onUpdateSelection(6,6,4,4,-1,-1);break;
+       case "awayAndBack":
+        a.setSelection(4,4);ime.onUpdateSelection(6,6,4,4,-1,-1);
+        a.setSelection(6,6);ime.onUpdateSelection(4,4,6,6,-1,-1);break;
+       case "newTask":ime.voiceWork=true;break;
+      }
+      observed[0]=ime.buffer.toString();
+     };
+     if(held){ime.backspaceGesture.down(0,10,100);ime.keyHandler.tick();}
+     else tap(ime);
+     boolean ordinary=event.equals("same");
+     String old=ordinary&&!pending?"abcdeZ":"abcdefZ";
+     String raw=ordinary&&pending?"n":observed[0];
+     check(a.text.equals(old)&&b.text.equals("abcdefZ")&&a.deletes==(ordinary&&!pending?1:0)
+           &&b.deletes==0&&ime.buffer.toString().equals(raw)
+           &&ime.voiceWork==event.equals("newTask"),
+           "voice cancellation "+event+" pending="+pending+" held="+held);
+    }
+   }
+  }
+ }
  public static void main(String[] args){
+  voiceToBackspace();
+  transientFieldChecks();
+  cancellationDuringGesture();
+  scopedEdits();
   silentKeys();
   nestedInputPrivacy();
   surfaceReentryChecks();

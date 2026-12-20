@@ -13,7 +13,7 @@ sigs += ['private void startLocalCommand()',
          'private static SplitSelection.Snapshot connectionSnapshot(',
          'private boolean pendingTargetMatches(', 'private SplitSelection.Snapshot writableSnapshot(',
          'private boolean hostReportsComposing()']
-sigs += ['private void backspace()']
+sigs += ['private void backspace()', 'BooleanSupplier editorFieldGuard()']
 sigs += [
     '@Override public void onFinishInputView(',
     '@Override public void onFinishCandidatesView(',
