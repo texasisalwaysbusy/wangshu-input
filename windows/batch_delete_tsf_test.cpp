@@ -173,6 +173,34 @@ int main() {
         std::cout << "PASS " << name << "\n";
     };
     try {
+        test("an early key-up inquiry cannot approve an unseen batch preview", []{
+            for (const bool nested : {false, true}) {
+                Fixture f;
+                Keyboard keys(true);
+                auto* context = f.context;
+                auto& doc = context->doc;
+                check(f.preflight(VK_BACK), "batch press claimed");
+                bool queried = false;
+                auto inquire = [&] {
+                    queried = !TextServiceTestAccess::batchPreview(f.service) && f.preflightUp(VK_BACK);
+                };
+                if (nested) context->onStatus = inquire;
+                else inquire();
+                const bool pressed = f.dispatch(VK_BACK);
+                context->onStatus = {};
+                check(pressed && queried, "release queried before preview");
+                const auto reads = context->fullReads;
+                BOOL taken = FALSE;
+                check(f.service->OnKeyUp(context, VK_BACK, 2, &taken) == S_OK && taken &&
+                      !doc.textAttempts && !doc.selectionAttempts && context->fullReads == reads &&
+                      doc.value == L"beforeafter" && doc.cursor == 6 &&
+                      !TextServiceTestAccess::batchPreview(f.service), "no edit from an early release");
+                check(f.press() && f.release() && doc.value == L"after" && doc.cursor == 0 &&
+                      doc.textAttempts == 1 && doc.selectionAttempts == 1 &&
+                      f.press('Z') && doc.value == L"beforeafter" && doc.cursor == 6 &&
+                      doc.textAttempts == 2 && doc.selectionAttempts == 2, "fresh press, release and undo");
+            }
+        });
         test("preview, repeat and key-up preflight are read-only", []{
             Fixture f;
             Keyboard keyboard(true);

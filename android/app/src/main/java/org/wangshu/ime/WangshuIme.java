@@ -78,6 +78,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     private Runnable displayedCandidate(int index){long generation=shownGeneration;return ()->chooseBound(index,generation);}
     private SpeechRecognizer recognizer;
     private ToolbarVoice toolbarVoice;
+    private ToolbarOpening toolbarOpening;
     private OfflineVoice.Task offlineTask;
     private long voiceCaptureSequence;
     private String voiceReview=null,voiceState="";
@@ -245,9 +246,17 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     @Override public void onViewClicked(boolean focusChanged) {
         // A click alone does not invalidate local composition. A newly
         // sensitive live editor does, even if the focus hint was omitted.
+        int session = inputSession;
+        long epoch = voiceEditEpoch, revision = voiceReviewRevision;
         EditorInfo live = getCurrentInputEditorInfo();
-        if (!focusChanged && (password || live == null || !passwordType(live.inputType))) return;
-        resetFocusedInput(live);
+        if (session != inputSession) return;
+        if (focusChanged || (!password && live != null && passwordType(live.inputType))) {
+            resetFocusedInput(live);
+        } else if (!password && epoch == voiceEditEpoch && revision == voiceReviewRevision) {
+            // The same view may now refer to another field, even when the
+            // editor did not signal a focus change or move the selection.
+            observeVoiceSelection(true, live);
+        }
     }
 
     // Metadata can change without a lifecycle notification. Retire local
@@ -274,10 +283,22 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     // The framework can update live metadata inside the view callback.
     // Return the session we expected, not one started by a nested callback.
     private int refreshInputProtection(EditorInfo hint) {
+        int opening = inputSession;
+        long epoch = voiceEditEpoch, revision = voiceReviewRevision;
         boolean wasPassword = password;
         protectInputType(hint);
-        protectInputType(getCurrentInputEditorInfo());
-        if (wasPassword || !password || keySurfaceSession != inputSession) return inputSession;
+        EditorInfo live = getCurrentInputEditorInfo();
+        if (inputSession != opening) return opening;
+        protectInputType(live);
+        if (!password) {
+            if (epoch == voiceEditEpoch && revision == voiceReviewRevision) {
+                // Metadata can change before or inside onStartInputView while
+                // the view and the framework's original hint stay the same.
+                observeVoiceSelection(true, live);
+            }
+            return opening;
+        }
+        if (wasPassword || keySurfaceSession != inputSession) return opening;
         int session = ++inputSession;
         editorActions.reset();
         retireInputTarget();
@@ -1890,26 +1911,38 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     }
     // A selection callback can be the only visible evidence of a switch.
     // Do not let an old result revive when the same metadata returns later.
-    private void observeVoiceSelection() {
+    private void observeVoiceSelection(boolean observed, EditorInfo atEntry) {
         EntryField target = voiceField;
         if (target == null || (voiceCommitOwner == null && !voiceCommitInFlight && voiceUndo == null
-                && checkingVoiceUndo == null && !hasVoiceWork())) return;
+                && checkingVoiceUndo == null && toolbarOpening == null
+                && toolbarVoice == null && !hasVoiceWork())) return;
         int session = inputSession;
         long epoch = voiceEditEpoch, revision = voiceReviewRevision;
         VoiceCommitUndo undo = checkingVoiceUndo != null ? checkingVoiceUndo : voiceUndo;
-        InputConnection current = getCurrentInputConnection();
-        EditorInfo info = getCurrentInputEditorInfo();
-        if (session != inputSession || target != voiceField || epoch != voiceEditEpoch
-                || revision != voiceReviewRevision) return;
-        // No additional document or clipboard reads. Check each live operation
-        // against its captured connection, including the period after release.
-        boolean sameField = target.matches(info)
-                && java.util.Objects.equals(voiceConnectionId, VoiceEditChannel.connection(info));
-        if (sameField && current != null && (heldVoice == null || heldVoice.connection == current)
-                && (toolbarVoice == null || toolbarVoice.connection == current)
-                && (voiceReview == null || reviewConnection == current)
-                && (voiceCommitOwner == null || voiceCommitOwner == current)
-                && (undo == null || undo.belongsTo(current, session))) return;
+        // Keep the first observation even if a reentrant lookup restores the old identity.
+        boolean sameField = !observed || (target.matches(atEntry)
+                && java.util.Objects.equals(voiceConnectionId, VoiceEditChannel.connection(atEntry)));
+        // Once a mismatch is known, retire the operation before another
+        // lookup can reenter and dispatch a result or an old Undo.
+        if (sameField) {
+            InputConnection current = getCurrentInputConnection();
+            if (session != inputSession || target != voiceField || epoch != voiceEditEpoch
+                    || revision != voiceReviewRevision) return;
+            if (current != null && (toolbarOpening == null || toolbarOpening.matches(current))
+                    && (heldVoice == null || heldVoice.connection == current)
+                    && (toolbarVoice == null || toolbarVoice.connection == current)
+                    && (voiceReview == null || reviewConnection == current)
+                    && (voiceCommitOwner == null || voiceCommitOwner == current)
+                    && (undo == null || undo.belongsTo(current, session))) {
+                EditorInfo info = getCurrentInputEditorInfo();
+                if (session != inputSession || target != voiceField || epoch != voiceEditEpoch
+                        || revision != voiceReviewRevision) return;
+                sameField = target.matches(info)
+                        && java.util.Objects.equals(voiceConnectionId, VoiceEditChannel.connection(info));
+                if (sameField) return;
+            }
+        }
+        if (toolbarOpening != null) toolbarOpening.cancelled = true;
         // A different connection invalidates old actions. A subsequent
         // recording can still bind to its own connection in the same field.
         if (!sameField) {
@@ -1952,7 +1985,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         boolean cleared=unreadable && (external || compositionChanged);
         if(cleared)discardPreedit();
         else if(retire)shownGeneration++;
-        observeVoiceSelection();
+        observeVoiceSelection(false, null);
         if(session!=inputSession || !preeditSelection.isLatestNotice(notice))return;
         Object field=preeditField;
         super.onUpdateSelection(oldStart,oldEnd,newStart,newEnd,candidatesStart,candidatesEnd);
@@ -1963,7 +1996,9 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         if (moved) emojiSelectionRevision++;
         // A host can start or finish composing without moving the caret.
         // request() clears the previous generation before checking eligibility.
-        if (mathAssociation != null && (moved || compositionChanged)) mathAssociation.request();
+        if (mathAssociation != null) {
+            mathAssociation.selectionChanged(newStart, newEnd, composing, moved || compositionChanged);
+        }
         if(phraseAssociation!=null)phraseAssociation.selectionChanged(newStart,newEnd,composing,moved);
         editorActions.selection(newStart,newEnd);
         if(moved&&backspaceGesture!=null&&backspaceGesture.phase()==BackspaceGesture.Phase.BULK_PREVIEW)cancelBackspace();
@@ -2471,6 +2506,18 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         catch(ClassCastException invalid){return VoiceResultPolicy.RAW;}
     }
     private String formatVoiceResult(VoiceResultPolicy policy,String raw){return policy.apply(raw,DataFiles.ready,text->NativeBridge.voiceMath(text));}
+    // A focus notification can run inside the first connection lookup.
+    // Latch whichever observation arrives first, then require agreement.
+    private static final class ToolbarOpening {
+        private InputConnection owner;
+        private boolean cancelled;
+
+        boolean matches(InputConnection current) {
+            if (owner == null) owner = current;
+            return !cancelled && current != null && owner == current;
+        }
+    }
+
     private static final class ToolbarVoice {
         final InputConnection connection;
         final int session;
@@ -2498,7 +2545,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
 
     private void startVoice(){
         if(BuildConfig.BASIC_TYPING_PREVIEW){toast(PreviewFeatures.VOICE_UNAVAILABLE);return;}
-        if(!isInputViewShown()||password)return;
+        if (toolbarOpening != null || !isInputViewShown() || password) return;
         cancelHoldForOtherInput();
         if(recognizer!=null){cancelVoice();return;}
         if(offlineTask!=null){
@@ -2517,32 +2564,52 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         }
         if(toolbarVoice!=null){cancelVoice();return;}
 
-        int session=inputSession;
-        long epoch=voiceEditEpoch;
-        InputConnection editor=getCurrentInputConnection();
-        if(!voiceWriteCurrent(epoch,session,editor))return;
-        boolean bundled=VoiceModels.available(this);
-        if(!bundled&&(Build.VERSION.SDK_INT<31||!SpeechRecognizer.isOnDeviceRecognitionAvailable(this))){
-            if(!voiceWriteCurrent(epoch,session,editor))return;
-            toast("请先在设置导入离线中文语音包；当前不录音、不转云");
-            startActivity(new Intent(this,SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            return;
-        }
-        if(checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED){
-            if(!voiceWriteCurrent(epoch,session,editor))return;
-            toast("请在望舒输入法设置中允许本地语音权限");
-            startActivity(new Intent(this,SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            return;
-        }
-        // Finishing local pinyin can itself cause a selection or input lifecycle callback.
-        if(!voiceWriteCurrent(epoch,session,editor)||!finishRaw())return;
-        epoch=voiceEditEpoch;
-        VoiceResultPolicy policy=captureVoiceResultPolicy();
-        if(toolbarVoice!=null||!voiceWriteCurrent(epoch,session,editor)||toolbarVoice!=null)return;
+        ToolbarOpening opening = new ToolbarOpening();
+        toolbarOpening = opening;
+        ToolbarVoice capture;
+        boolean bundled;
+        try {
+            int session = inputSession;
+            long epoch = voiceEditEpoch;
+            long sequence = voiceCaptureSequence;
+            long review = voiceReviewRevision;
+            boolean replacingReview = voiceReview != null;
+            InputConnection editor = getCurrentInputConnection();
+            if (!opening.matches(editor) || !voiceWriteCurrent(epoch, session, editor)) return;
+            bundled = VoiceModels.available(this);
+            if (!bundled && (Build.VERSION.SDK_INT < 31
+                    || !SpeechRecognizer.isOnDeviceRecognitionAvailable(this))) {
+                if (!voiceWriteCurrent(epoch, session, editor)) return;
+                toast("请先在设置导入离线中文语音包；当前不录音、不转云");
+                startActivity(new Intent(this, SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                return;
+            }
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                if (!voiceWriteCurrent(epoch, session, editor)) return;
+                toast("请在望舒输入法设置中允许本地语音权限");
+                startActivity(new Intent(this, SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                return;
+            }
+            // Finishing local pinyin can itself cause a selection or input lifecycle callback.
+            if (!voiceWriteCurrent(epoch, session, editor) || review != voiceReviewRevision
+                    || !finishRaw() || opening.cancelled) return;
+            // finishRaw can retire the previous review. A fresh review or
+            // cancellation of the opening request must win instead.
+            if (review != voiceReviewRevision && (!replacingReview || voiceReview != null
+                    || voiceReviewRevision != review + 1)) return;
+            review = voiceReviewRevision;
+            epoch = voiceEditEpoch;
+            VoiceResultPolicy policy=captureVoiceResultPolicy();
+            if (!voiceWriteCurrent(epoch, session, editor) || opening.cancelled
+                    || review != voiceReviewRevision || sequence != voiceCaptureSequence
+                    || toolbarVoice != null) return;
 
-        ToolbarVoice capture=new ToolbarVoice(editor,session,policy);
-        voiceCaptureSequence++;
-        toolbarVoice=capture;
+            capture = new ToolbarVoice(editor,session,policy);
+            voiceCaptureSequence++;
+            toolbarVoice = capture;
+        } finally {
+            toolbarOpening = null;
+        }
         if(bundled)startBundledVoice(capture);
         else startDeviceVoice(capture);
     }
@@ -2645,17 +2712,25 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         voiceState="";
         SpeechRecognizer device=recognizer;
         recognizer=null;
-        boolean released=releaseDeviceRecognizer(device,false);
-        boolean current=isInputViewShown()&&voiceResultCurrent(capture.connection,capture.session,revision,epoch)
-                &&isInputViewShown();
-        if(toolbarVoice!=null||revision!=voiceReviewRevision||epoch!=voiceEditEpoch)return;
+        // The handles have been detached so late callbacks cannot reacquire
+        // the recording. Keep its editor visible until review is published.
+        voiceCommitOwner = capture.connection;
+        try {
+            boolean released = releaseDeviceRecognizer(device, false);
+            boolean current = isInputViewShown()
+                    && voiceResultCurrent(capture.connection, capture.session, revision, epoch)
+                    && isInputViewShown();
+            if (toolbarVoice != null || revision != voiceReviewRevision || epoch != voiceEditEpoch) return;
 
-        if(!released)toast("设备端识别器释放未确认，请核对麦克风指示");
-        else if(current&&!text.isEmpty()){
-            showVoiceReview(text,"请核对识别文字后插入",capture.connection,capture.session,true);
-            return;
-        }else if(current)toast("没有识别到文字");
-        rebuild();
+            if (!released) toast("设备端识别器释放未确认，请核对麦克风指示");
+            else if (current && !text.isEmpty()) {
+                showVoiceReview(text, "请核对识别文字后插入", capture.connection, capture.session, true);
+                return;
+            } else if (current) toast("没有识别到文字");
+            rebuild();
+        } finally {
+            if (voiceCommitOwner == capture.connection) voiceCommitOwner = null;
+        }
     }
 
     private boolean releaseDeviceRecognizer(SpeechRecognizer device,boolean cancel){

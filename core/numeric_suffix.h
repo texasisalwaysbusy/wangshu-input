@@ -89,9 +89,17 @@ inline std::u16string_view suggest(std::u16string_view before, std::u16string_vi
     const bool gap = !after.empty() && after.front() >= u'0' && after.front() <= u'9';
     if (!gap && !after.empty() && !local_prediction::separator(after.front())) return {};
     if (gap) {
-        // Even the longest remaining field (mm分ss秒) fits in six units.
-        const auto end = after.substr(0, 7).find_first_of(u"\r\n");
+        // Validate this entire labelled field. A single terminating mark and
+        // horizontal padding are outside it; never hide notes or extra digits
+        // by trimming a prefix of a longer line.
+        constexpr size_t maxRight = 16;
+        const auto end = after.substr(0, maxRight + 1).find_first_of(u"\r\n");
         if (end != std::u16string_view::npos) after = after.substr(0, end);
+        if (after.size() > maxRight) return {};
+        while (after.back() == u' ' || after.back() == u'\t') after.remove_suffix(1);
+        if (std::u16string_view(u".!?。！？").find(after.back()) != std::u16string_view::npos)
+            after.remove_suffix(1);
+        // The initial digit is still present. The longest remainder is mm分ss秒.
         if (after.size() > 6) return {};
     }
     const auto newline = before.find_last_of(u"\r\n");

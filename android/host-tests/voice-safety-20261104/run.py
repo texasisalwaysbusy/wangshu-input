@@ -12,7 +12,14 @@ def take(text,prefix):
   depth+=(text[end]=='{')-(text[end]=='}');end+=1
  return text[start:end]
 signatures=[
+    "@Override public void onViewClicked(",
+    "@Override public void onStartInputView(",
+    "private int refreshInputProtection(",
+    "private void protectInputType(",
     "private void observeVoiceSelection(",
+    "private boolean toolbarVoiceCurrent(", "private boolean acceptToolbarVoice(",
+    "private void startVoice(", "private void startBundledVoice(", "private void failToolbarVoice(",
+    "private void completeToolbarVoice(",
     "private static final class EntryField",
  'private boolean verifyVoiceTarget(', 'private boolean showVoiceUndo(', 'private void undoVoiceInsertion(', 'private void refreshCompositionStatus(',
  '@Override public void onUpdateSelection(', 'private void discardPreedit()',
@@ -31,6 +38,9 @@ parts={sig:take(s,sig) for sig in signatures}
 actions=src/'EditorActions.java'
 parts['static boolean validUtf16(']=take(actions.read_text(encoding='utf-8'),'static boolean validUtf16(')
 template=(here/'VoiceSafetyChecks.java.in').read_text(encoding='utf-8')
+if "private static final class ToolbarOpening" in s:
+    parts["toolbar opening"]=take(s,"private static final class ToolbarOpening")
+    template=template.replace('/* PRODUCTION */',parts["toolbar opening"]+'\nprivate ToolbarOpening toolbarOpening;\n/* PRODUCTION */')
 template=template.replace('/* UTF16 */',parts['static boolean validUtf16('])
 template=template.replace('/* PRODUCTION */','\n'.join(parts[sig] for sig in signatures))
 template=template.replace('/* SKIN */',take(skin,'static void tool(').replace('Context c','VoiceContext c'))

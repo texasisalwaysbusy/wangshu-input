@@ -60,6 +60,19 @@ public final class AssociationCancellationChecks {
         final ThreadPoolExecutor worker;
         volatile boolean allowed = true, throwAfterGate, interruptAfterRead;
         boolean local, numeric;
+        Runnable beforeRead, onHide;
+        boolean testClick, dateField;
+        volatile String replacement;
+        int caret() { return !phrase ? 4 : numeric ? 7 : 6; }
+        void report(int caret) {
+            WangshuIme.dispatch(phrase ? (PersonalPhraseAssociation) controller : null,
+                    phrase ? null : (MathAssociation) controller, caret, caret, false, false, false);
+        }
+        void tap(Object candidate) {
+            testClick = true;
+            if (phrase) ((PersonalPhraseAssociation) controller).accept((PersonalPhraseAssociation.Display) candidate);
+            else ((MathAssociation) controller).accept((MathAssociation.Display) candidate);
+        }
         int session = 1, displayed, inserted, unavailable;
         volatile Object visible;
         boolean closed;
@@ -106,12 +119,20 @@ public final class AssociationCancellationChecks {
             worker = (ThreadPoolExecutor) field.get(controller);
         }
         SplitSelection.Snapshot readFixture(InputConnection owner) {
-            workerOnly(); if (owner != connection) violation("read reacquired another connection");
+            if (testClick && Looper.isMain()) {
+                Runnable callback = beforeRead;
+                beforeRead = null;
+                if (callback != null) callback.run();
+            } else workerOnly();
+            if (owner != connection) violation("read reacquired another connection");
             int count = reads.incrementAndGet();
             if ((blocked == Stage.READ1 && count == 1) || (blocked == Stage.READ2 && count == 2)) {
                 gate.block(); if (throwAfterGate) throw new IllegalStateException("synthetic cancelled read failure");
             }
             if (interruptAfterRead && count == 1) Thread.currentThread().interrupt();
+            String next = replacement;
+            if (next != null) return new SplitSelection.Snapshot(next, next.length(), next.length());
+            if (dateField) return new SplitSelection.Snapshot("日期：20242月29日。", caret(), caret());
             String text = phrase ? "thank " : fallback ? "x=2;\nx+1=" : "1+1=";
             return new SplitSelection.Snapshot(text, text.length(), text.length());
         }
@@ -119,7 +140,16 @@ public final class AssociationCancellationChecks {
             workerOnly(); int count = computations.incrementAndGet();
             if ((blocked == Stage.COMPUTE1 && count == 1) || (blocked == Stage.COMPUTE2 && count == 2)) gate.block();
         }
-        void showFixture(Object value) { mainOnly(); visible = value; if (value != null) displayed++; }
+        void showFixture(Object value) {
+            mainOnly();
+            visible = value;
+            if (value != null) displayed++;
+            else if (onHide != null) {
+                Runnable callback = onHide;
+                onHide = null;
+                callback.run();
+            }
+        }
         void request() { if (phrase) ((PersonalPhraseAssociation)controller).request(); else ((MathAssociation)controller).request(); }
         void clear() { if (phrase) ((PersonalPhraseAssociation)controller).clear(); else ((MathAssociation)controller).clear(); }
         void start() { request(); Handler.advance(120); }
@@ -172,8 +202,121 @@ public final class AssociationCancellationChecks {
             check(f.inserted == 0, "request/cancellation never inserts text");
         }
     }
+    enum Pending { DEBOUNCE, FIRST, PROVIDER, SECOND, QUEUED, VISIBLE, CLICK, HIDE }
+
+    // Both worker reads can still echo the old caret. The selection callback
+    // supplies the independent evidence, even with old == new in that callback.
+    static void pendingCaret(int kind, Pending when, boolean conflict) throws Exception {
+        Stage stop = when == Pending.FIRST ? Stage.READ1 : when == Pending.PROVIDER ? Stage.COMPUTE1 :
+                when == Pending.SECOND ? Stage.READ2 : Stage.NONE;
+        try (Fixture f = new Fixture(kind != 3, stop, false)) {
+            f.local = kind == 1 || kind == 2;
+            f.numeric = f.dateField = kind == 2;
+            Runnable notice = () -> f.report(conflict ? 0 : f.caret());
+            long posts = Handler.posts();
+            f.request();
+            if (when == Pending.DEBOUNCE) notice.run();
+            Handler.advance(120);
+            if (stop != Stage.NONE) {
+                f.gated();
+                notice.run();
+                f.gate.release.countDown();
+            } else if (when == Pending.QUEUED) {
+                awaitWithoutPumping(() -> Handler.posts() > posts && f.worker.getCompletedTaskCount() > 0,
+                        "completion waiting on main");
+                notice.run();
+            }
+            f.drained();
+            boolean late = when == Pending.VISIBLE || when == Pending.CLICK || when == Pending.HIDE;
+            if (late) {
+                Object saved = f.visible;
+                check(saved != null, "candidate shown before late callback");
+                if (when == Pending.VISIBLE) notice.run();
+                if (when == Pending.CLICK) f.beforeRead = notice;
+                if (when == Pending.HIDE) f.onHide = notice;
+                f.tap(saved);
+            } else if (f.visible != null) f.tap(f.visible);
+            check(f.inserted == (conflict ? 0 : 1), "writes=" + f.inserted);
+            check(f.displayed == (late || !conflict ? 1 : 0), "published=" + f.displayed);
+            Handler.advance(120);
+            f.drained();
+            if (conflict) {
+                check(f.visible == null, "old snapshot cannot return after a rejection");
+                f.request();
+                Handler.advance(120);
+                f.drained();
+                check(f.visible != null, "independent next request still works");
+            }
+        }
+    }
+
+    static void newCaret(int kind, boolean ready) throws Exception {
+        try (Fixture f = new Fixture(kind != 3, Stage.NONE, false)) {
+            f.local = kind == 1 || kind == 2;
+            f.numeric = f.dateField = kind == 2;
+            String next = kind == 3 ? "21+1=" : kind == 2 ? "备注\n日期：2028" : "I thank ";
+            long posts = Handler.posts();
+            f.request();
+            if (ready) {
+                Handler.advance(120);
+                awaitWithoutPumping(() -> Handler.posts() > posts && f.worker.getCompletedTaskCount() > 0,
+                        "cached result enqueued");
+            }
+            f.report(next.length());
+            if (!ready) Handler.advance(120);
+            f.drained();
+            check(f.visible == null && f.displayed == 0, "cached result vetoed");
+            f.replacement = next;
+            Handler.advance(120);
+            f.drained();
+            check(f.visible != null && f.displayed == 1, "new position gets a fresh result");
+            f.tap(f.visible);
+            check(f.inserted == 1, "fresh result selected");
+        }
+    }
+
+    static void obsoleteTap(boolean phrase, boolean duringRead) throws Exception {
+        try (Fixture f = new Fixture(phrase, Stage.NONE, false)) {
+            f.start();
+            f.drained();
+            Object old = f.visible;
+            check(old != null, "first candidate");
+            if (duringRead) f.beforeRead = f::request;
+            else {
+                f.start();
+                f.drained();
+                check(f.visible != null && f.visible != old, "replacement published");
+            }
+            long expected = f.generation() + (duringRead ? 1 : 0);
+            f.tap(old);
+            check(f.inserted == 0 && f.generation() == expected, "replacement generation survives");
+            Handler.advance(120);
+            f.drained();
+            check(f.visible != null && f.visible != old && f.displayed == 2, "new choice not lost");
+            f.tap(f.visible);
+            check(f.inserted == 1, "new choice remains selectable");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         Looper.getMainLooper();
+        for (int kind : new int[]{0, 1, 2, 3}) {
+            for (boolean ready : new boolean[]{false, true}) {
+                run("recover at new caret " + kind + " queued=" + ready, () -> newCaret(kind, ready));
+            }
+            for (Pending point : Pending.values()) {
+                for (boolean different : new boolean[]{false, true}) {
+                    run("caret " + kind + " " + point + " conflict=" + different,
+                            () -> pendingCaret(kind, point, different));
+                }
+            }
+        }
+        for (boolean phrase : new boolean[]{true, false}) {
+            for (boolean duringRead : new boolean[]{false, true}) {
+                run("obsolete tap phrase=" + phrase + " duringRead=" + duringRead,
+                        () -> obsoleteTap(phrase, duringRead));
+            }
+        }
         for (boolean numeric : new boolean[]{false,true}) {
             run("local coalescing and cursor " + numeric, () -> {
                 try (Fixture f = new Fixture(true, Stage.NONE, false)) {

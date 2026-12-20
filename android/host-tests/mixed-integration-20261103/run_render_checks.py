@@ -39,7 +39,7 @@ public class RenderChecks extends Base {
  static class EditorInfo {int actionId,fieldId,inputType,imeOptions;String fieldName,packageName;}
  EditorInfo getCurrentInputEditorInfo(){return new EditorInfo();}
  EntryField preeditField;
- void observeVoiceSelection(){} // Active tasks are covered by VoiceSafetyChecks.
+ void observeVoiceSelection(boolean observed, EditorInfo info){} // Active tasks are covered by VoiceSafetyChecks.
  static final class Connection {String document="ORIGINAL";boolean accept=true;int writes,finishes,commits;boolean setComposingText(String value,int p){writes++;if(accept)document=value;return accept;}boolean finishComposingText(){finishes++;return true;}boolean commitText(String value,int p){commits++;return accept;}}
  final Connection owner=new Connection();Connection preeditOwner; SplitSelection.Snapshot preeditSnapshot, hostSnapshot;
  boolean pendingCommitInFlight,candidateChoiceInFlight,inputEntryInFlight;
@@ -51,7 +51,7 @@ public class RenderChecks extends Base {
  static final class Association {
      int requests;
      void request(){requests++;}
-     void selectionChanged(int a,int b,boolean composing,boolean moved){}
+     void selectionChanged(int a,int b,boolean composing,boolean refresh){if(refresh)request();}
  } Association mathAssociation,phraseAssociation;
  static final class VoiceUndo {boolean atCaret(int a,int b){return false;}}VoiceUndo voiceUndo,checkingVoiceUndo;int pendingVoiceCaret=-1;void clearVoiceUndo(){}
  static final class Undo {boolean hasUndo(){return false;}void invalidate(){}}Undo beforeCaret=new Undo();boolean hasVoiceWork(){return false;}void cancelVoice(){}

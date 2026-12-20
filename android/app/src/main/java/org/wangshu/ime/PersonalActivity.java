@@ -21,6 +21,8 @@ public final class PersonalActivity extends Activity {
     private boolean busy;
     private TextView operationStatus;
     private AlertDialog activeDataPreview;
+    private AlertDialog activeFavorite;
+    private Runnable refreshFavorites;
     // Entry editor ownership is separate from import and recovery previews.
     private boolean foreground;
     private EntryEditor activeEntryEditor;
@@ -68,6 +70,8 @@ public final class PersonalActivity extends Activity {
         catch(IOException unavailable){showRecovery();}
     }
     private void createPanel(){
+        refreshFavorites = null;
+        closeFavoriteDialog();
         pausedEntryDraft = null;
         closeEntryEditor();
         closeDataPreview();
@@ -202,20 +206,60 @@ public final class PersonalActivity extends Activity {
         });
     }
     private void showFavorites(PersonalStore.FavoriteSnapshot favorites){
-        button(panel,"添加收藏",()->chooseFavorite(favorites));
+        LinearLayout owner = panel;
+        PersonalStore source = store;
+        // Queue the recheck behind any save whose UI callback was retired by onPause.
+        int renderedAt = preparationGeneration;
+        refreshFavorites = () -> {
+            if (renderedAt == preparationGeneration || source != store || owner != panel) return;
+            DataSelection page = new DataSelection(null);
+            io.execute(() -> {
+                if (source.revision() == favorites.revision) return;
+                runOnUiThread(() -> {
+                    if (!page.current() || busy) return;
+                    if (activeFavorite != null) {
+                        closeFavoriteDialog();
+                        status("个人数据已更新，请重新选择。");
+                    }
+                    if (canChooseFavorite(owner, source)) show();
+                });
+            });
+        };
+        button(panel,"添加收藏",()->{
+            if (canChooseFavorite(owner, source)) chooseFavorite(favorites);
+        });
         if(favorites.glyphs.isEmpty())panel.addView(label("收藏后可在键盘的表情或颜文字面板打开「收藏」。",15));
         for(String glyph:favorites.glyphs){
             EmojiCatalog.Item item=EmojiCatalog.find(glyph);
             button(panel,glyph+" · "+item.description,()->{
-                if(busy)return;
-                new AlertDialog.Builder(this).setTitle("取消收藏？").setMessage(glyph+" · "+item.description)
+                if (!canChooseFavorite(owner, source)) return;
+                DataSelection selected = new DataSelection(null);
+                AlertDialog confirmation = new AlertDialog.Builder(this).setTitle("取消收藏？").setMessage(glyph+" · "+item.description)
                         .setNegativeButton("保留",null).setPositiveButton("取消收藏",
-                                (dialog,which)->saveFavorite(glyph,false,favorites.revision)).show();
+                                (dialog,which)->saveFavorite(dialog,selected,glyph,false,favorites.revision)).create();
+                showFavoriteDialog(confirmation);
             });
         }
     }
+    private boolean canChooseFavorite(LinearLayout owner, PersonalStore source) {
+        return owner == panel && source == store && source != null && foreground && !busy
+                && !exportClosed && !isFinishing() && !isDestroyed() && activeFavorite == null
+                && activeDataPreview == null && pendingReadKind == 0 && pendingExport == null;
+    }
+    private void showFavoriteDialog(AlertDialog dialog) {
+        activeFavorite = dialog;
+        dialog.setOnDismissListener(closed -> {
+            if (activeFavorite == closed) activeFavorite = null;
+        });
+        dialog.show();
+    }
+    private void closeFavoriteDialog() {
+        AlertDialog dialog = activeFavorite;
+        activeFavorite = null;
+        if (dialog != null) dialog.dismiss();
+    }
     private void chooseFavorite(PersonalStore.FavoriteSnapshot favorites){
-        if(busy)return;
+        DataSelection selected = new DataSelection(null);
         java.util.List<EmojiCatalog.Item> choices=new java.util.ArrayList<>();
         java.util.List<String> labels=new java.util.ArrayList<>();
         for(EmojiCatalog.Item item:EmojiCatalog.items()){
@@ -226,24 +270,42 @@ public final class PersonalActivity extends Activity {
         int[] index={-1};
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("选择要收藏的表情或颜文字")
                 .setSingleChoiceItems(labels.toArray(new String[0]),-1,(d,which)->{
+                    if (d != activeFavorite || !selected.current() || which < 0 || which >= choices.size()) return;
                     index[0]=which;((AlertDialog)d).getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);
                 })
                 .setNegativeButton("取消",null).setPositiveButton("收藏",(d,w)->{
-                    if(index[0]>=0)saveFavorite(choices.get(index[0]).text,true,favorites.revision);
+                    if(index[0]>=0)saveFavorite(d,selected,choices.get(index[0]).text,true,favorites.revision);
                 }).create();
         dialog.setOnShowListener(d->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false));
-        dialog.show();
+        showFavoriteDialog(dialog);
     }
-    private void saveFavorite(String glyph,boolean pin,long revision){
-        if(busy||isFinishing()||isDestroyed())return;
-        busy=true;
-        io.execute(()->{
-            try{
-                store.setFavorite(glyph,pin,revision);
-                runOnUiThread(()->{busy=false;if(!isFinishing()&&!isDestroyed()){status(pin?"已收藏。":"已取消收藏。");show();}});
-            }catch(IOException failure){
-                runOnUiThread(()->{busy=false;error(failure.getMessage());
-                    if(failure instanceof PersonalStore.StaleDataException&&!isFinishing()&&!isDestroyed())show();});
+    private void saveFavorite(DialogInterface dialog, DataSelection selected, String glyph, boolean pin, long revision) {
+        if (activeFavorite == null || activeFavorite != dialog || !activeFavorite.isShowing()
+                || busy || !selected.current()) return;
+        busy = true;
+        closeFavoriteDialog();
+        io.execute(() -> {
+            try {
+                // A pause or panel replacement can happen while the worker waits for the store.
+                synchronized (selected.source) {
+                    if (selected.closed()) throw new SelectionChanged();
+                    selected.source.setFavorite(glyph, pin, revision);
+                }
+                runOnUiThread(() -> {
+                    busy = false;
+                    if (!selected.current()) return;
+                    status(pin ? "已收藏。" : "已取消收藏。");
+                    show();
+                });
+            } catch (SelectionChanged retired) {
+                runOnUiThread(() -> busy = false);
+            } catch (IOException failure) {
+                runOnUiThread(() -> {
+                    busy = false;
+                    if (!selected.current()) return;
+                    error(failure.getMessage());
+                    if (failure instanceof PersonalStore.StaleDataException) show();
+                });
             }
         });
     }
@@ -520,6 +582,7 @@ public final class PersonalActivity extends Activity {
 
     @Override protected void onPause() {
         ++preparationGeneration;
+        closeFavoriteDialog();
         if (activeDataPreview != null) {
             boolean exact = exactPreview != null;
             closeDataPreview();
@@ -539,6 +602,8 @@ public final class PersonalActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         foreground = true;
+        if (refreshFavorites != null && !exportClosed && !isFinishing() && !isDestroyed())
+            refreshFavorites.run();
         EntryDraft draft = pausedEntryDraft;
         pausedEntryDraft = null;
         if (draft != null && !isFinishing() && !isDestroyed()) openEntryEditor(draft);
@@ -728,6 +793,8 @@ public final class PersonalActivity extends Activity {
     }
     @Override protected void onDestroy() {
         exportClosed = true;
+        refreshFavorites = null;
+        closeFavoriteDialog();
         pendingReadOwner = null;
         pendingReadKind = 0;
         pendingExport = null;

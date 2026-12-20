@@ -88,6 +88,9 @@ final class PersonalPhraseAssociation implements AutoCloseable {
     // be forgotten if a later read happens to find the original caret again.
     private int checkingUndoCaret = -1;
     private int insertingFrom = -1;
+    // A callback can arrive before either worker read, or after both.
+    // Its old and new offsets may agree with each other but not the result.
+    private int requestedCaret = -1;
     // A single in-memory baseline distinguishes a selection notification from a text edit.
     private String observedText;
     private InputConnection observedOwner;
@@ -107,7 +110,7 @@ final class PersonalPhraseAssociation implements AutoCloseable {
     // cancellation stops later stages, but cannot interrupt an already-started IPC.
     private boolean workerCancelled(long id){return closed||id!=generation||Thread.currentThread().isInterrupted();}
     void clear(){insertingFrom=checkingUndoCaret=-1;observedText=null;observedOwner=null;selectionPending=selectionUnsettled=acknowledgedEdit=false;cancel(true);}
-    private void cancel(boolean dropUndo){main();if(dropUndo)undo=null;generation++;if(debounce!=null)handler.removeCallbacks(debounce);if(timeout!=null)handler.removeCallbacks(timeout);if(running!=null)running.cancel(true);cancelEnhancement();debounce=timeout=null;running=null;visible=null;host.show(null);}
+    private void cancel(boolean dropUndo){main();if(dropUndo)undo=null;requestedCaret=-1;generation++;if(debounce!=null)handler.removeCallbacks(debounce);if(timeout!=null)handler.removeCallbacks(timeout);if(running!=null)running.cancel(true);cancelEnhancement();debounce=timeout=null;running=null;visible=null;host.show(null);}
     void selectionChanged(int start,int end,boolean composing,boolean moved){
         main();
         boolean unsettled=start<0||start!=end||composing;
@@ -116,6 +119,7 @@ final class PersonalPhraseAssociation implements AutoCloseable {
         // A duplicate can disagree with the rendered suggestion even when
         // moved is false. Keep its source caret through the synchronous hide.
         int source = visible != null ? visible.snapshot.start : insertingFrom;
+        if (source < 0) source = requestedCaret;
         boolean staleSource = checkingUndoCaret < 0 && source >= 0 && start != source;
         boolean sourceEcho = !moved && !unsettled && start == insertingFrom;
         if (!sourceEcho) insertingFrom = -1;
@@ -127,7 +131,10 @@ final class PersonalPhraseAssociation implements AutoCloseable {
             checkingUndoCaret = -1;
         }
         // A conflict also invalidates an in-flight retract via generation.
-        if (!moved && !unsettled && !selectionUnsettled && !conflict && !staleSource) return;
+        if (!moved && !unsettled && !selectionUnsettled && !conflict && !staleSource) {
+            if (visible == null && checkingUndoCaret < 0 && insertingFrom < 0) requestedCaret = start;
+            return;
+        }
         selectionUnsettled=unsettled;selectionPending=true;
         if(selectionUnsettled){cancel(true);return;}
         request(start,null);
@@ -137,6 +144,7 @@ final class PersonalPhraseAssociation implements AutoCloseable {
     private void request(int notifiedCaret,Undo committed){
         main();long id=generation+1;cancel(false);
         if(generation!=id)return;
+        if (notifiedCaret >= 0) requestedCaret = notifiedCaret;
         if(closed||!host.allowed()){
             observedText=null;observedOwner=null;acknowledgedEdit=false;
             return;
@@ -190,13 +198,19 @@ final class PersonalPhraseAssociation implements AutoCloseable {
                 if(workerCancelled(id))return;
                 final SplitSelection.Snapshot captured=before;final PhraseData saved=data;final String result=suffix;final List<Choice> results=new ArrayList<>(choices);
                 handler.post(()->{if(!current(id,session,owner,language)||savedEnabled!=host.savedEnabled()||localEnabled!=host.localEnabled()||numericPanel!=host.numericPanel()||
-                        (selectionRequest&&cursorEnabled!=host.cursorEnabled()))return;if(SystemClock.elapsedRealtime()>deadline){cancel(false);return;}if(timeout!=null)handler.removeCallbacks(timeout);timeout=null;running=null;
+                        (selectionRequest&&cursorEnabled!=host.cursorEnabled()) || closed || generation != id) return;
+                    if (SystemClock.elapsedRealtime() > deadline) { cancel(false); return; }
+                    if (timeout != null) handler.removeCallbacks(timeout);
+                    timeout = null;
+                    running = null;
+                    if (captured != null && !caretMatches(captured)) return;
                     if(captured!=null){
                         observedText=captured.text;observedOwner=owner;observedSession=session;acknowledgedEdit=false;
                         if(!selectionRequest||(compare&&(editWithoutBaseline||(prior!=null&&!prior.equals(captured.text)))))selectionPending=false;
                     }
                     if(result==null||saved==null||saved.revision!=(savedEnabled?host.revision():0)){if(id==generation){visible=null;host.show(null);}return;}
                     if(!current(id,session,owner,language)||(selectionRequest&&cursorEnabled!=host.cursorEnabled()))return;
+                    if (closed || id != generation || !caretMatches(captured)) return;
                     Display base=new Display(id,saved.revision,session,owner,captured,language,results,numericPanel,selectionRequest&&cursorEnabled);
                     visible=base;
                     host.show(base);
@@ -208,6 +222,15 @@ final class PersonalPhraseAssociation implements AutoCloseable {
         boolean interactive=localEnabled&&(acknowledgedEdit||committed!=null||
                 (selectionRequest&&cursorEnabled));
         handler.postDelayed(debounce,interactive?48:120);
+    }
+
+    // Retry only the conflicting unanchored result. A request already
+    // bound to a notice rejects stale reads on its worker, without polling.
+    private boolean caretMatches(SplitSelection.Snapshot captured) {
+        if (requestedCaret < 0 || requestedCaret == captured.start) return true;
+        selectionPending = true;
+        request(requestedCaret, null);
+        return false;
     }
 
     private void cancelEnhancement() {
@@ -313,14 +336,19 @@ final class PersonalPhraseAssociation implements AutoCloseable {
         return current(id,selected.session,selected.owner,selected.language)&&revision(selected,choice)&&
                 current(id,selected.session,selected.owner,selected.language)&&selected.numericPanel==host.numericPanel()&&
                 (!selected.fromMovement||host.cursorEnabled())&&(!selected.enhanced||
-                !"模型下一词".equals(choice.label)||host.enhancementEnabled());
+                !"模型下一词".equals(choice.label)||host.enhancementEnabled()) && !closed && id == generation;
     }
     void accept(Display selected){accept(selected,selected==null?null:selected.choices.get(0));}
     void accept(Display selected,Choice choice){
         main();if(editing||selected==null||choice==null||selected!=visible||!selected.choices.contains(choice)||!selectionCurrent(selected,choice,selected.generation)){host.unavailable();return;}
         editing=true;try{
             SplitSelection.Snapshot now;try{now=host.read(selected.owner);}catch(RuntimeException refused){now=null;}
-            if(!selectionCurrent(selected,choice,selected.generation)||!WangshuIme.sameVoiceSnapshot(selected.snapshot,now)){host.unavailable();cancel(false);return;}
+            if (!selectionCurrent(selected, choice, selected.generation)
+                    || !WangshuIme.sameVoiceSnapshot(selected.snapshot, now)) {
+                if (generation == selected.generation && visible == selected) cancel(false);
+                host.unavailable();
+                return;
+            }
             insertingFrom = selected.snapshot.start;
             long next=generation+1;undo=null;cancel(false);
             // Hiding the old UI can synchronously change the editor/session.

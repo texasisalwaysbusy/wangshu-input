@@ -484,6 +484,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         std::optional<wangshu::clipboard_edit::Edit> undo;
         unsigned long long stamp, epoch, expires, observedEdit, notifications;
         bool prompt=false;
+        bool releasedBeforePrompt=false;
     };
     std::shared_ptr<BatchDelete> batchDelete;
     unsigned long long batchGeneration=0;
@@ -2878,7 +2879,13 @@ public:
         if(!eat)return E_POINTER;
         releaseInput(key);
         if(editorKeyClaim&&editorKeyClaim->key==key)editorKeyClaim.reset();
-        if(key==VK_BACK&&(batchBackDown||batchBackClaim)){*eat=TRUE;return S_OK;}
+        if(key==VK_BACK&&(batchBackDown||batchBackClaim)){
+            // An inquiry during key-down cannot authorize a later prompt.
+            if(batchDelete&&!batchDelete->undo&&!batchDelete->prompt)
+                batchDelete->releasedBeforePrompt=true;
+            *eat=TRUE;
+            return S_OK;
+        }
         if(key=='Z'){batchUndoClaim.reset();batchUndoDown=false;}
         if(voiceModifier(key)&&batchDelete&&!batchDelete->undo){clearBatchDelete();update();}
         if(uppercaseClaim&&uppercaseClaim->key==key)uppercaseClaim.reset();

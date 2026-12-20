@@ -37,6 +37,9 @@ if "private boolean voiceResultCurrent(" in text:
     signatures.extend(["private boolean voiceResultCurrent(", "private void dispatchVoiceCommit("])
 signatures.append("private boolean verifyVoiceTarget(")
 bodies = [namespace["take"](text, signature) for signature in signatures]
+if "private static final class ToolbarOpening" in text:
+    bodies.append(namespace["take"](text, "private static final class ToolbarOpening"))
+    bodies.append("private ToolbarOpening toolbarOpening;")
 # The harness uses only simple Han/ASCII boundaries; Android ICU runs in the APK.
 bodies = [body.replace("android.icu.text.BreakIterator", "java.text.BreakIterator") for body in bodies]
 insert = "insertVoiceReview(generation);" if "insertVoiceReview(long " in text else "insertVoiceReview();"

@@ -22,6 +22,7 @@ methods = [
     "private void startVoice(", "private void cancelVoice()", "private void copyVoiceReview(",
 ]
 methods += [sig for sig in (
+    "private static final class ToolbarOpening",
     "private static final class ToolbarVoice", "private boolean toolbarVoiceCurrent(",
     "private boolean acceptToolbarVoice(", "private boolean releaseDeviceRecognizer(",
     "private void failToolbarVoice(", "private void completeToolbarVoice(",
@@ -35,6 +36,8 @@ if "private void copyVoiceReview(long " in original:
 text = text.replace("/* COPY */", copy).replace("/* METHODS */", "\n".join(take(original, sig) for sig in methods))
 if "private ToolbarVoice toolbarVoice;" in original:
     text = text.replace("/* FIELDS */", "private ToolbarVoice toolbarVoice;")
+if "private static final class ToolbarOpening" in original:
+    text = text.replace("private ToolbarVoice toolbarVoice;", "private ToolbarVoice toolbarVoice; private ToolbarOpening toolbarOpening;")
 output.mkdir()
 temporary = output / "tmp"
 temporary.mkdir()

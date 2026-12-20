@@ -126,13 +126,18 @@
                     clearUppercase();
                     clearVoiceUndo();
                     clearCalculation();
-                    if (batchDelete == operation && popup && GetTickCount64() < operation->expires) {
+                    if (batchDelete == operation && !operation->releasedBeforePrompt &&
+                        popup && GetTickCount64() < operation->expires) {
                         status = BatchDeleteHint;
-                        operation->prompt = true;
                         update();
                         if (popup) UpdateWindow(popup);
-                        if (batchDelete == operation && popup && IsWindowVisible(popup) &&
-                            status == BatchDeleteHint && GetTickCount64() < operation->expires) return true;
+                        // Arm the release only after the preview has been shown.
+                        if (batchDelete == operation && !operation->releasedBeforePrompt &&
+                            popup && IsWindowVisible(popup) && status == BatchDeleteHint &&
+                            GetTickCount64() < operation->expires) {
+                            operation->prompt = true;
+                            return true;
+                        }
                     }
                 }
             } catch (...) {}

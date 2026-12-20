@@ -27,8 +27,9 @@ final class WangshuIme extends BaseService {
  EmojiPanel.Search emojiSearchView;
  void moveCandidatePage(int direction){}
  boolean hardware(char c){return onKeyDown(c==' '?KeyEvent.KEYCODE_SPACE:0,new KeyEvent(c));}
+ long voiceEditEpoch, voiceReviewRevision;
  String voiceConnectionId;
- void observeVoiceSelection(){} // Exercised with active voice tasks in VoiceSafetyChecks.
+ void observeVoiceSelection(boolean observed, EditorInfo info){} // Exercised with active voice tasks in VoiceSafetyChecks.
  static class VoiceEditChannel {static String connection(EditorInfo info){return null;}}
  SplitSelection.Snapshot preeditSnapshot;EntryField preeditField;InputConnection preeditOwner;final PreeditSelection preeditSelection=new PreeditSelection();boolean pendingCommitInFlight,candidateChoiceInFlight,inputEntryInFlight;final StringBuilder buffer=new StringBuilder();int inputSession,page;long shownGeneration,emojiSelectionRevision;boolean editing,phrasesOpen,password,numbers,math,suppressClipboardUntilChange;
  String[] current={};InputConnection connection;Runnable connectionHook;InputConnection getCurrentInputConnection(){InputConnection saved=connection;if(connectionHook!=null){Runnable r=connectionHook;connectionHook=null;r.run();}return saved;}

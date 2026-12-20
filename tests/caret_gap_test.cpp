@@ -94,6 +94,26 @@ int main(int argc, char** argv) {
     probe(true,u"ISO date: 2040-04",u"31",u"",u"*",true);
     probe(false,u"时间：24",u"09分",u"",u"*",true);
     probe(true,u"Time: 15",u"60",u"",u"*",true);
+    // Horizontal padding and one sentence terminator may follow a labelled
+    // value. Do not treat a longer line as a completed date or time.
+    probe(false,u"日期：2024",u"2月29日。",u"年",u"",true);
+    probe(false,u"日期：2028年6",u"30日\t ",u"月",u"",true);
+    probe(true,u"ISO date: 2026",u"11-07. \r\nnext",u"-",u"",true);
+    probe(true,u"ISO date: 2026-03",u"19! ",u"-",u"",true);
+    probe(false,u"时间：7",u"02分05秒？ ",u"时",u"",true);
+    probe(false,u"时间：08时55",u"04秒！",u"分",u"",true);
+    probe(true,u"Time: 22",u"09?",u":",u"",true);
+    probe(true,u"Time: 01:09",u"43.\t",u":",u"",true);
+    probe(true,u"Time: 07",u"09."+std::u16string(13,u' ')+u"\nnext",u":",u"",true);
+    probe(true,u"Time: 07",u"09."+std::u16string(14,u' ')+u"\nnext",u"",u"*",true);
+    probe(false,u"日期：2023",u"2月29日。",u"",u"*",true);
+    probe(true,u"Time: 01",u"60.",u"",u"*",true);
+    for (const auto& right : {u"09.5", u"09...", u"09. note", u"09 6", u"09 .", u"09Z",
+                              u"09.             x", u"09.             \t\n"}) {
+        probe(true,u"Time: 01",right,u"",u"*",true);
+    }
+    probe(true,u"Time: 01",u"09. ",u"",u"*");
+    probe(false,u"日期：2024",u"2月29日。",u"",u"*");
     std::cout << "contexts " << count << " failures " << failures << '\n';
     return failures ? 1 : 0;
 }

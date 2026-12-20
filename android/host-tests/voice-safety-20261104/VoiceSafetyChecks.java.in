@@ -4,7 +4,7 @@ import java.util.function.BooleanSupplier;
 
 /** Every editor string is a generated fixture. This is not Android or Chrome. */
 public final class WangshuIme extends VoiceContext {
-    private static final class EditorInfo {
+    static final class EditorInfo {
         int fieldId = 1, inputType = 1, imeOptions, actionId;
         String fieldName = "synthetic", packageName = "test", link;
     }
@@ -22,7 +22,14 @@ public final class WangshuIme extends VoiceContext {
         }
     }
 
-    private EditorInfo getCurrentInputEditorInfo() { return info; }
+    private Runnable afterInfo;
+    private EditorInfo getCurrentInputEditorInfo() {
+        EditorInfo result = info;
+        Runnable callback = afterInfo;
+        afterInfo = null;
+        if (callback != null) callback.run();
+        return result;
+    }
 
 
     static int passed,failed;
@@ -98,7 +105,17 @@ public final class WangshuIme extends VoiceContext {
         static final List<Task> created = new ArrayList<>();
         static class Task {final Listener listener;int starts,finishes,cancels;Runnable onCancel;Task(Object c,Listener l){listener=l;created.add(this);}void start(){starts++;}void finish(){finishes++;}void cancel(){cancels++;if(onCancel!=null){Runnable r=onCancel;onCancel=null;r.run();}}}
     }
-    static class SpeechRecognizer {int cancels,destroys;void cancel(){cancels++;}void destroy(){destroys++;}}
+    static class SpeechRecognizer {
+        static boolean isOnDeviceRecognitionAvailable(Object context) { return false; }
+        int cancels, destroys;
+        Runnable atDestroy;
+        void cancel() { cancels++; }
+        void destroy() {
+            destroys++;
+            if (atDestroy != null) atDestroy.run();
+        }
+    }
+    private boolean isInputViewShown() { return true; }
     private final StringBuilder buffer=new StringBuilder();private final Handler keyHandler=new Handler();
     private int inputSession=1,reviewSession=-1;private boolean password,math,reviewCanInsert=true;private long voiceEditEpoch;
     private int composingSession;
@@ -135,11 +152,21 @@ public final class WangshuIme extends VoiceContext {
     private TextView composition=new TextView();
     private final PreeditSelection preeditSelection=new PreeditSelection();
     private SplitSelection.Snapshot preeditSnapshot;
-    private Object preeditOwner, preeditField;
+    private Object preeditOwner;
+    private EntryField preeditField, keySurfaceField = new EntryField(info);
+    private int keySurfaceSession = inputSession;
+    private boolean suppressClipboardUntilChange;
+    static final class InputType {
+        static final int TYPE_MASK_CLASS = 15, TYPE_CLASS_NUMBER = 2;
+    }
+    private void retireInputTarget() { cancelVoice(); }
+    private void rebindInputSurface(int session) { keySurfaceSession = session; }
+    private void syncClipboard() { /* synthetic host has no clipboard */ }
     private int page;
     private long shownGeneration;
     static final class BackspaceGesture {enum Phase {BULK_PREVIEW} Phase phase(){return null;}}
     static final class Hooks {
+        void reset() {}
         void request(){}
         void selectionChanged(int s,int e,boolean c,boolean m){}
         void selection(int s,int e){}
@@ -520,18 +547,79 @@ public final class WangshuIme extends VoiceContext {
 
     // One selection callback is the only evidence of a temporary change.
     // The same connection, selection, text and old metadata are then reused.
-    static void transientVoiceScope() {
+    private boolean passwordType(int type) {
+        return type == 129;
+    }
+
+    private boolean passwordRouted;
+    private void resetFocusedInput(EditorInfo live) {
+        if (live == null || !passwordType(live.inputType))
+            throw new AssertionError("ordinary click must not reset the whole editor");
+        passwordRouted = true;
+        cancelVoice();
+    }
+
+    // Only the first metadata lookup sees the changed field. Also test
+    // a callback opening a replacement review during that lookup.
+    private static void clickReentry() {
+        for (String mode : new String[]{"same", "field", "null", "password", "replacement"}) {
+            for (boolean undo : new boolean[]{false, true}) {
+                WangshuIme h = subject();
+                Editor e = (Editor) h.connection;
+                if (undo) {
+                    e.ime = h;
+                    h.attemptVoiceCommit("voice", e, connectionSnapshot(e), h.inputSession);
+                } else {
+                    h.showVoiceReview("voice", "test", e, h.inputSession, true);
+                }
+                long original = h.voiceReviewRevision;
+                VoiceCommitUndo old = h.voiceUndo;
+                EditorInfo live = h.info;
+                h.info = new EditorInfo();
+                if (mode.equals("null")) h.info = null;
+                else if (mode.equals("password")) h.info.inputType = 129;
+                else if (!mode.equals("same")) h.info.fieldId++;
+                boolean replaced = mode.equals("replacement");
+                h.afterInfo = () -> {
+                    h.info = live;
+                    if (replaced) {
+                        h.cancelVoice();
+                        h.showVoiceReview("fresh", "test", e, h.inputSession, true);
+                    }
+                };
+                h.onViewClicked(false);
+                if (undo) h.undoVoiceInsertion(old, h.inputSession, e);
+                else h.insertVoiceReview(original);
+                boolean valid = mode.equals("same");
+                boolean safe = h.passwordRouted == mode.equals("password")
+                        && e.deletes == (undo && valid ? 1 : 0)
+                        && e.writes == (undo || valid ? 1 : 0)
+                        && e.text.equals(undo == valid ? "old|" : "old|voice")
+                        && (replaced ? "fresh".equals(h.voiceReview) : h.voiceReview == null);
+                check(safe, "first click " + mode + " undo=" + undo
+                        + " writes=" + e.writes + " deletes=" + e.deletes);
+                if (replaced) {
+                    h.insertVoiceReview(h.voiceReviewRevision);
+                    check(e.text.equals(undo ? "old|voicefresh" : "old|fresh"),
+                            "replacement review survives click undo=" + undo);
+                }
+            }
+        }
+    }
+
+    static void transientVoiceScope(String event) {
         for (String path : new String[]{"holding","waiting","review","undo","toolbar","system","dispatch",
                     "start-read","release-task","release-read"})
             for (String change : new String[]{"same","equal","unavailable","field","name","package",
                     "action","password","options","link","connection","disconnected"})
                 for (VoiceHoldController.RightAction side : new VoiceHoldController.RightAction[]{
                         VoiceHoldController.RightAction.KEEP_TEXT, VoiceHoldController.RightAction.NEWLINE}) {
+                    if (!event.equals("transient") && change.equals("password")) continue;
                     boolean valid = change.equals("same") || change.equals("equal");
                     boolean newline = side == VoiceHoldController.RightAction.NEWLINE;
                     WangshuIme h = subject();
                     Editor e = (Editor)h.connection;
-                    String label = "transient voice " + path + " " + change + " " + side;
+                    String label = event + " voice " + path + " " + change + " " + side;
                     String text = newline ? "voice\n" : "voice";
                     Runnable signal = () -> {
                         EditorInfo original = h.info;
@@ -551,8 +639,25 @@ public final class WangshuIme extends VoiceContext {
                         if (change.equals("disconnected")) h.connection = null;
                         int reads = e.reads;
                         try {
-                            h.onUpdateSelection(e.start,e.end,e.start,e.end,-1,-1);
+                            switch (event) {
+                                case "click" -> h.onViewClicked(false);
+                                case "start" -> h.onStartInputView(original, false);
+                                case "restart" -> {
+                                    EditorInfo delayed = h.info;
+                                    InputConnection swapped = h.connection;
+                                    h.info = original;
+                                    h.connection = bound;
+                                    h.onViewStart = () -> {
+                                        h.info = delayed;
+                                        h.connection = swapped;
+                                    };
+                                    h.onStartInputView(original, true);
+                                }
+                                case "window" -> h.refreshInputProtection(null);
+                                default -> h.onUpdateSelection(e.start,e.end,e.start,e.end,-1,-1);
+                            }
                         } finally {
+                            h.onViewStart = null;
                             h.info = original;
                             h.connection = bound;
                         }
@@ -740,12 +845,221 @@ public final class WangshuIme extends VoiceContext {
             check(fired[0]&&e.writes==0&&h.voiceReview==null,"AFTER-READ "+moment);
         }
     }
+    // Return to the original metadata/handle before a pending result is delivered.
+    private static void observeTemporaryTarget(WangshuIme h, String change, boolean start) {
+        EditorInfo before = h.info;
+        InputConnection owner = h.connection;
+        h.info = new EditorInfo();
+        if (change.equals("field")) h.info.fieldId++;
+        if (change.equals("connection")) h.connection = new Editor();
+        try {
+            if (start) h.onStartInputView(before, true);
+            else h.onViewClicked(false);
+        } finally {
+            h.info = before;
+            h.connection = owner;
+        }
+    }
+
+    private static void toolbarTransition() {
+        for (boolean start : new boolean[]{false, true}) {
+            for (String change : new String[]{"equal", "field", "connection"}) {
+                for (String phase : new String[]{"open", "destroy", "delivery", "review"}) {
+                    WangshuIme h = subject();
+                    Editor editor = (Editor) h.connection;
+                    ToolbarVoice capture = new ToolbarVoice(editor,h.inputSession,VoiceResultPolicy.RAW);
+                    h.toolbarVoice = capture;
+                    boolean[] observed = {false};
+                    Runnable switchField = () -> {
+                        observed[0] = true;
+                        observeTemporaryTarget(h, change, start);
+                    };
+                    boolean valid = change.equals("equal");
+                    if (phase.equals("open")) {
+                        h.onConnection = switchField;
+                        h.startBundledVoice(capture);
+                        OfflineVoice.Task task = OfflineVoice.created.get(OfflineVoice.created.size() - 1);
+                        task.listener.partial("draft");
+                        check(observed[0] && task.starts == (valid ? 1 : 0)
+                                && h.voiceState.equals(valid ? "draft" : ""),
+                                "toolbar startup " + start + " " + change + " starts=" + task.starts);
+                        task.listener.result("voice");
+                    } else {
+                        SpeechRecognizer recognizer = new SpeechRecognizer();
+                        h.recognizer = recognizer;
+                        recognizer.atDestroy = () -> {
+                            if (phase.equals("destroy")) switchField.run();
+                            else if (phase.equals("delivery")) h.onConnection = switchField;
+                            else h.onConnection = () -> h.onConnection = switchField;
+                        };
+                        h.completeToolbarVoice(capture, "voice");
+                        check(recognizer.destroys == 1 && h.recognizer == null,
+                                "toolbar device release " + start + " " + change + " " + phase);
+                    }
+                    boolean correctReview = valid ? "voice".equals(h.voiceReview) : h.voiceReview == null;
+                    h.insertVoiceReview(h.voiceReviewRevision);
+                    check(observed[0] && correctReview && h.toolbarVoice == null
+                            && editor.writes == (valid ? 1 : 0) && editor.deletes == 0
+                            && editor.text.equals(valid ? "old|voice" : "old|"),
+                            "toolbar retirement " + phase + " " + start + " " + change
+                            + " review=" + correctReview + " writes=" + editor.writes);
+                }
+            }
+        }
+    }
+
+    // A mismatch is already visible before the next editor lookup.
+    private static void dispatchDuringMismatch() {
+        for (boolean start : new boolean[]{false,true}) {
+            for (String path : new String[]{"undo","review","result"}) {
+                for (boolean changed : new boolean[]{false,true}) {
+                    WangshuIme h = subject();
+                    Editor editor = (Editor) h.connection;
+                    boolean undo = path.equals("undo");
+                    Runnable deliver;
+                    if (undo) {
+                        editor.ime = h;
+                        h.attemptVoiceCommit("voice", editor, connectionSnapshot(editor), h.inputSession);
+                        VoiceCommitUndo ticket = h.voiceUndo;
+                        deliver = () -> h.undoVoiceInsertion(ticket, h.inputSession, editor);
+                    } else if (path.equals("review")) {
+                        h.showVoiceReview("voice", "test", editor,h.inputSession,true);
+                        long revision = h.voiceReviewRevision;
+                        deliver = () -> h.insertVoiceReview(revision);
+                    } else {
+                        VoiceHoldController.Token token = hold(h,VoiceHoldController.RightAction.KEEP_TEXT);
+                        OfflineVoice.Task task = h.heldVoice.task;
+                        h.voiceHold.up(token,1,220,20,700);
+                        deliver = () -> task.listener.result("voice");
+                    }
+                    EditorInfo original = h.info;
+                    h.info = new EditorInfo();
+                    if (changed) h.info.fieldId++;
+                    h.afterInfo = () -> h.info = original;
+                    h.onConnection = deliver;
+                    if (start) h.onStartInputView(original, true);
+                    else h.onViewClicked(false);
+                    h.onConnection = null;
+                    deliver.run();
+                    check(editor.deletes == (undo && !changed ? 1 : 0)
+                            && editor.writes == (undo || !changed ? 1 : 0) && h.voiceReview == null
+                            && editor.text.equals(undo == !changed ? "old|" : "old|voice"),
+                            "nested after mismatch " + start + " " + path + " " + changed
+                            + " writes=" + editor.writes + " deletes=" + editor.deletes);
+                }
+            }
+        }
+    }
+    private Runnable duringFinish;
+    private boolean finishRaw() {
+        if (duringFinish != null) duringFinish.run();
+        return true;
+    }
+    static class Intent {
+        static final int FLAG_ACTIVITY_NEW_TASK = 1;
+        Intent(Object context, Class<?> target) { throw new AssertionError("unexpected settings launch"); }
+        Intent addFlags(int flags) { return this; }
+    }
+    static class SettingsActivity {}
+    private void startActivity(Intent intent) { throw new AssertionError("unexpected launch"); }
+    private void startDeviceVoice(ToolbarVoice capture) { throw new AssertionError("test uses bundled voice"); }
+
+    private static void beforeToolbarCapture() {
+        for (boolean start : new boolean[]{false, true}) {
+            for (String change : new String[]{"equal", "field", "connection"}) {
+                for (String phase : new String[]{"initial", "scope", "finish", "last"}) {
+                    WangshuIme h = subject();
+                    Editor editor = (Editor) h.connection;
+                    boolean[] observed = {false};
+                    Runnable switchField = () -> {
+                        observed[0] = true;
+                        observeTemporaryTarget(h, change, start);
+                    };
+                    if (phase.equals("initial")) h.onConnection = switchField;
+                    if (phase.equals("scope")) h.onConnection = () -> h.onConnection = switchField;
+                    if (phase.equals("finish")) h.duringFinish = switchField;
+                    if (phase.equals("last")) h.duringFinish = () -> h.onConnection = switchField;
+                    h.startVoice();
+                    boolean valid = change.equals("equal");
+                    OfflineVoice.Task task = h.offlineTask;
+                    check(observed[0] && (valid ? task != null && task.starts == 1
+                            : task == null && h.toolbarVoice == null) && editor.writes == 0,
+                            "toolbar preflight " + phase + " " + start + " " + change
+                            + " started=" + (task != null));
+                }
+            }
+        }
+    }
+    private static void toolbarReplacement() {
+        for (boolean start : new boolean[]{false, true}) {
+            WangshuIme h = subject();
+            h.duringFinish = () -> observeTemporaryTarget(h, "connection", start);
+            h.startVoice();
+            h.duringFinish = null;
+            h.startVoice();
+            OfflineVoice.Task retry = h.offlineTask;
+            check(retry != null && retry.starts == 1 && retry.finishes == 0,
+                    "toolbar retry after observed switch " + start);
+            if (retry == null) continue;
+            retry.listener.partial("draft");
+            observeTemporaryTarget(h, "connection", start);
+            retry.listener.partial("obsolete");
+            retry.listener.result("obsolete");
+            check(retry.cancels == 1 && h.voiceState.isEmpty() && h.voiceReview == null
+                    && h.offlineTask == null, "retire toolbar preview once " + start);
+        }
+        WangshuIme retryAfterReview = subject();
+        retryAfterReview.showVoiceReview("prior", "test", retryAfterReview.connection,
+                retryAfterReview.inputSession, true);
+        retryAfterReview.duringFinish = retryAfterReview::cancelVoice;
+        retryAfterReview.startVoice();
+        check(retryAfterReview.voiceReview == null && retryAfterReview.offlineTask != null,
+                "explicit recording after retiring a prior review");
+        for (String replacement : new String[]{"cancel", "review", "held"}) {
+            WangshuIme h = subject();
+            h.duringFinish = () -> {
+                if (replacement.equals("cancel")) h.cancelVoice();
+                if (replacement.equals("review"))
+                    h.showVoiceReview("fresh", "test", h.connection, h.inputSession, true);
+                if (replacement.equals("held")) hold(h, VoiceHoldController.RightAction.KEEP_TEXT);
+            };
+            h.startVoice();
+            check(h.offlineTask == null && h.toolbarVoice == null
+                    && (replacement.equals("held") == (h.heldVoice != null))
+                    && (replacement.equals("review") == "fresh".equals(h.voiceReview)),
+                    "retired toolbar preflight preserves " + replacement);
+        }
+        WangshuIme h = subject();
+        SpeechRecognizer previous = new SpeechRecognizer();
+        h.toolbarVoice = new ToolbarVoice(h.connection, h.inputSession, VoiceResultPolicy.RAW);
+        h.recognizer = previous;
+        previous.atDestroy = () -> {
+            h.cancelVoice();
+            h.startVoice();
+            h.offlineTask.listener.partial("fresh");
+        };
+        h.completeToolbarVoice(h.toolbarVoice, "old");
+        check(previous.destroys == 1 && h.voiceReview == null && "fresh".equals(h.voiceState)
+                && h.offlineTask.cancels == 0, "nested toolbar preview survives old device release");
+    }
     public static void main(String[] args){
+        toolbarReplacement();
+        beforeToolbarCapture();
+        toolbarTransition();
+        dispatchDuringMismatch();
         nestedReadback();
-        transientVoiceScope();
+        for (String event : new String[]{"transient", "click", "start", "restart", "window"})
+            transientVoiceScope(event);
+        clickReentry();
         nestedVoiceScope();
         voiceNoticeRaces();
         reusedHold();
         ownership();startRaces();snapshots();toolbar();gestures();commitFaults();additionalRaces();System.out.println("RESULT pass="+passed+" fail="+failed+"; synthetic host only, Android/Chrome/microphone NOT_RUN");if(failed>0)System.exit(1);}
 }
-class VoiceContext {public void onUpdateSelection(int a,int b,int c,int d,int e,int f){}static class Metrics {float density=1;}static class Resources {Metrics getDisplayMetrics(){return new Metrics();}}Resources getResources(){return new Resources();}}
+class VoiceContext {
+    public void onViewClicked(boolean changed) {}
+    Runnable onViewStart;
+    public void onStartInputView(WangshuIme.EditorInfo info, boolean restarting) {
+        if (onViewStart != null) onViewStart.run();
+    }
+    public void onUpdateSelection(int a,int b,int c,int d,int e,int f){}static class Metrics {float density=1;}static class Resources {Metrics getDisplayMetrics(){return new Metrics();}}Resources getResources(){return new Resources();}}

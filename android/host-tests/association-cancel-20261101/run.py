@@ -58,7 +58,13 @@ depth, end = 1, opening + 1
 while depth:
     depth += (ime[end] == '{') - (ime[end] == '}')
     end += 1
-files['org/wangshu/ime/WangshuIme.java'] = 'package org.wangshu.ime; final class WangshuIme {\n' + ime[start:end] + '\n}\n'
+# Exercise the same dispatch as onUpdateSelection, including duplicate notices.
+selection = ime[ime.index('public void onUpdateSelection('):]
+dispatch = selection[selection.index('if (mathAssociation != null'):selection.index('editorActions.selection(')]
+assert dispatch.count('mathAssociation') == 2 and dispatch.count('phraseAssociation') == 2
+signature = ('static void dispatch(PersonalPhraseAssociation phraseAssociation, MathAssociation mathAssociation, '
+             'int newStart, int newEnd, boolean composing, boolean moved, boolean compositionChanged)')
+files['org/wangshu/ime/WangshuIme.java'] = 'package org.wangshu.ime; final class WangshuIme {\n' + ime[start:end] + '\n' + signature + ' {\n' + dispatch + '}\n}\n'
 paths = []
 for name, value in files.items():
     path = generated / name
