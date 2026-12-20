@@ -145,11 +145,36 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     private EntryField voiceField;
     private String voiceConnectionId;
 
+    private static boolean passwordType(int inputType) {
+        int type = inputType & InputType.TYPE_MASK_CLASS;
+        int variation = inputType & InputType.TYPE_MASK_VARIATION;
+        return (type == InputType.TYPE_CLASS_TEXT
+                && (variation == InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    || variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                    || variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD))
+                || (type == InputType.TYPE_CLASS_NUMBER && variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+    }
+
+    // View callbacks and the live editor can disagree while focus changes.
+    // A password hint takes effect immediately. Only a new input session
+    // may restore ordinary composition and personalized data access.
+    private void protectInputType(EditorInfo info) {
+        if (info == null || !passwordType(info.inputType)) return;
+        password = true;
+        numbers = (info.inputType & InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_NUMBER;
+        math = false;
+        suppressClipboardUntilChange = true;
+    }
+
     @Override public void onStartInput(EditorInfo info, boolean restarting) {
         int session = ++inputSession;
         voiceConnectionId = null;
         voiceField = null;
         EntryField opening = new EntryField(info);
+        int type = opening.type & InputType.TYPE_MASK_CLASS;
+        password = passwordType(opening.type);
+        numbers = type == InputType.TYPE_CLASS_NUMBER || type == InputType.TYPE_CLASS_PHONE;
+        if (password) suppressClipboardUntilChange = true;
         clearEmojiSearch();
         discardPreedit();
         preeditSelection.reset(info.initialSelStart, info.initialSelEnd);
@@ -166,14 +191,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         editorActions.reset();
         cancelVoice();
         if (session != inputSession) return;
-        int type = opening.type & InputType.TYPE_MASK_CLASS;
-        int variation = opening.type & InputType.TYPE_MASK_VARIATION;
-        password = (type == InputType.TYPE_CLASS_TEXT
-                && (variation == InputType.TYPE_TEXT_VARIATION_PASSWORD
-                    || variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-                    || variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD))
-                || (type == InputType.TYPE_CLASS_NUMBER && variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD);
-        numbers = type == InputType.TYPE_CLASS_NUMBER || type == InputType.TYPE_CLASS_PHONE;
+        protectInputType(getCurrentInputEditorInfo());
         math = false;
         if (voiceHold != null) voiceHold.bindInputSession(session);
         if (session != inputSession) return;
@@ -224,9 +242,11 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
 
     @SuppressWarnings("deprecation")
     @Override public void onViewClicked(boolean focusChanged) {
-        // Some hosts omit this hint. A click without a focus change is not
-        // evidence that the connection or the local composition has changed.
-        if (!focusChanged) return;
+        // A click alone does not invalidate local composition. A newly
+        // sensitive live editor does, even if the focus hint was omitted.
+        EditorInfo live = getCurrentInputEditorInfo();
+        if (!focusChanged && (password || live == null || !passwordType(live.inputType))) return;
+        protectInputType(live);
         int session = ++inputSession;
         editing = false;
         phrasesOpen = false;
@@ -236,8 +256,22 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         rebindInputSurface(session);
     }
 
+    // The framework can update live metadata inside the view callback.
+    // Return the session we expected, not one started by a nested callback.
+    private int refreshInputProtection(EditorInfo hint) {
+        boolean wasPassword = password;
+        protectInputType(hint);
+        protectInputType(getCurrentInputEditorInfo());
+        if (wasPassword || !password || keySurfaceSession != inputSession) return inputSession;
+        int session = ++inputSession;
+        editorActions.reset();
+        retireInputTarget();
+        return session;
+    }
+
     @Override public void onStartInputView(EditorInfo info, boolean restarting) {
-        int session = inputSession;
+        int session = refreshInputProtection(info);
+        if (inputSession != session) return;
         EntryField previous = preeditField != null ? preeditField : keySurfaceField;
         if (keySurfaceSession == session && previous != null && !previous.matches(info)) {
             session = ++inputSession;
@@ -246,6 +280,8 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             if (inputSession != session) return;
         }
         super.onStartInputView(info, restarting);
+        if (inputSession != session) return;
+        session = refreshInputProtection(info);
         if (inputSession != session) return;
         // A transition can keep the window open and reuse the same view.
         if (keySurfaceSession != session) rebindInputSurface(session);
@@ -279,6 +315,8 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     }
     @Override public void onWindowShown(){
         super.onWindowShown();
+        int session = refreshInputProtection(null);
+        if (inputSession != session) return;
         loadVoiceHoldSettings();
         clearCandidatePages();
         if(voiceHold!=null&&getCurrentInputConnection()!=null)voiceHold.bindInputSession(inputSession);
@@ -1031,7 +1069,11 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     }
     public void close(){phrasesOpen=false;personalPanel.resetSplit();rebuild();}
     public void redraw(){rebuild();}
-    public boolean privateInput(){EditorInfo info=getCurrentInputEditorInfo();return password||info==null||(info.imeOptions&EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING)!=0;}
+    public boolean privateInput() {
+        EditorInfo info = getCurrentInputEditorInfo();
+        return password || info == null || passwordType(info.inputType)
+                || (info.imeOptions & EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0;
+    }
     public SplitSelection.Snapshot snapshot(){try{return snapshotFrom(getCurrentInputConnection());}catch(RuntimeException unavailable){return null;}}
     private SplitSelection.Snapshot snapshotFrom(InputConnection connection,boolean... unsafeBoundary) {
         try {
@@ -1117,7 +1159,41 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     }
     private void clipboardChanged(){if(privateInput()){suppressClipboardUntilChange=true;return;}suppressClipboardUntilChange=false;lastClipboardText=null;captureClipboard(false);}
     private boolean clipboardCaptureCurrent(boolean requested,int session,ClipboardManager manager,Object ticket,Object listener){if(manager==null||manager!=clipboardManager||session!=inputSession||suppressClipboardUntilChange)return false;if(!requested&&(!clipboardListening||ticket==null||listener==null||ticket!=clipboardRegistration||listener!=clipboardListener))return false;if(!isInputViewShown()||!getSharedPreferences("clipboard",0).getBoolean("enabled",false)||privateInput()||!AppPreferences.writable(this))return false;return session==inputSession&&manager==clipboardManager&&!suppressClipboardUntilChange&&(requested||(clipboardListening&&ticket==clipboardRegistration&&listener==clipboardListener));}
-    private void captureClipboard(boolean userRequested){int session=inputSession;ClipboardManager manager=clipboardManager;Object ticket=clipboardRegistration,listener=clipboardListener;try{if(!clipboardCaptureCurrent(userRequested,session,manager,ticket,listener))return;ClipboardStore store=ClipboardStore.get(this);if(!clipboardCaptureCurrent(userRequested,session,manager,ticket,listener))return;android.content.ClipData clip=manager.getPrimaryClip();if(!clipboardCaptureCurrent(userRequested,session,manager,ticket,listener))return;String value=ClipboardStore.allowedText(clip,true,false);int days=getSharedPreferences("clipboard",0).getInt("days",7);if(!clipboardCaptureCurrent(userRequested,session,manager,ticket,listener))return;if(value!=null&&!value.equals(lastClipboardText)){if(store.add(value,System.currentTimeMillis(),days)){if(clipboardCaptureCurrent(userRequested,session,manager,ticket,listener)){lastClipboardText=value;if(phrasesOpen)rebuild();}}else if(phrasesOpen)toast("历史已满且全部置顶，请先取消置顶或删除一条");}}catch(ClipboardStore.UnconfirmedSaveException blocked){if(!clipboardPausedWarned){clipboardPausedWarned=true;toast(blocked.getMessage());}}catch(Exception ignored){/* unavailable clipboard: no reset, no logging of contents */}}
+    private void captureClipboard(boolean userRequested) {
+        int session = inputSession;
+        ClipboardManager manager = clipboardManager;
+        Object ticket = clipboardRegistration, listener = clipboardListener;
+        try {
+            if (!clipboardCaptureCurrent(userRequested, session, manager, ticket, listener)) return;
+            ClipboardStore store = ClipboardStore.get(this);
+            if (!clipboardCaptureCurrent(userRequested, session, manager, ticket, listener)) return;
+            android.content.ClipData clip = manager.getPrimaryClip();
+            if (!clipboardCaptureCurrent(userRequested, session, manager, ticket, listener)) return;
+            String value = ClipboardStore.allowedText(clip, true, false);
+            int reviewedDays = getSharedPreferences("clipboard", 0).getInt("days", 7);
+            if (!clipboardCaptureCurrent(userRequested, session, manager, ticket, listener)) return;
+            if (value == null || value.equals(lastClipboardText)) return;
+            boolean stored = AppPreferences.withClipboardPolicy(this, true, days -> {
+                // The final session check above can reenter settings. Never prune
+                // with an old window or silently retry a stale capture.
+                if (days != reviewedDays) throw new java.io.IOException("剪贴板期限已改变");
+                return store.add(value, System.currentTimeMillis(), days);
+            });
+            if (stored) {
+                if (clipboardCaptureCurrent(userRequested, session, manager, ticket, listener)) {
+                    lastClipboardText = value;
+                    if (phrasesOpen) rebuild();
+                }
+            } else if (phrasesOpen) toast("历史已满且全部置顶，请先取消置顶或删除一条");
+        } catch (ClipboardStore.UnconfirmedSaveException blocked) {
+            if (!clipboardPausedWarned) {
+                clipboardPausedWarned = true;
+                toast(blocked.getMessage());
+            }
+        } catch (Exception ignored) {
+            // Unavailable clipboard: no reset, logging of contents or automatic retry.
+        }
+    }
     // Keyboard helpers may append punctuation/text only if the original scope
     // survived selection. chooseBound itself reports the established insertion.
     private boolean choose(int index){

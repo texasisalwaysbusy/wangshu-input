@@ -40,18 +40,16 @@ final class PersonalPanel {
         try { return AppPreferences.writable(c); }
         catch (RuntimeException unavailable) { return false; }
     }
-    private int retentionDays() throws java.io.IOException {
-        if (!historyReady()) throw new java.io.IOException("剪贴板设置暂时无法核对");
-        try { return AppPreferences.open(c, "clipboard").getInt("days", 7); }
-        catch (RuntimeException unavailable) { throw new java.io.IOException(unavailable); }
-    }
     // An existing history row remains usable when recording is off. Its position is not its identity.
     private final class EntryRef {
         final ClipboardStore history;
         final String id,text;
         EntryRef(ClipboardStore history,String id,String text){this.history=history;this.id=id;this.text=text;}
         void check()throws java.io.IOException {
-            if(history!=null)check(retentionDays());
+            if (history != null) AppPreferences.withClipboardPolicy(c, false, days -> {
+                check(days);
+                return null;
+            });
         }
         void check(int days)throws java.io.IOException {
             history.requireVisible(id,text,System.currentTimeMillis(),days);
@@ -60,9 +58,10 @@ final class PersonalPanel {
             if(history==null)return owner;
             return host.bindClipboard(owner,()->{
                 try{
-                    int days=retentionDays();
-                    history.checkLive(id,text,System.currentTimeMillis(),days);
-                    return true;
+                    return AppPreferences.withClipboardPolicy(c, false, days -> {
+                        history.checkLive(id, text, System.currentTimeMillis(), days);
+                        return true;
+                    });
                 }catch(java.io.IOException|RuntimeException changed){return false;}
             });
         }
@@ -116,7 +115,13 @@ final class PersonalPanel {
                         generation!=viewGeneration||clearPreview!=preview)return;
                 clearPreview=null;
                 if (!historyReady()) { host.redraw(); return; }
-                try{ClipboardStore.get(c).confirmClear(preview);}
+                try {
+                    ClipboardStore history = ClipboardStore.get(c);
+                    AppPreferences.withClipboardPolicy(c, false, days -> {
+                        history.confirmClear(preview);
+                        return null;
+                    });
+                }
                 catch(java.io.IOException error){failure(error);}
                 host.redraw();
             });
@@ -126,7 +131,9 @@ final class PersonalPanel {
         ScrollView scroll=new ScrollView(c);LinearLayout list=column();scroll.addView(list);panel.addView(scroll,new LinearLayout.LayoutParams(-1,dp(compact?100:180)));
         try{
             ClipboardStore history=phrases?null:ClipboardStore.get(c);
-            JSONArray items=phrases?PersonalStore.get(c).snapshot().getJSONArray("phrases"):history.list(System.currentTimeMillis(),retentionDays());
+            JSONArray items = phrases ? PersonalStore.get(c).snapshot().getJSONArray("phrases")
+                    : AppPreferences.withClipboardPolicy(c, false,
+                            days -> history.list(System.currentTimeMillis(), days));
             if(!phrases&&!AppPreferences.open(c,"clipboard").getBoolean("enabled",false))text(list,"历史记录已关闭，已有条目仍可管理。可在下方设置中主动开启。");
             if(items.length()==0)text(list,phrases?"还没有常用语，点击右上角＋添加。":"暂无保存的历史。只有开启记录后才保存纯文本。");
             for(int i=0;i<items.length();i++){JSONObject item=items.getJSONObject(i);String value=item.getString("text");final int index=i;String id=phrases?"":item.getString("id");boolean pin=!phrases&&item.getBoolean("pinned");
@@ -143,11 +150,13 @@ final class PersonalPanel {
                     action(first,pin?"取消置顶":"置顶",1,48,()->{
                         if (!current(generation, editorOwner)) return;
                         try {
-                            int days=retentionDays();
-                            synchronized(history){
-                                source.check(days);
-                                history.pin(id,value,!pin);
-                            }
+                            AppPreferences.withClipboardPolicy(c, false, days -> {
+                                synchronized (history) {
+                                    source.check(days);
+                                    history.pin(id,value,!pin);
+                                }
+                                return null;
+                            });
                             host.redraw();
                         } catch (Exception e) { failure(e); }
                     });
@@ -160,11 +169,13 @@ final class PersonalPanel {
                     try {
                         if (phraseRow) PersonalStore.get(c).remove("phrases",index,item);
                         else {
-                            int days=retentionDays();
-                            synchronized(history){
-                                source.check(days);
-                                history.remove(id,value,pin);
-                            }
+                            AppPreferences.withClipboardPolicy(c, false, days -> {
+                                synchronized (history) {
+                                    source.check(days);
+                                    history.remove(id,value,pin);
+                                }
+                                return null;
+                            });
                         }
                         host.redraw();
                     } catch (Exception e) { failure(e); }

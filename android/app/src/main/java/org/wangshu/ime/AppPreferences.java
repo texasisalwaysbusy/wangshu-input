@@ -155,6 +155,31 @@ final class AppPreferences {
         }
     }
     static boolean writable(Context context){synchronized(LOCK){return ((Group)open(context,LEGACY[0])).store.writable();}}
+    interface ClipboardOperation<T> {
+        T run(int days) throws IOException;
+    }
+
+    // A background restore can publish a new retention policy. Serialize the
+    // confirmed policy read and the history operation in that order. Callers
+    // must not hold a history monitor or call the host/OS clipboard from here.
+    static <T> T withClipboardPolicy(Context context, boolean recording,
+                                     ClipboardOperation<T> operation) throws IOException {
+        synchronized (LOCK) {
+            final int days;
+            try {
+                Group group = (Group) open(context, "clipboard");
+                if (!group.store.writable() || (recording && !group.getBoolean("enabled", false)))
+                    throw new IOException("剪贴板设置暂时无法核对");
+                days = group.getInt("days", 7);
+            } catch (RuntimeException unavailable) {
+                throw new IOException("无法核对剪贴板保存期限，请检查设置后再试。", unavailable);
+            }
+            if (days != 1 && days != 7 && days != 30)
+                throw new IOException("剪贴板保存期限无效");
+            return operation.run(days);
+        }
+    }
+
     private static void notifySafely(Runnable callback){try{callback.run();}catch(RuntimeException unavailable){/* Committed state is still authoritative. */}}
     private static void put(SharedPreferences.Editor editor,String key,Object value){
         if(value==null)editor.remove(key);else if(value instanceof String)editor.putString(key,(String)value);

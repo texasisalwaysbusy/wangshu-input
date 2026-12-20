@@ -113,6 +113,10 @@ final class PersonalPhraseAssociation implements AutoCloseable {
         boolean unsettled=start<0||start!=end||composing;
         // A pre-write read may echo the original position. Once an ACK or
         // another notification arrives, the old position is no longer valid.
+        // A duplicate can disagree with the rendered suggestion even when
+        // moved is false. Keep its source caret through the synchronous hide.
+        int source = visible != null ? visible.snapshot.start : insertingFrom;
+        boolean staleSource = checkingUndoCaret < 0 && source >= 0 && start != source;
         boolean sourceEcho = !moved && !unsettled && start == insertingFrom;
         if (!sourceEcho) insertingFrom = -1;
         // moved compares successive host reports. Compare the undo anchor too.
@@ -123,7 +127,7 @@ final class PersonalPhraseAssociation implements AutoCloseable {
             checkingUndoCaret = -1;
         }
         // A conflict also invalidates an in-flight retract via generation.
-        if(!moved&&!unsettled&&!selectionUnsettled&&!conflict)return;
+        if (!moved && !unsettled && !selectionUnsettled && !conflict && !staleSource) return;
         selectionUnsettled=unsettled;selectionPending=true;
         if(selectionUnsettled){cancel(true);return;}
         request(start,null);
@@ -317,6 +321,7 @@ final class PersonalPhraseAssociation implements AutoCloseable {
         editing=true;try{
             SplitSelection.Snapshot now;try{now=host.read(selected.owner);}catch(RuntimeException refused){now=null;}
             if(!selectionCurrent(selected,choice,selected.generation)||!WangshuIme.sameVoiceSnapshot(selected.snapshot,now)){host.unavailable();cancel(false);return;}
+            insertingFrom = selected.snapshot.start;
             long next=generation+1;undo=null;cancel(false);
             // Hiding the old UI can synchronously change the editor/session.
             if(!selectionCurrent(selected,choice,next)){host.unavailable();return;}
@@ -325,7 +330,10 @@ final class PersonalPhraseAssociation implements AutoCloseable {
             boolean accepted;
             // A successful insert can issue a synchronous selection ACK and
             // textEdited() can refresh generation before the insert returns.
-            insertingFrom = selected.snapshot.start;
+            if (insertingFrom != selected.snapshot.start) {
+                host.unavailable();
+                return;
+            }
             checkingUndoCaret = insertingFrom + choice.suffix.length();
             try{accepted=host.insert(selected.owner,selected.session,selected.snapshot,
                     ()->selectionCurrent(selected,choice,next),choice.suffix);}

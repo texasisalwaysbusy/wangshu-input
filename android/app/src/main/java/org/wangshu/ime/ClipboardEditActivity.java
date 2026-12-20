@@ -22,16 +22,6 @@ public final class ClipboardEditActivity extends Activity {
 
     @Override public android.content.SharedPreferences getSharedPreferences(String name,int mode){return AppPreferences.managed(name)?AppPreferences.open(this,name):super.getSharedPreferences(name,mode);}
 
-    private int retentionDays() throws java.io.IOException {
-        try {
-            if (AppPreferences.writable(this))
-                return getSharedPreferences("clipboard", 0).getInt("days", 7);
-        } catch (ClassCastException | IllegalStateException unavailable) {
-            // Never fall back to a longer retention period when the policy cannot be read.
-        }
-        throw new java.io.IOException("无法核对剪贴板保存期限，请检查设置后再试。");
-    }
-
     private int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -54,7 +44,8 @@ public final class ClipboardEditActivity extends Activity {
     private void openEditor(String id, boolean fresh) {
         final String original;
         try {
-            original = ClipboardStore.get(this).textForEdit(id, retentionDays());
+            ClipboardStore source = ClipboardStore.get(this);
+            original = AppPreferences.withClipboardPolicy(this, false, days -> source.textForEdit(id, days));
         } catch (java.io.IOException | RuntimeException failure) {
             if (heldDraft != null && reviewedEntry != null) showDeferred(id);
             else unavailable(failure);
@@ -83,7 +74,11 @@ public final class ClipboardEditActivity extends Activity {
             }
             try{
                 ClipboardStore history = ClipboardStore.get(this);
-                history.edit(id, original, input.getText().toString(), retentionDays());
+                String updated = input.getText().toString();
+                AppPreferences.withClipboardPolicy(this, false, days -> {
+                    history.edit(id, original, updated, days);
+                    return null;
+                });
             } catch (ClipboardStore.StaleEntryException stale) {
                 if (foregroundSave == owner && !isFinishing() && !isDestroyed())
                     input.setError("条目已到期或改变。草稿已保留，请重新打开历史后核对。");

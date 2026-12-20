@@ -15,7 +15,10 @@ class BaseService {
  public void onFinishInputView(boolean finishing){if(!finishing)endComposition();}
  public void onFinishCandidatesView(boolean finishing){if(!finishing)endComposition();}
  public void onViewClicked(boolean changed){}
- public void onStartInputView(EditorInfo info,boolean restarting){}
+ Runnable viewStartHook;
+ public void onStartInputView(EditorInfo info,boolean restarting){
+  if(viewStartHook!=null){Runnable hook=viewStartHook;viewStartHook=null;hook.run();}
+ }
  public void onWindowHidden(){}public void onUpdateSelection(int a,int b,int c,int d,int e,int f){}}
 final class WangshuIme extends BaseService {
  String voiceConnectionId;

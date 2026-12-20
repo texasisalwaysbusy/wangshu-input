@@ -115,6 +115,28 @@ int main(int argc,char** argv){
                     "one-letter completion requires safe multiword evidence");
         require(engine.predictForDisplay("a lot o", "f", true).empty(),
                 "one-letter completion respects the interior caret");
+        // Keep matching alternatives across successive prefixes; only the
+        // untyped tail belongs in the candidate. Use both local and caret queries.
+        const auto shortPrefix = engine.predictForDisplay("in his g", "", true);
+        const auto longerPrefix = engine.predictForDisplay("in his ga", "", true);
+        require(shortPrefix.size() >= 2 && shortPrefix[0].text == "arden" &&
+                shortPrefix[1].text == "arage", "first-letter context remains available");
+        require(longerPrefix.size() >= 2 && longerPrefix[0].text == "rden" &&
+                longerPrefix[1].text == "rage" && longerPrefix[1].annotation == "语料补全",
+                "typing another letter keeps the two compatible words ahead of global frequency");
+        require(same(longerPrefix, engine.predictForDisplay("in his ga", " ", true)),
+                "moving to a word boundary retains the context order");
+        const auto caps = engine.predictForDisplay("IN HIS GA", "", true);
+        require(caps.size() >= 2 && caps[0].text == "RDEN" && caps[1].text == "RAGE",
+                "context tails retain uppercase mode");
+        const auto duplicate = engine.predictForDisplay("in his ga", " rage", true);
+        require(!duplicate.empty() && duplicate[0].text == "rden" &&
+                std::none_of(duplicate.begin(), duplicate.end(), [](const Candidate& item) {
+                    return item.text == "rage";
+                }), "filter an existing right word without hiding another choice");
+        for (const auto& right : {"rage", ".com"})
+            require(engine.predictForDisplay("in his ga", right, true).empty(),
+                    "a growing prefix cannot override an interior caret or a domain boundary");
         const auto fromCorpus = engine.predictForDisplay("You can see the p", "", true);
         require(fromCorpus.size() == 2 && fromCorpus[0].text == "oint" &&
                 fromCorpus[1].text == "roblem" && fromCorpus[0].annotation == "语料补全",

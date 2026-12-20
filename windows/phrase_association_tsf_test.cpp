@@ -5,6 +5,43 @@
 #undef main
 #include <functional>
 struct WindowsPersonalTestAccess {
+ // The fixture never constructs a recognizer or starts a capture process.
+ // These are three separate lifecycles, not a combined impossible state.
+ static void seedVoiceFlags(TextService* s,const std::string& state) {
+     if(state=="recording")s->listening=true;
+     if(state=="review")s->voiceReview="pending";
+     if(state=="recovery")s->voiceRecovery="saved";
+ }
+ static bool voiceFlagsMatch(TextService* s,ITfContext* context,
+                             const std::string& state,bool preserve) {
+     const bool bound=preserve&&state!="recovery";
+     return s->voiceTarget==(bound?context:nullptr)&&bool(s->voicePosition)==bound&&
+         (!bound||!s->voicePositionEdited)&&s->listening==(preserve&&state=="recording")&&
+         s->voiceReview==(preserve&&state=="review"?"pending":"")&&
+         s->voiceRecovery==(preserve&&state=="recovery"?"saved":"")&&
+         !s->localVoice.active()&&!s->recognizer&&!s->recoContext;
+ }
+ static void describeVoiceFlags(TextService* s) {
+     std::cout<<" target="<<bool(s->voiceTarget)<<" position="<<bool(s->voicePosition)
+              <<" listening="<<s->listening<<" review="<<!s->voiceReview.empty()
+              <<" recovery="<<!s->voiceRecovery.empty();
+ }
+ // Model an already acknowledged insertion without starting an actual
+ // capture, posting keys or requiring a popup timer in a headless host.
+ static void seedAcknowledgedSpeech(TextService* s, ITfContext* context) {
+     const wangshu::voice_position::Snapshot original{L"he",2};
+     const wangshu::voice_position::Snapshot inserted{L"henew",5};
+     auto owner=std::shared_ptr<ITfContext>(retain(context));
+     s->voiceUndo=std::make_unique<TextService::VoiceUndo>(TextService::VoiceUndo{
+         std::move(owner),inserted,{2,5,L"",original},GetTickCount64()+20000});
+     ++s->voiceUndoGeneration;
+ }
+ static void dispatchUndo(TextService* s, ITfContext* context) {
+     s->undoVoiceWrite(context);
+ }
+ static bool voiceBound(TextService* s, ITfContext* context) {
+     return s->voiceTarget==context&&s->voicePosition&&!s->voicePositionEdited;
+ }
  static void store(TextService* s,const std::wstring& path){s->personalStore=std::make_unique<wangshu::WindowsPersonalStore>(path);}
  static void pause(TextService* s){s->noLearn=true;s->invalidatePending();}
  static void english(TextService* s){s->chinese=false;}
@@ -1544,7 +1581,304 @@ static int repeatKeySuite(){
     }
     return failed||objectCount?1:0;
 }
+
+// The edit notification is observable even if its details cannot be read.
+// The host can replace the text and return to the same collapsed caret.
+static int incompleteEditSuite(){
+    const ScriptedKeyboardState neutral;
+    for(const std::string path:{"undo","claimed","review","result"}){
+        for(const std::string mode:{"none","empty","own","scope","text","selection",
+                                    "lock-fail","lock-false","updates-fail","missing","focus"}){
+            Fixture f(true,true);
+            auto* c=f.c;
+            auto& doc=c->doc;
+            const bool undo=path=="undo"||path=="claimed";
+            const bool preserve=mode=="none"||mode=="empty"||mode=="own"||mode=="scope";
+            auto ask=[&](LPARAM message){
+                const ScriptedKeyboardState modifiers(true,true);
+                BOOL eaten=FALSE;
+                expect(f.s->OnTestKeyDown(c,'Z',message,&eaten)==S_OK);
+                return eaten!=FALSE;
+            };
+            auto execute=[&](LPARAM message){
+                const ScriptedKeyboardState modifiers(true,true);
+                BOOL eaten=FALSE;
+                expect(f.s->OnKeyDown(c,'Z',message,&eaten)==S_OK);
+                return eaten!=FALSE;
+            };
+            if(path=="result")expect(TextServiceTestAccess::beginVoice(f.s,c));
+            else expect(TextServiceTestAccess::stageVoice(f.s,c,"speech"));
+            if(undo)expect(confirmVoice(f)&&TextServiceTestAccess::canUndoSpeech(f.s));
+            const bool claimed=path=="claimed";
+            if(claimed)expect(ask(1));
+            const auto before=doc.value;
+            const auto cursor=doc.cursor;
+            const auto attempts=doc.textAttempts;
+            const auto selections=doc.selectionAttempts;
+            const auto reads=c->fullReads;
+            if(mode!="none"){
+                if(!preserve){
+                    if(mode=="selection")doc.cursor=0;
+                    else doc.value.assign(before.size(),L'X');
+                    doc.value=before;
+                    doc.cursor=cursor;
+                }
+                const auto sink=retain(c->editSink);
+                expect(sink!=nullptr);
+                const bool text=mode!="selection"&&mode!="empty"&&mode!="scope";
+                auto* record=new SelectionEditRecord(mode=="selection",text?&doc:nullptr,
+                                                     mode=="scope"?&doc:nullptr);
+                record->failUpdates=mode=="updates-fail";
+                c->ownWriteSession=mode=="own";
+                if(mode=="lock-fail")c->lockResult=E_FAIL;
+                if(mode=="lock-false")c->lockResult=S_FALSE;
+                auto* document=f.m->document;
+                if(mode=="focus")f.m->document=nullptr;
+                const auto result=sink->OnEndEdit(c,99,mode=="missing"?nullptr:record);
+                f.m->document=document;
+                c->ownWriteSession=false;
+                c->lockResult=S_OK;
+                record->Release();
+                expect(result==S_OK);
+            }
+            bool ok=true;
+            if(undo){
+                const bool accepted=claimed||ask(1);
+                const bool consumed=accepted&&execute(1);
+                ok=accepted==(claimed||preserve)&&consumed==accepted&&
+                   !TextServiceTestAccess::canUndoSpeech(f.s);
+            }else{
+                if(path=="result")TextServiceTestAccess::resultVoice(f.s,"speech");
+                if(TextServiceTestAccess::hasVoice(f.s))ok=confirmVoice(f);
+                if(!preserve)ok=ok&&TextServiceTestAccess::recovery(f.s);
+            }
+            const auto expected=preserve?(undo?L"he":L"hespeech"):before;
+            const auto count=doc.textAttempts-attempts;
+            const auto inspected=c->fullReads-reads;
+            ok=ok&&doc.value==expected&&doc.cursor==static_cast<LONG>(expected.size())&&
+               doc.selectionEnd==-1&&count==int(preserve)&&
+               (preserve||(doc.selectionAttempts==selections&&(!undo||inspected==0)));
+            const auto stable=doc.value;
+            const bool fresh=TextServiceTestAccess::stageVoice(f.s,c,"new")&&confirmVoice(f)&&
+                doc.value==stable+L"new"&&ask(2)&&execute(2)&&doc.value==stable;
+            std::cout<<"NOTICE path="<<path<<" mode="<<mode<<" attempts="<<count
+                     <<" reads="<<inspected<<" expected="<<int(preserve)
+                     <<" fresh="<<fresh<<" ok="<<(ok&&fresh)<<std::endl;
+            if(!ok||!fresh)++failed;
+        }
+    }
+    return failed||objectCount?1:0;
+}
+// A host can report an edit during the first read, before voiceTarget
+// exists. A later identical snapshot cannot disprove an intervening edit.
+static int voiceBindNoticeSuite(){
+    for(const std::string timing:{"read","after-read"}){
+        for(const std::string mode:{"empty","own","scope","text","selection",
+                                    "lock-fail","lock-false","missing","updates-fail"}){
+            Fixture f(true);
+            auto* c=f.c;
+            auto& doc=c->doc;
+            const bool preserve=mode=="empty"||mode=="own"||mode=="scope";
+            int events=0;
+            auto event=[&]{
+                ++events;
+                if(!preserve){
+                    if(mode=="selection")doc.cursor=0;
+                    else doc.value=L"XX";
+                    doc.value=L"he";
+                    doc.cursor=2;
+                }
+                const auto sink=retain(c->editSink);
+                expect(sink!=nullptr);
+                const bool text=mode!="empty"&&mode!="scope"&&mode!="selection";
+                auto* record=new SelectionEditRecord(mode=="selection",text?&doc:nullptr,
+                                                     mode=="scope"?&doc:nullptr);
+                record->failUpdates=mode=="updates-fail";
+                c->ownWriteSession=mode=="own";
+                if(mode=="lock-fail")c->lockResult=E_FAIL;
+                if(mode=="lock-false")c->lockResult=S_FALSE;
+                const auto result=sink->OnEndEdit(c,99,mode=="missing"?nullptr:record);
+                record->Release();
+                c->lockResult=S_OK;
+                c->ownWriteSession=false;
+                expect(result==S_OK);
+            };
+            if(timing=="read")doc.onRead=event;
+            else c->afterRead=event;
+            const auto writes=doc.textAttempts;
+            const auto moves=doc.selectionAttempts;
+            const bool bound=TextServiceTestAccess::beginVoice(f.s,c);
+            const bool current=WindowsPersonalTestAccess::voiceBound(f.s,c);
+            const bool once=events==1;
+            doc.onRead={};
+            c->afterRead={};
+            const bool fresh=TextServiceTestAccess::beginVoice(f.s,c)&&
+                WindowsPersonalTestAccess::voiceBound(f.s,c);
+            const bool ok=once&&bound==preserve&&current==preserve&&fresh&&
+                doc.textAttempts==writes&&doc.selectionAttempts==moves&&
+                doc.value==L"he"&&doc.cursor==2&&doc.selectionEnd==-1;
+            std::cout<<"BIND timing="<<timing<<" mode="<<mode<<" events="<<events
+                     <<" bound="<<bound<<" current="<<current<<" expect="<<preserve
+                     <<" fresh="<<fresh<<" ok="<<ok<<std::endl;
+            if(!ok)++failed;
+        }
+    }
+
+    // An old notification can reenter the service while its details are
+    // being classified. Never revoke the newer proof in the same context.
+    for(const std::string path:{"new-bind","new-undo","old-undo"}){
+        for(const std::string mode:{"empty","scope","text","selection","updates-fail"}){
+            Fixture f(true);
+            auto* c=f.c;
+            auto& doc=c->doc;
+            const bool bind=path=="new-bind",replace=path=="new-undo";
+            const bool valid=mode=="empty"||mode=="scope";
+            if(bind)expect(TextServiceTestAccess::beginVoice(f.s,c));
+            else{
+                f.text(L"henew");
+                WindowsPersonalTestAccess::seedAcknowledgedSpeech(f.s,c);
+            }
+            const auto sink=retain(c->editSink);
+            expect(sink!=nullptr);
+            auto* record=new SelectionEditRecord(mode=="selection",mode=="text"?&doc:nullptr,
+                                                 mode=="scope"?&doc:nullptr);
+            record->failUpdates=mode=="updates-fail";
+            int events=0;
+            bool created=false;
+            const auto writes=doc.textAttempts;
+            const auto moves=doc.selectionAttempts;
+            record->onSelection=[&]{
+                ++events;
+                if(bind)created=TextServiceTestAccess::beginVoice(f.s,c);
+                if(replace)WindowsPersonalTestAccess::seedAcknowledgedSpeech(f.s,c);
+            };
+            const auto notified=sink->OnEndEdit(c,99,record);
+            record->Release();
+            const bool okBefore=notified==S_OK&&events==1&&doc.textAttempts==writes&&
+                doc.selectionAttempts==moves;
+            const bool keep=replace||valid;
+            const bool present=bind?WindowsPersonalTestAccess::voiceBound(f.s,c):
+                TextServiceTestAccess::canUndoSpeech(f.s);
+            const auto reads=c->fullReads;
+            if(!bind)WindowsPersonalTestAccess::dispatchUndo(f.s,c);
+            const bool ok=okBefore&&(bind?
+                created&&present&&doc.value==L"he"&&doc.cursor==2&&doc.textAttempts==writes:
+                present==keep&&!TextServiceTestAccess::canUndoSpeech(f.s)&&
+                doc.value==(keep?L"he":L"henew")&&doc.cursor==(keep?2:5)&&
+                doc.textAttempts-writes==int(keep)&&(keep||c->fullReads==reads));
+            std::cout<<"REENTER path="<<path<<" mode="<<mode<<" events="<<events
+                     <<" present="<<present<<" writes="<<(doc.textAttempts-writes)
+                     <<" ok="<<ok<<std::endl;
+            if(!ok)++failed;
+        }
+    }
+    return failed||objectCount?1:0;
+}
+
+// The first GetFocus may succeed even though the scope read reenters
+// and a second GetFocus cannot confirm the same foreground document.
+static int voiceScopeNoticeSuite(){
+    for(const std::string path:{"bound","undo"}){
+        for(const std::string mode:{"ordinary","sensitive","first-focus","second-focus","with-text"}){
+            Fixture f(true);
+            auto* c=f.c;
+            auto& doc=c->doc;
+            const bool undo=path=="undo";
+            const bool preserve=mode=="ordinary";
+            if(undo){
+                f.text(L"henew");
+                WindowsPersonalTestAccess::seedAcknowledgedSpeech(f.s,c);
+            }else expect(TextServiceTestAccess::beginVoice(f.s,c));
+            const auto sink=retain(c->editSink);
+            expect(sink!=nullptr);
+            const auto writes=doc.textAttempts;
+            const auto moves=doc.selectionAttempts;
+            auto* document=f.m->document;
+            c->scope=preserve?IS_DEFAULT:IS_PRIVATE;
+            int queries=0;
+            c->onInputScope=[&]{
+                ++queries;
+                if(mode=="second-focus"||mode=="with-text")f.m->document=nullptr;
+            };
+            if(mode=="first-focus")f.m->document=nullptr;
+            auto signal=[&](bool text){
+                auto* record=new SelectionEditRecord(false,text?&doc:nullptr,&doc);
+                const auto result=sink->OnEndEdit(c,99,record);
+                record->Release();
+                expect(result==S_OK);
+            };
+            signal(mode=="with-text");
+            f.m->document=document;
+            c->onInputScope={};
+            c->scope=IS_DEFAULT;
+            signal(false);
+            const bool present=undo?TextServiceTestAccess::canUndoSpeech(f.s):
+                WindowsPersonalTestAccess::voiceBound(f.s,c);
+            const bool stable=doc.textAttempts==writes&&doc.selectionAttempts==moves;
+            const auto reads=c->fullReads;
+            if(undo)WindowsPersonalTestAccess::dispatchUndo(f.s,c);
+            const bool ok=(mode=="first-focus"?queries==0:queries>0)&&stable&&
+                present==preserve&&doc.textAttempts-writes==int(undo&&preserve)&&
+                doc.value==(undo&&!preserve?L"henew":L"he")&&
+                doc.cursor==(undo&&!preserve?5:2)&&(preserve||c->fullReads==reads);
+            std::cout<<"SCOPE path="<<path<<" mode="<<mode<<" queries="<<queries
+                     <<" present="<<present<<" writes="<<doc.textAttempts-writes
+                     <<" reads="<<c->fullReads-reads<<" ok="<<ok<<std::endl;
+            if(!ok)++failed;
+        }
+    }
+    // An invalidated write position alone is insufficient in a private field.
+    // Inspect the state immediately and once more after ordinary scope returns.
+    for(const std::string state:{"recording","review","recovery"}){
+        for(const std::string mode:{"ordinary","sensitive","first-focus","second-focus","with-text"}){
+            Fixture f(true);
+            auto* c=f.c;
+            const auto sink=retain(c->editSink);
+            expect(sink!=nullptr);
+            if(state!="recovery")expect(TextServiceTestAccess::beginVoice(f.s,c));
+            WindowsPersonalTestAccess::seedVoiceFlags(f.s,state);
+            expect(WindowsPersonalTestAccess::voiceFlagsMatch(f.s,c,state,true));
+            const bool preserve=mode=="ordinary";
+            const auto writes=c->doc.textAttempts;
+            const auto moves=c->doc.selectionAttempts;
+            const auto reads=c->fullReads;
+            auto* document=f.m->document;
+            auto signal=[&](bool text){
+                auto* record=new SelectionEditRecord(false,text?&c->doc:nullptr,&c->doc);
+                const auto result=sink->OnEndEdit(c,99,record);
+                record->Release();
+                expect(result==S_OK);
+            };
+            int queries=0;
+            c->scope=preserve?IS_DEFAULT:IS_PRIVATE;
+            c->onInputScope=[&]{
+                ++queries;
+                if(mode=="second-focus"||mode=="with-text")f.m->document=nullptr;
+            };
+            if(mode=="first-focus")f.m->document=nullptr;
+            signal(mode=="with-text");
+            const bool immediate=WindowsPersonalTestAccess::voiceFlagsMatch(f.s,c,state,preserve);
+            f.m->document=document;
+            c->onInputScope={};
+            c->scope=IS_DEFAULT;
+            signal(false);
+            const bool after=WindowsPersonalTestAccess::voiceFlagsMatch(f.s,c,state,preserve);
+            const bool ok=(mode=="first-focus"?queries==0:queries>0)&&immediate&&after&&
+                c->doc.value==L"he"&&c->doc.cursor==2&&c->doc.selectionEnd==-1&&
+                c->doc.textAttempts==writes&&c->doc.selectionAttempts==moves&&c->fullReads==reads;
+            std::cout<<"FLAGS state="<<state<<" mode="<<mode<<" queries="<<queries;
+            WindowsPersonalTestAccess::describeVoiceFlags(f.s);
+            std::cout<<" immediate="<<immediate<<" after="<<after<<" ok="<<ok<<std::endl;
+            if(!ok)++failed;
+        }
+    }
+    return failed||objectCount?1:0;
+}
+
 int main(int argc,char** argv){
+ if(argc==2&&std::string(argv[1])=="--voice-scope-notices")return voiceScopeNoticeSuite();
+ if(argc==2&&std::string(argv[1])=="--voice-bind-notices")return voiceBindNoticeSuite();
+ if(argc==2&&std::string(argv[1])=="--incomplete-edit")return incompleteEditSuite();
  if(argc==2&&std::string(argv[1])=="--repeat-key")return repeatKeySuite();
  if(argc==2&&std::string(argv[1])=="--ordered-keys")return orderedKeysSuite();
  if(argc==2&&std::string(argv[1])=="--caps-order"){

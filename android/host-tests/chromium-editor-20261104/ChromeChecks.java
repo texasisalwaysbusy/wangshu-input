@@ -434,6 +434,68 @@ public final class ChromeChecks {
    }
   }
  }
+ static void sensitiveViewChecks() {
+  for(int type:new int[]{129,145,225,18,129|131072,18|4096}){
+   for(String event:new String[]{"live","view","reopen","focus","start","hint","nested","unchanged-focus","late-hint","during","during-reopen"}){
+    Connection link=new Connection("AZ",1);
+    WangshuIme ime=new WangshuIme(link);
+    ime.type("ni");
+    Runnable stale=ime.captureKey(0);
+    String scenario=event+" "+type;
+    if(event.equals("reopen")||event.equals("during-reopen"))ime.onFinishInputView(false);
+    int reads=link.extractions;
+    EditorInfo hint=new EditorInfo();
+    hint.inputType=type;
+    if(!event.equals("hint")&&!event.startsWith("during"))ime.testInfo.inputType=type;
+    switch(event){
+     case "view","reopen" -> ime.onStartInputView(ime.testInfo,true);
+     case "focus" -> ime.onViewClicked(true);
+     case "unchanged-focus" -> ime.onViewClicked(false);
+     case "late-hint" -> ime.onStartInputView(new EditorInfo(),true);
+     case "during","during-reopen" -> {
+      ime.viewStartHook=()->ime.testInfo.inputType=type;
+      ime.onStartInputView(ime.testInfo,true);
+     }
+     case "start" -> ime.onStartInput(ime.testInfo,true);
+     case "hint" -> ime.onStartInputView(hint,true);
+     case "nested" -> {
+      ime.voiceCancelHook=()->ime.onStartInput(ime.testInfo,false);
+      ime.onViewClicked(true);
+     }
+    }
+    check(ime.privateInput(),"private scope "+scenario);
+    check(!ime.fullSnapshot()&&link.extractions==reads,"no surrounding text "+scenario);
+    stale.run();
+    check(link.commits==0&&link.text.equals("AZ"),"old action cannot commit "+scenario);
+    if(event.equals("live"))continue;
+    check(ime.password&&ime.numbers==((type&15)==2)&&ime.suppressClipboardUntilChange,
+          "sensitive keyboard and history "+scenario);
+    ime.captureKey(0).run();
+    check(ime.buffer.length()==0&&link.commits==1&&link.text.equals("AaZ")&&link.extractions==reads,
+          "fresh literal without preedit or reads "+scenario);
+    ime.testInfo.inputType=1;
+    ime.onStartInput(ime.testInfo,false);
+    ime.type("wo");
+    check(!ime.privateInput()&&!ime.password&&!ime.numbers&&ime.buffer.toString().equals("wo"),
+          "ordinary input resumes "+scenario);
+   }
+  }
+  for(int type:new int[]{1,17,2,3}){
+   for(boolean noLearning:new boolean[]{false,true}){
+    Connection link=new Connection("AZ",1);
+    WangshuIme ime=new WangshuIme(link);
+    ime.testInfo.inputType=type;
+    if(noLearning)ime.testInfo.imeOptions=EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+    ime.onStartInput(ime.testInfo,false);
+    ime.onStartInputView(ime.testInfo,false);
+    ime.captureKey(0).run();
+    boolean direct=type==2||type==3;
+    check(!ime.password&&ime.privateInput()==noLearning&&ime.numbers==direct&&
+          (direct?link.text.equals("AaZ"):ime.buffer.toString().equals("a")),
+          "ordinary class and variation "+type+" "+noLearning);
+   }
+  }
+ }
  static void inputClientChecks() {
   for(int event=0;event<6;event++){
    Connection link=new Connection("AX",1);
@@ -606,6 +668,7 @@ public final class ChromeChecks {
  public static void main(String[] args){
   nestedInputPrivacy();
   surfaceReentryChecks();
+  sensitiveViewChecks();
   inputClientChecks();
   viewBoundaryChecks();
   foreignRangeChecks();

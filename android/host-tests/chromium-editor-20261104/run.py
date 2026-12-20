@@ -30,6 +30,7 @@ start=button.index('b.setOnClickListener(')
 if 'Runnable click = boundKeyAction(action);' in button:start=button.index('Runnable click = boundKeyAction(action);')
 listener=button[start:button.index('if(text.equals("空格"))',start)].strip()
 assert listener.endswith(');')
+sigs += [key for key in ['private static boolean passwordType(', 'private void protectInputType(', 'private int refreshInputProtection('] if key in service]
 fragments={sig:take(service,sig) for sig in sigs}
 
 # Reuse explicit Android stubs, never production replacements for the editing classes.

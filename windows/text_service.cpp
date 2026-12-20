@@ -3132,48 +3132,56 @@ public:
         return any;
     }
 
-    void observeScopeEdit(ITfContext* context,TfEditCookie cookie,unsigned long long binding){
+    // Return true only for a confirmed ordinary scope. A short loss of
+    // focus during the scope read must not leave an old voice session live.
+    bool observeScopeEdit(ITfContext* context,TfEditCookie cookie,unsigned long long binding,
+                          bool focusedHere,unsigned long long voice,unsigned long long undo){
         const auto stamp=revision, epoch=focusEpoch, observedEdit=hostEditRevision;
         auto current=[&]{
             return textEditBinding==binding&&textEditContext==context&&textEditAllowed()&&focusEpoch==epoch;
         };
-        const bool restricted=[&]{
-            auto selection=currentSelection(context,cookie);
-            return !selection||FAILED(inputScopeAllows(context,cookie,selection.get(),true));
-        }();
-        auto* foreground=focused();
-        const bool same=foreground==context;
-        drop(foreground);
-        if(!same||!current()||revision!=stamp||hostEditRevision!=observedEdit)return;
+        bool restricted=true;
+        if(focusedHere){
+            restricted=[&]{
+                auto selection=currentSelection(context,cookie);
+                return !selection||FAILED(inputScopeAllows(context,cookie,selection.get(),true));
+            }();
+            auto* foreground=focused();
+            if(foreground!=context)restricted=true;
+            drop(foreground);
+        }
+        if(!current()||revision!=stamp||hostEditRevision!=observedEdit||
+           voiceGeneration!=voice||voiceUndoGeneration!=undo)return false;
 
         const auto affectedVoice=voiceGeneration;
         const bool speech=voiceTarget||listening||voiceSapiStarting||!voiceReview.empty();
-        if(privateInput==restricted&&!(restricted&&(speech||!voiceRecovery.empty())))return;
+        if(privateInput==restricted&&!(restricted&&(speech||!voiceRecovery.empty())))return !restricted;
         pendingHostEdit.reset();
         expireBackspace();
         pendingRevision=0;
         const auto transition=++revision;
         auto stillChanging=[&]{return current()&&revision==transition;};
         updateInputPrivacy(restricted);
-        if(!stillChanging())return;
+        if(!stillChanging())return false;
         // Retire the old proofs now. Publish the refreshed candidate UI after
         // TSF releases the notification lock.
         clearCalculation(false);
-        if(!stillChanging())return;
+        if(!stillChanging())return false;
         if(restricted){
             clearEditorPanel();
             clearBatchDelete();
-            voiceRecovery.clear();
+            if(voiceGeneration==affectedVoice)voiceRecovery.clear();
             const auto generation=voiceGeneration;
             if(speech&&generation==affectedVoice){
                 const bool stopped=stopVoice();
-                if(!stillChanging()||voiceGeneration!=generation+1)return;
+                if(!stillChanging()||voiceGeneration!=generation+1)return false;
                 status=stopped?L"隐私输入框已取消语音":VoiceStopPendingHint;
             }
         }
         if(!popup||!PostMessageW(popup,HostEditMessage,0,0)){
             if(ensurePredictionWindow())PostMessageW(predictionWindow,ScopeRefreshMessage,0,0);
         }
+        return !restricted&&stillChanging();
     }
 
     HRESULT STDMETHODCALLTYPE OnEndEdit(ITfContext* context,TfEditCookie cookie,ITfEditRecord* record) override{
@@ -3186,9 +3194,24 @@ public:
         } guard(editNotificationDepth);
         const auto binding=textEditBinding;
         const auto voice=voiceGeneration,undo=voiceUndoGeneration;
+        auto stillBound=[&]{
+            return textEditBinding==binding&&textEditContext==context&&textEditAllowed();
+        };
+        // An unreadable notification cannot establish an unchanged document.
+        // A read in bindVoice may still be in progress without a voiceTarget.
+        auto invalidateVoicePosition=[&]{
+            if(!stillBound())return;
+            ++hostEditRevision;
+            if(voiceGeneration==voice&&voiceTarget==context)voicePositionEdited=true;
+            if(voiceUndoGeneration==undo&&voiceUndo&&voiceUndo->owner.get()==context){
+                clearVoiceUndo();
+                if(popup)PostMessageW(popup,HostEditMessage,0,0);
+            }
+        };
         BOOL own=FALSE,selectionChanged=FALSE;
         if(!record || context->InWriteSession(client,&own)!=S_OK){
             ++backspaceEditRevision;
+            invalidateVoicePosition();
             return S_OK;
         }
         const auto previousEdit=backspaceEditRevision;
@@ -3221,25 +3244,27 @@ public:
             return S_OK;
         }
         if(!known||selection||text||scope)++backspaceEditRevision;
-        if(!selection&&!text&&!scope)return S_OK;
+        if(!selection&&!text&&!scope){
+            if(!known)invalidateVoicePosition();
+            return S_OK;
+        }
         auto* foreground=focused();
         const bool focusedHere=foreground==context;
         drop(foreground);
-        if(!focusedHere||textEditBinding!=binding||!textEditAllowed())return S_OK;
+        if(!stillBound())return S_OK;
+        bool ordinary=focusedHere;
         if(scope){
-            try{observeScopeEdit(context,cookie,binding);}catch(...){return S_OK;}
-            if(textEditBinding!=binding||textEditContext!=context||!textEditAllowed())return S_OK;
+            try{ordinary=observeScopeEdit(context,cookie,binding,focusedHere,voice,undo);}
+            catch(...){
+                invalidateVoicePosition();
+                return S_OK;
+            }
+            if(!stillBound())return S_OK;
         }
-        if(!selection&&!text)return S_OK;
+        if(ordinary&&known&&!selection&&!text)return S_OK;
 
-        // A later snapshot may be identical after a caret or document round trip.
-        // Remember the notification without asking the edit sink to write to the host.
-        ++hostEditRevision;
-        if(voiceGeneration==voice&&voiceTarget==context)voicePositionEdited=true;
-        if(voiceUndoGeneration==undo&&voiceUndo&&voiceUndo->owner.get()==context){
-            clearVoiceUndo();
-            if(popup)PostMessageW(popup,HostEditMessage,0,0);
-        }
+        invalidateVoicePosition();
+        if(!focusedHere||(!selection&&!text)||!stillBound())return S_OK;
         if(!canRefreshHostEdit())return S_OK;
         // Invalidate the current candidate proof immediately. The existing
         // read path runs after TSF releases the edit notification lock.

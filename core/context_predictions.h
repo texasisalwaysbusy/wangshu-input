@@ -100,7 +100,7 @@ inline uint16_t englishWordId(std::u16string_view word) {
 #include "english_prefix_data.inc"
 static_assert(sizeof(englishPrefixRows) <= 640000, "English prefix index exceeded its offline byte budget");
 
-inline void completeEnglishInitial(uint16_t older, uint16_t previous, char16_t initial,
+inline void completeEnglishPrefix(uint16_t older, uint16_t previous, std::u16string_view prefix,
                                    std::u16string_view after, bool uppercase,
                                    size_t limit, std::vector<Result>& result) {
     // Rows group by the two word IDs. Within a group they sort by decreasing
@@ -111,9 +111,9 @@ inline void completeEnglishInitial(uint16_t older, uint16_t previous, char16_t i
     for (; row != end && (*row >> 32) == pair && result.size() < limit; ++row) {
         const auto id = static_cast<uint16_t>(*row);
         const auto word = text(englishWords[id - 1].text);
-        if (word.front() != initial) continue;
+        if (word.size() <= prefix.size() || !startsWith(word, prefix)) continue;
         const int count = 65535 - static_cast<uint16_t>(*row >> 16);
-        append(result, std::u16string(word.substr(1)), count, true, after, uppercase);
+        append(result, std::u16string(word.substr(prefix.size())), count, true, after, uppercase);
     }
 }
 
@@ -200,12 +200,12 @@ inline std::vector<Result> english(std::u16string_view line, std::u16string_view
         }
         if (result.size() < limit) fromEnglishContext(key, prefix, after, uppercase, limit, result);
     }
-    // A one-letter prefix requires an exact context of at least two words.
-    if (typed.size() == 1) {
-        if (middle && result.size() < limit)
-            completeEnglishInitial(middle, last, prefix.front(), after, uppercase, limit, result);
-        return result;
-    }
+    // Retain matching two-word context before backing off to a single
+    // preceding word or global word frequency as the prefix grows.
+    if (middle && !prefix.empty() && result.size() < limit)
+        completeEnglishPrefix(middle, last, prefix, after, uppercase, limit, result);
+    // A one-letter prefix still requires at least two words of context.
+    if (typed.size() == 1) return result;
     if (last && result.size() < limit) fromEnglishContext(last, prefix, after, uppercase, limit, result);
     if (!prefix.empty() && result.size() < limit)
         completeEnglish(prefix, after, uppercase, limit, result);

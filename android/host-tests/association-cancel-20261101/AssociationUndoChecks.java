@@ -19,6 +19,8 @@ public final class AssociationUndoChecks {
         }
     }
 
+    enum Window { VISIBLE, QUERY, FIRST_READ, HIDE, SECOND_READ }
+
     static final class Editor implements PersonalPhraseAssociation.Host, AutoCloseable {
         final InputConnection owner = new InputConnection() {};
         final PersonalPhraseAssociation controller = new PersonalPhraseAssociation(this);
@@ -28,6 +30,18 @@ public final class AssociationUndoChecks {
         String text;
         int caret, writes, deletes;
         boolean sampled, undoing, fired;
+        Window window;
+        boolean conflict;
+        int reads;
+
+        // The host sends a duplicate notification and then returns the cached
+        // snapshot. Both old and new offsets in the notification are equal.
+        void echo(Window point) {
+            if (window != point || fired || Looper.myLooper() != Looper.getMainLooper()) return;
+            int reported = conflict ? 0 : caret;
+            fired = true;
+            controller.selectionChanged(reported, reported, false, false);
+        }
         PersonalPhraseAssociation.Display display;
 
         Editor(boolean numeric, Scenario scenario) {
@@ -41,7 +55,10 @@ public final class AssociationUndoChecks {
         }
         public boolean allowed() { return true; }
         public int session() { return 7; }
-        public InputConnection connection() { return owner; }
+        public InputConnection connection() {
+            echo(Window.QUERY);
+            return owner;
+        }
         public boolean localEnabled() { return numeric; }
         public boolean numericPanel() { return numeric; }
         public boolean savedEnabled() { return !numeric; }
@@ -49,7 +66,10 @@ public final class AssociationUndoChecks {
             return numeric ? PersonalPhraseSuggestions.Language.CHINESE : PersonalPhraseSuggestions.Language.ENGLISH;
         }
         public long revision() { return 1; }
-        public void show(PersonalPhraseAssociation.Display value) { display = value; }
+        public void show(PersonalPhraseAssociation.Display value) {
+            display = value;
+            if (value == null) echo(Window.HIDE);
+        }
         public void unavailable() {}
         public PersonalPhraseAssociation.PhraseData phrases() {
             return new PersonalPhraseAssociation.PhraseData(1, List.of("thank you"));
@@ -72,6 +92,10 @@ public final class AssociationUndoChecks {
         }
         public SplitSelection.Snapshot read(InputConnection from) {
             if (from != owner) throw new AssertionError("wrong input");
+            if (window != null && writes == 0 && Looper.myLooper() == Looper.getMainLooper()) {
+                if (++reads == 1) echo(Window.FIRST_READ);
+                else if (reads == 2) echo(Window.SECOND_READ);
+            }
             if (Looper.myLooper() == Looper.getMainLooper() && writes == 1 && deletes == 0) {
                 if (undoing && scenario == Scenario.UNDO_READ_REPEAT && !fired) awayBack(false, false);
                 else if (!sampled) {
@@ -123,7 +147,7 @@ public final class AssociationUndoChecks {
             ++deletes;
             return true;
         }
-        boolean verify() throws InterruptedException {
+        void awaitDisplay() throws InterruptedException {
             controller.request();
             Handler.advance(120);
             long deadline = System.nanoTime() + 4_000_000_000L;
@@ -132,6 +156,32 @@ public final class AssociationUndoChecks {
                 Thread.sleep(1);
             }
             if (display == null || !suffix.equals(display.suffix)) throw new AssertionError("missing candidate");
+        }
+
+        boolean checkWindow(Window point, boolean changed) throws InterruptedException {
+            awaitDisplay();
+            PersonalPhraseAssociation.Display old = display;
+            conflict = changed;
+            window = point;
+            echo(Window.VISIBLE);
+            controller.accept(old);
+            boolean inserted = writes == 1 && text.equals(prefix + suffix + tail);
+            Runnable once = controller.undoAction();
+            if (once != null) {
+                once.run();
+                once.run();
+            }
+            boolean ok = fired && writes == (changed ? 0 : 1) && deletes == (changed ? 0 : 1)
+                    && inserted == !changed && (once != null) == !changed && !controller.hasUndo()
+                    && text.equals(prefix + tail) && caret == prefix.length();
+            System.out.println("SOURCE " + (numeric ? "numeric " : "saved ") + point
+                    + " conflict=" + changed + " writes=" + writes + " deletes=" + deletes
+                    + " notified=" + fired + (ok ? " PASS" : " FAIL"));
+            return ok;
+        }
+
+        boolean verify() throws InterruptedException {
+            awaitDisplay();
             controller.accept(display);
             boolean inserted = writes == 1 && (prefix + suffix + tail).equals(text);
             Runnable ticket = controller.undoAction();
@@ -169,6 +219,13 @@ public final class AssociationUndoChecks {
     public static void main(String[] args) throws Exception {
         int failures = 0;
         for (boolean numbers : new boolean[] {false, true}) {
+            for (Window point : Window.values()) {
+                for (boolean changed : new boolean[] {false, true}) {
+                    try (Editor editor = new Editor(numbers, Scenario.QUIET)) {
+                        if (!editor.checkWindow(point, changed)) ++failures;
+                    }
+                }
+            }
             for (Scenario scenario : Scenario.values()) {
                 try (Editor editor = new Editor(numbers, scenario)) {
                     if (!editor.verify()) ++failures;
