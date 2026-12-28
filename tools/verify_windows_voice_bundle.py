@@ -36,6 +36,22 @@ def checked_manifest(path, expected):
     return data
 
 
+# Android's AAR binds the exact shared source-lock bytes. Keep the Windows
+# supplement independently pinned, and pair it only with its reviewed base.
+X86_LOCK_SHA256 = '4acd36ad831e88429d8cbbfd530ae0b50e55fc23e6e445dc22bf2b3d698924ed'
+
+
+def windows_dependencies(expected):
+    shared = checked_manifest(PROJECT / 'docs/speech-dependencies.json', expected)
+    extra = checked_manifest(PROJECT / 'docs/windows-speech-x86.json', X86_LOCK_SHA256)
+    require(type(extra.get('schema_version')) is int and extra['schema_version'] == 1
+            and extra.get('dependencies_sha256') == expected
+            and extra.get('version') == shared.get('version'), 'Mismatched Windows supplement')
+    key = 'sherpa-windows-asr-x86'
+    require(key not in shared, 'Conflicting Windows archive sources')
+    return {**shared, key: extra[key]}
+
+
 def check_build(build, scope, inputs):
     require(type(build.get('schema_version')) is int and build['schema_version'] == 2 and build.get('tests_build') is False
             and build.get('build_scope') == scope and type(build.get('exit_code')) is int
@@ -125,7 +141,7 @@ def verify_bundle(archive, receipt, expected, extracted, voice_lock, voice_sha25
     require(PRODUCTION in files, 'Missing production evidence')
     primary = checked_manifest(files[PRODUCTION], base[PRODUCTION])
     x86 = checked_manifest(x86_build, lock['helper_receipt_sha256'])
-    dependencies = checked_manifest(PROJECT / 'docs/speech-dependencies.json', lock['dependencies_sha256'])
+    dependencies = windows_dependencies(lock['dependencies_sha256'])
     models = checked_manifest(PROJECT / 'docs/voice-model-source.json', lock['model_manifest_sha256'])
     inputs = source_inputs(PROJECT)
     complete, pe = expected_files(base, primary, x86, lock, inputs, dependencies, models)

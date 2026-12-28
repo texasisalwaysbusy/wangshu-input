@@ -8,6 +8,7 @@ from pathlib import Path
 import struct
 import sys
 import unittest
+from unittest.mock import patch
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
@@ -40,6 +41,37 @@ def header(arch, dll, marker):
     struct.pack_into('<HH', raw, 68, 0x8664 if x64 else 0x14c, 1)
     struct.pack_into('<HHH', raw, 84, 128, 0x2002 if dll else 2, 0x20b if x64 else 0x10b)
     return bytes(raw) + marker.encode()
+
+
+class PublishedArchives(unittest.TestCase):
+    def test_published_lock_pair(self):
+        source = bundle.PROJECT / 'docs/speech-dependencies.json'
+        expected = '7b8a4219e5cf5544162a3ec2bea7f37d085ea84881cc3154e27a5880791573e4'
+        self.assertEqual(bundle.digest(source), expected)
+        deps = bundle.windows_dependencies(expected)
+        self.assertNotIn('sherpa-windows-asr-x86', bundle.read_json(source))
+        sizes = {'x64': 22926419, 'x86': 19475695}
+        for arch, suffix in [('x64', ''), ('x86', '-x86')]:
+            entry = deps['sherpa-windows-asr' + suffix]
+            self.assertEqual(entry['bytes'], sizes[arch])
+            self.assertIn('-win-' + arch + '-shared-MT-Release-no-tts.', entry['archive'])
+            self.assertTrue(entry['url'].endswith('/v1.13.6/' + entry['archive']))
+        self.assertNotEqual(deps['sherpa-windows-asr']['sha256'],
+                            deps['sherpa-windows-asr-x86']['sha256'])
+        with self.assertRaises(ValueError):
+            bundle.windows_dependencies('0' * 64)
+
+    def test_reject_mismatched_or_shadowed_source(self):
+        for delta in [{'schema_version': True}, {'version': 'other'},
+                      {'dependencies_sha256': '0' * 64}, {}]:
+            common = {'version': 'one'}
+            if not delta:
+                common['sherpa-windows-asr-x86'] = {}
+            extra = dict(schema_version=1, dependencies_sha256='1' * 64, version='one')
+            extra.update(delta)
+            with patch.object(bundle, 'checked_manifest', side_effect=[common, extra]):
+                with self.assertRaises(ValueError):
+                    bundle.windows_dependencies('1' * 64)
 
 
 class BundleContract(unittest.TestCase):

@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "upstream": "https://github.com/k2-fsa/sherpa-onnx/releases/tag/v1.13.6",
+  "release_id": 372123085,
+  "asset_id": 519101426,
+  "dependencies_sha256": "7b8a4219e5cf5544162a3ec2bea7f37d085ea84881cc3154e27a5880791573e4",
+  "version": "sherpa-onnx v1.13.6, ONNX Runtime 1.27.1",
+  "sherpa-windows-asr-x86": {
+    "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.6/sherpa-onnx-v1.13.6-win-x86-shared-MT-Release-no-tts.tar.bz2",
+    "archive": "sherpa-onnx-v1.13.6-win-x86-shared-MT-Release-no-tts.tar.bz2",
+    "sha256": "e4227dee4b639a0cc1417497857cda8c96b633379b63a94c99522d9072956c5f",
+    "bytes": 19475695
+  }
+}

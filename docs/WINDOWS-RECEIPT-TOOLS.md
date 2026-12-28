@@ -185,9 +185,16 @@ x86 release archive hashes, and members_sha256 keyed by complete paths.
 Use the reviewed handoff to obtain the companion digest independently.
 Do not generate a trust record from the staged directory. The upstream
 archive identities must match sherpa-windows-asr and sherpa-windows-asr-x86
-in docs/speech-dependencies.json. A missing entry blocks the paired release.
-The verifier checks these bindings, not a download, upstream signatures or
-the provenance of a DLL inside an archive.
+in the shared docs/speech-dependencies.json and its separately pinned
+docs/windows-speech-x86.json supplement, respectively. The companion
+dependencies_sha256 continues to identify the unmodified shared lock.
+The supplement binds that exact lock and the corresponding
+[upstream release](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v1.13.6).
+Refresh both fingerprints together when changing dependency versions.
+Missing, shadowed or stale inputs block verification. The recorded sizes and
+digests come from release metadata. Receipt checks do not establish that an
+archive was downloaded or that any DLL came from it. Verify actual archive
+contents and licenses separately before staging.
 
 Each of voice/ and voice/voice-x86/ contains its own wangshu-voice-helper.exe,
 onnxruntime.dll, sherpa-onnx-c-api.dll, optional locked
