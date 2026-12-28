@@ -6,6 +6,38 @@ public final class EditorBoundaryChecks {
  static final class Conn implements InputConnection {
   final Fixture f;String text="abcXYZ";int start=3,end=3,extracts,selections,commits,deletes,selectedReads,beforeReads,afterReads,downs,ups,menus;Runnable extractHook,selectedHook,beforeHook,afterHook,selectionHook,keyHook,menuHook;boolean reject,throwExtract,throwSelected,throwSelection,omitExtract,partial;CharSequence styled;int requestFlags,finishes;boolean rejectFinish,throwFinish;Runnable finishHook;
   ExtractedText delayedSnapshot;
+  int surroundingReads;
+  boolean visibleWindow, relative, throwWindow;
+  boolean markWindow, markSide;
+  CharSequence localAnswer(String text, boolean mark, int flags) {
+      return mark && (flags & GET_TEXT_WITH_STYLES) != 0 ? new Styled(text) : text;
+  }
+  int limit = 128;
+  SurroundingText savedWindow;
+  Runnable onWindow;
+
+  public SurroundingText getSurroundingText(int left, int right, int flags) {
+      surroundingReads++;
+      if (onWindow != null) onWindow.run();
+      if (throwWindow) throw new IllegalStateException();
+      if (savedWindow != null) return savedWindow;
+      if (!visibleWindow) return null;
+      int from = Math.max(0, Math.min(start, end) - Math.min(left, limit));
+      int to = Math.min(text.length(), Math.max(start, end) + Math.min(right, limit));
+      return new SurroundingText(localAnswer(text.substring(from, to), markWindow, flags),
+              start - from, end - from,
+              relative ? -1 : from);
+  }
+
+  void moveSilently(String live, int a, int b) {
+      delayedSnapshot = new ExtractedText();
+      delayedSnapshot.text = text;
+      delayedSnapshot.selectionStart = start;
+      delayedSnapshot.selectionEnd = end;
+      text = live;
+      start = a;
+      end = b;
+  }
   void moveWithDelayedSnapshot(int a,int b) {
       // Deliver the fresh selection callback before a host's cached extraction has caught up.
       delayedSnapshot=new ExtractedText();
@@ -25,11 +57,28 @@ public final class EditorBoundaryChecks {
       }
       ExtractedText x=new ExtractedText();x.text=styled==null?(honorExtractionHints?r.capForTest(text):text):styled;x.startOffset=startOffset;x.partialStartOffset=partialStart;if(chromeSnapshot)x.partialEndOffset=text.length();if(partial)x.partialStartOffset=0;x.selectionStart=start;x.selectionEnd=end;once(0);return x;}
   public CharSequence getSelectedText(int flags){selectedReads++;if(throwSelected)throw new IllegalStateException();String s=text.substring(Math.min(start,end),Math.max(start,end));once(1);return s.isEmpty()?null:s;}
-  public CharSequence getTextBeforeCursor(int n,int flags){beforeReads++;String s=text.substring(Math.max(0,Math.min(start,end)-n),Math.min(start,end));once(2);return s;}
-  public CharSequence getTextAfterCursor(int n,int flags){afterReads++;String s=text.substring(Math.max(start,end),Math.min(text.length(),Math.max(start,end)+n));once(3);return s;}
+  public CharSequence getTextBeforeCursor(int n,int flags){beforeReads++;String s=text.substring(Math.max(0,Math.min(start,end)-n),Math.min(start,end));once(2);return localAnswer(s, markSide, flags);}
+  public CharSequence getTextAfterCursor(int n,int flags){afterReads++;String s=text.substring(Math.max(start,end),Math.min(text.length(),Math.max(start,end)+n));once(3);return localAnswer(s, markSide, flags);}
   public boolean setSelection(int a,int b){selections++;if(throwSelection)throw new IllegalStateException();if(!reject&&!acknowledgeWithoutApplying){start=a;end=b;}if(selectionHook!=null){Runnable r=selectionHook;selectionHook=null;r.run();}return !reject;}
   public boolean finishComposingText(){finishes++;if(throwFinish)throw new IllegalStateException();if(finishHook!=null)finishHook.run();return !rejectFinish;}
   public boolean commitText(CharSequence v,int p){commits++;if(!acknowledgeWithoutApplying){text=text.substring(0,Math.min(start,end))+v+text.substring(Math.max(start,end));start=end=Math.min(start,end)+v.length();}return !reject;}
+  int pointDeletes;
+  public boolean deleteSurroundingTextInCodePoints(int before, int after) {
+      pointDeletes++;
+      int left = start, right = end;
+      if (before < 0 || after < 0) return false;
+      while (before-- > 0 && left > 0) {
+          int code = text.codePointBefore(left);
+          if (code >= 0xD800 && code <= 0xDFFF) return false;
+          left -= Character.charCount(code);
+      }
+      while (after-- > 0 && right < text.length()) {
+          int code = text.codePointAt(right);
+          if (code >= 0xD800 && code <= 0xDFFF) return false;
+          right += Character.charCount(code);
+      }
+      return deleteSurroundingText(start - left, right - end);
+  }
   public boolean deleteSurroundingText(int b,int a){deletes++;if(!acknowledgeWithoutApplying){text=text.substring(0,start-b)+text.substring(end+a);start-=b;end=start;}if(afterDelete!=null)afterDelete.run();return !reject;}
   public boolean sendKeyEvent(KeyEvent e){if(e.action==KeyEvent.ACTION_DOWN){downs++;if(keyHook!=null){Runnable r=keyHook;keyHook=null;r.run();}}else ups++;return !reject;}
   public boolean performContextMenuAction(int id){menus++;if(menuHook!=null)menuHook.run();return !reject;}
@@ -37,7 +86,104 @@ public final class EditorBoundaryChecks {
  static final class Styled implements Spanned {final String text;Styled(String t){text=t;}public int length(){return text.length();}public char charAt(int n){return text.charAt(n);}public CharSequence subSequence(int a,int b){return text.subSequence(a,b);}public String toString(){return text;}public Object[] getSpans(int a,int b,Class<?> c){return new Object[]{this};}public int getSpanFlags(Object o){return SPAN_COMPOSING;}}
  interface Operation {boolean run(Fixture f);}
  static void attempt(String name,Operation op){try{check(op.run(new Fixture()),name);}catch(RuntimeException e){check(false,name+" (threw "+e.getClass().getSimpleName()+")");}}
+ static void silentChange(String name, String original, int a, int b, String live,
+                          int x, int y, boolean forward, boolean relative) {
+     attempt("window conflict " + name, f -> {
+         Conn c = f.first;
+         c.visibleWindow = true;
+         c.relative = relative;
+         c.text = original;
+         c.start = a;
+         c.end = b;
+         c.finishHook = () -> c.moveSilently(live, x, y);
+         boolean ok = f.actions.delete(forward);
+         System.out.println("WINDOW " + name + " writes=" + (c.commits + c.deletes)
+                 + " valid=" + EditorActions.validUtf16(c.text) + " reads=" + c.surroundingReads);
+         return !ok && c.deletes + c.commits == 0 && live.equals(c.text);
+     });
+ }
+
+ static void windowChecks() {
+     for (boolean relative : new boolean[]{false, true}) {
+         String mode = relative ? "-relative" : "-absolute";
+         silentChange("back" + mode,"A😀B",1,1,"A😀B",3,3,false,relative);
+         silentChange("forward" + mode,"A😀B",3,3,"A😀B",1,1,true,relative);
+         silentChange("select" + mode,"abcXYZ",0,3,"abcXYZ",3,6,false,relative);
+         silentChange("reverse" + mode,"abcXYZ",3,0,"abcXYZ",6,3,false,relative);
+         silentChange("replace" + mode,"abcXYZ",3,3,"abZXYZ",3,3,false,relative);
+         silentChange("accent" + mode,"éxy",3,3,"éxy",2,2,false,relative);
+         silentChange("range" + mode,"abcXYZ",3,3,"abcXYZ",3,5,false,relative);
+         silentChange("collapsed" + mode,"abcXYZ",3,5,"abcXYZ",1,1,true,relative);
+     }
+     String same = "a".repeat(256);
+     silentChange("repetition",same,110,110,same,120,120,false,false);
+     for (int mode = 0; mode < 4; mode++) {
+         final int i = mode;
+         attempt("window invalid or retired " + i, f -> {
+             Conn c = f.first;
+             c.visibleWindow = true;
+             if (i == 0) c.onWindow = f::swap;
+             if (i == 1) c.onWindow = () -> f.actions.selection(2,2);
+             if (i == 2) c.throwWindow = true;
+             if (i == 3) c.savedWindow = new SurroundingText("abcXYZ",3,3,Integer.MAX_VALUE);
+             return !f.actions.delete(false) && c.deletes + c.commits == 0
+                     && f.second.deletes + f.second.commits == 0;
+         });
+     }
+     attempt("window release cancels repeat before write", f -> {
+         boolean[] held = {true};
+         f.first.onWindow = () -> held[0] = false;
+         return !f.actions.deleteDetails(false,null,-1,null,() -> held[0]).accepted
+                 && f.first.deletes == 0;
+     });
+     for (int mode = 0; mode < 7; mode++) {
+         final int i = mode;
+         attempt("compatible window " + i, f -> {
+             Conn c = f.first;
+             c.visibleWindow = i != 0;
+             c.text = "A😀B";
+             c.start = c.end = 3;
+             if (i == 1) c.relative = true;
+             if (i == 2) c.end = 1;
+             if (i == 3) c.limit = 2;
+             if (i == 4) f.ime.restricted = true;
+             if (i == 5) android.os.Build.VERSION.SDK_INT = 30;
+             if (i == 6) c.start = c.end = 1;
+             try {
+                 boolean ok = f.actions.delete(i == 6);
+                 return ok && c.text.equals("AB") && c.commits + c.deletes == 1
+                         && c.surroundingReads <= 1 && ((i != 4 && i != 5) || c.surroundingReads == 0);
+             } finally { android.os.Build.VERSION.SDK_INT = 36; }
+         });
+     }
+ }
+
  public static void main(String[] args){
+  windowChecks();
+  for (boolean forward : new boolean[]{false, true}) {
+      for (boolean window : new boolean[]{false, true}) {
+          attempt("live composition after finish forward=" + forward + " window=" + window, f -> {
+              Conn c = f.first;
+              c.text = "Ae\u0301Z";
+              c.start = c.end = forward ? 1 : 3;
+              c.visibleWindow = true;
+              c.markWindow = window;
+              c.markSide = !window;
+              return !f.actions.delete(forward) && c.finishes == 1
+                      && c.surroundingReads == 1 && c.deletes + c.commits == 0
+                      && c.beforeReads + c.afterReads == (window ? 0 : 1)
+                      && "Ae\u0301Z".equals(c.text);
+          });
+      }
+      attempt("selected composition after finish reverse=" + forward, f -> {
+          Conn c = f.first;
+          c.visibleWindow = c.markWindow = true;
+          c.start = forward ? 3 : 1;
+          c.end = forward ? 1 : 3;
+          return !f.actions.delete(false) && c.surroundingReads == 1
+                  && c.deletes + c.commits == 0 && "abcXYZ".equals(c.text);
+      });
+  }
   attempt("a delayed matching callback cannot authorize backspace after an intervening caret change",f->{
       f.first.text="A😀B";f.first.start=f.first.end=1;
       f.first.finishHook=()->{

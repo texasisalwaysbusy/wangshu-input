@@ -103,6 +103,17 @@ public final class TouchOwnershipChecks implements BackspaceGesture.Host, Host {
         check(label, ok && timers.isEmpty() && erase.phase() == BackspaceGesture.Phase.IDLE
                 && !recording && !voice.busy() && !panel.key.pressed && !panel.space.pressed);
     }
+    private void unboundDelete() {
+        erase.unbind();
+        boolean down = panel.surface.dispatchTouchEvent(new MotionEvent(ACTION_DOWN,3,100,100,ERASE,60));
+        boolean up = panel.surface.dispatchTouchEvent(new MotionEvent(ACTION_UP,3,100,130,ERASE,60));
+        settled("rejected delete cannot fall through to child click", down && up && deleted==0);
+        erase.bind(9);
+        panel.down(200, ERASE);
+        panel.up(200, ERASE);
+        settled("ordinary delete after a rejected contact", deleted==1);
+    }
+
     private void nested(String cause, int next, boolean cancel) {
         Runnable newer = () -> panel.down(900, next);
         switch (cause) {
@@ -325,6 +336,7 @@ public final class TouchOwnershipChecks implements BackspaceGesture.Host, Host {
                     new TouchOwnershipChecks().previousPanel(x, event, active);
             }
         }
+        new TouchOwnershipChecks().unboundDelete();
         new TouchOwnershipChecks().waiting();
         for (boolean early : new boolean[]{false,true}) {
             new TouchOwnershipChecks().batch(early);

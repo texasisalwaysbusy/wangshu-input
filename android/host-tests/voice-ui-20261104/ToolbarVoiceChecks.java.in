@@ -281,6 +281,37 @@ public final class ToolbarVoiceChecks {
               "review requires the keyboard to remain visible through recognizer cleanup");
     }
 
+    private static void returnedReviewCopy() {
+        for (boolean local : new boolean[]{true, false}) {
+            for (boolean missing : new boolean[]{false, true}) {
+                for (boolean late : new boolean[]{false, true}) {
+                    ToolbarVoiceChecks h = setup(local);
+                    h.startVoice();
+                    if (local) h.offlineTask.listener.result("first");
+                    else h.recognizer.result("first");
+                    long revision = h.voiceReviewRevision;
+                    Runnable leave = () -> h.active = missing ? null : h.b;
+                    if (late) sensitiveHook = leave;
+                    else leave.run();
+                    h.pressCopy(revision);
+                    boolean retired = h.active != h.a && h.clipboardManager.clip == null
+                            && h.voiceReview == null && h.voiceReviewRevision != revision;
+                    sensitiveHook = NONE;
+                    h.active = h.a;
+                    h.pressCopy(revision);
+                    String label = "copy local=" + local + " missing=" + missing + " late=" + late;
+                    check(retired && h.clipboardManager.clip == null, label + " old review stays retired");
+                    h.showVoiceReview("next", "", h.a, h.inputSession, true);
+                    h.pressCopy(revision);
+                    boolean ignored = h.clipboardManager.clip == null;
+                    h.pressCopy(h.voiceReviewRevision);
+                    check(ignored && h.clipboardManager.clip != null && h.clipboardManager.clip.flags.sensitive
+                            && "next".equals(h.clipboardManager.clip.text), label + " fresh review");
+                }
+            }
+        }
+    }
+
     private static void reusedToolbar() {
         for (String point : new String[]{"partial", "final", "copy", "equal"}) {
             ToolbarVoiceChecks h = setup(true);
@@ -300,6 +331,7 @@ public final class ToolbarVoiceChecks {
     }
 
     public static void main(String[] args) {
+        returnedReviewCopy();
         reusedToolbar();
 
         previewChecks();

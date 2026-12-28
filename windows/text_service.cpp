@@ -140,31 +140,6 @@ public:
         return inputScopeAllows(context,cookie,selection.get(),true,nullptr,prediction);
     }
 };
-class VoicePositionSession final:public ITfEditSession {
- LONG refs=1;ITfContext* context;bool prediction;
-public:
- std::shared_ptr<const wangshu::voice_position::Snapshot> snapshot;
- explicit VoicePositionSession(ITfContext* c,bool forPrediction=false):context(c),prediction(forPrediction){c->AddRef();}
- ~VoicePositionSession(){context->Release();}
- HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** out)override{if(!out)return E_POINTER;*out=nullptr;if(id!=IID_IUnknown&&id!=IID_ITfEditSession)return E_NOINTERFACE;*out=this;AddRef();return S_OK;}
- ULONG STDMETHODCALLTYPE AddRef()override{return InterlockedIncrement(&refs);}
- ULONG STDMETHODCALLTYPE Release()override{ULONG n=InterlockedDecrement(&refs);if(!n)delete this;return n;}
- HRESULT STDMETHODCALLTYPE DoEditSession(TfEditCookie cookie)override{
-    try{
-        snapshot.reset();
-        VoiceGuard guard(context,prediction);
-        HRESULT scope=S_OK;
-        auto readable=[&]{scope=guard.DoEditSession(cookie);return SUCCEEDED(scope);};
-        if(!readable())return scope;
-        auto fresh=std::make_shared<wangshu::voice_position::Snapshot>();
-        const auto captured=wangshu::voice_position::captureChecked(context,cookie,*fresh,false,readable);
-        if(FAILED(captured))return FAILED(scope)?scope:captured;
-        if(readable())snapshot=std::move(fresh);
-        return scope;
-    }catch(...){return E_FAIL;}
- }
-};
-
 // The edit cookie is usable only inside the synchronous callback. Disarm a
 // retained session before returning to the key handler.
 class SynchronousEditSession final:public ITfEditSession {
@@ -246,10 +221,19 @@ public:
 };
 
 class EditSession final:public ITfEditSession {
+    unsigned long long closingUndo=0;
+    // An immediate callback can complete before RequestEditSession returns.
+    // Keep its own outcome independent of the two host-supplied HRESULTs.
+    bool requestOpen = true;
+    HRESULT speechResult = E_ABORT;
+    void deliver(HRESULT result);
+    HRESULT finishSpeech(HRESULT result);
     LONG refs=1;TextService* service;ITfContext* context;std::wstring text;bool finish,notify,guarded,executed=false;unsigned long long expectedRevision,voiceGeneration=0,voiceEdits=0;bool speech=false;CandidateProof proof;
 public:
     EditSession(TextService* s,ITfContext* c,std::wstring t,bool f,bool n,unsigned long long revision,const CandidateProof* candidate=nullptr);
     ~EditSession();
+    void closeNotificationWindow();
+    HRESULT resolveRequest(HRESULT outer, HRESULT reported, bool asynchronous);
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** out) override{if(!out)return E_POINTER;*out=nullptr;if(id==IID_IUnknown||id==IID_ITfEditSession){*out=static_cast<ITfEditSession*>(this);AddRef();return S_OK;}return E_NOINTERFACE;}
     ULONG STDMETHODCALLTYPE AddRef() override{return InterlockedIncrement(&refs);}
     ULONG STDMETHODCALLTYPE Release() override{ULONG n=InterlockedDecrement(&refs);if(!n)delete this;return n;}
@@ -267,23 +251,13 @@ public:
  HRESULT STDMETHODCALLTYPE DoEditSession(TfEditCookie cookie)override;
 };
 enum class LearningCommand {Pin,Unpin,Forget,Pause};
-class LearningActionSession final:public ITfEditSession {
-    LONG refs=1;TextService* service;ITfContext* context;CandidateProof proof;LearningCommand command;std::string word;bool executed=false;
-public:
-    LearningActionSession(TextService*,ITfContext*,CandidateProof,LearningCommand,std::string);
-    ~LearningActionSession();
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** out) override{if(!out)return E_POINTER;*out=nullptr;if(id!=IID_IUnknown&&id!=IID_ITfEditSession)return E_NOINTERFACE;*out=static_cast<ITfEditSession*>(this);AddRef();return S_OK;}
-    ULONG STDMETHODCALLTYPE AddRef() override{return InterlockedIncrement(&refs);}
-    ULONG STDMETHODCALLTYPE Release() override{ULONG n=InterlockedDecrement(&refs);if(!n)delete this;return n;}
-    HRESULT STDMETHODCALLTYPE DoEditSession(TfEditCookie cookie) override;
-};
-class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,public ITfThreadMgrEventSink,public ITfCompositionSink,public ITfTextEditSink {
+class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,public ITfThreadMgrEventSink,public ITfCompositionSink,public ITfTextEditSink,
+        public ITfEditTransactionSink, public ITfStatusSink {
     friend struct TextServiceTestAccess;
     friend struct WindowsPersonalTestAccess;
     friend struct WindowsClipboardTestAccess;
     friend class EditSession;
     friend class CalculationSession;
-    friend class LearningActionSession;
     friend class CandidateElement;
     DWORD activationFlags=0;unsigned long long revision=0,pendingRevision=0;
     LONG refs=1;ITfThreadMgr* manager=nullptr;TfClientId client=0;DWORD sinkCookie=TF_INVALID_COOKIE;bool keysAdvised=false;
@@ -297,6 +271,12 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         wangshu::voice_position::Snapshot inserted;
         wangshu::clipboard_edit::Edit reverse;
         ULONGLONG expires;
+        // A position inside the insertion can move even when a replacement
+        // leaves both ends, all visible text and the caret unchanged.
+        wangshu::voice_position::Range interior;
+        size_t interiorOffset=0;
+        bool awaitingOwnEnd=false;
+        bool requestConfirmed=false;
     };
     std::unique_ptr<VoiceUndo> voiceUndo;
     unsigned long long voiceUndoGeneration=0;
@@ -318,6 +298,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         return key<256?&pendingKeys[key]:nullptr;
     }
     void releaseInput(WPARAM key) {
+        if(key==VK_ESCAPE&&batchEscapeClaim)batchEscapeClaim->released=true;
         // A late dispatch must still be consumed. Only a fresh inquiry
         // can give this physical key a new target after release.
         if(auto* slot=inputSlot(key);slot&&*slot){
@@ -374,7 +355,11 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             if(edited)next->preedit=!buffer.empty();
         }
     }
-    struct VoiceUndoClaim {LPARAM message;unsigned long long generation;};
+    struct VoiceUndoClaim {
+        LPARAM message;
+        unsigned long long generation;
+        bool confirmedAtInquiry;
+    };
     std::optional<VoiceUndoClaim> voiceUndoClaim;
     bool voiceUndoKeyDown=false;
     struct UppercaseLatch {
@@ -398,6 +383,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     unsigned long long hostEditRevision=0;
     unsigned long long backspaceEditRevision=0;
     unsigned editNotificationDepth=0;
+    ITfContext* notifyingEditContext = nullptr; // Borrowed only during OnEndEdit.
     bool voiceStopInProgress=false,voiceSapiStarting=false;
     bool calculationAssociation=false;std::string associationPersonalRevision,associationLearningRevision;
     std::string calculation;wangshu::context_math::Kind calculationKind=wangshu::context_math::Kind::Value;std::shared_ptr<const wangshu::voice_position::Snapshot> calculationPosition;ITfContext* calculationTarget=nullptr;unsigned long long calculationGeneration=0;
@@ -445,6 +431,11 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     ITfSource* textEditSource=nullptr;
     ITfContext* textEditContext=nullptr;
     DWORD textEditCookie=TF_INVALID_COOKIE;
+    DWORD transactionCookie = TF_INVALID_COOKIE;
+    DWORD statusCookie = TF_INVALID_COOKIE;
+    unsigned long long batchStatusRevision = 0;
+    unsigned long long transactionRevision = 0;
+    bool lastBoundaryStarted = false;
     unsigned long long textEditBinding=0;
     bool textEditFocus=false;
     struct BackspaceClaim {
@@ -497,21 +488,24 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         std::shared_ptr<ITfContext> owner;
         wangshu::voice_position::Snapshot expected;
         std::optional<wangshu::clipboard_edit::Edit> undo;
-        unsigned long long stamp, epoch, expires, observedEdit, notifications;
+        unsigned long long stamp, epoch, expires, observedEdit, notifications, statusRevision, transaction;
         bool prompt=false;
         bool releasedBeforePrompt=false;
         bool confirmSeparately=false;
+        bool awaitingWriteEnd=false;
+        bool waitForZUp=false;
     };
     std::shared_ptr<BatchDelete> batchDelete;
     unsigned long long batchGeneration=0;
     struct BatchKeyClaim {
         LPARAM message;
         std::weak_ptr<BatchDelete> operation;
+        bool released = false;
     };
     std::optional<BatchKeyClaim> batchUndoClaim, batchConfirmClaim, batchEscapeClaim;
     std::weak_ptr<BatchDelete> checkingBatch, writingBatch;
     unsigned pendingBatchReleases=0;
-    std::optional<LPARAM> batchBackClaim;
+    std::optional<LPARAM> batchBackClaim, releasedBatchBackClaim;
     bool batchBackDown=false, batchUndoDown=false;
     struct ClipboardPanel {
         std::shared_ptr<ITfContext> owner;
@@ -649,7 +643,13 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         try{if(!personalStore)personalStore=std::make_unique<wangshu::WindowsPersonalStore>();snapshot=personalStore->read();if(proof){proof->readable=true;proof->personalRevision=snapshot.revision;}if(snapshot.fromBackup&&status.empty())status=L"个人词库正在使用有效备份；请在本地管理程序确认恢复";}
         catch(...){if(status.empty())status=L"个人词库暂不可读，文件保留；内置候选仍可用";if(candidatePage==QuickFuzzyPage)return {};return dictionary().lookup(input,9,candidatePage);}
         if(proof)proof->ranking=true;
-        try{auto weights=personalStore->readLearningFresh();if(proof){proof->rankingReadable=true;proof->learningRevision=weights.revision;proof->autoLearn=weights.data.enabled&&!noLearn&&!weights.fromBackup;}if(weights.fromBackup&&status.empty())status=L"个人排序使用备份；恢复前暂停自动学习";return pinyinPage(input,candidatePage,snapshot.data,weights.data,proof);}
+        try{auto weights=personalStore->readLearningFresh();if(proof){proof->rankingReadable=true;proof->learningRevision=weights.revision;proof->autoLearn=weights.data.enabled&&!noLearn&&!weights.fromBackup;}if(weights.fromBackup){
+            // A previous generation may still contain a deliberately forgotten word.
+            // Keep the snapshot and revision intact on disk for explicit recovery.
+            weights.data.entries.clear();
+            if(status.empty())status=L"个人排序待确认恢复；暂不使用备份排序或自动学习";
+        }
+        return pinyinPage(input,candidatePage,snapshot.data,weights.data,proof);}
         catch(...){if(status.empty())status=L"个人排序不可读，未重置；原词库仍可用";if(candidatePage==QuickFuzzyPage)return {};return snapshot.data.lookup(dictionary(),input,candidatePage);}
     }
     unsigned candidateModes()const{return activationFlags^(chinese?0x10000000u:0)^(math?0x20000000u:0)^(noLearn?0x40000000u:0)^(privateInput?0x08000000u:0);}
@@ -681,13 +681,14 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         }
         ITfContext* next=composingContext?composingContext:!voiceReview.empty()?voiceTarget:!calculation.empty()?calculationTarget:nullptr;if(next)next->AddRef();else next=focused();drop(candidateContext);candidateContext=next;displayed.context=next;
     }
-    bool validCandidate(ITfContext* context,const CandidateProof& proof){
+    bool validCandidate(ITfContext* context, const CandidateProof& proof, bool strictStatus = false) {
         if(localVoice.active())return false;
         if(proof.clipboardGeneration)
             return clipboardPanel&&context==proof.context&&clipboardCurrent(clipboardPanel,proof.clipboardGeneration);
         if(proof.association&&(noLearn||privateInput||!calculationAssociation))return false;
         if(proof.builtin&&(noLearn||privateInput||builtinCandidates.empty()))return false;
-        if(!manager||!loaded||!context||context!=proof.context||focusEpoch!=proof.epoch||buffer!=proof.input||voiceReview!=proof.voice||calculation!=proof.calculation||(!proof.calculation.empty()&&(calculationGeneration!=proof.calculationGeneration||calculationKind!=proof.calculationKind))||(!proof.voice.empty()&&voiceGeneration!=proof.voiceGeneration)||page!=proof.page||candidateModes()!=proof.modes||disabled(context))return false;
+        if(!manager||!loaded||!context||context!=proof.context||focusEpoch!=proof.epoch||buffer!=proof.input||voiceReview!=proof.voice||calculation!=proof.calculation||(!proof.calculation.empty()&&(calculationGeneration!=proof.calculationGeneration||calculationKind!=proof.calculationKind))||(!proof.voice.empty()&&voiceGeneration!=proof.voiceGeneration)||page!=proof.page||candidateModes()!=proof.modes||
+                disabled(context, strictStatus ? StatusCheck::RequireSuccess : StatusCheck::Usual))return false;
         ITfContext* current=focused();bool scope=current?current==context:composingContext==context||voiceTarget==context;drop(current);if(!scope)return false;
         if(proof.personal){try{if(!personalStore)personalStore=std::make_unique<wangshu::WindowsPersonalStore>();auto now=personalStore->readFresh();if((proof.association||proof.input==wangshu::symbol_panel::Favorites)&&now.fromBackup)return false;if(!proof.readable||now.revision!=proof.personalRevision)return false;}catch(...){if(proof.readable)return false;}}
         if(proof.ranking){try{
@@ -840,7 +841,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         bool privateValue=false;h=inputScopeAllows(context,cookie,range.get(),true,&privateValue);updateInputPrivacy(privateValue);return SUCCEEDED(h);
     }
     bool learningScope(ITfContext* context,const CandidateProof& proof){
-        return !(activationFlags&(TF_TMAE_SECUREMODE|TF_TMAE_CONSOLE))&&!proof.fuzzy&&proof.ranking&&proof.rankingReadable&&!proof.input.empty()&&proof.input[0]!='\\'&&validCandidate(context,proof);
+        return !(activationFlags&(TF_TMAE_SECUREMODE|TF_TMAE_CONSOLE))&&!proof.fuzzy&&proof.ranking&&proof.rankingReadable&&!proof.input.empty()&&proof.input[0]!='\\'&&validCandidate(context,proof,true);
     }
     void recordConfirmedSelection(ITfContext* context,const CandidateProof& proof,unsigned long long expectedRevision) noexcept{
         // No file read, write, named-lock wait or worker join inside the edit cookie.
@@ -868,9 +869,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         seenLearningCancelled=result.cancelled;
         if(!result.pending&&!result.callbacks){if(popup)KillTimer(popup,LearningTimer);learningTimerActive=false;if(status==L"文字已输入；词频正在后台保存")status.clear();}
     }
-    HRESULT applyLearningAction(ITfContext* context,TfEditCookie cookie,const CandidateProof& proof,LearningCommand action,const std::string& word){
-        if(!learningScope(context,proof)||!sameCandidateComposition(context,cookie,proof))return E_ABORT;
-        if(!personalizationAllowed(context,cookie)){status=L"当前输入框无法安全启用个人排序";update();return E_ACCESSDENIED;}
+    HRESULT applyLearningAction(const CandidateProof& proof, LearningCommand action, const std::string& word) {
         if(action==LearningCommand::Pause){noLearn=!noLearn;bool claimed=cancelLearning();invalidatePending();status=noLearn?L"临时不学习：当前输入服务会话不增加词频":L"已退出临时不学习（自动学习仍以设置为准）";if(claimed)status+=L"；此前已认领的保存仍可能完成";update();return S_OK;}
         try{
             wangshu::LearningData::candidateKey(proof.input);wangshu::LearningData::candidateText(word);
@@ -882,10 +881,95 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         }
         catch(...){status=L"个人排序未保存；请刷新管理程序核对，未重置文件";update();return E_FAIL;}
     }
-    HRESULT requestLearningAction(ITfContext* context,size_t index,LearningCommand action,const CandidateProof* expected=nullptr,const std::string* expectedWord=nullptr){
-        CandidateProof proof=expected?*expected:displayed;if(!learningScope(context,proof)||index>=candidates.size()||(expectedWord&&candidates[index].text!=*expectedWord))return E_ABORT;
-        auto edit=new(std::nothrow)LearningActionSession(this,context,proof,action,candidates[index].text);if(!edit)return E_OUTOFMEMORY;
-        HRESULT result=E_FAIL,h=context->RequestEditSession(client,edit,TF_ES_SYNC|TF_ES_READ,&result);edit->Release();return FAILED(h)?h:result;
+    // Personal ranking commands are optional. Bind the selected row and
+    // composition before any host query, and never enqueue inside the cookie.
+    HRESULT requestLearningAction(ITfContext* context, size_t index, LearningCommand action,
+                                  const CandidateProof* expected = nullptr,
+                                  const std::string* expectedWord = nullptr) {
+        if (!context || index >= candidates.size() || !personalStore) return E_ABORT;
+        const CandidateProof proof = expected ? *expected : displayed;
+        const std::string word = candidates[index].text;
+        if (expectedWord && word != *expectedWord) return E_ABORT;
+        const auto stamp = revision, batch = candidateBatch, epoch = focusEpoch;
+        const auto edit = hostEditRevision, notice = backspaceEditRevision;
+        const auto selected = selectedPreedit;
+        const auto heldComposition = retain(composition);
+        auto* const composing = heldComposition.get();
+        const auto lifetime = retain(this);
+        const auto target = retain(context);
+        const auto store = personalStore.get();
+        auto owned = [&] {
+            return manager && loaded && !privateInput && !editNotificationDepth &&
+                revision == stamp && candidateBatch == batch && focusEpoch == epoch &&
+                hostEditRevision == edit && backspaceEditRevision == notice &&
+                proof.context == context && context == candidateContext && context == composingContext &&
+                proof.epoch == epoch && proof.modes == candidateModes() && proof.input == buffer &&
+                index < candidates.size() && word == candidates[index].text && page == proof.page &&
+                selectedPreedit == selected && composition == composing && personalStore.get() == store;
+        };
+        auto current = [&] {
+            if (!owned()) return false;
+            auto* top = focused();
+            const bool here = top == context;
+            drop(top);
+            return here && owned() && !disabled(context, StatusCheck::RequireSuccess) && owned();
+        };
+        if (!current() || !learningScope(context, proof) || !owned()) return E_ABORT;
+        const auto expectedText = wide(compositionInput(proof.input));
+        if (selected && (!selected->range || !selected->original || compositionText != expectedText)) return E_ABORT;
+        if (!selected && (!composing || expectedText.empty() || expectedText.size() > 128)) return E_ABORT;
+
+        auto verify = [&](TfEditCookie cookie) -> bool {
+            if (!current()) return false;
+            ITfRange* raw = nullptr;
+            const HRESULT result = selected ? selected->range->Clone(&raw) : composing->GetRange(&raw);
+            wangshu::voice_position::Range range(raw);
+            if (result != S_OK || !range || !owned()) return false;
+            auto readable = [&] {
+                if (!current()) return false;
+                auto selection = wangshu::voice_position::singleSelection(context, cookie);
+                if (!selection || !owned()) return false;
+                LONG first = 1, last = 1;
+                const TfAnchor start = selected ? TF_ANCHOR_START : TF_ANCHOR_END;
+                if (selection->CompareStart(cookie, range.get(), start, &first) != S_OK || first ||
+                    selection->CompareEnd(cookie, range.get(), TF_ANCHOR_END, &last) != S_OK || last ||
+                    !current()) return false;
+                bool restricted = false;
+                const bool permitted =
+                    inputScopeAllows(context, cookie, selection.get(), true, &restricted) == S_OK &&
+                    current() && inputScopeAllows(context, cookie, range.get(), true, &restricted) == S_OK;
+                selection.reset();
+                if (!current()) return false;
+                if (restricted) updateInputPrivacy(true);
+                return permitted && owned();
+            };
+            if (!readable()) return false;
+            if (selected) {
+                std::wstring actual;
+                if (wangshu::voice_position::readChecked(cookie, range.get(), actual, false, readable) != S_OK ||
+                    actual != *selected->original) return false;
+            } else {
+                WCHAR text[129]{};
+                ULONG length = 0;
+                if (range->GetText(cookie, 0, text, static_cast<ULONG>(expectedText.size() + 1), &length) != S_OK ||
+                    length != expectedText.size() || !std::equal(expectedText.begin(), expectedText.end(), text))
+                    return false;
+            }
+            return readable();
+        };
+        // A provider can retain the callback, omit it, or report a failure
+        // after it ran. Require a completed read and two exact success codes.
+        // Repeat under a fresh cookie to catch changes on the first return.
+        for (int pass = 0; pass < 2; ++pass) {
+            bool verified = false;
+            const auto outcome = runSynchronousEdit(context, TF_ES_READ, [&](TfEditCookie cookie) -> HRESULT {
+                verified = verify(cookie);
+                return verified ? S_OK : E_ABORT;
+            }, true);
+            if (outcome != S_OK || !verified || !current()) return E_ABORT;
+        }
+        if (!learningScope(context, proof) || !current()) return E_ABORT;
+        return applyLearningAction(proof, action, word);
     }
     void candidateMenu(HWND window,LPARAM location){
         if(!hostShowsOwnUI||buffer.empty()||candidates.empty()||!voiceReview.empty()||
@@ -903,9 +987,10 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         std::string menuWord=candidates[index].text;
         struct Menu {HMENU value=CreatePopupMenu();~Menu(){if(value)DestroyMenu(value);}} menu;
         if(!menu.value)return;bool valid=false,fixed=false;
-        try{wangshu::LearningData::candidateKey(buffer);wangshu::LearningData::candidateText(menuWord);auto fresh=personalStore->readLearningFresh();fixed=fresh.data.pinned(buffer,menuWord);valid=true;}catch(...){}
+        try{wangshu::LearningData::candidateKey(buffer);wangshu::LearningData::candidateText(menuWord);auto fresh=personalStore->readLearningFresh();if(!fresh.fromBackup){fixed=fresh.data.pinned(buffer,menuWord);valid=true;}}catch(...){}
         AppendMenuW(menu.value,MF_STRING|(valid?0:MF_GRAYED),1,fixed?L"取消固定此候选":L"固定此候选");AppendMenuW(menu.value,MF_STRING|(valid?0:MF_GRAYED),2,L"忘记此词的个人权重（保留词库）");AppendMenuW(menu.value,MF_SEPARATOR,0,nullptr);AppendMenuW(menu.value,MF_STRING|(noLearn?MF_CHECKED:0),3,L"临时不学习（本输入服务会话）");
         UINT selected=TrackPopupMenu(menu.value,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,screen.x,screen.y,0,window,nullptr);
+        if (selected && batch != candidateBatch) return;
         if(selected){HRESULT result=requestLearningAction(context.get(),index,selected==3?LearningCommand::Pause:selected==2?LearningCommand::Forget:fixed?LearningCommand::Unpin:LearningCommand::Pin,&menuProof,&menuWord);
             if(result==E_ABORT){status=L"候选已变化；未修改个人排序，请重新选择";update();}}
     }
@@ -932,6 +1017,10 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         if(m==WM_MOUSEACTIVATE)return MA_NOACTIVATE;
         if(m==HostEditMessage){
             const auto service=retain(self);
+            // A queued refresh can outlive the operation that requested it.
+            if (service->batchDelete &&
+                !service->batchSnapshotCurrent(*service->batchDelete))
+                service->clearBatchDelete();
             service->update();
             return 0;
         }
@@ -1011,7 +1100,8 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             return 0;
         }
         if(m==WM_TIMER&&a==BatchDeleteTimer){
-            if(!self->batchDelete||GetTickCount64()>=self->batchDelete->expires){
+            if(!self->batchDelete||GetTickCount64()>=self->batchDelete->expires ||
+               !self->batchSnapshotCurrent(*self->batchDelete)){
                 self->clearBatchDelete();
                 self->update();
             }
@@ -1028,6 +1118,9 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         auto* source=std::exchange(textEditSource,nullptr);
         auto* context=std::exchange(textEditContext,nullptr);
         const auto cookie=std::exchange(textEditCookie,TF_INVALID_COOKIE);
+        const auto transaction = std::exchange(transactionCookie, TF_INVALID_COOKIE);
+        const auto statusAdvice = std::exchange(statusCookie, TF_INVALID_COOKIE);
+        ++transactionRevision;
         // A focus refresh can detach this sink inside OnEndEdit, before
         // the pending notification is classified. Even if the same field
         // returns, edits made while detached cannot be attributed to us.
@@ -1043,6 +1136,8 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             }
         }
         if(context)retireSelectedPreedit(context,selectedPreedit);
+        if (source && statusAdvice != TF_INVALID_COOKIE) source->UnadviseSink(statusAdvice);
+        if (source && transaction != TF_INVALID_COOKIE) source->UnadviseSink(transaction);
         if(source)source->UnadviseSink(cookie);
         drop(source);
         drop(context);
@@ -1050,6 +1145,24 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     bool textEditAllowed() const{
         return textEditFocus&&manager&&loaded&&
             !(activationFlags&(TF_TMAE_SECUREMODE|TF_TMAE_COMLESS|TF_TMAE_CONSOLE));
+    }
+    void watchEditBoundaries(ITfSource* source, unsigned long long binding) {
+        // Either optional subscription can re-enter focus handling. Hold the
+        // source through both calls and discard any orphaned subscription.
+        source->AddRef();
+        auto bound = [&] {
+            return textEditBinding == binding && textEditSource == source && textEditAllowed();
+        };
+        auto advise = [&](REFIID id, IUnknown* sink, DWORD& destination) {
+            DWORD cookie = TF_INVALID_COOKIE;
+            if (!bound() || source->AdviseSink(id, sink, &cookie) != S_OK ||
+                cookie == TF_INVALID_COOKIE) return;
+            if (bound()) destination = cookie;
+            else source->UnadviseSink(cookie);
+        };
+        advise(IID_ITfEditTransactionSink, static_cast<ITfEditTransactionSink*>(this), transactionCookie);
+        advise(IID_ITfStatusSink, static_cast<ITfStatusSink*>(this), statusCookie);
+        source->Release();
     }
     void bindTextEditSink(ITfContext* context){
         if(context==textEditContext)return;
@@ -1068,6 +1181,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 textEditContext=target.get();
                 textEditContext->AddRef();
                 textEditCookie=cookie;
+                watchEditBoundaries(source, expected);
                 return;
             }
             source->UnadviseSink(cookie);
@@ -1113,7 +1227,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         if(pending->expectedAfter){
             // The host may acknowledge a write and still move the caret or alter
             // the text. Recheck its snapshot after the write lock is released.
-            const auto fresh=predictionPosition(target.get());
+            const auto fresh=candidatePosition(target.get(), true);
             if(!fresh||!(*fresh==*pending->expectedAfter)||target.get()!=textEditContext||!current())return;
         }
         requestCalculation(target.get(),pending->cursorMovement);
@@ -1133,6 +1247,19 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             }
         }
     }
+    static bool contextFlagAllows(ITfCompartmentMgr* flags,REFGUID id){
+        ITfCompartment* flag=nullptr;
+        const HRESULT found=flags->GetCompartment(id,&flag);
+        if(found!=S_OK||!flag){drop(flag);return false;}
+        VARIANT value;
+        VariantInit(&value);
+        const HRESULT result=flag->GetValue(&value);
+        const bool allowed=(result==S_FALSE&&value.vt==VT_EMPTY)||
+                           (result==S_OK&&value.vt==VT_I4&&value.lVal==0);
+        VariantClear(&value);
+        drop(flag);
+        return allowed;
+    }
     enum class StatusCheck { Usual, RequireSuccess };
     bool disabled(ITfContext* c, StatusCheck check=StatusCheck::Usual){
         if(!c)return true;
@@ -1144,10 +1271,16 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
            (result!=S_OK||(status.dwDynamicFlags&TS_SD_LOADING)))return true;
         if(SUCCEEDED(result)&&((status.dwDynamicFlags&TS_SD_READONLY)||
            (check==StatusCheck::Usual&&(status.dwStaticFlags&TS_SS_DISJOINTSEL))))return true;
-        ITfCompartmentMgr* cm=nullptr;if(SUCCEEDED(c->QueryInterface(IID_ITfCompartmentMgr,reinterpret_cast<void**>(&cm)))){
-            bool result=false;for(const GUID* g:{&GUID_COMPARTMENT_KEYBOARD_DISABLED,&GUID_COMPARTMENT_EMPTYCONTEXT}){ITfCompartment* x=nullptr;VARIANT v;VariantInit(&v);if(SUCCEEDED(cm->GetCompartment(*g,&x))){if(SUCCEEDED(x->GetValue(&v))&&v.vt==VT_I4&&v.lVal)result=true;VariantClear(&v);x->Release();}}
-            cm->Release();return result;
-        }return false;
+        // A store without this interface has no context flags. Once it
+        // supplies one, a failed or malformed lookup cannot authorize input.
+        ITfCompartmentMgr* flags=nullptr;
+        const HRESULT queried=c->QueryInterface(IID_ITfCompartmentMgr,reinterpret_cast<void**>(&flags));
+        if(queried==E_NOINTERFACE&&!flags)return false;
+        if(queried!=S_OK||!flags){drop(flags);return true;}
+        const bool blocked=!contextFlagAllows(flags,GUID_COMPARTMENT_KEYBOARD_DISABLED)||
+                           !contextFlagAllows(flags,GUID_COMPARTMENT_EMPTYCONTEXT);
+        drop(flags);
+        return blocked;
     }
     void makeWindow(){
         if(popup||(activationFlags&(TF_TMAE_SECUREMODE|TF_TMAE_UIELEMENTENABLEDONLY)))return;
@@ -1155,10 +1288,21 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         popup=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_TOPMOST,wc.lpszClassName,L"望舒输入法",WS_POPUP|WS_BORDER,0,0,460,100,nullptr,nullptr,moduleHandle,this);
         font=CreateFontW(-20,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI");
     }
+    const wchar_t* voiceActivity() const noexcept {
+        if (!listening) return L"";
+        if (recognizer) return L"  系统中文听写";
+        switch (localVoice.state) {
+            case VoiceProcess::Starting: return L"  准备离线语音";
+            case VoiceProcess::Recording: return L"  离线聆听中";
+            case VoiceProcess::Finishing:
+            case VoiceProcess::WaitingForExit: return L"  语音处理中";
+            default: return L"";
+        }
+    }
     void paint(HWND w){PAINTSTRUCT p;HDC dc=BeginPaint(w,&p);RECT r;GetClientRect(w,&r);HBRUSH bg=CreateSolidBrush(RGB(245,248,253));FillRect(dc,&r,bg);DeleteObject(bg);auto old=SelectObject(dc,font);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(20,35,60));
         std::wstring title=editorPanel?(editorPanel->selecting?L"望舒 · 选择文字":L"望舒 · 光标编辑"):
             clipboardPanel?(clipboardPanel->splitEntry?L"望舒 · 剪贴板拆词":L"望舒 · 剪贴板历史"):
-            L"望舒 · "+wide(buffer)+(math?L"  数学":L"")+(listening?(localVoice.state==VoiceProcess::Finishing||localVoice.state==VoiceProcess::WaitingForExit?L"  语音处理中":L"  本地聆听中"):L"")+(noLearn?L"  不学习":L"")+(privateInput?L"  隐私保护":L"");TextOutW(dc,10,8,title.c_str(),static_cast<int>(title.size()));
+            L"望舒 · "+wide(buffer)+(math?L"  数学":L"")+voiceActivity()+(noLearn?L"  不学习":L"")+(privateInput?L"  隐私保护":L"");TextOutW(dc,10,8,title.c_str(),static_cast<int>(title.size()));
         const auto& preview=localVoice.preview();
         const bool showSpeech=!preview.empty()||!voiceReview.empty();
         const auto batch=preview.empty()&&!candidates.empty()?candidateBatch:0;
@@ -1362,8 +1506,10 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         HRESULT result=E_FAIL;
         const auto requestResult=c->RequestEditSession(client,edit,
             (async?TF_ES_ASYNCDONTCARE:TF_ES_SYNC)|TF_ES_READWRITE,&result);
+        edit->closeNotificationWindow();
+        const auto outcome = edit->resolveRequest(requestResult, result, async);
         edit->Release();
-        return FAILED(requestResult)?requestResult:result;
+        return outcome;
     }
     bool acceptPreeditKey(ITfContext* context){
         const auto stamp=revision;
@@ -1444,7 +1590,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 GetTickCount64()<=request.expires&&!composition&&buffer.empty()&&
                 !listening&&voiceReview.empty()&&!noLearn&&!privateInput;
         };
-        if(!current()||disabled(request.target.get()))return false;
+        if(!current()||disabled(request.target.get(),StatusCheck::RequireSuccess))return false;
         ITfContext* target=focused();
         bool matches=target==request.target.get();
         drop(target);
@@ -1489,14 +1635,34 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             }catch(...){/* An optional preparation failure must not suppress base words. */}
         }
     }
-    std::shared_ptr<const wangshu::voice_position::Snapshot> predictionPosition(ITfContext* context){
-        auto read=new(std::nothrow)VoicePositionSession(context,true);
-        if(!read)return {};
-        HRESULT checked=E_FAIL;
-        HRESULT result=context->RequestEditSession(client,read,TF_ES_SYNC|TF_ES_READ,&checked);
-        auto snapshot=read->snapshot;
-        read->Release();
-        return SUCCEEDED(result)&&SUCCEEDED(checked)?snapshot:nullptr;
+    // Bind each read to the initiating edit and request. A valid field may
+    // still belong to a different suggestion after a reentrant host callback.
+    std::shared_ptr<const wangshu::voice_position::Snapshot> candidatePosition(
+            ITfContext* context, bool builtin, const PredictionRequest* request = nullptr) noexcept {
+        if (!context) return {};
+        const auto generation = calculationGeneration, epoch = focusEpoch, stamp = revision;
+        const auto edits = hostEditRevision, notices = backspaceEditRevision;
+        const auto modes = candidateModes();
+        const auto depth = editNotificationDepth;
+        const auto binding = textEditBinding;
+        auto owned = [&] {
+            // Only a fresh synchronous request may start during a notification.
+            // Existing timers and candidate writes must wait until it returns.
+            return manager && loaded && depth == editNotificationDepth && (!depth || !builtin) &&
+                binding == textEditBinding && !composition && buffer.empty() &&
+                !listening && !voiceSapiStarting && voiceReview.empty() &&
+                generation == calculationGeneration && stamp == revision && epoch == focusEpoch &&
+                edits == hostEditRevision && notices == backspaceEditRevision && modes == candidateModes() &&
+                ((!builtin && math) || (!noLearn && !privateInput)) &&
+                (!request || (predictionRequest.get() == request && context == request->target.get() &&
+                    request->generation == generation && request->revision == stamp && request->epoch == epoch &&
+                    request->modes == modes && GetTickCount64() <= request->expires));
+        };
+        try {
+            auto fresh = std::make_shared<wangshu::voice_position::Snapshot>();
+            if (readContextPosition(context, builtin, owned, *fresh) == S_OK) return fresh;
+        } catch (...) { /* Optional suggestions may be omitted. */ }
+        return {};
     }
     bool predictionModelBusy() const{
         return (predictionPreparation&&!predictionPreparation->ready())||
@@ -1513,7 +1679,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 if(predictionModelBusy())return;
             }else if(predictionWork&&!predictionWork->ready())return;
             if(!predictionSettingsCurrent(*request)){stop();return;}
-            auto fresh=predictionPosition(request->target.get());
+            auto fresh=candidatePosition(request->target.get(), true, request.get());
             if(!fresh||!predictionCurrent(*request)){stop();return;}
             if(!request->position){
                 auto before=std::wstring_view(fresh->text).substr(0,fresh->caret);
@@ -1596,7 +1762,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         // word. The host's EndUIElement callback can change focus reentrantly.
         endCandidateUI(false);
         if(!predictionCurrent(*request)){stop();return;}
-        auto fresh=predictionPosition(request->target.get());
+        auto fresh=candidatePosition(request->target.get(), true, request.get());
         if(!fresh||!(*fresh==*request->position)||!predictionSettingsCurrent(*request)||
                 !predictionCurrent(*request)){stop();return;}
         stop();
@@ -1606,7 +1772,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     }
     void requestCalculation(ITfContext* c,bool cursorMovement) noexcept{try{
         bool had=!calculation.empty();clearCalculation();if(had)status.clear();
-        if(!c||disabled(c)||!buffer.empty()||composition||listening||!voiceReview.empty()||(activationFlags&(TF_TMAE_SECUREMODE|TF_TMAE_COMLESS|TF_TMAE_CONSOLE))){if(had)update();return;}
+        if(!c||disabled(c,StatusCheck::RequireSuccess)||!buffer.empty()||composition||listening||!voiceReview.empty()||(activationFlags&(TF_TMAE_SECUREMODE|TF_TMAE_COMLESS|TF_TMAE_CONSOLE))){if(had)update();return;}
         ITfContext* current=focused();bool here=current==c;drop(current);if(!here){if(had)update();return;}
         // Disabled means no optional context read; no-learn also suppresses this
         // explicitly personal feature, without changing deterministic math.
@@ -1625,9 +1791,8 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             requestPrediction(c,std::move(builtinSettings),generation,requestRevision);
             if(had)update();return;
         }
-        auto guard=new(std::nothrow)VoicePositionSession(c);if(!guard){if(had)update();return;}HRESULT result=E_FAIL;
-        HRESULT h=c->RequestEditSession(client,guard,TF_ES_SYNC|TF_ES_READ,&result);auto before=guard->snapshot;guard->Release();
-        if(FAILED(h)||FAILED(result)||!before){if(had)update();return;}
+        auto before = candidatePosition(c, false);
+        if (!before) { if (had) update(); return; }
         auto answer=math?wangshu::numeric::atCaret(before->text,before->caret):wangshu::numeric::Result{};
         bool association=false;std::string personalRevision,learningRevision;
         auto answerKind=wangshu::context_math::Kind::Value;
@@ -1663,9 +1828,8 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         }
         // Compute from immutable text, then re-read the same host before publication.
         if(answer.ready){
-            auto verify=new(std::nothrow)VoicePositionSession(c);if(!verify){if(had)update();return;}HRESULT checked=E_FAIL;
-            HRESULT read=c->RequestEditSession(client,verify,TF_ES_SYNC|TF_ES_READ,&checked);auto fresh=verify->snapshot;verify->Release();
-            if(FAILED(read)||FAILED(checked)||!fresh||!(*fresh==*before)){if(had)update();return;}
+            auto fresh = candidatePosition(c, false);
+            if (!fresh || !(*fresh == *before)) { if (had) update(); return; }
         }
         current=focused();here=current==c;drop(current);
         if(!answer.ready||!here||generation!=calculationGeneration||requestRevision!=revision||!manager||!loaded||(!math&&!association)|| (association&&(noLearn||privateInput))){if(had)update();return;}
@@ -1694,29 +1858,61 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 !listening&&voiceReview.empty();
         };
         if(!current()||(!math&&!proof.association&&!proof.builtin)||!validCandidate(c,proof)||!current())return E_ABORT;
-        VoiceGuard privacy(c,proof.builtin);HRESULT h=privacy.DoEditSession(cookie);if(FAILED(h))return h;
-        if(!current())return E_ABORT;
-        wangshu::voice_position::Snapshot now;h=wangshu::voice_position::capture(c,cookie,now);
-        if(FAILED(h)||!current()||!(now==*before))return E_ABORT;
-        ITfInsertAtSelection* insert=nullptr;ITfRange* raw=nullptr;h=c->QueryInterface(IID_ITfInsertAtSelection,reinterpret_cast<void**>(&insert));
-        if(SUCCEEDED(h)){h=insert->InsertTextAtSelection(cookie,TF_IAS_QUERYONLY,L"",0,&raw);insert->Release();}wangshu::voice_position::Range range(raw);if(FAILED(h)||!range)return FAILED(h)?h:E_FAIL;
-        // Prove the queried insertion range is exactly the freshly read collapsed caret.
-        TF_SELECTION selected{};ULONG count=0;h=c->GetSelection(cookie,TF_DEFAULT_SELECTION,1,&selected,&count);wangshu::voice_position::Range selection(selected.range);LONG first=1,last=1;
-        if(FAILED(h)||count!=1||!selection||FAILED(range->CompareStart(cookie,selection.get(),TF_ANCHOR_START,&first))||first||FAILED(range->CompareEnd(cookie,selection.get(),TF_ANCHOR_END,&last))||last)return E_ABORT;
-        h=privacy.DoEditSession(cookie);if(FAILED(h))return h;
-        if(!current()||!validCandidate(c,proof)||!current())return E_ABORT;
-        // A host query may move both the insertion range and the selection
-        // together. Compare the document and collapsed caret to the original
-        // candidate again after all insertion and privacy queries.
-        wangshu::voice_position::Snapshot finalPosition;
-        h=wangshu::voice_position::capture(c,cookie,finalPosition);
-        if(FAILED(h)||!current()||!(finalPosition==*before)||!currentGesture(proof.popupGesture))return E_ABORT;
-        auto text=wide(value);h=range->SetText(cookie,0,text.c_str(),static_cast<LONG>(text.size()));
+        const auto edits = hostEditRevision, notices = backspaceEditRevision;
+        auto owned = [&] {
+            return current() && manager && loaded && proof.epoch == focusEpoch &&
+                proof.modes == candidateModes() && currentGesture(proof.popupGesture) &&
+                edits == hostEditRevision && notices == backspaceEditRevision;
+        };
+        auto writable = [&] {
+            if (!owned() || !holdsWriteLock(c) || !owned()) return false;
+            auto* top = focused();
+            const bool here = top == c;
+            drop(top);
+            return here && owned() && !disabled(c, StatusCheck::RequireSuccess) && owned();
+        };
+        VoiceGuard privacy(c, proof.builtin);
+        auto allowed = [&] {
+            return writable() && privacy.DoEditSession(cookie) == S_OK && writable();
+        };
+        auto matches = [&] {
+            wangshu::voice_position::Snapshot snapshot;
+            return allowed() &&
+                wangshu::voice_position::captureChecked(c, cookie, snapshot, false, allowed) == S_OK &&
+                snapshot == *before && allowed();
+        };
+        if (!matches()) return E_ABORT;
+        ITfInsertAtSelection* insert = nullptr;
+        HRESULT h = c->QueryInterface(IID_ITfInsertAtSelection, reinterpret_cast<void**>(&insert));
+        if (h != S_OK || !insert || !owned()) {
+            drop(insert);
+            return E_ABORT;
+        }
+        ITfRange* raw = nullptr;
+        h = insert->InsertTextAtSelection(cookie, TF_IAS_QUERYONLY, L"", 0, &raw);
+        insert->Release();
+        wangshu::voice_position::Range range(raw);
+        if (h != S_OK || !range || !allowed()) return E_ABORT;
+        // The insertion query can move both the live selection and the range.
+        // Recheck the original document and bind the actual write to that caret.
+        auto sameCaret = [&] {
+            return wangshu::grapheme_backspace::sameCaret(c, cookie, range.get());
+        };
+        const auto text = wide(value);
+        if (!sameCaret() || !owned() || !validCandidate(c, proof) || !matches() ||
+            !sameCaret() || !allowed()) return E_ABORT;
+        h = range->SetText(cookie, 0, text.c_str(), static_cast<LONG>(text.size()));
         // A confirmed applied write is never replayed, even if the host changed
         // focus/session during it. Do not move old carets or clear newer UI.
         if(!current())return h;
         if(SUCCEEDED(h)){
-            bool placed=false;wangshu::voice_position::Range end;if(SUCCEEDED(wangshu::voice_position::clone(range.get(),end))&&SUCCEEDED(end->Collapse(cookie,TF_ANCHOR_END))&&current()){TF_SELECTION position{end.get(),{TF_AE_NONE,FALSE}};placed=SUCCEEDED(c->SetSelection(cookie,1,&position));}
+            bool placed = false;
+            wangshu::voice_position::Range end;
+            if (allowed() && wangshu::voice_position::clone(range.get(), end) == S_OK &&
+                    end->Collapse(cookie, TF_ANCHOR_END) == S_OK && allowed()) {
+                TF_SELECTION position{end.get(), {TF_AE_NONE, FALSE}};
+                placed = c->SetSelection(cookie, 1, &position) == S_OK;
+            }
             if(!current())return h;
             std::shared_ptr<const wangshu::voice_position::Snapshot> expectedAfter;
             if(placed&&proof.builtin){
@@ -1754,7 +1950,8 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     static bool plainBackspace(){
         return !ctrl()&&!shift()&&!(GetKeyState(VK_MENU)&0x8000);
     }
-    HRESULT runSynchronousEdit(ITfContext* context,DWORD access,std::function<HRESULT(TfEditCookie)> action){
+    HRESULT runSynchronousEdit(ITfContext* context, DWORD access,
+                               std::function<HRESULT(TfEditCookie)> action, bool exact = false) {
         auto* session=new(std::nothrow)SynchronousEditSession(std::move(action));
         if(!session)return E_OUTOFMEMORY;
         HRESULT result=E_FAIL;
@@ -1762,6 +1959,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         session->disarm();
         session->Release();
         if(FAILED(requested))return requested;
+        if (exact && requested != S_OK) return E_ABORT;
         return result==TF_S_ASYNC?E_ABORT:result;
     }
     bool deletionCurrent(ITfContext* context, unsigned long long stamp,
@@ -2042,7 +2240,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     }
     void clearVoiceUndo(){
         ++voiceUndoGeneration;
-        voiceUndo.reset();
+        auto retired=std::move(voiceUndo);
         if(popup)KillTimer(popup,VoiceUndoTimer);
         if(status==VoiceUndoHint)status.clear();
     }
@@ -2056,8 +2254,10 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                          unsigned long long stamp,unsigned long long epoch) {
         const auto bound=voicePosition;
         const auto edits=backspaceEditRevision;
+        const auto transaction = transactionRevision;
         auto current=[&]{
-            return bound&&bound==voicePosition&&voiceWriteStarted&&!voicePositionEdited&&
+            return transaction == transactionRevision &&
+                bound&&bound==voicePosition&&voiceWriteStarted&&!voicePositionEdited&&
                 context==voiceTarget&&generation==voiceGeneration&&stamp==revision&&
                 epoch==focusEpoch&&!composition&&!editNotificationDepth&&edits==backspaceEditRevision;
         };
@@ -2083,7 +2283,9 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             auto bound=voicePosition;
             if(!bound||voicePositionEdited||composition||generation!=voiceGeneration||stamp!=revision||context!=voiceTarget)return false;
             const auto epoch=focusEpoch,edits=backspaceEditRevision;
-            auto current=[&]{return !editNotificationDepth&&edits==backspaceEditRevision&&
+            const auto transaction = transactionRevision;
+            auto current=[&]{return transaction == transactionRevision &&
+                                    !editNotificationDepth&&edits==backspaceEditRevision&&
                                     !voicePositionEdited&&epoch==focusEpoch&&stamp==revision&&generation==voiceGeneration&&
                                     context==voiceTarget&&bound==voicePosition;};
             VoiceGuard guard(context);
@@ -2110,6 +2312,20 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             drop(focusedContext);
             if(!same||!current())return false;
             confirmed=true;
+            // Use an existing grapheme boundary strictly inside the speech.
+            // A single cluster has no such point. Never split a surrogate
+            // pair or attach this proof to neighboring text.
+            wangshu::voice_position::Range interior;
+            size_t offset=0;
+            auto boundaries=wangshu::grapheme::boundaries(
+                std::u16string(actual.text.begin(),actual.text.end()));
+            if(!boundaries)return true;
+            const auto point=std::upper_bound(boundaries->begin(),boundaries->end(),bound->caret);
+            if(point!=boundaries->end()&&*point<actual.caret){
+                offset=*point;
+                interior=wangshu::grapheme_backspace::plannedRange(context,cookie,offset,offset);
+                if(!interior||!readable())return true;
+            }
             makeWindow();
             const auto expires=GetTickCount64()+20000;
             if(!popup||!SetTimer(popup,VoiceUndoTimer,20000,nullptr)||!current())return true;
@@ -2118,7 +2334,8 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             if(!current())return true;
             wangshu::clipboard_edit::Edit reverse{bound->caret,actual.caret,L"",*bound};
             voiceUndo=std::make_unique<VoiceUndo>(VoiceUndo{
-                std::move(owner),std::move(actual),std::move(reverse),expires});
+                std::move(owner),std::move(actual),std::move(reverse),expires,
+                std::move(interior),offset});
             ++voiceUndoGeneration;
         }catch(...){}
         return confirmed;
@@ -2131,9 +2348,11 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             const auto stamp=revision, epoch=focusEpoch, edit=hostEditRevision;
             const auto notifications=backspaceEditRevision;
             const auto generation=voiceGeneration, ticket=voiceUndoGeneration;
+            std::optional<unsigned long long> undoTransaction;
             auto owned=[&]{
                 return epoch==focusEpoch&&stamp==revision&&edit==hostEditRevision&&
                     notifications==backspaceEditRevision&&!editNotificationDepth&&
+                    (!undoTransaction || *undoTransaction == transactionRevision) &&
                     ticket==voiceUndoGeneration&&generation==voiceGeneration&&GetTickCount64()<undo->expires&&
                     loaded&&!listening&&!composition&&buffer.empty()&&!privateInput;
             };
@@ -2145,8 +2364,11 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 return same&&owned()&&!disabled(context,StatusCheck::RequireSuccess)&&owned();
             };
             if(!current())return;
-            bool attempted=false;
+            bool attempted=false, verified=false;
             const auto result=runSynchronousEdit(context,TF_ES_READWRITE,[&](TfEditCookie cookie)->HRESULT{
+                // Normal transaction start/end may bracket DoEditSession.
+                // A change while using its cookie invalidates our checks.
+                undoTransaction = transactionRevision;
                 VoiceGuard guard(context);
                 auto locked=[&]{
                     return owned()&&holdsWriteLock(context)&&owned();
@@ -2159,19 +2381,23 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 if(!allowed())return E_ABORT;
                 auto caret=wangshu::grapheme_backspace::collapsedCaret(context,cookie);
                 if(!caret)return E_ABORT;
-                auto anchored=[&](ITfRange* target){
-                    return allowed()&&wangshu::grapheme_backspace::sameCaret(context,cookie,target)&&owned();
+                // Check permission after comparing the selection. Never let
+                // a callback during that comparison authorize the next read.
+                auto beforeWrite=[&]{
+                    return locked()&&wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get())&&allowed();
                 };
-                auto beforeWrite=[&]{return anchored(caret.get());};
+                auto unchangedInterior=[&]{
+                    return !undo->interior||
+                        (wangshu::grapheme_backspace::stillAtOffsets(context,cookie,undo->interior.get(),
+                            undo->interiorOffset,undo->interiorOffset)&&owned());
+                };
+                if(!unchangedInterior())return E_ABORT;
                 wangshu::voice_position::Snapshot before;
                 if(FAILED(wangshu::voice_position::captureChecked(context,cookie,before,false,beforeWrite))||
                    !(before==undo->inserted)||!beforeWrite())return E_ABORT;
                 auto range=wangshu::clipboard_edit::editRangeChecked(caret.get(),cookie,before,undo->reverse,beforeWrite);
                 if(!range||!beforeWrite())return E_ABORT;
-                wangshu::voice_position::Snapshot fresh;
-                if(FAILED(wangshu::voice_position::captureChecked(context,cookie,fresh,false,beforeWrite))||
-                   !(fresh==before)||!owned())return E_ABORT;
-                auto checked=wangshu::clipboard_edit::editRangeChecked(caret.get(),cookie,fresh,undo->reverse,beforeWrite);
+                auto checked=wangshu::clipboard_edit::editRangeChecked(caret.get(),cookie,before,undo->reverse,beforeWrite);
                 auto target=wangshu::grapheme_backspace::plannedRange(
                     context,cookie,undo->reverse.begin,undo->reverse.end);
                 if(!checked||!target||!beforeWrite()||GetTickCount64()>undo->expires||
@@ -2179,17 +2405,110 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                    !wangshu::grapheme_backspace::sameBounds(cookie,range.get(),target.get())||!owned())
                     return E_ABORT;
 
+                // CompareEnd can dispatch an editor callback before returning.
+                // Obtain the left boundary independently of the live deletion
+                // ranges. Do all range movement before the last guarded reads.
+                auto left = wangshu::grapheme_backspace::plannedRange(
+                    context, cookie, undo->reverse.begin, undo->reverse.begin);
+                if (!left || !beforeWrite() || !unchangedInterior()) return E_ABORT;
+
+                // The editor can redirect an insertion even if its enumerated
+                // selection did not move. Consult the same query-only interface
+                // as the original commit. Never use its range as a write target.
+                ITfInsertAtSelection* request = nullptr;
+                const HRESULT available = context->QueryInterface(
+                    IID_ITfInsertAtSelection, reinterpret_cast<void**>(&request));
+                if (available != S_OK || !request || !owned()) {
+                    drop(request);
+                    return E_ABORT;
+                }
+                ITfRange* point = nullptr;
+                const HRESULT queried = request->InsertTextAtSelection(
+                    cookie, TF_IAS_QUERYONLY, L"", 0, &point);
+                request->Release();
+                wangshu::voice_position::Range proposed(point);
+                if (queried != S_OK || !proposed || !beforeWrite() ||
+                    !wangshu::grapheme_backspace::sameBounds(cookie, proposed.get(), caret.get()) ||
+                    !owned()) return E_ABORT;
+
+                // Verify the actual SetText receiver, not just its clones.
+                // A short provider must agree on the returned prefix AND
+                // complete a checked traversal without moving the receiver.
+                const size_t begin = undo->reverse.begin;
+                const size_t length = undo->reverse.end - begin;
+                if (!length || length > wangshu::voice_position::MaxUnits) return E_ABORT;
+                std::wstring removed(length + 1, L'\0');
+                ULONG count = 0;
+                if (!beforeWrite() ||
+                    range->GetText(cookie, 0, removed.data(), static_cast<ULONG>(removed.size()), &count) != S_OK ||
+                    !count || count > length || before.text.compare(begin, count, removed, 0, count) != 0 ||
+                    !beforeWrite()) return E_ABORT;
+                if (count < length &&
+                    (wangshu::voice_position::readChecked(cookie, range.get(), removed, false, beforeWrite) != S_OK ||
+                     before.text.compare(begin, length, removed) != 0)) return E_ABORT;
+
+                // Recheck the prefix against the original caret. Finish moving
+                // ranges and comparing the caret before sampling the complete
+                // document: either callback may dispatch a same-offset edit.
+                ITfRange* raw = nullptr;
+                const HRESULT first = context->GetStart(cookie, &raw);
+                wangshu::voice_position::Range prefix(raw);
+                std::wstring text;
+                if (first != S_OK || !prefix ||
+                    prefix->ShiftEndToRange(cookie, caret.get(), TF_ANCHOR_START) != S_OK ||
+                    wangshu::voice_position::readChecked(cookie, prefix.get(), text, false, beforeWrite) != S_OK ||
+                    text.size() != before.caret || before.text.compare(0, text.size(), text) != 0 ||
+                    !beforeWrite() ||
+                    !wangshu::grapheme_backspace::sameDocumentExtent(context, cookie, before.text.size()) ||
+                    !expectedDocumentMatches(context, cookie, before.text, allowed) ||
+                    !allowed()) return E_ABORT;
+
+                // Rebind the actual span to a fresh selection. No more text
+                // reads or movement between this check and SetText.
+                auto selection = wangshu::grapheme_backspace::collapsedCaret(context, cookie);
+                if (!selection || !owned()) return E_ABORT;
+                auto startsAt = [&](ITfRange* point, ITfRange* reference, TfAnchor anchor) {
+                    LONG relation = 1;
+                    return point->CompareStart(cookie, reference, anchor, &relation) == S_OK &&
+                           relation == 0 && owned();
+                };
+                if (!startsAt(range.get(), left.get(), TF_ANCHOR_START) ||
+                    !startsAt(selection.get(), caret.get(), TF_ANCHOR_START) ||
+                    !startsAt(selection.get(), range.get(), TF_ANCHOR_END)) return E_ABORT;
+
+                // Selection enumeration and CompareStart can each dispatch
+                // another edit. Recheck access, then bind BOTH endpoints of
+                // the host's proposed insertion to the actual removal end.
+                // Query the insertion only before validating the text. An
+                // isolated lock query after the scope check can invalidate
+                // permission again without an accompanying notification.
+                if (!allowed()) return E_ABORT;
+                auto finalSelection = wangshu::voice_position::singleSelection(context, cookie);
+                if (!finalSelection || !owned()) return E_ABORT;
+                auto endsAt = [&](ITfRange* point, ITfRange* reference, TfAnchor anchor) {
+                    LONG relation = 1;
+                    return point->CompareEnd(cookie, reference, anchor, &relation) == S_OK &&
+                           relation == 0 && owned();
+                };
+                if (!endsAt(range.get(), finalSelection.get(), TF_ANCHOR_START) ||
+                    !endsAt(range.get(), finalSelection.get(), TF_ANCHOR_END) ||
+                    !endsAt(range.get(), proposed.get(), TF_ANCHOR_START) ||
+                    !endsAt(range.get(), proposed.get(), TF_ANCHOR_END) ||
+                    !endsAt(left.get(), range.get(), TF_ANCHOR_START)) return E_ABORT;
+
                 attempted=true;
                 if(range->SetText(cookie,0,L"",0)!=S_OK)return E_FAIL;
                 const auto& expected=undo->reverse.after;
                 if(!wangshu::clipboard_edit::finishPlacement(
                         context,cookie,caret.get(),expected,allowed,owned))return E_FAIL;
                 wangshu::voice_position::Snapshot after;
-                return allowed()&&SUCCEEDED(wangshu::voice_position::captureChecked(
-                    context,cookie,after,false,allowed))&&after==expected&&allowed()?S_OK:E_FAIL;
-            });
+                verified = allowed() && wangshu::voice_position::captureChecked(
+                    context, cookie, after, false, allowed) == S_OK && after == expected && allowed();
+                return verified ? S_OK : E_FAIL;
+            }, true);
+            undoTransaction.reset();
             if(!current())return;
-            status=result==S_OK?L"已撤销本次语音":attempted?
+            status=verified && result==S_OK?L"已撤销本次语音":attempted?
                 L"编辑器未确认撤销结果，请核对正文":L"正文或位置已变化，本次语音未撤销";
             update();
         }catch(...){}
@@ -2209,25 +2528,115 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         if((buffer.empty()||buffer[0]!='\\')&&(a=='`'||(wangshu::mixed::active(buffer)&&a>=32&&a<=126)))return true;
         return (a>='a'&&a<='z')||(a>='A'&&a<='Z')||a=='\\'||(!buffer.empty()&&a=='\'')||(a&&std::strchr(",.?!;:",a));
     }
-    HRESULT bindVoice(ITfContext* c){
-        if(!c||disabled(c,StatusCheck::RequireSuccess)||composition)return E_ABORT;
-        ITfContext* current=focused();bool focusedHere=current==c;drop(current);if(!focusedHere)return E_ABORT;
-        const auto token=voiceGeneration,requestRevision=revision,editRevision=hostEditRevision;
-        auto guard=new(std::nothrow)VoicePositionSession(c);if(!guard)return E_OUTOFMEMORY;HRESULT result=E_FAIL;
-        HRESULT h=c->RequestEditSession(client,guard,TF_ES_SYNC|TF_ES_READ,&result);auto snapshot=guard->snapshot;guard->Release();
-        if(FAILED(h)||FAILED(result)||!snapshot){if(result==E_ACCESSDENIED){stopVoice();voiceRecovery.clear();}return FAILED(h)?h:FAILED(result)?result:E_FAIL;}
-        current=focused();focusedHere=current==c;drop(current);
-        if(!focusedHere||token!=voiceGeneration||requestRevision!=revision||
-           editRevision!=hostEditRevision||!manager||!loaded)return E_ABORT;
-        voicePosition=std::move(snapshot);voicePositionEdited=false;
-        drop(voiceTarget);voiceTarget=c;c->AddRef();++voiceGeneration;return S_OK;
+    // Keep the document and the session attached to every bounded read.
+    // Both the binding and the later review must expire on an intervening edit.
+    HRESULT readVoicePosition(ITfContext* context, bool binding,
+                              wangshu::voice_position::Snapshot& fresh) {
+        if (!context) return E_ABORT;
+        const auto generation = voiceGeneration, stamp = revision, epoch = focusEpoch;
+        const auto edits = hostEditRevision, notices = backspaceEditRevision;
+        const auto bound = voicePosition;
+        const auto bindingId = textEditBinding;
+        auto owned = [&] {
+            // An old editor can report its final scope change while a new
+            // focused editor starts a separate review. Same-field and nested
+            // notifications still block reads. This never authorizes a write.
+            const bool separate = editNotificationDepth == 1 && notifyingEditContext &&
+                notifyingEditContext != context && textEditContext == context &&
+                bindingId == textEditBinding;
+            return manager && loaded && !composition && (!editNotificationDepth || separate) &&
+                generation == voiceGeneration && stamp == revision && epoch == focusEpoch &&
+                edits == hostEditRevision && notices == backspaceEditRevision &&
+                bound == voicePosition && (binding ||
+                    (bound && voiceTarget == context && !voicePositionEdited));
+        };
+        return readContextPosition(context, false, owned, fresh);
+    }
+
+    template<class Owned>
+    HRESULT readContextPosition(ITfContext* context, bool builtin, const Owned& owned,
+                                wangshu::voice_position::Snapshot& fresh) {
+        auto current = [&] {
+            if (!owned()) return false;
+            auto* top = focused();
+            const bool here = top == context;
+            drop(top);
+            return here && owned() && !disabled(context, StatusCheck::RequireSuccess) && owned();
+        };
+        if (!current()) return E_ABORT;
+        auto permission = [&](TfEditCookie cookie) -> HRESULT {
+            if (!owned()) return E_ABORT;
+            auto selection = wangshu::voice_position::singleSelection(context, cookie);
+            if (!selection || !current()) return E_ABORT;
+            const HRESULT scope = inputScopeAllows(context, cookie, selection.get(), true, nullptr, builtin);
+            selection.reset();
+            if (scope == E_ACCESSDENIED) return scope;
+            return scope == S_OK && current() ? S_OK : E_ABORT;
+        };
+        // A provider may retain even a synchronous request. The wrapper
+        // disarms it before these references go out of scope.
+        bool collected = false;
+        const HRESULT read = runSynchronousEdit(context, TF_ES_READ, [&](TfEditCookie cookie) -> HRESULT {
+            HRESULT status = S_OK;
+            auto readable = [&] {
+                status = permission(cookie);
+                return status == S_OK;
+            };
+            if (!readable()) return status;
+            const HRESULT result = wangshu::voice_position::captureChecked(
+                context, cookie, fresh, false, readable);
+            if (status != S_OK) return status;
+            if (result != S_OK) return E_ABORT;
+            status = permission(cookie);
+            collected = status == S_OK;
+            return status;
+        });
+        if (read != S_OK || !collected) return FAILED(read) ? read : E_ABORT;
+        // RequestEditSession can notify the service after the last read.
+        // Check the field once more without acquiring a second text snapshot.
+        if (!current()) return E_ABORT;
+        bool verified = false;
+        const HRESULT checked = runSynchronousEdit(context, TF_ES_READ, [&](TfEditCookie cookie) {
+            const HRESULT result = permission(cookie);
+            verified = result == S_OK;
+            return result;
+        });
+        if (checked != S_OK || !verified) return FAILED(checked) ? checked : E_ABORT;
+        return current() ? S_OK : E_ABORT;
+    }
+
+    HRESULT bindVoice(ITfContext* context) {
+        const auto generation = voiceGeneration;
+        std::shared_ptr<wangshu::voice_position::Snapshot> snapshot;
+        try {
+            snapshot = std::make_shared<wangshu::voice_position::Snapshot>();
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
+        const HRESULT result = readVoicePosition(context, true, *snapshot);
+        if (result != S_OK) {
+            if (result == E_ACCESSDENIED && generation == voiceGeneration) {
+                stopVoice();
+                voiceRecovery.clear();
+            }
+            return result;
+        }
+        voicePosition = std::move(snapshot);
+        voicePositionEdited = false;
+        context->AddRef();
+        drop(voiceTarget);
+        voiceTarget = context;
+        ++voiceGeneration;
+        return S_OK;
     }
     HRESULT checkVoiceWrite(ITfContext* c,TfEditCookie cookie,unsigned long long generation,
                             ITfRange* writeRange){
         const auto bound=voicePosition;
         const auto stamp=revision,epoch=focusEpoch,edits=backspaceEditRevision;
+        const auto transaction = transactionRevision;
         auto current=[&]{
-            return !editNotificationDepth&&edits==backspaceEditRevision&&
+            return transaction == transactionRevision &&
+                !editNotificationDepth&&edits==backspaceEditRevision&&
                 !voiceWriteStarted&&!voicePositionEdited&&generation==voiceGeneration&&bound==voicePosition&&c==voiceTarget&&
                 stamp==revision&&epoch==focusEpoch;
         };
@@ -2257,28 +2666,13 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         const HRESULT first=verify();
         return SUCCEEDED(first)?verify():first;
     }
-    HRESULT checkVoiceRead(){
-        if(!voiceTarget||!voicePosition)return E_ABORT;
-        const auto bound=voicePosition;
-        const auto generation=voiceGeneration;
-        auto* const target=voiceTarget; // reviewVoice holds this reference.
-        auto stillBound=[&]{
-            return generation==voiceGeneration&&target==voiceTarget&&bound==voicePosition;
-        };
-        ITfContext* current=focused();
-        const bool here=current==target;
-        drop(current);
-        if(!here||!stillBound())return E_ABORT;
-        auto guard=new(std::nothrow)VoicePositionSession(target);
-        if(!guard)return E_OUTOFMEMORY;
-        if(!stillBound()){guard->Release();return E_ABORT;}
-        HRESULT result=E_FAIL;
-        const HRESULT h=target->RequestEditSession(client,guard,TF_ES_SYNC|TF_ES_READ,&result);
-        const auto fresh=guard->snapshot;
-        guard->Release();
-        if(FAILED(h))return h;
-        if(FAILED(result))return result;
-        return stillBound()&&!voicePositionEdited&&fresh&&*fresh==*bound?S_OK:E_ABORT;
+    HRESULT checkVoiceRead() {
+        const auto bound = voicePosition;
+        if (!bound || !voiceTarget) return E_ABORT;
+        wangshu::voice_position::Snapshot fresh;
+        const HRESULT result = readVoicePosition(voiceTarget, false, fresh);
+        if (result != S_OK) return result;
+        return fresh == *bound ? S_OK : E_ABORT;
     }
     void recognizeVoice(std::string text){
         if(voiceFormat==wangshu::voice_format::Mode::Math)text=dictionary().voiceMath(text);
@@ -2447,7 +2841,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             step([&]{return setup.engine->SetRecoState(SPRST_ACTIVE_ALWAYS);});
             step([&]{return checkVoiceRead();});
             if(SUCCEEDED(h)&&current()){
-                status=L"Ctrl+Shift+V 停止；切换输入框自动停止";
+                status=L"系统中文听写 · Ctrl+Shift+V 停止，切换输入框取消";
                 sapiCaptureLease=std::move(captureLease);
                 recognizer=std::exchange(setup.engine,nullptr);
                 recoContext=std::exchange(setup.context,nullptr);
@@ -2467,7 +2861,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         if(editorChanged)return;
         if(h==E_ACCESSDENIED)status=L"隐私输入框已取消语音";
         else if(captureBusy)status=wangshu::VoiceCaptureBusyHint;
-        else status=L"无法在当前输入位置启动本地语音；请检查本地模型和麦克风";
+        else status=L"系统中文听写不可用，请检查中文识别器和麦克风";
         update();
     }
     void startVoice(ITfContext* c){
@@ -2492,15 +2886,54 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         HRESULT allowed=bindVoice(c);
         if(FAILED(allowed)){status=L"无法完整核对输入位置或当前框不允许语音；未启动麦克风";update();return;}
         if(!voiceRecovery.empty()){voiceReview=std::move(voiceRecovery);voiceRecovery.clear();status=L"已重新定位；请核对文字，再按 Enter/空格插入，Esc取消";SetTimer(popup,VoiceTimer,250,nullptr);update();return;}
-        loadVoiceFormat();
-        auto base=std::filesystem::path(modulePath()).parent_path()/L"voice";
-        if(VoiceProcess::hasModel(base)){
-            if(!popup||!SetTimer(popup,VoiceTimer,100,nullptr)||!localVoice.start(base)){
-                const bool stopped=stopVoice();status=stopped?L"本地语音进程未启动；键盘仍可用":VoiceStopPendingHint;update();return;
-            }
-            listening=true;status=L"正在准备本地模型；Ctrl+Shift+V 完成，切换输入框取消";update();return;
+        const auto generation = voiceGeneration, epoch = focusEpoch;
+        const auto window = popup;
+        auto current = [&] {
+            return generation == voiceGeneration && epoch == focusEpoch && window == popup && voiceTarget == c;
+        };
+        auto reject = [&](const wchar_t* message) {
+            const bool stopped = stopVoice();
+            status = stopped ? message : VoiceStopPendingHint;
+            update();
+        };
+        if (!window) {
+            reject(L"无法显示语音状态，未启动麦克风");
+            return;
         }
-        startSapiVoice();
+        loadVoiceFormat();
+        if (!current()) return;
+        std::filesystem::path base;
+        try {
+            base = std::filesystem::path(modulePath()).parent_path() / L"voice";
+        } catch (...) {
+            reject(L"无法核对离线语音目录，未启动麦克风");
+            return;
+        }
+        const auto pack = VoiceProcess::inspectPack(base);
+        if (!current()) return;
+        switch (pack) {
+            case VoiceProcess::Pack::Absent:
+                startSapiVoice();
+                return;
+            case VoiceProcess::Pack::Incomplete:
+                reject(L"离线语音包不完整，请检查 voice 目录。未启动麦克风");
+                return;
+            case VoiceProcess::Pack::Unavailable:
+                reject(L"无法核对离线语音文件，未启动麦克风");
+                return;
+            case VoiceProcess::Pack::Unsupported:
+                reject(L"当前系统架构不支持离线语音，未启动麦克风");
+                return;
+            case VoiceProcess::Pack::Present:
+                break;
+        }
+        if (!SetTimer(window, VoiceTimer, 100, nullptr) || !localVoice.start(base)) {
+            reject(L"离线语音助手未启动，请检查语音包");
+            return;
+        }
+        listening = true;
+        status = L"正在准备离线语音，切换输入框取消";
+        update();
     }
     void pollVoice() noexcept{const auto generation=voiceGeneration;try{
         if(localVoice.stopPending()){
@@ -2511,15 +2944,58 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             return;
         }
         if(!listening&&!localVoice.active()&&voiceReview.empty())return;
-        ITfContext* c=focused();bool valid=c&&c==voiceTarget&&!disabled(c,StatusCheck::RequireSuccess);
-        if(generation!=voiceGeneration){drop(c);return;}
-        bool sensitive=false;if(valid){auto guard=new(std::nothrow)VoiceGuard(c);HRESULT allowed=E_FAIL;HRESULT h=guard?c->RequestEditSession(client,guard,TF_ES_SYNC|TF_ES_READ,&allowed):E_OUTOFMEMORY;if(guard)guard->Release();sensitive=allowed==E_ACCESSDENIED;valid=SUCCEEDED(h)&&SUCCEEDED(allowed);}drop(c);if(generation!=voiceGeneration)return;if(!valid){if(sensitive){stopVoice();voiceRecovery.clear();status.clear();}else retainVoice();update();return;}
+        bool sensitive = false;
+        bool valid = false;
+        {
+            const auto release = [](ITfContext* item) { item->Release(); };
+            std::unique_ptr<ITfContext, decltype(release)> context(focused(), release);
+            auto* c = context.get();
+            const auto owns = [&] { return generation == voiceGeneration && c && c == voiceTarget; };
+            if (owns() && !disabled(c, StatusCheck::RequireSuccess) && owns()) {
+                // Keep all three answers. Neither the request nor its reported
+                // result can substitute for the scope check actually running.
+                HRESULT observed = E_ABORT, reported = E_ABORT;
+                const auto dismiss = [](SynchronousEditSession* session) {
+                    session->disarm();
+                    session->Release();
+                };
+                std::unique_ptr<SynchronousEditSession, decltype(dismiss)> session(
+                    new SynchronousEditSession([&](TfEditCookie cookie) -> HRESULT {
+                        if (!owns()) return E_ABORT;
+                        VoiceGuard check(c);
+                        if (!owns()) return E_ABORT;
+                        observed = check.DoEditSession(cookie);
+                        return observed;
+                    }), dismiss);
+                const HRESULT requested = c->RequestEditSession(
+                    client, session.get(), TF_ES_SYNC | TF_ES_READ, &reported);
+                session.reset();
+                sensitive = observed == E_ACCESSDENIED || reported == E_ACCESSDENIED ||
+                            requested == E_ACCESSDENIED;
+                if (observed == S_OK && reported == S_OK && requested == S_OK && owns()) {
+                    std::unique_ptr<ITfContext, decltype(release)> top(focused(), release);
+                    valid = owns() && top.get() == c && !disabled(c, StatusCheck::RequireSuccess);
+                }
+            }
+        }
+        if (generation != voiceGeneration) return;
+        if (!valid) {
+            if (sensitive) {
+                voiceRecovery.clear();
+                status.clear();
+                if (!stopVoice() && voiceGeneration == generation + 1) status = VoiceStopPendingHint;
+            } else {
+                retainVoice();
+            }
+            update();
+            return;
+        }
         if(!localVoice.active())return;
         const auto previousState=localVoice.state;
         const auto previousPreview=localVoice.preview();
         localVoice.poll();if(generation!=voiceGeneration)return;
         if(localVoice.state==VoiceProcess::Recording&&(previousState!=VoiceProcess::Recording||previousPreview!=localVoice.preview())){
-            status=L"本地聆听 · Ctrl+Shift+V 完成（最长30秒）";update();
+            status=L"离线聆听 · Ctrl+Shift+V 完成（最长30秒）";update();
         }
         else if(localVoice.state==VoiceProcess::WaitingForExit&&previousState!=VoiceProcess::WaitingForExit){status=L"正在确认本地语音进程退出";update();}
         else if(localVoice.state==VoiceProcess::Complete)recognizeVoice(localVoice.text);
@@ -2556,7 +3032,13 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
 public:
     TextService(){InterlockedIncrement(&objectCount);}
     ~TextService(){Deactivate();InterlockedDecrement(&objectCount);}
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** out) override{if(!out)return E_POINTER;*out=nullptr;if(id==IID_IUnknown||id==IID_ITfTextInputProcessor)*out=static_cast<ITfTextInputProcessor*>(this);else if(id==IID_ITfTextInputProcessorEx)*out=static_cast<ITfTextInputProcessorEx*>(this);else if(id==IID_ITfKeyEventSink)*out=static_cast<ITfKeyEventSink*>(this);else if(id==IID_ITfThreadMgrEventSink)*out=static_cast<ITfThreadMgrEventSink*>(this);else if(id==IID_ITfCompositionSink)*out=static_cast<ITfCompositionSink*>(this);else if(id==IID_ITfTextEditSink)*out=static_cast<ITfTextEditSink*>(this);else return E_NOINTERFACE;AddRef();return S_OK;}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** out) override{if(!out)return E_POINTER;*out=nullptr;if(id==IID_IUnknown||id==IID_ITfTextInputProcessor)*out=static_cast<ITfTextInputProcessor*>(this);else if(id==IID_ITfTextInputProcessorEx)*out=static_cast<ITfTextInputProcessorEx*>(this);else if(id==IID_ITfKeyEventSink)*out=static_cast<ITfKeyEventSink*>(this);else if(id==IID_ITfThreadMgrEventSink)*out=static_cast<ITfThreadMgrEventSink*>(this);else if(id==IID_ITfCompositionSink)*out=static_cast<ITfCompositionSink*>(this);else if(id==IID_ITfTextEditSink)*out=static_cast<ITfTextEditSink*>(this);
+        else if (id == IID_ITfEditTransactionSink) *out = static_cast<ITfEditTransactionSink*>(this);
+        else if (id == IID_ITfStatusSink) *out = static_cast<ITfStatusSink*>(this);
+        else return E_NOINTERFACE;
+        AddRef();
+        return S_OK;
+    }
     ULONG STDMETHODCALLTYPE AddRef() override{return InterlockedIncrement(&refs);}
     ULONG STDMETHODCALLTYPE Release() override{ULONG n=InterlockedDecrement(&refs);if(!n)delete this;return n;}
     HRESULT activateImpl(ITfThreadMgr* tm,TfClientId id){if(!tm)return E_POINTER;if(manager)return E_UNEXPECTED;manager=tm;tm->AddRef();client=id;auto directory=std::filesystem::path(modulePath()).parent_path()/L"data";sharedEngine=sharedLexicon(directory.wstring());loaded=static_cast<bool>(sharedEngine);if(!loaded){Deactivate();return E_FAIL;}ITfKeystrokeMgr* keys=nullptr;HRESULT h=tm->QueryInterface(IID_ITfKeystrokeMgr,reinterpret_cast<void**>(&keys));if(SUCCEEDED(h)){h=keys->AdviseKeyEventSink(id,this,TRUE);if(SUCCEEDED(h))keysAdvised=true;keys->Release();}if(SUCCEEDED(h)){ITfSource* source=nullptr;h=tm->QueryInterface(IID_ITfSource,reinterpret_cast<void**>(&source));if(SUCCEEDED(h)){h=source->AdviseSink(IID_ITfThreadMgrEventSink,static_cast<ITfThreadMgrEventSink*>(this),&sinkCookie);source->Release();}}if(FAILED(h))Deactivate();return h;}
@@ -2597,6 +3079,7 @@ public:
         clearSelectedPreedit();
         clearEditorPanel();editorKeyClaim.reset();
         clearBatchDelete();batchBackClaim.reset();batchUndoClaim.reset();batchEscapeClaim.reset();
+        releasedBatchBackClaim.reset();
         batchBackDown=batchUndoDown=false;
         batchConfirmClaim.reset();
         pendingBatchReleases=0;
@@ -2610,6 +3093,7 @@ public:
         if(composingContext&&composingContext!=c)return E_UNEXPECTED;
         const auto local=selectedPreedit;
         const auto stamp=revision,epoch=focusEpoch,voiceEdits=backspaceEditRevision;
+        const auto voiceTransaction = transactionRevision;
         // TSF host calls can synchronously deliver a focus or composition callback.
         // Never use the service's newer composition to finish an older edit.
         auto* editComposition=composition;
@@ -2619,6 +3103,7 @@ public:
                 focusEpoch==epoch&&selectedPreedit==local&&
                 composingContext==editContext&&composition==editComposition&&
                 (!expectedVoice||(!editNotificationDepth&&voiceEdits==backspaceEditRevision&&
+                    voiceTransaction == transactionRevision &&
                     *expectedVoice==voiceGeneration&&c==voiceTarget&&voicePosition));
         };
         if(local&&finish&&text.empty()){clearSelectedPreedit();return S_OK;}
@@ -2817,16 +3302,20 @@ public:
             // SetText has started. Reentrant confirmation or cancellation
             // must not interrupt placement and the matching readback.
             const auto writing=writingBatch.lock();
-            if(writing&&writing->owner.get()==context)return true;
+            if(writing&&writing->owner.get()==context&&(key==VK_ESCAPE||writing->confirmSeparately))return true;
             const auto checking=checkingBatch.lock();
-            if(key==VK_RETURN&&checking&&checking->owner.get()==context)return true;
+            if(key==VK_RETURN&&checking&&checking->confirmSeparately&&checking->owner.get()==context)return true;
         }
         return voiceWriteStarted&&context==voiceTarget&&
             (key==VK_RETURN||key==VK_SPACE||(key=='V'&&ctrl()&&shift()));
     }
     HRESULT STDMETHODCALLTYPE OnTestKeyDown(ITfContext* c,WPARAM k,LPARAM message,BOOL* eat) override{
         if(!eat)return E_POINTER;
+        if(voiceUndo)voiceUndo->awaitingOwnEnd=false;
         if(k==VK_BACK){
+            // The host can omit a claimed down after dispatching its up.
+            // A new inquiry, even with the same LPARAM, starts fresh.
+            releasedBatchBackClaim.reset();
             if(activeBackspace){
                 if(activeBackspace->owner!=c||activeBackspace->message!=message)
                     activeBackspace->cancelled=true;
@@ -2874,6 +3363,7 @@ public:
         if(claimEditorKey(c,k,message)){*eat=TRUE;return S_OK;}
         if(editorPanel&&voiceModifier(k)){*eat=FALSE;return S_OK;}
         if(claimBatchKey(c,k,message)){*eat=TRUE;return S_OK;}
+        if(keepBatchUndoOnModifier(c,k)){*eat=FALSE;return S_OK;}
         if(k=='Z'){
             // A repeated preflight call for the same dispatch retains its
             // original ownership even if focus or the undo slot has changed.
@@ -2881,7 +3371,10 @@ public:
             voiceUndoClaim.reset();
             if(!(message&PreviousKeyDown))voiceUndoKeyDown=false;
             if(voiceUndoShortcut(k)&&((voiceUndo&&voiceUndo->owner.get()==c)||voiceUndoKeyDown)){
-                voiceUndoClaim=VoiceUndoClaim{message,voiceUndoGeneration};
+                // Consume a nested press without allowing its delayed down
+                // to undo a write acknowledged only after the inquiry.
+                voiceUndoClaim = VoiceUndoClaim{message, voiceUndoGeneration,
+                                                voiceUndo && voiceUndo->requestConfirmed};
                 voiceUndoKeyDown=true;
                 *eat=TRUE;
                 return S_OK;
@@ -2910,9 +3403,29 @@ public:
                     return S_OK;
                 }
             }
-            clearClipboard();
-            status.clear();
-            update();
+            // A visible menu still owns this press when its target expires.
+            // Never reinterpret Return, a row number or Back as a document edit.
+            const bool menuPress = c == panel->owner.get() && slot && clipboardKey(k);
+            if (menuPress) {
+                if (*slot) {
+                    (*slot)->ambiguous = true;
+                } else {
+                    press.claimed = true;
+                    press.ambiguous = true;
+                    press.printable = false;
+                    press.clipboardGeneration = generation;
+                    *slot = press;
+                }
+            }
+            if (clipboardPanel == panel && panel->generation == generation) {
+                clearClipboard();
+                status.clear();
+                update();
+            }
+            if (menuPress) {
+                *eat = TRUE;
+                return S_OK;
+            }
         }
         expireBackspace();
         bool hadCalculation=!calculation.empty();clearCalculation();
@@ -2967,11 +3480,8 @@ public:
             return S_OK;
         }
         if(key==VK_RETURN&&batchConfirmClaim)batchConfirmClaim->operation.reset();
-        if(key=='Z'){batchUndoClaim.reset();batchUndoDown=false;}
-        if(voiceModifier(key)&&((batchDelete&&!batchDelete->undo)||!checkingBatch.expired())){
-            clearBatchDelete();
-            update();
-        }
+        if(key=='Z')releaseBatchUndoKey(c);
+        if(voiceModifier(key))releaseBatchModifier();
         if(uppercaseClaim&&uppercaseClaim->key==key)uppercaseClaim.reset();
         if(key=='Z'){voiceUndoClaim.reset();voiceUndoKeyDown=false;}
         if(key==VK_BACK)releaseBackspace();
@@ -2990,8 +3500,11 @@ public:
         if(key==VK_BACK&&(batchBackDown||batchBackClaim)){
             const bool wasDown=batchBackDown;
             if(wasDown&&pendingBatchReleases&&pendingBatchReleases!=~0u)--pendingBatchReleases;
-            batchBackDown=wasDown&&pendingBatchReleases;
-            batchBackClaim.reset();
+            // A new inquiry may already have disarmed the preceding press.
+            // Leave its unresolved releases consumable, never authorizing.
+            batchBackDown=pendingBatchReleases!=0;
+            if(batchBackClaim)
+                releasedBatchBackClaim=std::exchange(batchBackClaim,std::nullopt);
             // A release cannot identify its press once two presses overlap.
             // Keep this prompt tied to a separate confirmation, even after
             // both releases arrive. Only a new press may resume normal mode.
@@ -3006,11 +3519,8 @@ public:
             return S_OK;
         }
         if(key==VK_RETURN&&batchConfirmClaim)batchConfirmClaim->operation.reset();
-        if(key=='Z'){batchUndoClaim.reset();batchUndoDown=false;}
-        if(voiceModifier(key)&&((batchDelete&&!batchDelete->undo)||!checkingBatch.expired())){
-            clearBatchDelete();
-            update();
-        }
+        if(key=='Z')releaseBatchUndoKey(c);
+        if(voiceModifier(key))releaseBatchModifier();
         if(uppercaseClaim&&uppercaseClaim->key==key)uppercaseClaim.reset();
         if(key=='Z'){voiceUndoClaim.reset();voiceUndoKeyDown=false;}
         *eat=FALSE;return S_OK;
@@ -3154,6 +3664,14 @@ public:
     }
     HRESULT STDMETHODCALLTYPE OnKeyDown(ITfContext* c,WPARAM k,LPARAM l,BOOL* eat) override{
         if(!eat)return E_POINTER;
+        if(voiceUndo)voiceUndo->awaitingOwnEnd=false;
+        if(k==VK_BACK&&releasedBatchBackClaim&&*releasedBatchBackClaim==l){
+            // Its up already cancelled the unseen preview (or finished the
+            // original key before a repeat). Never delegate this stale down.
+            releasedBatchBackClaim.reset();
+            *eat=TRUE;
+            return S_OK;
+        }
         if(k==VK_BACK&&activeBackspace){
             activeBackspace->cancelled=true;
             *eat=TRUE;
@@ -3182,12 +3700,18 @@ public:
                     repeat.order=press.repeatOrder;
                     repeat.repeatOrder=0;
                     if(staleInput(press,c,k,l))repeat.ambiguous=true;
-                }else slot->reset();
+                } else if (press.clipboardGeneration) {
+                    // Preserve the consumed key even if this down closes the menu.
+                    // A new test inquiry retires this entry before binding its own.
+                    (*slot)->released = true;
+                    (*slot)->ambiguous = true;
+                } else slot->reset();
             }
             if(!press.clipboardGeneration&&staleInput(press,c,k,l)){*eat=TRUE;return S_OK;}
         }
         if(press.clipboardGeneration){
             *eat=TRUE;
+            if (press.released && press.ambiguous) return S_OK;
             try{
                 auto panel=clipboardPanel;
                 const auto generation=press.clipboardGeneration;
@@ -3201,15 +3725,40 @@ public:
             }catch(...){clearClipboard();status=L"剪贴板操作已停止，请核对正文";update();}
             return S_OK;
         }
+        // Only the inquiry for this physical press can bind a clipboard row.
+        // A duplicate or unpaired down must neither toggle the current row
+        // nor become a document key after the original inquiry was consumed.
+        if (clipboardPanel && c == clipboardPanel->owner.get() && clipboardKey(k)) {
+            *eat = TRUE;
+            return S_OK;
+        }
+        if (!press.claimed && clipboardPanel && c == clipboardPanel->owner.get()
+                && k >= 'A' && k <= 'Z' && !(press.modifiers & 6u)) {
+            const auto menu = clipboardGeneration;
+            const auto edits = hostEditRevision;
+            clearClipboard();
+            status.clear();
+            update();
+            // EndUIElement may replace the panel, document or selection.
+            if (clipboardPanel || clipboardGeneration != menu || edits != hostEditRevision
+                    || press.epoch != focusEpoch || press.edit != backspaceEditRevision
+                    || press.stamp != revision || press.generation != voiceGeneration
+                    || press.order != inputOrder || !buffer.empty()) {
+                *eat = TRUE;
+                return S_OK;
+            }
+        }
         if(repeatedConfirmation(c,k)){*eat=TRUE;return S_OK;}
         if(dispatchEditorKey(c,k,l)){*eat=TRUE;return S_OK;}
         if(editorPanel&&voiceModifier(k)){*eat=FALSE;return S_OK;}
         if(dispatchBatchKey(c,k,l)){*eat=TRUE;return S_OK;}
+        if(keepBatchUndoOnModifier(c,k)){*eat=FALSE;return S_OK;}
         if(k=='Z'){
             const auto undoClaim=std::exchange(voiceUndoClaim,std::nullopt);
             if(undoClaim&&undoClaim->message==l){
                 *eat=TRUE;
-                if(!(l&PreviousKeyDown)&&voiceUndoShortcut(k)&&undoClaim->generation==voiceUndoGeneration)
+                if (!(l & PreviousKeyDown) && voiceUndoShortcut(k) && undoClaim->confirmedAtInquiry &&
+                    undoClaim->generation == voiceUndoGeneration && voiceUndo && voiceUndo->requestConfirmed)
                     undoVoiceWrite(c);
                 return S_OK;
             }
@@ -3274,7 +3823,38 @@ public:
         if(uiCandidates&&uiCandidates->target==c)endCandidateUI();
         return S_OK;
     }
-    static bool editHasUpdates(ITfEditRecord* record,DWORD flags,const GUID** properties,ULONG size,bool& known){
+    struct SpeechInterval {size_t begin,end;};
+
+    // A closing notification can describe only one update. Compare positions
+    // without fetching text, and stop at the second range.
+    static bool singleWriteUpdate(ITfContext* context,TfEditCookie cookie,
+                                  IEnumTfRanges* updates,ITfRange* first,
+                                  const SpeechInterval* speech){
+        if(speech){
+            auto target=wangshu::grapheme_backspace::plannedRange(
+                context,cookie,speech->begin,speech->end);
+            if(!target||!wangshu::grapheme_backspace::sameBounds(cookie,first,target.get()))
+                return false;
+        }else{
+            ITfRange* raw=nullptr;
+            const auto result=context->GetStart(cookie,&raw);
+            wangshu::voice_position::Range start(raw);
+            LONG order=1;
+            if(result!=S_OK||!start||
+               first->CompareStart(cookie,start.get(),TF_ANCHOR_START,&order)!=S_OK||order!=0)
+                return false;
+        }
+        ITfRange* extra=nullptr;
+        ULONG fetched=1;
+        const auto next=updates->Next(1,&extra,&fetched);
+        const bool finished=next==S_FALSE&&fetched==0&&!extra;
+        drop(extra);
+        return finished;
+    }
+
+    static bool editHasUpdates(ITfEditRecord* record,DWORD flags,const GUID** properties,
+                               ULONG size,bool& known,ITfContext* writingContext=nullptr,
+                               TfEditCookie cookie=TF_INVALID_COOKIE,const SpeechInterval* speech=nullptr){
         IEnumTfRanges* updates=nullptr;
         ITfRange* range=nullptr;
         ULONG count=0;
@@ -3285,6 +3865,8 @@ public:
             const auto next=updates->Next(1,&range,&count);
             any=next==S_OK&&count==1&&range;
             if(!any && !(next==S_FALSE&&count==0&&!range))known=false;
+            if(any&&known&&writingContext&&!singleWriteUpdate(writingContext,cookie,updates,range,speech))
+                known=false;
         }
         drop(range);
         drop(updates);
@@ -3389,14 +3971,45 @@ public:
         return false;
     }
 
+    HRESULT STDMETHODCALLTYPE OnStatusChange(ITfContext* context, DWORD) override {
+        if (!context || context != textEditContext || statusCookie == TF_INVALID_COOKIE) return S_OK;
+        // Notification is evidence of a transition, never a grant. Do not
+        // query the host or release the snapshot during a reentrant callback.
+        ++batchStatusRevision;
+        if (batchDelete && popup) PostMessageW(popup, HostEditMessage, 0, 0);
+        return S_OK;
+    }
+
+    void noteTransactionBoundary(ITfContext* context, bool started) noexcept {
+        if (!context || context != textEditContext || transactionCookie == TF_INVALID_COOKIE) return;
+        ++transactionRevision;
+        lastBoundaryStarted = started;
+        if (batchDelete && popup) PostMessageW(popup, HostEditMessage, 0, 0);
+        // A transaction may contain several locks. A boundary can only
+        // revoke attribution. It cannot identify an edit as our own.
+        if (voiceUndo && voiceUndo->owner.get() == context) voiceUndo->awaitingOwnEnd = false;
+        if (auto batch = writingBatch.lock(); batch && batch->owner.get() == context)
+            batch->awaitingWriteEnd = false;
+    }
+    HRESULT STDMETHODCALLTYPE OnStartEditTransaction(ITfContext* context) override {
+        noteTransactionBoundary(context, true);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnEndEditTransaction(ITfContext* context) override {
+        noteTransactionBoundary(context, false);
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE OnEndEdit(ITfContext* context,TfEditCookie cookie,ITfEditRecord* record) override{
         if(!context||context!=textEditContext||!textEditAllowed())return S_OK;
         // Host calls used to classify this notification can dispatch a pending key.
         struct NotificationGuard {
             unsigned& depth;
-            explicit NotificationGuard(unsigned& value):depth(value){++depth;}
-            ~NotificationGuard(){--depth;}
-        } guard(editNotificationDepth);
+            ITfContext*& source;
+            ITfContext* previous;
+            NotificationGuard(unsigned& value, ITfContext*& active, ITfContext* incoming)
+                : depth(value), source(active), previous(std::exchange(active, incoming)) { ++depth; }
+            ~NotificationGuard() { source = previous; --depth; }
+        } guard(editNotificationDepth, notifyingEditContext, context);
         const auto binding=textEditBinding;
         const auto voice=voiceGeneration,undo=voiceUndoGeneration;
         const auto generation=calculationGeneration;
@@ -3422,12 +4035,31 @@ public:
                 if(popup)PostMessageW(popup,HostEditMessage,0,0);
             }
         };
+        // Take the one closing slot before any host call, including the lock
+        // query. No pointer into voiceUndo survives a reentrant notification.
+        const auto speechEdit=backspaceEditRevision;
+        const auto notificationTransaction = transactionRevision;
+        const bool watchingSpeech=voiceUndo&&voiceUndo->owner.get()==context;
+        std::optional<SpeechInterval> closingSpeech;
+        if(watchingSpeech&&std::exchange(voiceUndo->awaitingOwnEnd,false))
+            closingSpeech=SpeechInterval{voiceUndo->reverse.begin,voiceUndo->reverse.end};
         BOOL own=FALSE,selectionChanged=FALSE;
         const bool classified=record&&context->InWriteSession(client,&own)==S_OK;
         if(!classified)own=FALSE;
         const auto previousEdit=backspaceEditRevision;
+        std::shared_ptr<BatchDelete> closingBatch;
         if(own){
             ++backspaceEditRevision;
+            // Our completed deletion may report its own end before the
+            // synchronous request returns. Never adopt a second notification.
+            if(auto operation=writingBatch.lock();operation&&operation->awaitingWriteEnd&&
+               operation->owner.get()==context&&operation->notifications==previousEdit&&
+               editNotificationDepth==1&&stillBound()){
+                // Consume the one end notification before asking the host
+                // about its contents. Classification itself may re-enter.
+                operation->awaitingWriteEnd=false;
+                closingBatch=std::move(operation);
+            }
             bool awaitingLetter=false;
             for(const auto& key:pendingKeys){
                 if(key&&key->printable&&!key->ambiguous&&key->owner==context&&key->edit==previousEdit){
@@ -3435,16 +4067,36 @@ public:
                     break;
                 }
             }
-            if(!awaitingLetter)return S_OK;
+            if(!awaitingLetter&&!closingBatch&&!watchingSpeech)return S_OK;
         }
         bool known=classified&&record->GetSelectionStatus(&selectionChanged)==S_OK;
         const bool selection=known&&selectionChanged;
-        const bool text=classified&&editHasUpdates(record,TF_GTP_INCL_TEXT,nullptr,0,known);
+        const auto* speechRange=own&&closingSpeech?&*closingSpeech:nullptr;
+        const bool text=classified&&editHasUpdates(record,TF_GTP_INCL_TEXT,nullptr,0,known,
+            (closingBatch||speechRange)?context:nullptr,cookie,speechRange);
         const GUID* scopeProperties[]={&GUID_PROP_INPUTSCOPE};
         bool scopeKnown=classified;
         const bool scope=classified&&editHasUpdates(record,0,scopeProperties,1,scopeKnown);
         known=known&&scopeKnown;
         if(own){
+            // The client id alone cannot identify a later same-text rewrite.
+            // Keep a genuinely empty record, or the one matching end above.
+            std::unique_ptr<VoiceUndo> retired;
+            if(watchingSpeech&&voiceUndoGeneration==undo&&voiceUndo&&
+               (!known||scope||!stillBound()||editNotificationDepth!=1||
+                backspaceEditRevision!=speechEdit+1||closingBatch||
+                ((selection || text) && (!closingSpeech || notificationTransaction != transactionRevision)))) {
+                retired=std::move(voiceUndo);
+                clearVoiceUndo();
+                if(popup)PostMessageW(popup,HostEditMessage,0,0);
+            }
+            // Our deletion may move the selection and change text, but it
+            // does not set an input scope. Never carry undo across a scope
+            // change, an unreadable record or a nested edit notification.
+            if(closingBatch&&known&&!scope&&notificationTransaction==transactionRevision&&
+               backspaceEditRevision==previousEdit+1&&
+               editNotificationDepth==1&&stillBound()&&writingBatch.lock()==closingBatch)
+                closingBatch->notifications=backspaceEditRevision;
             // A known empty notification in our own session cannot retarget
             // text. Keep confirmation, undo and deletion guards independent.
             if(known&&!selection&&!text&&!scope&&backspaceEditRevision==previousEdit+1&&
@@ -3553,12 +4205,79 @@ HRESULT CandidateElement::Abort(){
 }
 
 EditSession::EditSession(TextService* s,ITfContext* c,std::wstring t,bool f,bool n,unsigned long long revision,const CandidateProof* candidate):service(s),context(c),text(std::move(t)),finish(f),notify(n),guarded(candidate!=nullptr),expectedRevision(revision),proof(candidate?*candidate:CandidateProof{}){speech=!s->voiceReview.empty()||(guarded&&!proof.voice.empty());voiceGeneration=s->voiceGeneration;voiceEdits=s->backspaceEditRevision;s->AddRef();c->AddRef();}
-EditSession::~EditSession(){context->Release();service->Release();}
+EditSession::~EditSession(){
+    // The host can also release a legitimately queued click without calling
+    // it. Drop only our waiting marker; never dispatch a write on release.
+    if (speech && notify && !requestOpen && !executed && service->pendingRevision == expectedRevision) {
+        service->pendingRevision = 0;
+        if (service->voiceGeneration == voiceGeneration &&
+            service->status == L"正在等待编辑器插入，候选和拼音仍保留") {
+            service->status.clear();
+            if (service->popup) InvalidateRect(service->popup, nullptr, FALSE);
+        }
+    }
+    // Deferred dispatch can finish after RequestEditSession returned.
+    // Never keep its closing allowance once the callback is released.
+    closeNotificationWindow();
+    context->Release();
+    service->Release();
+}
+void EditSession::closeNotificationWindow(){
+    if(closingUndo&&service->voiceUndoGeneration==closingUndo&&service->voiceUndo)
+        service->voiceUndo->awaitingOwnEnd=false;
+}
+HRESULT EditSession::resolveRequest(HRESULT outer, HRESULT reported, bool asynchronous) {
+    if (!speech) return FAILED(outer) ? outer : reported;
+    requestOpen = false;
+    // Only an explicitly deferred click may outlive this call. The caller
+    // still owns one reference. Without another, no callback is possible.
+    if (asynchronous && notify && !executed && outer == S_OK && reported == TF_S_ASYNC &&
+        InterlockedCompareExchange(&refs, 0, 0) > 1)
+        return TF_S_ASYNC;
+
+    const bool accepted = executed && speechResult == S_OK && outer == S_OK && reported == S_OK;
+    executed = true; // Disarm retained callbacks even for an apparent success.
+    return finishSpeech(accepted ? S_OK : FAILED(speechResult) ? speechResult : E_FAIL);
+}
+
+HRESULT EditSession::finishSpeech(HRESULT result) {
+    const bool current = service->voiceGeneration == voiceGeneration &&
+                         service->revision == expectedRevision;
+    if (SUCCEEDED(result) && (result != S_OK || !current || !service->voiceWriteStarted))
+        result = E_ABORT;
+    if (closingUndo && service->voiceUndoGeneration == closingUndo && service->voiceUndo) {
+        if (result == S_OK) service->voiceUndo->requestConfirmed = true;
+        else service->clearVoiceUndo();
+    }
+    deliver(result);
+    return result;
+}
+
+void EditSession::deliver(HRESULT result) {
+    if (!notify) return;
+    // A stale click cannot consume a later preview, even when re-staging
+    // the new voice did not advance the text composition revision.
+    if (speech && service->voiceGeneration != voiceGeneration) {
+        if (service->pendingRevision == expectedRevision) service->pendingRevision = 0;
+        return;
+    }
+    if(notify&&result==E_ABORT&&service->acceptsAsync(expectedRevision)&&
+       !service->currentGesture(proof.popupGesture)&&!service->voiceWriteStarted){
+        // A cancelled click did not change the list. Keep it usable immediately.
+        service->pendingRevision=0;
+        if(service->status==L"正在等待编辑器插入，候选和拼音仍保留"){
+            service->status.clear();
+            if(service->popup)InvalidateRect(service->popup,nullptr,FALSE);
+        }
+    }else if(notify)try{service->completeAsync(expectedRevision,result);}catch(...){/* Do not propagate exceptions across COM. */}
+}
 HRESULT EditSession::DoEditSession(TfEditCookie cookie){
     if(executed)return E_ABORT;executed=true;
     if(expectedRevision!=service->revision||(notify&&!service->acceptsAsync(expectedRevision)))return E_ABORT;
+    const auto transaction = service->transactionRevision;
     auto currentVoice=[&]{
-        return !service->editNotificationDepth&&voiceEdits==service->backspaceEditRevision&&
+        return transaction == service->transactionRevision &&
+            !service->editNotificationDepth&&voiceEdits==service->backspaceEditRevision&&
             voiceGeneration==service->voiceGeneration&&context==service->voiceTarget&&
             service->voicePosition&&expectedRevision==service->revision;
     };
@@ -3582,36 +4301,44 @@ HRESULT EditSession::DoEditSession(TfEditCookie cookie){
         else if(!personalScope)result=E_ABORT;
         else if(guarded&&(!service->validCandidate(context,proof)||
                 !service->sameCandidateComposition(context,cookie,proof)))result=E_ABORT;
-        else if(expectedRevision!=service->revision||!service->currentGesture(proof.popupGesture))result=E_ABORT;
+        else if(expectedRevision!=service->revision||!service->currentGesture(proof.popupGesture)||
+                (speech && !currentVoice()))result=E_ABORT;
         else result=service->edit(context,cookie,text,finish,guarded&&proof.autoLearn?&confirmed:nullptr,
                                   speech?&voiceGeneration:nullptr,nullptr,nullptr,guarded?&proof:nullptr);
         if(speech&&result==E_ACCESSDENIED&&service->privateInput&&currentVoice()){
             service->voiceRecovery.clear();
             service->stopVoice();
         }
-        if(speech&&service->voiceWriteStarted&&currentVoice()){
-            const bool accepted=SUCCEEDED(result);
-            const bool verified=service->confirmVoiceWrite(context,cookie,text,voiceGeneration,expectedRevision,accepted);
-            if(accepted&&!verified)result=E_FAIL;
+        if (speech) {
+            if (service->voiceWriteStarted && currentVoice()) {
+                const bool verified = service->confirmVoiceWrite(
+                    context, cookie, text, voiceGeneration, expectedRevision, result == S_OK);
+                if (SUCCEEDED(result) && !verified) result = E_FAIL;
+                if (verified && service->voiceUndo && currentVoice())
+                    closingUndo = service->voiceUndoGeneration;
+            } else if (SUCCEEDED(result)) {
+                result = E_ABORT;
+            }
         }
         if(SUCCEEDED(result)&&confirmed)service->recordConfirmedSelection(context,proof,expectedRevision);
     }catch(const std::bad_alloc&){result=E_OUTOFMEMORY;}catch(...){result=E_FAIL;}
-    if(notify&&result==E_ABORT&&service->acceptsAsync(expectedRevision)&&
-       !service->currentGesture(proof.popupGesture)&&!service->voiceWriteStarted){
-        // A cancelled click did not change the list. Keep it usable immediately.
-        service->pendingRevision=0;
-        if(service->status==L"正在等待编辑器插入，候选和拼音仍保留"){
-            service->status.clear();
-            if(service->popup)InvalidateRect(service->popup,nullptr,FALSE);
-        }
-    }else if(notify)try{service->completeAsync(expectedRevision,result);}catch(...){/* Do not propagate exceptions across COM. */}return result;
+    if (speech) {
+        speechResult = result;
+        if (!requestOpen) result = finishSpeech(result);
+    } else {
+        deliver(result);
+    }
+    // Immediate completion is bounded by RequestEditSession. For a queued
+    // callback the owner must still hold the edit and no key can intervene.
+    if (closingUndo && service->voiceUndoGeneration == closingUndo && service->voiceUndo) {
+        if (transaction == service->transactionRevision) service->voiceUndo->awaitingOwnEnd = true;
+        else service->clearVoiceUndo();
+    }
+    return result;
 }
 CalculationSession::CalculationSession(TextService* owner,ITfContext* target,CandidateProof captured,std::string selected,unsigned long long token):service(owner),context(target),proof(std::move(captured)),value(std::move(selected)),revision(token){service->AddRef();context->AddRef();}
 CalculationSession::~CalculationSession(){context->Release();service->Release();}
 HRESULT CalculationSession::DoEditSession(TfEditCookie cookie){if(executed)return E_ABORT;executed=true;try{HRESULT result=service->applyCalculation(context,cookie,proof,value,revision);if(FAILED(result)&&revision==service->revision&&proof.calculationGeneration==service->calculationGeneration){service->clearCalculation();service->status=L"候选已失效或编辑器未确认写入；未自动重试";service->update();}return result;}catch(...){return E_FAIL;}}
-LearningActionSession::LearningActionSession(TextService* owner,ITfContext* target,CandidateProof snapshot,LearningCommand action,std::string value):service(owner),context(target),proof(std::move(snapshot)),command(action),word(std::move(value)){service->AddRef();context->AddRef();}
-LearningActionSession::~LearningActionSession(){context->Release();service->Release();}
-HRESULT LearningActionSession::DoEditSession(TfEditCookie cookie){if(executed)return E_ABORT;executed=true;try{return service->applyLearningAction(context,cookie,proof,command,word);}catch(...){return E_FAIL;}}
 
 
 class Factory final:public IClassFactory {

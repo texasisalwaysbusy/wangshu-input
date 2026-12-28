@@ -3,11 +3,18 @@
   "download_page": "https://tatoeba.org/en/downloads",
   "license": "CC BY 2.0 FR",
   "source_export_sha256": "1a2d75ac07aa5d035bff4e2bf053139dfd3b1f1645f6fd3d76fc852cc9ef6020",
-  "fitted_gain_tsv_sha256": "5f61384cbe2cdcb7655ae733c1c9312ed11cc531bca91bf6c6b153fc0e64027e",
+  "fitted_gain_tsv_sha256": "462146cc25eabd74ba58220b1a193b12446207fea18ab877bf0787ddae18e6c6",
   "base_context_source_lf_sha256": "4443b09d10ce37dd453e693defec066d2b2106f02586ab50b8a368064f325051",
   "english_word_count": 24576,
   "block_groups": 32,
-  "groups": 198891,
-  "rows": 677829,
-  "static_byte_limit": 3145728
+  "groups": 299039,
+  "rows": 844034,
+  "static_byte_limit": 3145728,
+  "shared_groups": 35500,
+  "shared_rows": 251261,
+  "extension_groups": 288922,
+  "packed_lf_sha256": "3faed706a644b76f8a155e88d5a92c81800949af2d48bcfa5b547fc92a80cc6c",
+  "parent_fitted_sha256": "5f61384cbe2cdcb7655ae733c1c9312ed11cc531bca91bf6c6b153fc0e64027e",
+  "training_runs_sha256": "9ca175984a6e3a4b120967e8de86307a1c94fcbc1bbeb5a6a49edd4bb3c25045",
+  "vocabulary_sha256": "e96bad67af5c70c2a2af922fea8fd62c70534c5309cd7a06dec3ab417c2161f5"
 }

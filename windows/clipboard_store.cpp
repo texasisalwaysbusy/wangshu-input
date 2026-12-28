@@ -209,6 +209,24 @@ bool ClipboardStore::currentForEdit(const ClipboardItem& item,std::uint64_t now)
     }
 }
 
+// Compare a bounded history under one non-waiting lock. A pin-only
+// change preserves the list. A new identity with identical text does not.
+bool ClipboardStore::currentForDisplay(const ClipboardHistory& history,std::uint64_t now) const noexcept {
+    try {
+        WriteLock lock(path,0);
+        auto data = decode(storedBytes());
+        expire(data,now);
+        if (data.recording != history.recording || data.items.size() != history.items.size()) return false;
+        for (size_t i = 0; i < data.items.size(); ++i) {
+            if (data.items[i].id != history.items[i].id || data.items[i].text != history.items[i].text)
+                return false;
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 void ClipboardStore::change(const std::string& revision,std::uint64_t now,
                             const std::function<void(ClipboardHistory&)>& action) const {
     WriteLock lock(path,ClipboardLockTimeout);
@@ -302,6 +320,9 @@ ClipboardRestorePreview ClipboardStore::previewBackup(const std::wstring& source
         ids.insert(item.id);
         texts.insert(item.text);
     }
+    // Never reuse a backup identifier as a live editing capability. A panel
+    // may still hold a reference to a removed item with the same text.
+    for (const auto& item:incoming.items) ids.insert(item.id);
     for (auto item:incoming.items) {
         if (!item.pinned&&now>=item.copiedAt&&now-item.copiedAt>=preview.result.retentionDays*Day) {
             ++preview.expired;
@@ -311,9 +332,11 @@ ClipboardRestorePreview ClipboardStore::previewBackup(const std::wstring& source
             ++preview.conflicts;
             continue;
         }
-        if (!ids.insert(item.id).second) {
-            do {item.id=newId();} while (!ids.insert(item.id).second);
-        }
+        // Conflicts above keep their live identity. Newly restored rows
+        // start a new lifetime, even when the old identifier is free.
+        do {
+            item.id=newId();
+        } while (!ids.insert(item.id).second);
         preview.result.items.push_back(std::move(item));
         ++preview.added;
     }

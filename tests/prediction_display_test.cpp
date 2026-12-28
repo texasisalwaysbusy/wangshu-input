@@ -28,7 +28,8 @@ static bool next(const Candidate& item){return item.annotation=="语料下一词
 static bool both(const std::vector<Candidate>& value){
     return std::any_of(value.begin(),value.end(),completion)&&std::any_of(value.begin(),value.end(),next);
 }
-static void validate(const std::vector<Candidate>& baseline,const std::vector<Candidate>& visible){
+static void validate(const std::vector<Candidate>& baseline,const std::vector<Candidate>& visible,
+                     std::u16string_view left = {}){
     require(visible.size()<=8,"bounded display");
     require(baseline.empty()?visible.empty():!visible.empty()&&equal(baseline.front(),visible.front()),
             "original primary candidate retained");
@@ -41,6 +42,28 @@ static void validate(const std::vector<Candidate>& baseline,const std::vector<Ca
             std::count_if(visible.begin(),visible.end(),next)<=4,"each lane independently bounded");
     if(both(visible)){
         require(visible.size()>=2&&completion(visible[0])!=completion(visible[1]),"alternate lane immediately reachable");
+    }else if (!left.empty() && !baseline.empty() && baseline.size() < 4 &&
+              visible.size() > baseline.size() &&
+              baseline.front().annotation.rfind("本地例句 #",0) == 0) {
+        using namespace wangshu;
+        require(std::all_of(left.begin(),left.end(),local_prediction::han),"only Chinese examples can expand");
+        require(std::all_of(baseline.begin(),baseline.end(),[](const Candidate& c){
+            return c.annotation.rfind("本地例句 #",0)==0;
+        }),"example provenance");
+        require(visible.size() <= 4 && visible.size() <= baseline.size()+2 &&
+                std::equal(baseline.begin(),baseline.end(),visible.begin(),equal),
+                "use only spare positions after all original choices");
+        const auto options=context_prediction::chinese(left,{},12,context_prediction::ChineseGroup::NextWord);
+        size_t position=baseline.size();
+        for(const auto& row:options) {
+            auto text=utf8(row.suffix);
+            if (std::any_of(baseline.begin(),baseline.end(),[&](const Candidate& c){return c.text==text;}))
+                continue;
+            require(position<visible.size() && equal(visible[position],Candidate{text,"语料下一词",row.count}),
+                    "added item must be the next distinct attested corpus result");
+            if(++position==4 || position==baseline.size()+2)break;
+        }
+        require(position==visible.size(),"no unverified words");
     }else require(same(baseline,visible),"unavailable alternate lane leaves existing output unchanged");
 }
 int main(int argc,char** argv){
@@ -67,11 +90,30 @@ int main(int argc,char** argv){
             auto text=wangshu::utf8(key);
             auto baseline=engine.predict(text,"",false,4);
             auto visible=engine.predictForDisplay(text,"");
-            validate(baseline,visible);
+            validate(baseline,visible,key);
             alternates+=both(visible)&&!both(baseline);
             if(++scanned==256)break;
         }
         require(scanned==256&&alternates>0,"structural corpus sweep");
+        for (auto text : {"我想","这个问题","我们一起"}) {
+            const auto base=engine.predict(text,"",false,4);
+            const auto visible=engine.predictForDisplay(text,"");
+            require(visible.size()>base.size(),"unused example slots filled");
+            validate(base,visible,wangshu::utf16(text));
+        }
+        const auto title=engine.predictForDisplay("人工智","：原理与实践");
+        require(!title.empty() && title.front().text=="能","known title suffix");
+        const auto inside=engine.predictForDisplay("人工","能");
+        require(inside.size()==1 && inside.front().text=="智","one known gap");
+        const auto adjacent=engine.predictForDisplay("请打","窗户。");
+        require(adjacent.size()==1 && adjacent.front().text=="开","attested neighbor");
+        for (auto tail : {"能量","能手","能源危机"})
+            require(engine.predictForDisplay("人工",tail).empty(),"right word intact");
+        require(engine.predictForDisplay("请比较大理的风和","丽江的风").empty(),"right name intact");
+        require(engine.predictForDisplay("世界","：世界和平").empty(),"do not repeat a whole title");
+        require(engine.predictForDisplay("年轻","：人学习").empty(),"no alternate at a filled gap");
+        require(engine.predictForDisplay("人工智","：原理",false,true).empty(),"numeric unchanged");
+        require(engine.predictForDisplay("人工智","：原理",true).empty(),"English unchanged");
         std::cout<<"Corpus contexts "<<scanned<<", newly dual-lane "<<alternates<<"\n";
         for(const auto& text:std::vector<std::string>{"今天","I would ","https://host/Thank you ","文件/太阳能电","今",
                                                       std::string("\xff",1)}){
@@ -115,6 +157,78 @@ int main(int argc,char** argv){
                     "one-letter completion requires safe multiword evidence");
         require(engine.predictForDisplay("a lot o", "f", true).empty(),
                 "one-letter completion respects the interior caret");
+        const auto fallback = engine.predictForDisplay("we saw blue u", "", true);
+        require(fallback.size() == 2 && fallback[0].text == "nder" &&
+                    fallback[1].text == "niforms", "adjacent pair with deterministic ties");
+        const auto continuedPair = engine.predictForDisplay("we saw blue uni", "", true);
+        require(!continuedPair.empty() && continuedPair.front().text == "forms",
+                "adjacent fallback survives additional letters");
+        for (const auto& blocked : {"saw blue u", "zzzzzz saw blue u", "http://we saw blue u"})
+            require(engine.predictForDisplay(blocked, "", true).empty(),
+                    "no fallback for short, unknown or unsafe history");
+        require(engine.predictForDisplay("we saw blue u", " ", true).empty(),
+                "no additional suggestions with right context");
+        for (const auto& mixed : {"we saw blue u", "we saw blue U"})
+            require(engine.predictForDisplay(mixed, "", true, true).empty(),
+                    "numeric panel does not acquire adjacent English hints");
+        const auto numericLong = engine.predictForDisplay("we saw blue UNI", "", true, true);
+        require(!numericLong.empty() && numericLong.front().text == "TED",
+                "numeric panel retains the original multi-letter order");
+        const auto restored = engine.predictForDisplay("we are going n", "", true);
+        require(!restored.empty() && restored.front().text == "owhere" &&
+                    restored.front().annotation == "语料补全",
+                "an initial can reach the continuation beyond the short table");
+        const auto more = engine.predictForDisplay("we are going h", "", true);
+        require(more.size() >= 2 && more[0].text == "ome" && more[1].text == "iking",
+                "additional choices follow the original top suggestion");
+        const auto weather = engine.predictForDisplay("it is going to s", "", true);
+        require(weather.size() >= 3 && weather[0].text == "tay" &&
+                    weather[1].text == "ay" && weather[2].text == "now",
+                "a longer context can supply a missing alternative");
+        require(same(more, engine.predictForDisplay("We are going H", "", true)),
+                "an uppercase initial also receives only the untyped suffix");
+        for (const auto& right : {" ", ".", ", later", " and", "owhere"})
+            require(engine.predictForDisplay("we are going n", right, true).empty(),
+                    "extra initial alternatives require an empty right context");
+        for (const auto& shortHistory : {"we. are going n", "we, are going n", "are going n",
+                                         "zzzzzz are going n", "http://we are going n"})
+            require(engine.predictForDisplay(shortHistory, "", true).empty(),
+                    "never infer an older context across a boundary or unknown word");
+        for (size_t limit = 1; limit <= 4; ++limit) {
+            const auto restricted = engine.predict("we are going h", "", true, limit);
+            require(restricted.size() == std::min(limit, more.size()) &&
+                        std::equal(restricted.begin(), restricted.end(), more.begin(), equal),
+                    "smaller displays keep the same initial order");
+        }
+        for (const auto& word : {std::string("hiking"), std::string("nowhere")}) {
+            for (size_t n = 2; n < word.size(); ++n) {
+                const auto list = engine.predictForDisplay("we are going " + word.substr(0, n), "", true);
+                require(std::any_of(list.begin(), list.end(), [&](const Candidate& item) {
+                            return item.text == word.substr(n) && item.annotation == "语料补全";
+                        }), "a matching initial alternative survives the next keystroke");
+            }
+        }
+        const auto afterCaps = engine.predictForDisplay("WE ARE GOING HI", "", true);
+        require(std::any_of(afterCaps.begin(), afterCaps.end(), [](const Candidate& item) {
+                    return item.text == "KING";
+                }), "carryover follows uppercase typing");
+        require(engine.predictForDisplay("we are going hi", "king", true).empty(),
+                "a continued prefix cannot cross the caret");
+        const auto backedOff = engine.predictForDisplay("simple english words a", "", true);
+        require(!backedOff.empty() && backedOff[0].text == "re" &&
+                    backedOff[0].annotation == "语料补全",
+                "only the untyped suffix fills an empty initial lane");
+        for (const auto& left : {"words a", "english words a", "simple. english words a",
+                                 "simple, english words a", "zzzzzz english words a",
+                                 "http://simple english words a"})
+            require(engine.predictForDisplay(left, "", true).empty(),
+                    "fallback requires three known words in the same safe context");
+        for (const auto& right : {"re", " re", " ", ".", ", and", "\tand"})
+            require(engine.predictForDisplay("simple english words a", right, true).empty(),
+                    "never add a fallback inside existing text");
+        const auto continued = engine.predictForDisplay("simple english words ar", "", true);
+        require(!continued.empty() && continued[0].text == "e",
+                "the next letter keeps the ordinary completion path");
         // Keep matching alternatives across successive prefixes; only the
         // untyped tail belongs in the candidate. Use both local and caret queries.
         const auto shortPrefix = engine.predictForDisplay("in his g", "", true);
@@ -149,6 +263,18 @@ int main(int argc,char** argv){
         // The last clause should retain its own long-history ranking.
         const auto terminal = engine.predictForDisplay("it is going to ", "", true);
         require(!terminal.empty() && terminal.front().text == "rain", "terminal next-word reference");
+        require(same(terminal, engine.predictForDisplay("it is going to ", ".", true)),
+                "one final period keeps the long English next-word ranking");
+        require(same(engine.predictForDisplay("IT IS GOING TO ", "", true),
+                     engine.predictForDisplay("IT IS GOING TO ", ".", true)),
+                "terminal punctuation retains caps");
+        for (const auto& right : {". rain", ". RAIN", ".\train", " rain", ", rain"}) {
+            for (const auto& item : engine.predictForDisplay("it is going to ", right, true))
+                require(item.text != "rain", "never reintroduce a following word");
+        }
+        for (const auto& right : {".com", ".25", ".."})
+            require(engine.predictForDisplay("it is going to ", right, true).empty(),
+                    "joined dot does not act like a terminal period");
         for (const auto& lead : {"   ", "\t", "By the way, ", "Note; ", "中文，", "中文； ", "Then, later, "}) {
             const std::string prefix(lead);
             require(same(terminal, engine.predictForDisplay(prefix + "it is going to ", "", true)),

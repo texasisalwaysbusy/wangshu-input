@@ -38,6 +38,39 @@ public final class SettingsRecoveryChecks {
         require(!AppPreferences.open(owner,"candidate-learning").getBoolean("enabled",true),label+" learning forced off even with true fallback");
         rejected(()->AppPreferences.snapshot(owner),label+" cannot export safe defaults as real settings");
     }
+    static void archiveChanges(boolean duringCommit, boolean changeManifest) throws Exception {
+        String label = "evidence-" + (duringCommit ? "commit-" : "before-")
+                + (changeManifest ? "manifest" : "bytes");
+        AppPreferencesChecks.Owner owner = corrupt(label);
+        AppPreferencesChecks.Memory raw = file(owner);
+        AppPreferences.RecoveryPreview preview = AppPreferences.previewRecovery(owner, incoming());
+        AtomicBoolean disturbed = new AtomicBoolean();
+        Runnable disturb = () -> {
+            if (disturbed.get()) return;
+            try (DirectoryStream<Path> stream = Files.newDirectoryStream(
+                    owner.getFilesDir().toPath(), SettingsRecoveryFiles.PREFIX + "*")) {
+                for (Path dir : stream) {
+                    Path target = dir.resolve(changeManifest ? "manifest.tsv" : xml(owner).getFileName().toString());
+                    byte[] data = Files.readAllBytes(target);
+                    java.nio.file.attribute.FileTime stamp = Files.getLastModifiedTime(target);
+                    data[data.length - 1] ^= 1;
+                    Files.write(target, data, StandardOpenOption.TRUNCATE_EXISTING);
+                    Files.setLastModifiedTime(target, stamp);
+                    disturbed.set(true);
+                }
+            } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+            }
+        };
+        if (duringCommit) raw.afterCommit = disturb;
+        else raw.beforeRead = disturb;
+        rejected(() -> AppPreferences.recover(owner, preview), label);
+        require(disturbed.get(), label + " fault reached");
+        require(raw.commits == (duringCommit ? 1 : 0), label + " write count");
+        if (!duringCommit) require(raw.editors == 0, label + " no editor");
+        paused(owner, label);
+    }
+
     public static void main(String[] args)throws Exception {
         fixtures=Files.createDirectory(Path.of(args[0]));
         AppPreferencesChecks.Owner c=corrupt("corrupt-success");AppPreferencesChecks.Memory f=file(c);
@@ -176,6 +209,10 @@ public final class SettingsRecoveryChecks {
         rejected(()->AppPreferences.previewRecovery(aggregate,incoming()),"aggregate evidence size limit");require(file(aggregate).editors==0,"aggregate limit stops before editor");
         AppPreferencesChecks.Owner readFailure=corrupt("postcommit-read-failure");file(readFailure).afterCommit=()->file(readFailure).failGetAll=true;
         try{AppPreferences.recover(readFailure,AppPreferences.previewRecovery(readFailure,incoming()));throw new AssertionError("read failure accepted");}catch(IOException expected){require(expected.getMessage().contains("可能已变化")&&!expected.getMessage().contains("尚未写入"),"postcommit read failure must not claim no writes");}
+        for (boolean duringSave : new boolean[] {false, true}) {
+            archiveChanges(duringSave, false);
+            archiveChanges(duringSave, true);
+        }
         System.out.println("PASS SettingsRecovery: "+assertions+" assertions; "+(System.getProperty("wangshu.hostTest.directorySync")==null?"production recovery + real retained host file fixtures":"HOST TEST generated recovery + SYNTHETIC directory-sync acknowledgements, real retained file bytes")+"; synthetic preferences/commit/restart model only. Android storage, UI, lifecycle, process kill, power loss NOT_RUN. Fixtures: "+fixtures);
     }
 }

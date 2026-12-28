@@ -32,6 +32,10 @@ final class LearningStore {
         synchronized(epochGate){preferenceEpoch=new Object();enabledValue=value&&!preferenceFailureSuspends;if(!enabledValue)automaticEpoch=new Object();}
     };
     private final AtomicFile file;
+    private final File target;
+    // Raw bytes can differ from encode() for a valid pre-migration file (e.g. CRLF).
+    // Keep only the digest. Null means this role was absent at the last verified read.
+    private byte[] observedDigest;
     private volatile CandidateLearning model;
     private final Object diskGate=new Object();
     private volatile boolean writeUncertain;
@@ -182,14 +186,48 @@ final class LearningStore {
     }
 
     private LearningStore(File target, boolean legacyOnly) throws IOException {
+        this.target = target;
         file = new AtomicFile(target);
         if (hasFile(target)) {
             try (InputStream input = file.openRead()) {
                 byte[] data = readBounded(input);
                 model = legacyOnly ? CandidateLearning.decodeLegacy(data) : CandidateLearning.decode(data);
+                observedDigest = digest(data);
             }
         }else model=new CandidateLearning();
     }
+    private static byte[] digest(byte[] data) throws IOException {
+        try {
+            return java.security.MessageDigest.getInstance("SHA-256").digest(data);
+        } catch (java.security.NoSuchAlgorithmException unavailable) {
+            throw new IOException("无法核对个人排序文件", unavailable);
+        }
+    }
+
+    // Writer / loader only. Do not let AtomicFile resolve another write's sidecars
+    // during verification. A pre-existing empty staging directory holds no bytes.
+    private void requireCurrent() throws IOException {
+        java.nio.file.LinkOption noFollow = java.nio.file.LinkOption.NOFOLLOW_LINKS;
+        File pending = new File(target + ".new");
+        if (!java.nio.file.Files.notExists(new File(target + ".bak").toPath(), noFollow))
+            throw new IOException("个人排序出现待核对的备份，已暂停修改");
+        if (!java.nio.file.Files.notExists(pending.toPath(), noFollow)) {
+            String[] entries = java.nio.file.Files.isDirectory(pending.toPath(), noFollow) ? pending.list() : null;
+            if (entries == null || entries.length != 0)
+                throw new IOException("个人排序存在未确认写入，已暂停修改");
+        }
+        boolean same = observedDigest == null ? java.nio.file.Files.notExists(target.toPath(), noFollow)
+                : java.nio.file.Files.isRegularFile(target.toPath(), noFollow)
+                && Arrays.equals(observedDigest, digest(readExisting(target)));
+        if (!same) throw new IOException("个人排序文件已变化，请重启后核对");
+    }
+
+    private void requireCurrentGroup() throws IOException {
+        requireCurrent();
+        legacyMirror.requireCurrent();
+        migrationBase.requireCurrent();
+    }
+
     // Published snapshots are never mutated; these bounded reads do not acquire the disk lock.
     long revision(){return model.revision();}
     int size(){return model.size();}
@@ -247,10 +285,20 @@ final class LearningStore {
     private CandidateLearning.Update saveVersioned(CandidateLearning next, CandidateLearning.Update update) throws IOException {
         if (legacyMirror == null || update != CandidateLearning.Update.CHANGED) return save(next, update);
         CandidateLearning projected = next.legacyProjection();
+        // Only v2 can replace a segmented entry with a plain one (or vice versa)
+        // atomically. A lone mirror update can look like a deletion or an extra entry.
+        boolean crossFormatEviction = model.size() == CandidateLearning.MAX_ENTRIES
+                && next.size() == model.size() && projected.size() != legacyMirror.size();
         try {
+            // Check all roles before the first side effect. A stale mirror must not
+            // resurrect a forgotten word, even if this update only changes v2.
+            requireCurrentGroup();
+            if (crossFormatEviction) persist(next);
             legacyMirror.saveIfDifferent(projected);
-            save(next, update);
+            if (!crossFormatEviction) persist(next);
             migrationBase.saveIfDifferent(projected);
+            requireCurrentGroup();
+            model = next;
         } catch (IOException | RuntimeException failure) {
             writeUncertain = true;
             throw failure;
@@ -263,14 +311,17 @@ final class LearningStore {
     }
     private CandidateLearning.Update save(CandidateLearning next,CandidateLearning.Update update)throws IOException {
         if(update!=CandidateLearning.Update.CHANGED)return update;
+        persist(next);
+        model=next;return update;
+    }
+    private void persist(CandidateLearning next) throws IOException {
         byte[] bytes=next.encode();FileOutputStream stream=null;
         try{
+            byte[] expected = digest(bytes);
+            requireCurrent();
             stream=file.startWrite();stream.write(bytes);stream.getFD().sync();file.finishWrite(stream);stream=null;
-            try(InputStream confirmed=file.openRead();ByteArrayOutputStream actual=new ByteArrayOutputStream()){
-                byte[] block=new byte[4096];int length;while((length=confirmed.read(block))!=-1){if(actual.size()+length>CandidateLearning.MAX_BYTES)throw new IOException("个人排序保存结果未确认");actual.write(block,0,length);}
-                if(!Arrays.equals(bytes,actual.toByteArray()))throw new IOException("个人排序保存结果未确认");
-            }
-            model=next;return update;
+            if(!Arrays.equals(bytes,readExisting(target)))throw new IOException("个人排序保存结果未确认");
+            observedDigest = expected;
         }catch(IOException|RuntimeException failure){writeUncertain=true;if(stream!=null)try{file.failWrite(stream);}catch(RuntimeException rollback){failure.addSuppressed(rollback);}if(failure instanceof IOException)throw (IOException)failure;throw new IOException("个人排序保存结果未确认",failure);}
     }
 }

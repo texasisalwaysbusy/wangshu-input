@@ -16,6 +16,35 @@ final class LearningStoreChecks {
     private static void check(boolean ok,String name){if(!ok)throw new AssertionError(name);checks++;log.append("PASS ").append(name).append('\n');}
     private static byte[] bytes(File file)throws IOException{try(InputStream in=new FileInputStream(file);ByteArrayOutputStream out=new ByteArrayOutputStream()){byte[] b=new byte[4096];int n;while((n=in.read(b))!=-1)out.write(b,0,n);return out.toByteArray();}}
     private static void write(File file,byte[] data)throws IOException{try(FileOutputStream out=new FileOutputStream(file)){out.write(data);out.getFD().sync();}}
+    private static void checkFullReplacement(File parent, long now) throws IOException {
+        for (boolean addPlain : new boolean[]{false, true}) {
+            File dir = new File(parent, "full-replacement-" + addPlain);
+            check(dir.mkdir(), "isolated capacity fixture");
+            File active = new File(dir, "candidate-learning-v2.tsv");
+            File mirror = new File(dir, "candidate-learning-v1.tsv");
+            File base = new File(dir, "candidate-learning-migration-base.tsv");
+            CandidateLearning expected = new CandidateLearning();
+            expected.recordSelection(addPlain ? "xi'an" : "xian", "先", now);
+            for (int i = 1; i < CandidateLearning.MAX_ENTRIES; i++) expected.pin("keep", "保留" + i, now);
+            write(active, expected.encode());
+            write(mirror, expected.legacyProjection().encode());
+            write(base, bytes(mirror));
+            LearningStore store = LearningStore.openVersioned(dir);
+            check(new File(active + ".new").mkdir(), "block staged v2 write");
+            String key = addPlain ? "xian" : "xi'an";
+            try {
+                check(store.pin(key, "西安", now) == CandidateLearning.Update.CHANGED,
+                        "older AtomicFile without .new commits the full replacement");
+                expected.pin(key, "西安", now);
+            } catch (IOException rejected) {
+                check(store.writeUncertain(), "failed replacement suspends subsequent writes");
+            }
+            byte[] projected = expected.legacyProjection().encode();
+            check(Arrays.equals(bytes(active), expected.encode()) && Arrays.equals(bytes(mirror), projected)
+                    && Arrays.equals(bytes(base), projected), "no partial cross-format eviction " + addPlain);
+        }
+    }
+
     private static void checkMigration(File folder, long now) throws IOException {
         File source = new File(folder, "migration");
         File missing = new File(folder, "missing-mirror");
@@ -137,6 +166,7 @@ final class LearningStoreChecks {
         File corrupt=new File(folder,"corrupt.tsv");write(corrupt,new byte[]{(byte)0xff,0,1});before=bytes(corrupt);refused=false;try{new LearningStore(corrupt);}catch(IOException expected){refused=true;}
         check(refused&&Arrays.equals(before,bytes(corrupt)),"corrupt existing data is rejected without replacement");
         checkMigration(folder, now);
+        checkFullReplacement(folder, now);
         checkMigrationRoles(folder, now);
         checkPendingFiles(folder, now);
         String name = "learning-policy-check-" + UUID.randomUUID();

@@ -22,6 +22,7 @@
 #include <shellapi.h>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <cstdio>
@@ -29,6 +30,7 @@
 #include <iterator>
 #include "../core/emoji_catalog.h"
 #include "personal_store.h"
+#include "local_store_io.h"
 #include "clipboard_store.h"
 #include "clipboard_source.h"
 
@@ -568,10 +570,79 @@ struct App {
         store->exportPortableSettingsNew(path);
         SetWindowTextW(item(Status),L"共用设置已导出。词库、记录和隐私开关分别保存在本机。");
     }
+    // Keep the checked source open until the store returns. The preview
+    // itself never holds a handle while waiting for the user's decision.
+    template<class Commit>
+    static void withImportSource(const std::wstring& path, const std::string& selectedBytes,
+                                 const std::wstring& destination, Commit commit) {
+        using wangshu::local_store_io::Handle;
+        using wangshu::local_store_io::WriteLock;
+        const auto sameTarget = [&](const std::wstring& target) {
+            if (path == target) return true;
+            // Slashes and redundant components can spell the same file.
+            // Match both the normalized name and the actual file identity.
+            const auto picked = std::filesystem::path(path).lexically_normal();
+            const auto live = std::filesystem::path(target).lexically_normal();
+            if (CompareStringOrdinal(picked.c_str(), -1, live.c_str(), -1, TRUE) != CSTR_EQUAL)
+                return false;
+            std::error_code error;
+            return std::filesystem::equivalent(path, target, error) && !error;
+        };
+        // A local restore can legitimately replace its own source. Keep
+        // the store's recursive mutex and let it recheck both generations.
+        std::optional<WriteLock> local;
+        if (sameTarget(destination) || sameTarget(destination + L".bak"))
+            local.emplace(destination);
+        std::optional<Handle> source;
+        source.emplace(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (source->value == INVALID_HANDLE_VALUE || GetFileType(source->value) != FILE_TYPE_DISK)
+            throw std::runtime_error("所选文件正被使用或不可读，请重新选择并预览");
+        LARGE_INTEGER size{};
+        if (!GetFileSizeEx(source->value, &size) ||
+                size.QuadPart != static_cast<LONGLONG>(selectedBytes.size()))
+            throw std::runtime_error("预览后所选文件已变化，请重新选择并预览");
+        char block[16384];
+        size_t offset = 0;
+        while (offset < selectedBytes.size()) {
+            DWORD count = 0;
+            const auto remaining = selectedBytes.size() - offset;
+            const auto request = static_cast<DWORD>(std::min(remaining, sizeof(block)));
+            if (!ReadFile(source->value, block, request, &count, nullptr) || !count ||
+                    selectedBytes.compare(offset, count, block, count) != 0)
+                throw std::runtime_error("预览后所选文件已变化或不可读，请重新选择并预览");
+            offset += count;
+        }
+        // Keep writes denied across the handoff to the store. Permit the
+        // store's checked rename, but only after excluding existing writers
+        // and deleters and verifying the entire source under the first handle.
+        std::optional<Handle> reader;
+        if (local) {
+            reader.emplace(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                       nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+            if (reader->value == INVALID_HANDLE_VALUE)
+                throw std::runtime_error("无法保护所选文件，未导入");
+            source.reset();
+        }
+        commit();
+    }
     void importPortableSettings(){
+        if (loading || !store || learningReadError) return;
+        const auto view = viewGeneration;
+        const auto edit = editGeneration;
+        const auto owner = store.get();
+        const auto currentTab = SendMessageW(item(Tab), CB_GETCURSEL, 0, 0);
+        if (currentTab == CB_ERR) return;
+        const auto stillCurrent = [&] {
+            const auto activeTab = SendMessageW(item(Tab), CB_GETCURSEL, 0, 0);
+            return !loading && !learningReadError && owner == store.get() &&
+                   view == viewGeneration && edit == editGeneration &&
+                   currentTab == activeTab;
+        };
         auto path=choose(false,FileKind::Settings);
-        if(path.empty())return;
-        const auto incoming=wangshu::PortableSettings::parse(wangshu::WindowsPersonalStore::readExternal(path));
+        if (path.empty() || !stillCurrent()) return;
+        const auto selectedBytes = wangshu::WindowsPersonalStore::readExternal(path);
+        const auto incoming = wangshu::PortableSettings::parse(selectedBytes);
         auto current=store->readLearningFresh();
         if(current.fromBackup)throw std::runtime_error("Restore the verified local backup before importing settings");
         const auto before=wangshu::PortableSettings::from(current.data);
@@ -594,7 +665,12 @@ struct App {
         }
         changes+=L"\n确认合并这些设置？本机学习开关、词库和剪贴板保持原样。";
         if(MessageBoxW(window,changes.c_str(),L"预览共用设置",MB_OKCANCEL|MB_ICONQUESTION)!=IDOK)return;
-        learningSnapshot=store->modifyLearning(current.revision,[&](wangshu::LearningData& data){incoming.apply(data);});
+        if (!stillCurrent()) return;
+        withImportSource(path, selectedBytes, store->learningPath(), [&] {
+            learningSnapshot = store->modifyLearning(current.revision, [&](wangshu::LearningData& data) {
+                incoming.apply(data);
+            });
+        });
         loadLearningControl();
         SetWindowTextW(item(Status),L"共用设置已保存。语音格式从下次录音生效。");
     }
@@ -606,16 +682,29 @@ struct App {
         const auto currentTab = SendMessageW(item(Tab), CB_GETCURSEL, 0, 0);
         const auto owner = store.get();
         const auto hadError = readError;
+        if (currentTab == CB_ERR) return;
         const auto stillCurrent = [&] {
+            const auto activeTab = SendMessageW(item(Tab), CB_GETCURSEL, 0, 0);
             return !loading && readError == hadError && owner == store.get() &&
                    view == viewGeneration && edit == editGeneration &&
-                   currentTab == SendMessageW(item(Tab), CB_GETCURSEL, 0, 0);
+                   currentTab == activeTab;
         };
         auto path = choose(false);
         if (path.empty() || !stillCurrent()) return;
         const auto selectedBytes = wangshu::WindowsPersonalStore::readExternal(path);
+        // The suffix is a display hint only. The store validates the selected bytes.
+        constexpr wchar_t beforeMergeSuffix[] = L".before-merge.json";
+        constexpr size_t suffixLength = std::size(beforeMergeSuffix) - 1;
+        const bool namedBeforeMerge = path.size() >= suffixLength &&
+            CompareStringOrdinal(path.c_str() + (path.size() - suffixLength), -1,
+                                 beforeMergeSuffix, -1, TRUE) == CSTR_EQUAL;
         const int mode = MessageBoxW(window,
-            L"是　合并导入，保留本机已有条目。\n否　按完整 V2 备份精确恢复，将移除备份中没有的条目。\n下一步可预览并取消。",
+            namedBeforeMerge
+                ? L"文件名以 .before-merge.json 结尾。请先核对来源。\n"
+                  L"是　合并导入，保留当前条目，不能撤回上次合并。\n"
+                  L"否　按完整 V2 备份精确恢复词条、常用语和收藏，会移除备份中没有的条目。\n"
+                  L"下一步可预览并取消。"
+                : L"是　合并导入，保留本机已有条目。\n否　按完整 V2 备份精确恢复，将移除备份中没有的条目。\n下一步可预览并取消。",
             L"选择导入方式", MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON1);
         if (!stillCurrent()) return;
         if (mode == IDNO) {
@@ -632,7 +721,9 @@ struct App {
             if (MessageBoxW(window, text.c_str(), L"确认精确恢复",
                             MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK) return;
             if (!stillCurrent()) return;
-            snapshot = store->confirmExact(plan);
+            withImportSource(path, selectedBytes, store->path(), [&] {
+                snapshot = store->confirmExact(plan);
+            });
             reload();
             SetWindowTextW(item(Status), L"已按完整备份恢复。有原词库时，恢复前副本位于同目录的 .before-restore.json 文件。");
             return;
@@ -652,11 +743,16 @@ struct App {
         if(repair)message+=L"将以所选备份修复，损坏文件另存保留。";
         else if(preview.legacyFallback())message+=L"主文件含旧版无法读取的词条。将按旧版选择合并本机备份与所选文件，另存主文件原文为 .invalid。需要合并主文件时，请取消并选择该文件。";
         else if(preview.usesLocalBackup())message+=L"将有效本机备份与所选文件合并，损坏主文件另存保留。";
-        else message+=L"保留已有内容。拼音忽略大小写和单引号，同音不同词保留，重复记录只保留一份。";
+        else message+=L"保留已有内容。拼音忽略大小写和单引号，同音不同词保留，重复记录只保留一份。"
+                      L"\n内容和格式都相同且无需修复时，会保留现有备份。若要替换本机主文件，写入前会在同目录临时保存词条、常用语和收藏的完整私有副本"
+                      L"（.before-merge.json）。请勿外传。正常完成后会清理副本。"
+                      L"\n若中断，新内容可能已生效。请保留全部文件，先刷新核对，勿直接重试。";
         message+=L"\n本机文件变化后，请重新预览。";
         if(MessageBoxW(window,message.c_str(),repair?L"备份修复预览":L"导入预览",MB_OKCANCEL|MB_ICONQUESTION)!=IDOK)return;
         if (!stillCurrent()) return;
-        snapshot=store->confirmImport(preview);
+        withImportSource(path, selectedBytes, store->path(), [&] {
+            snapshot = store->confirmImport(preview);
+        });
         reload();
     }
     void exportFile(){

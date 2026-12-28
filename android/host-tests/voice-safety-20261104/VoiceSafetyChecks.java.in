@@ -5,6 +5,7 @@ import java.util.function.BooleanSupplier;
 /** Every editor string is a generated fixture. This is not Android or Chrome. */
 public final class WangshuIme extends VoiceContext {
     static final class EditorInfo {
+        static final int IME_FLAG_NO_PERSONALIZED_LEARNING = 0x1000000;
         int fieldId = 1, inputType = 1, imeOptions, actionId;
         String fieldName = "synthetic", packageName = "test", link;
     }
@@ -14,6 +15,9 @@ public final class WangshuIme extends VoiceContext {
     private InputConnection voiceCommitOwner;
     // Ordinary external editor. The opted-in editor is covered separately.
     private static final class VoiceEditChannel {
+        static boolean fieldAvailable(String id) { return true; }
+        static java.util.function.BooleanSupplier unchangedField(String id) { return () -> true; }
+        static String editConnection(EditorInfo info) { return null; }
         static String connection(EditorInfo info) { return info == null ? null : info.link; }
         static String issue(String id, int start) { throw new AssertionError("no editor opt-in"); }
         static boolean send(InputConnection owner, String tag, String value, SplitSelection.Snapshot expected,
@@ -39,36 +43,174 @@ public final class WangshuIme extends VoiceContext {
     static final class Build {
         static final class VERSION { static int SDK_INT = 31; }
     }
-    record SurroundingText(String getText, int getSelectionStart, int getSelectionEnd, int getOffset) {}
+    record SurroundingText(CharSequence getText, int getSelectionStart, int getSelectionEnd, int getOffset) {}
+    static final class MotionEvent {
+        static final int ACTION_DOWN = 0, ACTION_UP = 1, ACTION_MOVE = 2, ACTION_CANCEL = 3;
+        int action;
+        MotionEvent(int action) { this.action = action; }
+        static MotionEvent obtain(MotionEvent event) { return new MotionEvent(event.action); }
+        void setAction(int type) { action = type; }
+        void recycle() {}
+        int getActionMasked() { return action; }
+    }
+    static final class CursorAnchorInfo {
+        final int start, end, composing;
+        CursorAnchorInfo(int start, int end, int composing) {
+            this.start = start;
+            this.end = end;
+            this.composing = composing;
+        }
+        int getSelectionStart() { return start; }
+        int getSelectionEnd() { return end; }
+        int getComposingTextStart() { return composing; }
+    }
     interface InputConnection {
+        int CURSOR_UPDATE_IMMEDIATE = 1, CURSOR_UPDATE_MONITOR = 2, CURSOR_UPDATE_FILTER_INSERTION_MARKER = 16;
+        boolean requestCursorUpdates(int mode);
+        boolean requestCursorUpdates(int mode, int filter);
         CharSequence getSelectedText(int flags);
         CharSequence getTextBeforeCursor(int n, int flags);
         CharSequence getTextAfterCursor(int n, int flags);
         SurroundingText getSurroundingText(int left, int right, int flags);
         boolean deleteSurroundingText(int n,int after);int GET_TEXT_WITH_STYLES=1;ExtractedText getExtractedText(ExtractedTextRequest q,int flags);boolean finishComposingText();boolean commitText(String text,int cursor);}
     static final class EditorActions { /* UTF16 */ }
-    static final class Editor implements InputConnection {
+    static class Editor implements InputConnection {
         WangshuIme ime;
-        int deletes;
+        int deletes, insertedUnits;
+        // All read APIs can return the same past location. Only the editor
+        // executing the deletion knows the actual caret in these cases.
+        int liveCaret = -1, requests, requestMask;
+        String cursorMode = "none";
+        Runnable duringRequest;
+        public boolean requestCursorUpdates(int mode) {
+            if (Build.VERSION.SDK_INT >= 33) throw new AssertionError("missing marker filter");
+            return request(mode);
+        }
+        public boolean requestCursorUpdates(int mode, int filter) {
+            if (Build.VERSION.SDK_INT < 33 || filter != 16) throw new AssertionError("unexpected filter");
+            return request(mode | filter);
+        }
+        private boolean request(int mode) {
+            requests++;
+            requestMask = mode;
+            if (duringRequest != null) duringRequest.run();
+            if (cursorMode.startsWith("throw")) throw new IllegalStateException("not supported");
+            return !cursorMode.startsWith("false");
+        }
         public CharSequence getSelectedText(int flags) {
             return start == end ? null : text.substring(Math.min(start, end), Math.max(start, end));
         }
+        String edge;
+        int leftProbes, rightProbes, relocate;
+        int finalLeftWidth, finalRightWidth, positionReads;
+        boolean currentSides() {
+            return edge.startsWith("repeat-final-");
+        }
+        Editor foreign;
+        private CharSequence edgeRight(int n) {
+            ++rightProbes;
+            if (edge.startsWith("repeat-")) {
+                finalRightWidth = n;
+                switch (edge) {
+                    case "repeat-right-cut": n = Math.min(n, 2); break;
+                    case "repeat-right-fault": throw new IllegalStateException("right read failed");
+                    case "repeat-right-null": return null;
+                    case "repeat-right-foreign": ime.connection = foreign; break;
+                    case "repeat-right-span": ime.onUpdateSelection(start,end,start,end,start-1,end); break;
+                }
+                int point = liveCaret >= 0 && (edge.equals("repeat-right") || edge.equals("repeat-both")
+                        || currentSides() || edge.equals("repeat-clipped"))
+                        ? liveCaret : end;
+                if (edge.equals("repeat-short") || edge.equals("repeat-clipped")) n = Math.min(1, n);
+                return text.substring(point, Math.min(text.length(), point + n));
+            }
+            if (liveCaret < 0 || edge.equals("all-stale") || edge.equals("inside-conflict")) {
+                return text.substring(end, Math.min(text.length(), end + n));
+            }
+            switch (edge) {
+                case "right-switch": ime.connection = foreign; break;
+                case "right-notify": ime.onUpdateSelection(start, end, liveCaret, liveCaret, -1, -1); break;
+                case "right-null": return null;
+                case "right-throw": throw new IllegalStateException("lost connection");
+                case "after-read": return text.substring(end, Math.min(text.length(), end + n));
+            }
+            int p = edge.startsWith("right-") ? end : liveCaret;
+            return text.substring(p, Math.min(text.length(), p + n));
+        }
+
         public CharSequence getTextBeforeCursor(int n, int flags) {
-            if (n < 1 || n > 2 || flags != 0) throw new AssertionError("left query");
+            if (n < 1 || n > Math.max(10, insertedUnits) || flags != InputConnection.GET_TEXT_WITH_STYLES)
+                throw new AssertionError("left query");
+            if (edge != null && ++leftProbes == (Build.VERSION.SDK_INT < 31 ? 2 : 1)) {
+                // The old API first uses both sides for its position check.
+                // Inject the move only on the separate, final left-hand read.
+                if (!edge.equals("after-read")) liveCaret = relocate;
+                if (edge.startsWith("repeat-")) {
+                    finalLeftWidth = n;
+                    switch (edge) {
+                        case "repeat-cut": return text.substring(start - Math.min(2, n), start);
+                        case "repeat-lost": return null;
+                        case "repeat-broken": throw new IllegalStateException("lost left edge");
+                        case "repeat-switch": ime.connection = foreign; break;
+                        case "repeat-changed": ime.onUpdateSelection(start, end, 0, 0, -1, -1); break;
+                        case "repeat-composing": ime.onUpdateSelection(start, end, start, end, 0, 1); break;
+                    }
+                    if (edge.equals("repeat-notice")) {
+                        ime.onUpdateSelection(start, end, liveCaret, liveCaret, -1, -1);
+                    }
+                    if (liveCaret >= 0 && (currentSides() || edge.equals("repeat-left") || edge.equals("repeat-both"))) {
+                        return text.substring(Math.max(0, liveCaret - n), liveCaret);
+                    }
+                }
+                if (edge.equals("left-live")) return text.substring(liveCaret - n, liveCaret);
+            }
             return text.substring(Math.max(0, start - n), start);
         }
         public CharSequence getTextAfterCursor(int n, int flags) {
-            if (n < 1 || n > 2 || flags != 0) throw new AssertionError("right query");
+            if (n < 1 || n > 10 || flags != InputConnection.GET_TEXT_WITH_STYLES) throw new AssertionError("right query");
+            if (edge != null) return edgeRight(n);
             return text.substring(end, Math.min(text.length(), end + n));
         }
         public SurroundingText getSurroundingText(int left, int right, int flags) {
-            if (Build.VERSION.SDK_INT < 31 || flags != 0 || left < 1 || left > 2 || right < 1 || right > 2)
+            if (Build.VERSION.SDK_INT < 31 || flags != InputConnection.GET_TEXT_WITH_STYLES || left < 1 || left > Math.max(2, insertedUnits) || right < 1 || right > 2)
                 throw new AssertionError("position query");
+            if (edge != null && edge.startsWith("repeat-")) {
+                ++positionReads;
+                if (currentSides() && liveCaret >= 0 && leftProbes > 0 && rightProbes > 0) {
+                    int here = liveCaret - left;
+                    int limit = liveCaret + right;
+                    String part = text.substring(here, limit);
+                    // The last two local character probes cannot distinguish these positions.
+                    if (!part.equals(text.substring(start - left, end + right))) {
+                        throw new AssertionError("different neighboring text");
+                    }
+                    switch (edge) {
+                        case "repeat-final-fresh": return new SurroundingText(part, left, left, here);
+                        case "repeat-final-unknown": return new SurroundingText(part, left, left, -1);
+                        case "repeat-final-range":
+                            return new SurroundingText(part, left, left + 1, start - left);
+                        case "repeat-final-null": return null;
+                        case "repeat-final-throw": throw new IllegalStateException("disconnected");
+                        case "repeat-final-notice":
+                            ime.onUpdateSelection(start, end, liveCaret, liveCaret, -1, -1);
+                            break;
+                        case "repeat-final-switch": ime.connection = foreign; break;
+                        default: throw new AssertionError("unexpected option");
+                    }
+                }
+            }
+            if ("repeat-early".equals(edge)) {
+                liveCaret = relocate;
+                int at = liveCaret - left;
+                return new SurroundingText(text.substring(at, liveCaret + right), left, left, at);
+            }
             int from = Math.max(0, Math.min(start, end) - left);
             int to = Math.min(text.length(), Math.max(start, end) + right);
             return new SurroundingText(text.substring(from, to), start - from, end - from, from);
         }
         public boolean deleteSurroundingText(int len,int after) {
+            if ("after-read".equals(edge)) liveCaret = relocate;
+            if (liveCaret >= 0) start = end = liveCaret;
             if(len<1||len>start||after!=0||start!=end)throw new AssertionError("delete bounds");
             deletes++;
             int old=start;
@@ -81,9 +223,26 @@ public final class WangshuIme extends VoiceContext {
         Runnable onRead,onFinish,onWrite;int callbackRead;
         public ExtractedText getExtractedText(ExtractedTextRequest q,int flags){reads++;if(throwRead)throw new IllegalStateException("synthetic read");if(nullSnapshot)return null;ExtractedText x=new ExtractedText();x.text=text;x.selectionStart=start;x.selectionEnd=end;x.startOffset=startOffset;x.partialStartOffset=partialStart;x.partialEndOffset=partialEnd;if(onRead!=null&&(callbackRead==0||reads==callbackRead)){Runnable r=onRead;onRead=null;r.run();}return x;}
         public boolean finishComposingText(){finishes++;if(onFinish!=null){Runnable r=onFinish;onFinish=null;r.run();}if(throwFinish)throw new IllegalStateException("synthetic finish");return finishOk;}
-        public boolean commitText(String value,int cursor){writes++;if(apply){text=text.substring(0,start)+value+text.substring(end);start+=value.length();end=start;if(ime!=null)ime.onUpdateSelection(start-value.length(),start-value.length(),start,end,-1,-1);}if(onWrite!=null){Runnable r=onWrite;onWrite=null;r.run();}if(throwWrite)throw new IllegalStateException("synthetic write");return accept;}
+        public boolean commitText(String value,int cursor){writes++;insertedUnits=value.length();if(apply){text=text.substring(0,start)+value+text.substring(end);start+=value.length();end=start;if(ime!=null)ime.onUpdateSelection(start-value.length(),start-value.length(),start,end,-1,-1);}if(onWrite!=null){Runnable r=onWrite;onWrite=null;r.run();}if(throwWrite)throw new IllegalStateException("synthetic write");return accept;}
     }
-    static class View {static final int GONE=8;int visibility;boolean selected;Object background;String description,tooltip;void setVisibility(int v){visibility=v;}void setSelected(boolean s){selected=s;}void setContentDescription(String v){description=v;}void setTooltipText(String v){tooltip=v;}void setBackgroundTintList(Object v){}void setBackground(Object v){background=v;}}
+    static class View {
+        void cancelPendingInputEvents() {}
+        int delivered = -1;
+        public boolean dispatchTouchEvent(MotionEvent event) {
+            delivered = event.getActionMasked();
+            return false;
+        }
+        boolean touch(int action) {
+            MotionEvent original = new MotionEvent(action);
+            boolean blocked = dispatchTouchEvent(original);
+            if (delivered != (blocked ? MotionEvent.ACTION_CANCEL : action) || original.action != action)
+                throw new AssertionError("unexpected framework event");
+            return blocked;
+        }
+        void cancelLongPress() {}
+        boolean pressed;
+        void setPressed(boolean value) { pressed = value; }
+        static final int GONE=8;int visibility;boolean selected;Object background;String description,tooltip;void setVisibility(int v){visibility=v;}void setSelected(boolean s){selected=s;}void setContentDescription(String v){description=v;}void setTooltipText(String v){tooltip=v;}void setBackgroundTintList(Object v){}void setBackground(Object v){background=v;}}
     static class ImageButton extends View {ToolbarIcon.Kind icon;}
     static class ToolbarIcon {enum Kind {MICROPHONE,STOP,BUSY}}
     static class GradientDrawable {int color;void setColor(int c){color=c;}void setCornerRadius(float r){}}
@@ -92,7 +251,39 @@ public final class WangshuIme extends VoiceContext {
     static class ColorStateList {static Object valueOf(int v){return v;}}
     static class KeyboardSkin {static int color(VoiceContext c,int n){return n;}/* SKIN */}
     static class R {static class color {static final int selected=31,accent=32,ink=33,muted=34;}}
-    static class Handler {Runnable queued;void postDelayed(Runnable action,long delay){queued=action;}void removeCallbacks(Runnable action){if(queued==action)queued=null;}}
+    static final class SystemClock {
+        static long now;
+        static long elapsedRealtime() { return now; }
+    }
+    static class Handler {
+        Runnable visiblePost;
+        void post(Runnable action) { visiblePost=action; }
+        Runnable queued, pending;
+        long delay;
+        int posts;
+        boolean controlled, reject;
+        boolean postDelayed(Runnable action, long wait) {
+            if (wait == ViewConfiguration.getLongPressTimeout()) {
+                queued = action;
+                return true;
+            }
+            if (pending != null) throw new AssertionError("multiple click tasks");
+            posts++;
+            delay = wait;
+            if (reject) return false;
+            pending = action;
+            return true;
+        }
+        void removeCallbacks(Runnable action) {
+            if (queued == action) queued = null;
+            if (pending == action) pending = null;
+        }
+        void dispatch() {
+            Runnable action = pending;
+            pending = null;
+            if (action != null) action.run();
+        }
+    }
     static class ViewConfiguration {static int getLongPressTimeout(){return 500;}static ViewConfiguration get(Object c){return new ViewConfiguration();}int getScaledTouchSlop(){return 8;}}
     static class BuildConfig {static boolean BASIC_TYPING_PREVIEW;}
     static class PreviewFeatures {static final String VOICE_UNAVAILABLE="unavailable";}
@@ -115,7 +306,8 @@ public final class WangshuIme extends VoiceContext {
             if (atDestroy != null) atDestroy.run();
         }
     }
-    private boolean isInputViewShown() { return true; }
+    private boolean visibleForVoice = true;
+    private boolean isInputViewShown() { return visibleForVoice; }
     private final StringBuilder buffer=new StringBuilder();private final Handler keyHandler=new Handler();
     private int inputSession=1,reviewSession=-1;private boolean password,math,reviewCanInsert=true;private long voiceEditEpoch;
     private int composingSession;
@@ -132,24 +324,66 @@ public final class WangshuIme extends VoiceContext {
     private String voiceReview,voiceReviewReason="",voiceState="",lastToast="";private int rebuilds,statusRefreshes;
     InputConnection getCurrentInputConnection(){InputConnection old=connection;if(onConnection!=null){Runnable r=onConnection;onConnection=null;r.run();}return old;}
     private void loadVoiceHoldSettings(){}private int checkSelfPermission(String p){return 0;}private void space(){}private void toast(String s){lastToast=s;}
-    private void rebuild(){rebuilds++;}private void showVoiceHold(VoiceHoldController.State s){voiceOverlay=new View();}
+    private void rebuild() {
+        rebuilds++;
+        Runnable callback = duringRebuild;
+        duringRebuild = null;
+        if (callback != null) callback.run();
+    }
+    private void showVoiceHold(VoiceHoldController.State s){voiceOverlay=new View();}
     private void refresh(){refreshCompositionStatus();}
-    static final class BeforeCaretEditor {boolean observeSelection(int a,int b,boolean span){return false;}static class UndoTicket {} UndoTicket undoTicket(){return null;}}
+    static final class BeforeCaretEditor {void invalidate() {} boolean observeSelection(int a,int b,boolean span){return false;}static class UndoTicket {} UndoTicket ticket; UndoTicket undoTicket(){return ticket;}}
     private BeforeCaretEditor beforeCaret;
-    private void undoBeforeCaret(BeforeCaretEditor.UndoTicket u){}
+    private int bulkCalls;
+    private void undoBeforeCaret(BeforeCaretEditor.UndoTicket u) {
+        if (beforeCaret != null && u == beforeCaret.ticket) ++bulkCalls;
+    }
     private boolean english,numbers,editing;
     private boolean compact(){return false;}
     private int dp(int n){return n;}
     private int getColor(int n){return n;}
     static class DataFiles {static boolean ready=true;static String failure="";}
     static class MixedComposition {static String display(String v){return v;}}
-    private final class TextView extends View {
+    static final class Context {
+        final WangshuIme service;
+        Context(WangshuIme service) { this.service = service; }
+    }
+    static class TextView extends View {
+        final Context owner;
+        TextView(Context owner) { this.owner = owner; }
         Runnable tap;
-        void setOnClickListener(java.util.function.Consumer<View> listener){tap=listener==null?null:()->listener.accept(this);}
-        void setText(String v){statusRefreshes++;}
+        boolean queued;
+        void queueClick() { queued = true; }
+
+        // Model the clickable branch of View.onKeyDown/onKeyUp for an
+        // unmodified confirmation key. Queue cancellation alone leaves it pressed.
+        void confirmDown(boolean repeat) {
+            if (!repeat && tap != null) setPressed(true);
+        }
+
+        void confirmUp(boolean cancelled) {
+            if (!pressed) return;
+            setPressed(false);
+            if (!cancelled && tap != null) tap.run();
+        }
+        void drainClick() {
+            if (!queued) return;
+            queued = false;
+            if (tap != null) tap.run();
+        }
+        @Override void cancelPendingInputEvents() { queued = false; }
+        void setOnClickListener(java.util.function.Consumer<View> listener) {
+            tap = listener == null ? null : () -> {
+                listener.accept(this);
+                Handler queue = owner.service.keyHandler;
+                if (!queue.controlled) queue.dispatch();
+            };
+        }
+        void setText(String v){owner.service.statusRefreshes++;}
         void setTextColor(int n){}void setMinHeight(int n){}void setTextSize(int n){}
     }
-    private TextView composition=new TextView();
+    private TextView composition;
+    WangshuIme() { composition = createUndoLabel(new Context(this), voiceUndoTouch); }
     private final PreeditSelection preeditSelection=new PreeditSelection();
     private SplitSelection.Snapshot preeditSnapshot;
     private Object preeditOwner;
@@ -159,14 +393,32 @@ public final class WangshuIme extends VoiceContext {
     static final class InputType {
         static final int TYPE_MASK_CLASS = 15, TYPE_CLASS_NUMBER = 2;
     }
-    private void retireInputTarget() { cancelVoice(); }
+    private String[] current;
+    private Runnable duringRebuild, duringUnregister;
+    static class LearningStore { static void cancelPendingAutomatic() {} }
+    static class Scroll { void reset(int session) {} }
+    private final Scroll emojiScrollMemory = new Scroll();
+    private void clearEmojiSearch() {}
+    private void stopClipboard() {
+        passwordRouted = password;
+        Runnable callback = duringUnregister;
+        duringUnregister = null;
+        if (callback != null) callback.run();
+    }
+    // External-only recording fixture. Position renewal runs in ChromeChecks.
+    private String localEditConnectionId, typingConnectionId;
+    private int positionSession = -1;
+    private final CursorWatch cursorWatch = new CursorWatch();
+    private void restorePositionBinding(int session, EditorInfo hint) {}
     private void rebindInputSurface(int session) { keySurfaceSession = session; }
     private void syncClipboard() { /* synthetic host has no clipboard */ }
     private int page;
     private long shownGeneration;
-    static final class BackspaceGesture {enum Phase {BULK_PREVIEW} Phase phase(){return null;}}
+    static final class BackspaceGesture {void unbind() {} enum Phase {BULK_PREVIEW} Phase phase(){return null;}}
     static final class Hooks {
         void reset() {}
+        void clear() {}
+        void resetSplit() {}
         BooleanSupplier binding;
         BooleanSupplier observedTarget() { return binding; }
         void observeTarget(BooleanSupplier previous, EditorInfo observed) {}
@@ -176,6 +428,8 @@ public final class WangshuIme extends VoiceContext {
         void request(){}
         void selectionChanged(int s,int e,boolean c,boolean m){}
         void selection(int s,int e){}
+        void observeDeletion(int oldStart,int oldEnd,int start,int end,boolean composing) {}
+        void observeDeletion(int start,int end,boolean composing) {}
         boolean splitSelectionChanged(){return false;}
     }
     private final Hooks editorActions=new Hooks();
@@ -558,12 +812,7 @@ public final class WangshuIme extends VoiceContext {
     }
 
     private boolean passwordRouted;
-    private void resetFocusedInput(EditorInfo live) {
-        if (live == null || !passwordType(live.inputType))
-            throw new AssertionError("ordinary click must not reset the whole editor");
-        passwordRouted = true;
-        cancelVoice();
-    }
+    private boolean phrasesOpen;
 
     // Only the first metadata lookup sees the changed field. Also test
     // a callback opening a replacement review during that lookup.
@@ -620,7 +869,7 @@ public final class WangshuIme extends VoiceContext {
                     "action","password","options","link","connection","disconnected"})
                 for (VoiceHoldController.RightAction side : new VoiceHoldController.RightAction[]{
                         VoiceHoldController.RightAction.KEEP_TEXT, VoiceHoldController.RightAction.NEWLINE}) {
-                    if (!event.equals("transient") && change.equals("password")) continue;
+                    if (!event.equals("transient") && !event.equals("anchor") && change.equals("password")) continue;
                     boolean valid = change.equals("same") || change.equals("equal");
                     boolean newline = side == VoiceHoldController.RightAction.NEWLINE;
                     WangshuIme h = subject();
@@ -646,6 +895,7 @@ public final class WangshuIme extends VoiceContext {
                         int reads = e.reads;
                         try {
                             switch (event) {
+                                case "anchor" -> h.onUpdateCursorAnchorInfo(new CursorAnchorInfo(-1, -1, -1));
                                 case "click" -> h.onViewClicked(false);
                                 case "start" -> h.onStartInputView(original, false);
                                 case "restart" -> {
@@ -1066,7 +1316,2407 @@ public final class WangshuIme extends VoiceContext {
             }
         }
     }
+    // The incoming view can already identify a different field or channel
+    // while the framework still returns the original editor and metadata.
+    private static void viewHintDispatch() {
+        int oldApi = Build.VERSION.SDK_INT;
+        try {
+            for (int api : new int[]{26, 31, 36}) {
+                Build.VERSION.SDK_INT = api;
+                for (String signal : new String[]{"click", "focus", "same", "field", "action", "channel",
+                        "rebound", "unbound", "unbound-same", "password"}) {
+                    for (String phase : new String[]{"lookup", "returned"}) {
+                        for (String path : new String[]{"undo", "review", "result"}) {
+                            viewHintDispatch(api, signal, phase, path);
+                        }
+                    }
+                }
+            }
+        } finally {
+            Build.VERSION.SDK_INT = oldApi;
+        }
+    }
+
+    private static void viewHintDispatch(int api, String signal, String phase, String path) {
+        WangshuIme h = subject();
+        Editor e = (Editor) h.connection;
+        e.ime = h;
+        e.text = "AZ";
+        e.start = e.end = 1;
+        int session = h.inputSession;
+        boolean undo = path.equals("undo");
+        Runnable deliver;
+        if (undo) {
+            h.attemptVoiceCommit("voice", e, connectionSnapshot(e), session);
+            VoiceCommitUndo ticket = h.voiceUndo;
+            if (ticket == null) throw new AssertionError("missing initial undo");
+            deliver = () -> h.undoVoiceInsertion(ticket, session, e);
+        } else if (path.equals("review")) {
+            h.showVoiceReview("voice", "test", e, session, true);
+            long revision = h.voiceReviewRevision;
+            deliver = () -> h.insertVoiceReview(revision);
+        } else {
+            VoiceHoldController.Token token = hold(h, VoiceHoldController.RightAction.KEEP_TEXT);
+            OfflineVoice.Task task = h.heldVoice.task;
+            h.voiceHold.up(token, 1, 220, 20, 700);
+            deliver = () -> task.listener.result("voice");
+        }
+        boolean valid = signal.equals("click") || signal.equals("same") || signal.equals("unbound-same");
+        int reads = e.reads;
+        boolean[] queried = {false};
+        h.afterInfo = () -> {
+            queried[0] = true;
+            if (phase.equals("lookup")) deliver.run();
+        };
+        if (signal.equals("click") || signal.equals("focus")) {
+            h.onViewClicked(signal.equals("focus"));
+        } else {
+            EditorInfo hint = new EditorInfo();
+            if (signal.equals("field")) hint.fieldId++;
+            if (signal.equals("action")) hint.actionId++;
+            if (signal.equals("channel")) hint.link = "replacement";
+            if (signal.equals("password")) hint.inputType = 129;
+            if (signal.equals("rebound")) {
+                // A rebuild can update the key surface before the voice owner.
+                hint.fieldId++;
+                h.keySurfaceField = new EntryField(hint);
+            }
+            if (signal.startsWith("unbound")) {
+                if (signal.equals("unbound")) hint.actionId++;
+                h.keySurfaceSession = -1;
+            }
+            h.onStartInputView(hint, phase.equals("lookup"));
+        }
+        if (phase.equals("returned")) deliver.run();
+        deliver.run();
+        check(queried[0] && (valid || e.reads == reads)
+                        && e.writes == (undo || valid ? 1 : 0)
+                        && e.deletes == (undo && valid ? 1 : 0)
+                        && e.text.equals(undo == valid ? "AZ" : "AvoiceZ")
+                        && h.voiceReview == null && (valid || h.voiceUndo == null),
+                "view-hint api=" + api + " signal=" + signal + " phase=" + phase
+                        + " path=" + path + " reads=" + (e.reads - reads)
+                        + " writes=" + e.writes + " deletes=" + e.deletes);
+    }
+
+    private static void retiringHold() {
+        for (boolean focus : new boolean[]{false, true}) {
+            for (String phase : new String[]{"cancel", "rebuild", "unregister", "ordinary"}) {
+                WangshuIme h = subject();
+                Editor a = (Editor) h.connection;
+                Editor b = new Editor();
+                VoiceHoldController.Token first = hold(h, VoiceHoldController.RightAction.KEEP_TEXT);
+                OfflineVoice.Task old = h.heldVoice.task;
+                boolean next = !phase.equals("ordinary");
+                boolean[] opened = {false};
+                Runnable replace = () -> {
+                    opened[0] = true;
+                    h.inputSession++;
+                    h.cancelVoice();
+                    h.connection = b;
+                    h.info = new EditorInfo();
+                    h.voiceField = new EntryField(h.info);
+                    h.voiceHold.bindInputSession(h.inputSession);
+                    h.showVoiceReview("fresh", "test", b, h.inputSession, true);
+                };
+                if (phase.equals("rebuild")) h.duringRebuild = replace;
+                if (phase.equals("cancel")) old.onCancel = replace;
+                if (phase.equals("unregister")) h.duringUnregister = replace;
+                EditorInfo hint = new EditorInfo();
+                hint.fieldId++;
+                if (focus) h.onViewClicked(true);
+                else h.onStartInputView(hint, false);
+                h.voiceHold.up(first, 1, 220, 20, 700);
+                old.listener.result("late");
+                boolean safe = opened[0] == next && old.cancels == 1
+                        && !h.voiceHold.busy() && a.writes == 0 && b.writes == 0
+                        && (next ? "fresh".equals(h.voiceReview) : h.voiceReview == null);
+                if (next) h.insertVoiceReview(h.voiceReviewRevision);
+                check(safe && a.writes == 0 && b.writes == (next ? 1 : 0)
+                                && b.text.equals(next ? "old|fresh" : "old|"),
+                        "retiring-hold focus=" + focus + " phase=" + phase + " opened=" + opened[0]
+                                + " cancels=" + old.cancels + " writes=" + b.writes);
+            }
+        }
+    }
+
+    private static void nestedViewSession() {
+        for (boolean focus : new boolean[]{false, true}) {
+            WangshuIme h = subject();
+            Editor e = (Editor) h.connection;
+            h.showVoiceReview("old", "test", e, h.inputSession, true);
+            long stale = h.voiceReviewRevision;
+            h.afterInfo = () -> {
+                h.inputSession++;
+                h.cancelVoice();
+                h.voiceField = new EntryField(h.info);
+                h.showVoiceReview("fresh", "test", e, h.inputSession, true);
+            };
+            EditorInfo hint = new EditorInfo();
+            hint.actionId++;
+            if (focus) h.onViewClicked(true);
+            else h.onStartInputView(hint, true);
+            h.insertVoiceReview(stale);
+            h.insertVoiceReview(h.voiceReviewRevision);
+            check(e.writes == 1 && e.text.equals("old|fresh"),
+                    "replacement session survives view hint focus=" + focus);
+        }
+    }
+
+    private static void cursorPress(int api, boolean manual, String mode, boolean pressure) {
+        WangshuIme h = subject();
+        Editor e = (Editor) h.connection;
+        e.ime = h;
+        e.text = "AZ";
+        e.start = e.end = 1;
+        String insertion = "语音";
+        if (manual) {
+            h.showVoiceReview(insertion, "test", e, h.inputSession, true);
+            h.insertVoiceReview(h.voiceReviewRevision);
+        } else {
+            h.attemptVoiceCommit(insertion, e, connectionSnapshot(e), h.inputSession);
+        }
+        h.refreshCompositionStatus();
+        TextView label = h.composition;
+        Runnable original = label.tap;
+        if (original == null || !e.text.equals("A语音Z")) throw new AssertionError("initial insertion");
+        boolean missing = mode.startsWith("none");
+        boolean refused = mode.startsWith("false");
+        boolean exception = mode.startsWith("throw");
+        boolean old = mode.equals("cached");
+        boolean late = mode.equals("late");
+        boolean moved = mode.endsWith("-moved") || old || late;
+        boolean conflict = moved || mode.equals("range") || mode.equals("composition");
+        boolean cancel = mode.equals("cancel");
+        boolean replace = mode.equals("replace");
+        boolean control = moved && (missing || refused || exception || old || late);
+        if (control != pressure) return;
+        if (moved) e.liveCaret = 4;
+        e.cursorMode = mode;
+        int pos = moved && !old ? 4 : 3;
+        CursorAnchorInfo report = new CursorAnchorInfo(pos, mode.equals("range") ? 4 : pos,
+                mode.equals("composition") ? 1 : -1);
+        Runnable notify = () -> {
+            if (e.requests > 0 && !missing && !refused && !exception) {
+                h.onUpdateCursorAnchorInfo(report);
+            }
+        };
+        if (mode.equals("sync-moved")) e.duringRequest = notify;
+        int reads = e.reads;
+        boolean consumed = label.touch(MotionEvent.ACTION_DOWN);
+        label.touch(MotionEvent.ACTION_MOVE);
+        boolean noSnapshot = e.reads == reads;
+        if (mode.equals("read-moved")) e.onRead = notify;
+        else if (mode.equals("replace")) {
+            h.cancelVoice();
+            e.liveCaret = -1;
+            h.attemptVoiceCommit("新", e, connectionSnapshot(e), h.inputSession);
+            h.refreshCompositionStatus();
+            if (e.requests > 0) h.onUpdateCursorAnchorInfo(new CursorAnchorInfo(1, 1, -1));
+        } else if (!late && !mode.equals("sync-moved")) {
+            notify.run();
+            notify.run();
+        }
+        int beforeClick = e.deletes;
+        boolean blocked = label.touch(cancel ? MotionEvent.ACTION_CANCEL : MotionEvent.ACTION_UP);
+        if (!cancel && !consumed && !blocked && label.tap != null) label.tap.run();
+        if (late) notify.run();
+        boolean keptNew = !replace || (e.deletes == 0 && e.text.equals("A语音新Z") && label.tap != null);
+        int firstRequests = e.requests;
+        if (replace && keptNew) label.tap.run();
+        int afterClick = e.deletes;
+        if (!cancel) original.run();
+        boolean normal = !conflict && !cancel;
+        boolean correct = beforeClick == 0 && noSnapshot && keptNew && afterClick == e.deletes
+                && e.deletes == (normal ? 1 : 0)
+                && e.text.equals(normal && !replace ? "AZ" : "A语音Z")
+                && firstRequests == 1 && e.requests == (replace ? 2 : 1)
+                && e.requestMask == (api < 33 ? 1 : 17);
+        String note = " api=" + api + " manual=" + manual + " mode=" + mode + " requests=" + e.requests
+                + " mask=" + e.requestMask + " before=" + beforeClick + " clicked=" + afterClick + " deletes=" + e.deletes
+                + " doc=" + e.text + " retained=" + keptNew;
+        check(correct, (pressure ? "cursor-pressure" : "cursor-press") + note);
+    }
+
+    // A transient connection mismatch can be visible only during down.
+    // The editor may again report the old document before up.
+    private static void cursorPressOwner(int api, boolean manual, String mode) {
+        WangshuIme h = subject();
+        Editor e = (Editor) h.connection;
+        e.ime = h;
+        e.text = "AZ";
+        e.start = e.end = 1;
+        if (manual) {
+            h.showVoiceReview("语音", "test", e, h.inputSession, true);
+            h.insertVoiceReview(h.voiceReviewRevision);
+        } else {
+            h.attemptVoiceCommit("语音", e, connectionSnapshot(e), h.inputSession);
+        }
+        h.refreshCompositionStatus();
+        TextView label = h.composition;
+        Runnable old = label.tap;
+        if (old == null) throw new AssertionError("missing undo");
+        boolean replace = mode.equals("new");
+        boolean ordinary = mode.equals("ordinary");
+        Editor other = new Editor();
+        InputConnection lost = mode.endsWith("null") ? null : other;
+        Runnable restore = () -> h.connection = e;
+        Runnable first = () -> {
+            h.connection = lost;
+            h.onConnection = restore;
+        };
+        if (replace || ordinary) {
+            Runnable publish = () -> {
+                h.cancelVoice();
+                h.connection = e;
+                h.attemptVoiceCommit("新", e, connectionSnapshot(e), h.inputSession);
+                h.refreshCompositionStatus();
+            };
+            if (ordinary) h.cancelVoice();
+            else {
+                h.connection = other;
+                h.onConnection = publish;
+            }
+            label.touch(MotionEvent.ACTION_DOWN);
+            if (ordinary) publish.run();
+        } else {
+            e.liveCaret = 4;
+            if (mode.startsWith("first")) first.run();
+            else h.onConnection = first;
+            if (mode.startsWith("nested")) h.afterInfo = old;
+            label.touch(MotionEvent.ACTION_DOWN);
+        }
+        h.connection = e;
+        h.afterInfo = null;
+        h.onConnection = null;
+        if (!label.touch(MotionEvent.ACTION_UP) && label.tap != null) label.tap.run();
+        old.run();
+        boolean fresh = replace || ordinary;
+        boolean safe = e.deletes == 0 && other.deletes == 0 && e.requests == 0 && other.requests == 0
+                && e.text.equals(fresh ? "A语音新Z" : "A语音Z");
+        if (fresh && label.tap != null) label.tap.run();
+        check(safe && e.deletes == (fresh ? 1 : 0) && e.text.equals("A语音Z"),
+                "press-owner api=" + api + " manual=" + manual + " mode=" + mode
+                        + " requests=" + e.requests + " kept=" + safe + " deletes=" + e.deletes
+                        + " doc=" + e.text);
+    }
+
+    private static void cursorPressChecks(boolean pressure) {
+        int oldApi = Build.VERSION.SDK_INT;
+        try {
+            for (int api : new int[]{26, 31, 33, 36}) {
+                Build.VERSION.SDK_INT = api;
+                for (boolean manual : new boolean[]{false, true}) {
+                    if (!pressure) {
+                        for (String event : new String[]{"first-other", "first-null", "second-other",
+                                "second-null", "nested-other", "nested-null", "new", "ordinary"}) {
+                            cursorPressOwner(api, manual, event);
+                        }
+                    }
+                    for (String mode : new String[]{"same", "none", "false", "throw", "cancel", "replace",
+                            "sync-moved", "between-moved", "read-moved", "range", "composition",
+                            "none-moved", "false-moved", "throw-moved", "cached", "late"}) {
+                        cursorPress(api, manual, mode, pressure);
+                    }
+                }
+            }
+        } finally {
+            Build.VERSION.SDK_INT = oldApi;
+        }
+    }
+
+    // The last left neighbor can be identical at two different carets.
+    // Only the separate right-side read is current. No other API is upgraded.
+    private static void undoEdge(int api, boolean manual, boolean physical, String mode) {
+        WangshuIme h = subject();
+        Editor e = (Editor) h.connection;
+        Editor other = new Editor();
+        e.ime = h;
+        String insertion = mode.startsWith("emoji") ? "好😀" : "语音";
+        String tail = switch (mode) {
+            case "emoji" -> "😀Z";
+            case "emoji-tail" -> "😀";
+            case "same" -> "音Z";
+            case "at-end" -> "";
+            case "left-live" -> "YZ";
+            case "same-neighbors" -> "Z音Z";
+            default -> "音Z";
+        };
+        String original = "A" + tail;
+        String inserted = "A" + insertion + tail;
+        int caret = 1 + insertion.length();
+        e.text = original;
+        e.start = e.end = 1;
+        if (manual) {
+            h.showVoiceReview(insertion, "test", e, h.inputSession, true);
+            h.insertVoiceReview(h.voiceReviewRevision);
+        } else {
+            h.attemptVoiceCommit(insertion, e, connectionSnapshot(e), h.inputSession);
+        }
+        h.refreshCompositionStatus();
+        TextView label = h.composition;
+        Runnable tap = label.tap;
+        if (tap == null && mode.equals("same-neighbors")) {
+            check(e.writes == 1 && e.deletes == 0 && e.text.equals(inserted),
+                    "edge api=" + api + " manual=" + manual + " touch=" + physical + " mode=" + mode
+                    + " unavailable-before-move deletes=" + e.deletes);
+            return;
+        }
+        if (tap == null || !e.text.equals(inserted)) throw new AssertionError("undo not available " + mode);
+        boolean nested = mode.startsWith("inside-");
+        boolean normal = mode.equals("same") || mode.equals("at-end") || mode.equals("inside-normal");
+        boolean cancel = mode.equals("inside-cancel");
+        boolean moved = !normal && !cancel;
+        e.cursorMode = "none";
+        e.edge = mode;
+        e.relocate = moved ? caret + (mode.startsWith("emoji") || mode.equals("same-neighbors") ? 2 : 1) : -1;
+        e.foreign = other;
+        if (nested) e.duringRequest = () -> {
+            tap.run();
+            if (mode.equals("inside-conflict")) h.onUpdateCursorAnchorInfo(new CursorAnchorInfo(4,4,-1));
+        };
+        boolean blocked = false;
+        if (physical) {
+            label.touch(MotionEvent.ACTION_DOWN);
+            blocked = label.touch(cancel ? MotionEvent.ACTION_CANCEL : MotionEvent.ACTION_UP);
+        }
+        int early = e.deletes;
+        if (!cancel && !blocked && label.tap != null) label.tap.run();
+        int finalCount = e.deletes;
+        if (!cancel) tap.run();
+        boolean safe = early == 0 && e.deletes == (normal ? 1 : 0) && e.deletes == finalCount
+                && e.text.equals(normal ? original : inserted) && e.writes == 1
+                && other.writes == 0 && other.deletes == 0 && other.text.equals("old|");
+        check(safe, "edge api=" + api + " manual=" + manual + " touch=" + physical + " mode=" + mode
+                + " early=" + early + " deletes=" + e.deletes + " text=" + e.text + " other=" + other.deletes
+                + " utf16=" + java.util.Arrays.toString(e.text.chars().toArray())
+                + " probes=" + e.leftProbes + "/" + e.rightProbes);
+    }
+
+    private static void undoEdgeChecks(boolean blind) {
+        int prior = Build.VERSION.SDK_INT;
+        try {
+            for (int version : new int[]{26,31,33,36}) {
+                Build.VERSION.SDK_INT = version;
+                for (boolean manual : new boolean[]{false,true}) {
+                    for (boolean touch : new boolean[]{false,true}) {
+                        if (blind) {
+                            for (String mode : new String[]{"same-neighbors", "all-stale", "after-read"}) {
+                                undoEdge(version, manual, touch, mode);
+                            }
+                            continue;
+                        }
+                        for (String mode : new String[]{"same","at-end","left-live","duplicate","emoji",
+                                "emoji-tail","right-switch","right-null","right-throw","right-notify"}) {
+                            undoEdge(version, manual, touch, mode);
+                        }
+                        if (touch) {
+                            for (String mode : new String[]{"inside-normal","inside-conflict","inside-cancel"}) {
+                                undoEdge(version, manual, true, mode);
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            Build.VERSION.SDK_INT = prior;
+        }
+    }
+
+    // Model post(PerformClick) followed by a late lookup of the label's listener.
+    private static void queueCase(int api, String from, String to, String timing) {
+        WangshuIme h = subject();
+        Editor e = (Editor) h.connection;
+        e.ime = h;
+        e.cursorMode = "none";
+        e.text = "AZ";
+        e.start = e.end = 1;
+        h.beforeCaret = new BeforeCaretEditor();
+        boolean voice = from.equals("voice");
+        boolean nextVoice = to.equals("voice");
+        boolean same = timing.equals("same");
+        boolean down = timing.equals("down");
+        if (voice) h.attemptVoiceCommit("语音", e, connectionSnapshot(e), h.inputSession);
+        else h.beforeCaret.ticket = new BeforeCaretEditor.UndoTicket();
+        h.refreshCompositionStatus();
+        TextView label = h.composition;
+        if (label.tap == null) throw new AssertionError("first binding");
+        label.touch(MotionEvent.ACTION_DOWN);
+        if (!down && !label.touch(MotionEvent.ACTION_UP)) label.queueClick();
+        if (!same) {
+            h.cancelVoice();
+            h.beforeCaret.ticket = null;
+            if (nextVoice) h.attemptVoiceCommit("新", e, connectionSnapshot(e), h.inputSession);
+            else h.beforeCaret.ticket = new BeforeCaretEditor.UndoTicket();
+        }
+        h.refreshCompositionStatus();
+        if (down && !label.touch(MotionEvent.ACTION_UP)) label.queueClick();
+        String pending = e.text;
+        label.drainClick();
+        boolean first = same
+                ? (voice ? e.deletes == 1 && e.text.equals("AZ") : h.bulkCalls == 1 && e.deletes == 0)
+                : e.deletes == 0 && h.bulkCalls == 0 && e.text.equals(pending);
+        if (!same && first && label.tap != null) label.tap.run();
+        String base = voice && !same ? "A语音Z" : "AZ";
+        boolean ok = first && e.text.equals(base) && e.deletes == (nextVoice ? 1 : 0)
+                && h.bulkCalls == (nextVoice ? 0 : 1);
+        check(ok, "queue api=" + api + " from=" + from + " to=" + to + " when=" + timing
+                + " first=" + first + " bulk=" + h.bulkCalls + " deletes=" + e.deletes + " text=" + e.text);
+    }
+
+    private static void confirmCase(int api, String from, String to, String mode) {
+        WangshuIme h = subject();
+        Editor e = (Editor) h.connection;
+        e.ime = h;
+        e.cursorMode = "none";
+        e.text = "AZ";
+        e.start = e.end = 1;
+        h.beforeCaret = new BeforeCaretEditor();
+        boolean voice = from.equals("voice"), nextVoice = to.equals("voice");
+        boolean same = mode.equals("same");
+        if (voice) h.attemptVoiceCommit("语音", e, connectionSnapshot(e), h.inputSession);
+        else h.beforeCaret.ticket = new BeforeCaretEditor.UndoTicket();
+        h.refreshCompositionStatus();
+        TextView label = h.composition;
+        if (label.tap == null) throw new AssertionError("empty label");
+        label.confirmDown(false);
+        if (!same) {
+            h.cancelVoice();
+            h.beforeCaret.ticket = null;
+            if (nextVoice) h.attemptVoiceCommit("新", e, connectionSnapshot(e), h.inputSession);
+            else h.beforeCaret.ticket = new BeforeCaretEditor.UndoTicket();
+        }
+        h.refreshCompositionStatus();
+        if (mode.equals("repeat")) label.confirmDown(true);
+        String beforeRelease = e.text;
+        label.confirmUp(false);
+        boolean isolated = same || (e.deletes == 0 && h.bulkCalls == 0 && e.text.equals(beforeRelease));
+        if (!same && isolated) {
+            label.confirmDown(false);
+            label.confirmUp(true);
+            isolated = e.deletes == 0 && h.bulkCalls == 0 && e.text.equals(beforeRelease);
+            label.confirmDown(false);
+            label.confirmUp(false);
+        }
+        boolean ok = isolated && e.deletes == (nextVoice ? 1 : 0) && h.bulkCalls == (nextVoice ? 0 : 1)
+                && e.text.equals(voice && !same ? "A语音Z" : "AZ");
+        check(ok, "confirm api=" + api + " from=" + from + " to=" + to + " mode=" + mode
+                + " isolated=" + isolated + " deletes=" + e.deletes + " bulk=" + h.bulkCalls + " text=" + e.text);
+    }
+
+    private static void confirmChecks() {
+        int saved = Build.VERSION.SDK_INT;
+        try {
+            for (int api : new int[]{26,31,33,36}) {
+                Build.VERSION.SDK_INT = api;
+                for (String from : new String[]{"voice","bulk"}) {
+                    confirmCase(api, from, from, "same");
+                    for (String to : new String[]{"voice","bulk"}) {
+                        confirmCase(api, from, to, "replace");
+                        confirmCase(api, from, to, "repeat");
+                    }
+                }
+            }
+        } finally {
+            Build.VERSION.SDK_INT = saved;
+        }
+    }
+
+    private static void queueChecks() {
+        int prior = Build.VERSION.SDK_INT;
+        try {
+            for (int api : new int[]{26,31,33,36}) {
+                Build.VERSION.SDK_INT = api;
+                for (String from : new String[]{"voice","bulk"}) {
+                    queueCase(api, from, from, "same");
+                    for (String to : new String[]{"voice","bulk"}) {
+                        queueCase(api, from, to, "down");
+                        queueCase(api, from, to, "posted");
+                    }
+                }
+            }
+        } finally {
+            Build.VERSION.SDK_INT = prior;
+        }
+    }
+
+    private static int minimumSideRead(String text, int caret, boolean left) {
+        int limit = left ? 8 : 9;
+        if (!left && caret + limit < text.length()
+                && Character.isLowSurrogate(text.charAt(caret + limit))) ++limit;
+        int minimum = left ? Character.charCount(text.codePointBefore(caret))
+                : caret == text.length() ? 1 : Character.charCount(text.codePointAt(caret));
+        for (int other = 0; other <= text.length(); ++other) {
+            if (other == caret || (other < text.length() && Character.isLowSurrogate(text.charAt(other)))) continue;
+            for (int n = 1; n <= limit; ++n) {
+                int edge = left ? Math.max(0, caret - n) : Math.min(text.length(), caret + n);
+                if (edge < text.length() && Character.isLowSurrogate(text.charAt(edge))) continue;
+                String current = left ? text.substring(edge, caret) : text.substring(caret, edge);
+                String alternate = left ? text.substring(Math.max(0, other - n), other)
+                        : text.substring(other, Math.min(text.length(), other + n));
+                if (!current.equals(alternate)) {
+                    minimum = Math.max(minimum, n);
+                    break;
+                }
+            }
+        }
+        return minimum;
+    }
+
+    private static void repeatedEdge(int api, boolean manual, boolean touch, String kind,
+                                     String value, String tail, int shift, String mode,
+                                     int expectedLeft, int expectedRight) {
+        WangshuIme h = subject();
+        Editor e = (Editor) h.connection;
+        e.ime = h;
+        String prefix = switch (kind) {
+            case "terminal", "clipped" -> "你";
+            case "punctuation" -> "3,";
+            case "supplementary" -> "音Z😀";
+            default -> "A";
+        };
+        String original = prefix + tail;
+        String committed = prefix + value + tail;
+        int at = prefix.length() + value.length();
+        e.text = original;
+        e.start = e.end = prefix.length();
+        if (manual) {
+            h.showVoiceReview(value, "test", e, h.inputSession, true);
+            h.insertVoiceReview(h.voiceReviewRevision);
+        } else {
+            h.attemptVoiceCommit(value, e, connectionSnapshot(e), h.inputSession);
+        }
+        h.refreshCompositionStatus();
+        TextView label = h.composition;
+        Runnable callback = label.tap;
+        String key = "neighbor api=" + api + " manual=" + manual + " touch=" + touch
+                + " kind=" + kind + " mode=" + mode;
+        if (callback == null || !e.text.equals(committed) || e.start != at || e.end != at) {
+            check(false, key + " setup=unavailable");
+            return;
+        }
+        boolean stay = mode.equals("stay");
+        Editor foreign = new Editor();
+        e.foreign = foreign;
+        e.edge = "repeat-" + mode;
+        e.cursorMode = "none";
+        e.relocate = stay || mode.equals("short") || mode.equals("cut") || mode.equals("lost")
+                || mode.equals("broken") || mode.equals("switch") || mode.equals("changed")
+                || mode.equals("composing") ? -1 : at + shift;
+        if (touch) {
+            label.touch(MotionEvent.ACTION_DOWN);
+            label.touch(MotionEvent.ACTION_UP);
+        }
+        int early = e.deletes;
+        callback.run();
+        int once = e.deletes;
+        callback.run();
+        // Preserve the paired-window lower bounds. Also require the exact
+        // minimum for each independent side and cover the entire deletion.
+        boolean width = !stay || (e.finalLeftWidth >= expectedLeft && e.finalRightWidth >= expectedRight
+                && e.finalLeftWidth == Math.max(value.length(), minimumSideRead(committed, at, true))
+                && e.finalRightWidth == minimumSideRead(committed, at, false));
+        boolean ok = width && foreign.writes == 0 && foreign.deletes == 0 && foreign.text.equals("old|")
+                && e.leftProbes == (mode.equals("early") ? 0 : 1) && e.rightProbes <= 1
+                && e.writes == 1 && early == 0 && e.deletes == once && once == (stay ? 1 : 0)
+                && e.text.equals(stay ? original : committed)
+                && (!stay || (e.start == prefix.length() && e.end == prefix.length()));
+        check(ok, key + " early=" + early + " deletes=" + e.deletes + " width="
+                + e.finalLeftWidth + "/" + e.finalRightWidth + " unchanged="
+                + e.text.equals(committed) + " valid=" + EditorActions.validUtf16(e.text)
+                + " reads=" + e.positionReads);
+    }
+
+    private static void repeatedEdges(boolean pressure) {
+        int saved = Build.VERSION.SDK_INT;
+        try {
+            for (int api : new int[]{31,33,36}) {
+                Build.VERSION.SDK_INT = api;
+                for (boolean manual : new boolean[]{false,true}) {
+                    for (boolean touch : new boolean[]{false,true}) {
+                        if (pressure) {
+                            repeatedEdge(api, manual, touch, "clipped", "你", "你", -1, "clipped", 1, 2);
+                            repeatedEdge(api, manual, touch, "identical", "语音", "Zx语音Zx", 4, "both", 1, 1);
+                            repeatedEdge(api, manual, touch, "stale", "语音", "Z音Z", 2, "neither", 2, 2);
+                            continue;
+                        }
+                        for (String mode : new String[]{"stay","both","left","right","short"}) {
+                            repeatedEdge(api, manual, touch, "word", "语音", "Z音Z", 2, mode, 2, 2);
+                            repeatedEdge(api, manual, touch, "number", "12", "3,23.", 3, mode, 2, 2);
+                            repeatedEdge(api, manual, touch, "overlap", "哈哈", "哈Z", -1, mode, 2, 2);
+                        }
+                        for (String mode : new String[]{"stay","both","left"}) {
+                            repeatedEdge(api, manual, touch, "left", "语音", "Zx音Zx", 3, mode, 2, 1);
+                            repeatedEdge(api, manual, touch, "right-emoji", "语音", "😀音😀", 3, mode, 2, 2);
+                        }
+                        for (String mode : new String[]{"stay","both","right"}) {
+                            repeatedEdge(api, manual, touch, "terminal", "你", "你", -1, mode, 1, 2);
+                            repeatedEdge(api, manual, touch, "punctuation", "3", ",", -2, mode, 1, 2);
+                            repeatedEdge(api, manual, touch, "supplementary", "音", "Z", -4, mode, 1, 2);
+                            repeatedEdge(api, manual, touch, "right", "语音", "Z语音Zx", 3, mode, 1, 2);
+                            repeatedEdge(api, manual, touch, "left-emoji", "好😀", "X!😀X", 4, mode, 2, 2);
+                        }
+                        repeatedEdge(api, manual, touch, "identical", "语音", "Zx语音Zx", 4, "stay", 1, 3);
+                        repeatedEdge(api, manual, touch, "no-split", "😀音", "Z😀音Zx", 4, "stay", 1, 3);
+                        repeatedEdge(api, manual, touch, "one-unit", "音", "Zx音Zx", 3, "stay", 1, 3);
+                    }
+                }
+            }
+        } finally {
+            Build.VERSION.SDK_INT = saved;
+        }
+    }
+
+    private static void identicalEdges(String mode) {
+        int saved = Build.VERSION.SDK_INT;
+        try {
+            for (int api : new int[]{31,33,36}) {
+                Build.VERSION.SDK_INT = api;
+                for (boolean manual : new boolean[]{false,true}) {
+                    for (boolean touch : new boolean[]{false,true}) {
+                        for (String token : new String[]{"新", "😀", "e\u0301", "👩‍🚀"}) {
+                            String tail = "Zx" + token + "语音Zx";
+                            repeatedEdge(api, manual, touch, "alias-" + token, "测语音", tail,
+                                    token.length()+4, mode, 3, 1);
+                        }
+                    }
+                }
+            }
+        } finally {
+            Build.VERSION.SDK_INT = saved;
+        }
+    }
+
+    private static void latePositionChecks() {
+        for (String mode : new String[]{"stay", "early", "notice", "final-fresh",
+                "final-unknown", "final-range", "final-null", "final-throw", "final-notice", "final-switch"}) {
+            identicalEdges(mode);
+        }
+    }
+
+    private static void suffixCases(String test) {
+        int previous = Build.VERSION.SDK_INT;
+        try {
+            for (int api : new int[]{31, 33, 36}) {
+                Build.VERSION.SDK_INT = api;
+                for (boolean manual : new boolean[]{false, true}) {
+                    for (boolean touch : new boolean[]{false, true}) {
+                        if (test.equals("late-offset")) {
+                            for (String signal : new String[]{"stay", "final-fresh", "final-unknown",
+                                    "final-range", "final-null", "final-throw", "final-notice", "final-switch"}) {
+                                repeatedEdge(api, manual, touch, "twin", "测语音", "Zx测语音Zx", 5, signal, 1, 3);
+                            }
+                            continue;
+                        }
+                        if (test.equals("suffix-pressure")) {
+                            repeatedEdge(api, manual, touch, "twin", "测语音", "Zx测语音Zx", 5, "both", 1, 1);
+                            repeatedEdge(api, manual, touch, "out-of-budget", "甲12345678",
+                                    "Zx乙12345678Zx", 11, "both", 1, 1);
+                            repeatedEdge(api, manual, touch, "cached", "测语音", "Zx错语音Zx", 5, "neither", 3, 1);
+                            repeatedEdge(api, manual, touch, "cut-pair", "😀1234567",
+                                    "Zx😁1234567Zx", 11, "both", 1, 1);
+                            continue;
+                        }
+                        for (String mode : new String[]{"stay", "both", "left", "cut", "lost",
+                                "broken", "switch", "changed", "composing"}) {
+                            repeatedEdge(api, manual, touch, "word3", "测语音", "Zx另语音Zx", 5, mode, 3, 1);
+                            repeatedEdge(api, manual, touch, "word4", "您好输入", "Zx你 好输入Zx", 7, mode, 4, 1);
+                            repeatedEdge(api, manual, touch, "pair4", "😀语音", "Zx🤝语音Zx", 6, mode, 4, 1);
+                            repeatedEdge(api, manual, touch, "pair3", "测🎤", "Zx错🎤Zx", 5, mode, 3, 1);
+                            repeatedEdge(api, manual, touch, "accent", "开e\u0301", "Zx关e\u0301Zx", 5, mode, 3, 1);
+                            repeatedEdge(api, manual, touch, "family", "看👩‍🚀", "Zx问👩‍🚀Zx", 8, mode, 6, 1);
+                            repeatedEdge(api, manual, touch, "shortest", "长句子测语音",
+                                    "Zx错语音Zx", 5, mode, 3, 1);
+                            repeatedEdge(api, manual, touch, "limit", "甲1234567", "Zx乙1234567Zx", 10, mode, 8, 1);
+                            repeatedEdge(api, manual, touch, "near-far", "甲乙丙丁",
+                                    "Zx改丙丁Zx错乙丙丁Zx", 11, mode, 4, 1);
+                        }
+                        repeatedEdge(api, manual, touch, "unavailable-prefix", "甲12345678", "Zx乙12345678Zx", 11, "stay", 1, 3);
+                        repeatedEdge(api, manual, touch, "pair-at-limit", "😀1234567", "Zx😁1234567Zx", 11, "stay", 1, "Zx😁".length());
+                    }
+                }
+            }
+        } finally {
+            Build.VERSION.SDK_INT = previous;
+        }
+    }
+
+    // A distinct, deterministic queue for the click / message / edit sequence.
+    // No synthetic result is delivered by a product callback.
+    private static void deliveryCase(int api, boolean manual, String input, String event, boolean pressure) {
+        Build.VERSION.SDK_INT = api;
+        SystemClock.now = 5000;
+        WangshuIme h = subject();
+        Editor a = (Editor) h.connection;
+        Editor other = new Editor();
+        a.ime = h;
+        a.text = "AZ";
+        a.start = a.end = 1;
+        if (manual) {
+            h.showVoiceReview("语音", "test", a, h.inputSession, true);
+            h.insertVoiceReview(h.voiceReviewRevision);
+        } else h.attemptVoiceCommit("语音", a, connectionSnapshot(a), h.inputSession);
+        h.refreshCompositionStatus();
+        TextView label = h.composition;
+        Runnable click = label.tap;
+        if (click == null || h.voiceUndo == null || !"A语音Z".equals(a.text))
+            throw new AssertionError("missing voice insertion");
+        h.keyHandler.controlled = true;
+        boolean rejected = event.equals("reject");
+        boolean stalled = event.equals("expired") || event.equals("read-expired") || event.equals("clock");
+        boolean permitted = switch (event) {
+            case "normal", "same", "unknown", "duplicate", "exact", "unsupported",
+                    "exception", "nested", "silent", "no-change" -> true;
+            default -> false;
+        };
+        boolean conflict = !permitted && !rejected && !stalled;
+        a.cursorMode = event.equals("unsupported") || event.equals("unsupported-move") ? "false"
+                : event.equals("exception") || event.equals("exception-move") ? "throw" : "normal";
+        h.keyHandler.reject = rejected;
+        if (event.equals("normal")) a.duringRequest =
+                () -> h.onUpdateCursorAnchorInfo(new CursorAnchorInfo(3,3,-1));
+        if (event.equals("nested")) a.duringRequest = click;
+        if (event.equals("inside-request")) a.duringRequest =
+                () -> h.onUpdateCursorAnchorInfo(new CursorAnchorInfo(4,4,-1));
+        int reads = a.reads;
+        switch (input) {
+            case "touch" -> {
+                label.touch(MotionEvent.ACTION_DOWN);
+                if (!label.touch(MotionEvent.ACTION_UP)) click.run();
+            }
+            case "key" -> { label.confirmDown(false); label.confirmUp(false); }
+            case "direct" -> click.run();
+            default -> throw new AssertionError("input");
+        }
+        int earlyDeletes = a.deletes;
+        int earlyReads = a.reads - reads;
+        Runnable posted = h.keyHandler.pending;
+        if (event.equals("duplicate")) click.run();
+        if (conflict) a.liveCaret = 4;
+        switch (event) {
+            case "same", "cached" -> h.onUpdateCursorAnchorInfo(new CursorAnchorInfo(3,3,-1));
+            case "unknown" -> h.onUpdateCursorAnchorInfo(new CursorAnchorInfo(-1,-1,-1));
+            case "range" -> h.onUpdateCursorAnchorInfo(new CursorAnchorInfo(2,3,-1));
+            case "span" -> h.onUpdateCursorAnchorInfo(new CursorAnchorInfo(3,3,1));
+            case "move", "unsupported-move", "exception-move" ->
+                    h.onUpdateCursorAnchorInfo(new CursorAnchorInfo(4,4,-1));
+            case "notice" -> h.onUpdateSelection(3,3,4,4,-1,-1);
+            case "no-change" -> h.onUpdateSelection(3,3,3,3,-1,-1);
+            case "away-back" -> {
+                h.onUpdateSelection(3,3,4,4,-1,-1);
+                h.onUpdateSelection(4,4,3,3,-1,-1);
+            }
+            case "switch" -> h.connection = other;
+            case "switch-return" -> {
+                h.connection = other;
+                h.onUpdateSelection(3,3,3,3,-1,-1);
+                h.connection = a;
+            }
+            case "new-field" -> h.info.fieldId++;
+            case "restart" -> h.inputSession++;
+            case "hide" -> h.cancelVoice();
+            case "password" -> h.password = true;
+            case "buffer" -> h.buffer.append("p");
+            case "other-press" -> {
+                label.touch(MotionEvent.ACTION_DOWN);
+                label.touch(MotionEvent.ACTION_CANCEL);
+            }
+            case "changed-epoch" -> h.voiceEditEpoch++;
+            case "changed-review" -> h.voiceReviewRevision++;
+            case "new-result" -> {
+                a.liveCaret = -1;
+                h.cancelVoice();
+                h.attemptVoiceCommit("新", a, connectionSnapshot(a), h.inputSession);
+                h.refreshCompositionStatus();
+            }
+            case "exact" -> SystemClock.now += 200;
+            case "expired" -> SystemClock.now += 201;
+            case "clock" -> SystemClock.now -= 50;
+            case "read-expired" -> a.onRead = () -> SystemClock.now += 201;
+            case "read-move" -> a.onRead = () -> h.onUpdateCursorAnchorInfo(new CursorAnchorInfo(4,4,-1));
+            case "read-press" -> a.onRead = () -> {
+                label.touch(MotionEvent.ACTION_DOWN);
+                label.touch(MotionEvent.ACTION_CANCEL);
+            };
+        }
+        h.keyHandler.dispatch();
+        if (event.equals("too-late")) h.onUpdateCursorAnchorInfo(new CursorAnchorInfo(4,4,-1));
+        int count = a.deletes;
+        if (posted != null) posted.run();
+        String expected = permitted ? "AZ" : event.equals("new-result") ? "A语音新Z" : "A语音Z";
+        boolean once = count == (permitted ? 1 : 0) && a.deletes == count;
+        boolean unchangedOwner = other.deletes == 0 && other.writes == 0 && other.text.equals("old|");
+        boolean deferred = earlyDeletes == 0 && earlyReads == 0;
+        boolean schedule = event.equals("inside-request") || (h.keyHandler.posts == 1
+                && h.keyHandler.delay == 32 && ((posted == null) == rejected));
+        boolean delivered = expected.equals(a.text) && unchangedOwner && once;
+        boolean current = !event.equals("new-result") || h.voiceUndo != null && h.voiceUndo.atCaret(4,4);
+        boolean request = a.requests == (event.equals("other-press") ? 2 : 1);
+        check(deferred && delivered && schedule && current && request,
+                (pressure ? "blind-queue" : "dispatch") + " api=" + api + " manual=" + manual
+                + " input=" + input + " event=" + event + " early=" + earlyDeletes + " preReads=" + earlyReads
+                + " requests=" + a.requests + " posted=" + h.keyHandler.posts + " deleted=" + a.deletes
+                + " correct=" + delivered + " newOwner=" + current + " foreign=" + other.deletes);
+    }
+
+    private static void deliveries(boolean pressure) {
+        int prior = Build.VERSION.SDK_INT;
+        try {
+            for (int api : new int[]{26,31,33,36}) {
+                for (boolean manual : new boolean[]{false,true}) {
+                    for (String input : new String[]{"touch","key","direct"}) {
+                        String[] cases = pressure ? new String[]{"cached","all-stale","too-late"}
+                                : new String[]{"normal","same","unknown","duplicate","exact","unsupported",
+                                "exception","nested","silent","no-change","move","range","span","notice",
+                                "away-back","switch","switch-return","new-field","restart","hide","password",
+                                "buffer","other-press","changed-epoch","changed-review","new-result","expired",
+                                "clock","read-expired","read-move","read-press","reject","inside-request",
+                                "unsupported-move","exception-move"};
+                        for (String event : cases) deliveryCase(api, manual, input, event, pressure);
+                    }
+                }
+            }
+        } finally {
+            Build.VERSION.SDK_INT = prior;
+        }
+    }
+
+    // Only the final right read can tell these positions apart. The host can
+    // also return a clipped result or lose the owner while supplying it.
+    private static void leftContext(boolean pressure) {
+        for (int api : new int[]{31, 33, 34, 36}) {
+            Build.VERSION.SDK_INT = api;
+            for (boolean manual : new boolean[]{false, true}) {
+                for (boolean touch : new boolean[]{false, true}) {
+                    String[] actions = pressure ? new String[]{"right", "neither"}
+                            : new String[]{"stay", "both", "left", "cut", "lost", "broken",
+                                    "switch", "changed", "composing"};
+                    for (String mode : actions) {
+                        for (String value : new String[]{"测试", "🌙", "e\u0301", "👩‍🚀", "1234567"}) {
+                            String side = "01234567";
+                            repeatedEdge(api, manual, touch, "long-tail-" + value, value,
+                                    side + value + side, value.length() + side.length(), mode,
+                                    value.length() + 1, 8 + Character.charCount(value.codePointAt(0)));
+                        }
+                    }
+                    if (!pressure) {
+                        // The prefix itself is supplementary. A two-unit request
+                        // would start on the low surrogate of the final emoji.
+                        repeatedEdge(api, manual, touch, "supplementary", "字",
+                                "01234567字01234567", 9, "stay", 3, 9);
+                        repeatedEdge(api, manual, touch, "supplementary", "字",
+                                "01234567字01234567", 9, "left", 3, 9);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void rightContext(boolean pressure) {
+        for (int api : new int[]{31, 33, 34, 36}) {
+            Build.VERSION.SDK_INT = api;
+            for (boolean manual : new boolean[]{false, true}) {
+                for (boolean touch : new boolean[]{false, true}) {
+                    if (pressure) {
+                        repeatedEdge(api, manual, touch, "budget9", "甲", "12345678甲12345678", 9, "both", 1, 1);
+                        repeatedEdge(api, manual, touch, "pair9", "甲", "1234567😀甲1234567😃", 10, "both", 1, 1);
+                        repeatedEdge(api, manual, touch, "all-old", "甲", "aba甲abb", 4, "neither", 1, 3);
+                        continue;
+                    }
+                    for (String mode : new String[]{"stay", "both", "right", "right-cut",
+                            "right-fault", "right-null", "right-foreign", "right-span"}) {
+                        repeatedEdge(api, manual, touch, "longer", "中文", "ab中" + "中文ab西", 5, mode, 1, 3);
+                        repeatedEdge(api, manual, touch, "limit8", "法", "1234567甲法1234567乙", 9, mode, 1, 8);
+                        repeatedEdge(api, manual, touch, "pair8", "字", "123456😀字123456😃", 9, mode, 1, 8);
+                        repeatedEdge(api, manual, touch, "pair-first", "词", "😀乙词😀丙", 4, mode, 1, 3);
+                        repeatedEdge(api, manual, touch, "line", "1\n", "x\ny1\nx\nz", 5, mode, 1, 3);
+                        repeatedEdge(api, manual, touch, "decomposed", "e\u0301", "abcde\u0301abce", 6, mode, 1, 4);
+                        repeatedEdge(api, manual, touch, "several", "光", "ab0xy光ab0xz光ab2", 6, mode, 1, 5);
+                        repeatedEdge(api, manual, touch, "short-tail", "🌙", "abc🌙ab", 5, mode, 2, 3);
+                    }
+                    repeatedEdge(api, manual, touch, "pair9", "甲", "1234567😀甲1234567😃", 10, "stay", 2, 9);
+                    repeatedEdge(api, manual, touch, "budget9", "甲", "12345678甲12345678", 9, "stay", 2, 9);
+                }
+            }
+        }
+    }
+
+
+    // Only the synthetic editor knows where an operation actually lands. Reads of
+    // the full document keep reporting the acknowledged location throughout.
+    private static final class TargetEditor extends Editor {
+        String phase = "idle";
+        String fault = "normal";
+        int actual = -1, selected = -1;
+        int observed, windows, selections, badTargets;
+        boolean shifted;
+        final Editor other = new Editor();
+
+        void changeTarget() {
+            if (shifted) return;
+            shifted = true;
+            switch (fault) {
+                case "moved", "stale", "unavailable-move", "window-only", "in-action" ->
+                        actual = selected = end + 1;
+                case "range", "range-only" -> { actual = start; selected = end + 1; }
+                case "reverse", "reverse-only" -> { actual = start + 1; selected = end; }
+                case "repeat" -> actual = selected = end + 2;
+            }
+        }
+
+        @Override public boolean finishComposingText() {
+            boolean done = super.finishComposingText();
+            if (phase.equals("insert") && !fault.equals("in-action")) changeTarget();
+            return done;
+        }
+
+        private boolean current() {
+            return shifted && actual >= 0 && !fault.equals("stale") && !fault.endsWith("-only");
+        }
+
+        @Override public CharSequence getTextBeforeCursor(int n, int flags) {
+            if (current()) return text.substring(Math.max(0, actual - n), actual);
+            return super.getTextBeforeCursor(n, flags);
+        }
+
+        @Override public CharSequence getTextAfterCursor(int n, int flags) {
+            if (phase.equals("undo") && !fault.equals("in-action")) changeTarget();
+            if (current() && phase.equals("insert")) {
+                return text.substring(selected, Math.min(text.length(), selected + n));
+            }
+            // The last local left/right reads can both be cached.
+            return super.getTextAfterCursor(n, flags);
+        }
+
+        @Override public CharSequence getSelectedText(int flags) {
+            if (shifted) {
+                selections++;
+                switch (fault) {
+                    case "selection-error" -> throw new IllegalStateException("selection unavailable");
+                    case "selection-switch" -> ime.connection = other;
+                    case "selection-span" -> ime.onUpdateSelection(start, end, start, end, start, start + 1);
+                    case "selection-restart" -> ime.inputSession++;
+                    case "empty-selected" -> { return ""; }
+                }
+                if (actual >= 0 && actual != selected) {
+                    observed++;
+                    return text.substring(Math.min(actual, selected), Math.max(actual, selected));
+                }
+            }
+            return super.getSelectedText(flags);
+        }
+
+        @Override public SurroundingText getSurroundingText(int left, int right, int flags) {
+            if (shifted) {
+                windows++;
+                if (fault.startsWith("unavailable")) return null;
+                if (fault.equals("window-error")) throw new IllegalStateException("window unavailable");
+                if (fault.equals("window-switch")) ime.connection = other;
+                if (fault.equals("window-notice")) ime.onUpdateSelection(start, end, start+1, end+1, -1,-1);
+                if (fault.equals("unknown") || fault.equals("bad-offset")) {
+                    SurroundingText saved = super.getSurroundingText(left, right, flags);
+                    return new SurroundingText(saved.getText(), saved.getSelectionStart(),
+                            saved.getSelectionEnd(), fault.equals("unknown") ? -1 : Integer.MAX_VALUE);
+                }
+                if (current() || fault.equals("window-only")) {
+                    int low = Math.max(0, Math.min(actual, selected) - left);
+                    int high = Math.min(text.length(), Math.max(actual, selected) + right);
+                    observed++;
+                    return new SurroundingText(text.substring(low, high), actual - low, selected - low, low);
+                }
+            }
+            return super.getSurroundingText(left, right, flags);
+        }
+
+        @Override public boolean commitText(String value, int cursor) {
+            if (phase.equals("insert")) {
+                if (fault.equals("in-action")) changeTarget();
+                phase = "idle";
+                shifted = false;
+                if (actual >= 0) {
+                    badTargets++;
+                    start = Math.min(actual, selected);
+                    end = Math.max(actual, selected);
+                }
+            }
+            return super.commitText(value, cursor);
+        }
+
+        @Override public boolean deleteSurroundingText(int n, int after) {
+            if (phase.equals("undo")) {
+                if (fault.equals("in-action")) changeTarget();
+                shifted = false;
+                if (actual >= 0) {
+                    badTargets++;
+                    // Emulate deletion before a range, leaving the selected word intact.
+                    int at = Math.min(actual, selected);
+                    int high = Math.max(actual, selected);
+                    deletes++;
+                    text = text.substring(0, at-n) + text.substring(at);
+                    start = at-n;
+                    end = high-n;
+                    return true;
+                }
+            }
+            return super.deleteSurroundingText(n, after);
+        }
+    }
+
+    private static void targetCase(int api, boolean manual, boolean undo, String edge, String fault) {
+        Build.VERSION.SDK_INT = api;
+        SystemClock.now = 9800;
+        WangshuIme h = subject();
+        TargetEditor e = new TargetEditor();
+        h.connection = e;
+        e.ime = h;
+        String prefix = switch (edge) {
+            case "front","empty" -> "";
+            case "astral" -> "A🌙";
+            case "accent" -> "Ae\u0301";
+            default -> "A";
+        };
+        String suffix = switch (edge) {
+            case "end","empty" -> "";
+            case "astral" -> "😃Z";
+            case "repeat" -> "ZAZAZ";
+            default -> "ZQ";
+        };
+        String value = edge.equals("repeat") ? "A" : edge.equals("accent") ? "e\u0301" : "语音";
+        String initial = prefix + suffix;
+        String inserted = prefix + value + suffix;
+        e.text = initial;
+        e.start = e.end = prefix.length();
+        if (!undo) { e.phase = "insert"; e.fault = fault; }
+        if (manual) {
+            h.showVoiceReview(value, "test", e, h.inputSession, true);
+            h.insertVoiceReview(h.voiceReviewRevision);
+        } else {
+            h.attemptVoiceCommit(value, e, connectionSnapshot(e), h.inputSession);
+        }
+        boolean normal = switch (fault) {
+            case "normal", "empty-selected", "unavailable", "unknown" -> true;
+            default -> false;
+        };
+        boolean setup = true;
+        if (undo) {
+            h.refreshCompositionStatus();
+            Runnable first = h.composition.tap;
+            setup = inserted.equals(e.text) && first != null && h.voiceUndo != null;
+            e.phase = "undo";
+            e.fault = fault;
+            if (setup) { first.run(); first.run(); }
+        }
+        int writes = normal || undo ? 1 : 0;
+        int deletes = undo && normal ? 1 : 0;
+        String expected = undo == normal ? initial : inserted;
+        boolean foreign = e.other.writes != 0 || e.other.deletes != 0 || !e.other.text.equals("old|");
+        boolean ok = setup && !foreign && e.text.equals(expected) && e.writes == writes
+                && e.deletes == deletes && e.badTargets == 0;
+        if (!normal && !undo && !fault.endsWith("switch") && !fault.endsWith("restart"))
+            ok &= value.equals(h.voiceReview);
+        check(ok, "target api=" + api + " manual=" + manual + " undo=" + undo
+                + " edge=" + edge + " fault=" + fault + " setup=" + setup
+                + " writes=" + e.writes + " deletes=" + e.deletes + " bad=" + e.badTargets
+                + " foreign=" + foreign + " windows=" + e.windows + " selected=" + e.selections
+                + " conflicts=" + e.observed);
+    }
+
+    private static void targetCases(boolean pressure) {
+        for (int api : new int[]{26,30,31,33,34,36}) {
+            for (boolean manual : new boolean[]{false,true}) {
+                for (boolean undo : new boolean[]{false,true}) {
+                    if (pressure) {
+                        for (String mode : new String[]{"stale","in-action"})
+                            targetCase(api,manual,undo,"middle",mode);
+                        if (undo && api < 31) targetCase(api,manual,true,"middle","moved");
+                        continue;
+                    }
+                    for (String edge : new String[]{"middle","front","end","empty","astral","accent"}) {
+                        targetCase(api,manual,undo,edge,"normal");
+                        targetCase(api,manual,undo,edge,"empty-selected");
+                        if (!undo && api >= 31) {
+                            targetCase(api,manual,false,edge,"unavailable");
+                            targetCase(api,manual,false,edge,"unknown");
+                        }
+                    }
+                    for (String fault : new String[]{"range","reverse","range-only","reverse-only",
+                            "selection-error","selection-switch","selection-span","selection-restart"})
+                        targetCase(api,manual,undo,"middle",fault);
+                    if (!undo || api >= 31) targetCase(api,manual,undo,"middle","moved");
+                    if (api >= 31) {
+                        for (String fault : new String[]{"window-error","window-switch","window-notice",
+                                "window-only","bad-offset"}) targetCase(api,manual,undo,"middle",fault);
+                        targetCase(api,manual,undo,"repeat","repeat");
+                        if (!undo) targetCase(api,manual,false,"middle","unavailable-move");
+                    }
+                }
+            }
+        }
+    }
+
+
+    private static void voiceUnits() {
+        String[] valid = {"字", "🌙", "e\u0301", "👩🏽‍💻", "语音\n"};
+        String[] invalid = {"\ud800", "\udc00", "\ud800中", "英\udc00", "\ud800\ud800", "\udc00\ud800"};
+        for (int api : new int[]{26,31,36}) {
+            Build.VERSION.SDK_INT = api;
+            for (boolean manual : new boolean[]{false,true}) {
+                for (boolean normal : new boolean[]{false,true}) {
+                    String[] samples = normal ? valid : invalid;
+                    for (int i=0; i<samples.length; i++) {
+                        WangshuIme h = subject();
+                        Editor e = (Editor) h.connection;
+                        e.ime=h;
+                        e.text="AZ";
+                        e.start=e.end=1;
+                        String value = samples[i];
+                        if (manual) {
+                            h.showVoiceReview(value, "test", e, h.inputSession, true);
+                            h.insertVoiceReview(h.voiceReviewRevision);
+                        } else h.attemptVoiceCommit(value,e,connectionSnapshot(e),h.inputSession);
+                        boolean ok = h.voiceReview == null && e.deletes == 0
+                                && e.writes == (normal ? 1 : 0) && e.finishes == (normal ? 1 : 0)
+                                && e.text.equals(normal ? "A"+value+"Z" : "AZ")
+                                && (h.voiceUndo != null) == normal;
+                        check(ok,"units api="+api+" manual="+manual+" valid="+normal+" item="+i
+                                +" writes="+e.writes+" finish="+e.finishes+" offered="+(h.voiceReview!=null));
+                    }
+                }
+            }
+        }
+    }
+
+
+    // The document snapshot is stale, while either narrow side can be current.
+    // The destination is imposed only when the editor executes the insertion.
+    private static final class PositionEditor extends Editor {
+        int real, intended;
+        int left, right, foreignReads, bad;
+        boolean checking;
+        String mode;
+        final Editor next = new Editor();
+
+        @Override public boolean finishComposingText() {
+            boolean done = super.finishComposingText();
+            checking = true;
+            return done;
+        }
+
+        private int cursor(boolean before) {
+            if (!checking || mode.equals("stale") || mode.equals("inside")
+                    || mode.equals(before ? "right-live" : "left-live")) return intended;
+            return real;
+        }
+
+        @Override public CharSequence getTextBeforeCursor(int n, int flags) {
+            if (!checking) return super.getTextBeforeCursor(n, flags);
+            if (n < 1 || n > 10 || flags != InputConnection.GET_TEXT_WITH_STYLES) throw new AssertionError("left bounds");
+            if (ime.connection != this) foreignReads++;
+            left = n;
+            int at = cursor(true);
+            if (mode.equals("switch")) ime.connection = next;
+            if (mode.equals("retire")) ime.inputSession++;
+            if (mode.equals("exception")) throw new IllegalStateException("synthetic");
+            if (mode.equals("composing")) ime.onUpdateSelection(start,end,start,end,start,start+1);
+            if (mode.equals("null")) return null;
+            if (mode.equals("truncate")) n = Math.min(n, 1);
+            return text.substring(Math.max(0,at-n),at);
+        }
+
+        @Override public CharSequence getTextAfterCursor(int n, int flags) {
+            if (!checking) return super.getTextAfterCursor(n, flags);
+            if (n < 1 || n > 10 || flags != InputConnection.GET_TEXT_WITH_STYLES) throw new AssertionError("right bounds");
+            if (ime.connection != this) foreignReads++;
+            right = n;
+            int at = cursor(false);
+            if (mode.equals("right-switch")) ime.connection = next;
+            if (mode.equals("right-throw")) throw new IllegalStateException("synthetic");
+            return text.substring(at,Math.min(text.length(),at+n));
+        }
+
+        @Override public CharSequence getSelectedText(int flags) {
+            if (checking && ime.connection != this) foreignReads++;
+            return super.getSelectedText(flags);
+        }
+
+        @Override public SurroundingText getSurroundingText(int l, int r, int flags) {
+            if (!checking) return super.getSurroundingText(l,r,flags);
+            if (Build.VERSION.SDK_INT < 31 || l < 1 || r < 1 || l > 2 || r > 2 || flags != InputConnection.GET_TEXT_WITH_STYLES)
+                throw new AssertionError("window bounds");
+            if (mode.equals("absent")) return null;
+            int at = mode.equals("relative") || mode.equals("absolute") ? real : intended;
+            int first = Math.max(0,at-l), last = Math.min(text.length(),at+r);
+            return new SurroundingText(text.substring(first,last),at-first,at-first,
+                    mode.equals("relative") ? -1 : first);
+        }
+
+        @Override public boolean commitText(String value, int offset) {
+            if (real != intended || ime.connection != this) bad++;
+            start = end = real;
+            checking = false;
+            return super.commitText(value,offset);
+        }
+    }
+
+    private static void tryVoice(WangshuIme h, Editor e, boolean manual, String value) {
+        if (manual) {
+            h.showVoiceReview(value,"check",e,h.inputSession,true);
+            h.insertVoiceReview(h.voiceReviewRevision);
+        } else {
+            h.attemptVoiceCommit(value,e,connectionSnapshot(e),h.inputSession);
+        }
+    }
+
+    private static void positionCase(int api, boolean manual, String name, String a, String b,
+                                     String c, String f, String mode, boolean stationary) {
+        Build.VERSION.SDK_INT = api;
+        WangshuIme h = subject();
+        PositionEditor e = new PositionEditor();
+        h.connection = e;
+        e.ime = h;
+        String original = a + b + "|" + c + f;
+        e.text = original;
+        e.intended = e.start = e.end = a.length();
+        e.real = stationary ? e.intended : a.length() + b.length() + 1 + c.length();
+        e.mode = mode;
+        String voice = "输入";
+        tryVoice(h,e,manual,voice);
+        boolean normal = stationary;
+        boolean detached = mode.equals("switch") || mode.equals("right-switch") || mode.equals("retire");
+        boolean safe = e.writes == (normal ? 1 : 0) && e.deletes == 0 && e.bad == 0
+                && e.next.writes == 0 && e.next.deletes == 0 && e.foreignReads == 0
+                && e.text.equals(normal ? a + voice + b + "|" + c + f : original)
+                && (normal ? h.voiceReview == null : h.voiceUndo == null
+                    && (detached || voice.equals(h.voiceReview)));
+        check(safe,"position api="+api+" manual="+manual+" case="+name+" mode="+mode
+                +" normal="+normal+" writes="+e.writes+" bad="+e.bad+" reads="+e.left+"/"+e.right
+                +" foreign="+e.foreignReads+" review="+(h.voiceReview!=null));
+    }
+
+    private static void positions(boolean pressure) {
+        for (int api : new int[]{26,30,31,33,34,36}) {
+            for (boolean manual : new boolean[]{false,true}) {
+                if (pressure) {
+                    for (String mode : new String[]{"stale","inside"}) {
+                        positionCase(api,manual,"plain","A","B","C","D",mode,false);
+                        positionCase(api,manual,"plain","A","B","C","D",mode,true);
+                    }
+                    String same = "abcdefgh";
+                    positionCase(api,manual,"beyond","X"+same,same+"Y","Q"+same,same+"R","live",false);
+                    positionCase(api,manual,"beyond","X"+same,same+"Y","Q"+same,same+"R","live",true);
+                    continue;
+                }
+                for (String[] group : new String[][] {
+                        {"plain","X","Y","P","Q"},
+                        {"left","开会","。","大会","。"},
+                        {"right","明天","上午","明天","上海"},
+                        {"decimal","10",".01","20",".03"},
+                        {"english","in"," progress","on"," project"},
+                        {"accent","pe\u0301","—完","qe\u0301","—终"},
+                        {"astral","A🌙","🔍X","B🌙","🔍Y"},
+                        {"family","甲👩‍🚀","✅先","乙👩‍🚀","✅后"},
+                        {"length","X1234567","1234567P","Y1234567","1234567Q"},
+                        {"start","会","。","开会","。"},
+                        {"end","日","123尾","日","123"},
+                        {"long","a".repeat(15500)+"A，","向左","b".repeat(15500)+"B，","向右"}
+                }) {
+                    String name = group[0];
+                    for (String mode : api<31 ? new String[]{"live"}
+                            : new String[]{"live","relative","absent","absolute"}) {
+                        for (boolean stay : new boolean[]{true,false})
+                            positionCase(api,manual,name,group[1],group[2],group[3],group[4],mode,stay);
+                    }
+                }
+                for (String mode : new String[]{"left-live","right-live","switch","retire",
+                        "composing","exception","null","truncate","right-throw","right-switch"}) {
+                    positionCase(api,manual,"independent","甲天","过年","乙天","过期",mode,false);
+                }
+            }
+        }
+    }
+
+    private static void jointCases() {
+        for (int api : new int[]{26,30,31,33,34,36}) {
+            Build.VERSION.SDK_INT = api;
+            for (boolean manual : new boolean[]{false,true}) {
+                for (String[] row : new String[][] {
+                        {"merge","accent","e","\u0301","Z"},
+                        {"merge","selector","☀","\ufe0f","Z"},
+                        {"merge","modifier","👍","🏽","Z"},
+                        {"merge","join-left","👩","\u200d🚀","Z"},
+                        {"merge","join-right","A","👩\u200d","🚀"},
+                        {"merge","flag-left","🇨","🇳","Z"},
+                        {"merge","flag-right","A","🇨","🇳"},
+                        {"merge","crlf-left","A\r","\n","Z"},
+                        {"merge","crlf-right","A","\r","\nZ"},
+                        {"merge","keycap","8","\ufe0f\u20e3","Z"},
+                        {"merge","hangul","ᄀ","ᅡ","Z"},
+                        {"merge","extension","\n","e","\u0301Z"},
+                        {"ok","accent","A","e\u0301","Z"},
+                        {"ok","flag","A","🇨🇳","Z"},
+                        {"ok","family","A","👩🏽‍🚀","Z"},
+                        {"ok","keycap","A","8\ufe0f\u20e3","Z"},
+                        {"ok","newline","A","语音\n","Z"},
+                        {"ok","crlf","A","\r\n","Z"},
+                        {"ok","empty","","字",""},
+                        {"ok","emoji-neighbor","🌙","，","😀"},
+                        {"ok","mixed","字","Android 16，测试","Z"}
+                }) {
+                    String original=row[2]+row[4], value=row[3];
+                    int caret=row[2].length();
+                    WangshuIme h=subject();
+                    Editor e=(Editor)h.connection;
+                    e.ime=h;
+                    e.text=original;
+                    e.start=e.end=caret;
+                    if (connectionSnapshot(e)==null) throw new AssertionError("fixture "+row[1]);
+                    boolean normal=row[0].equals("ok");
+                    tryVoice(h,e,manual,value);
+                    int writes=e.writes;
+                    boolean setup=normal ? writes==1 && e.text.equals(row[2]+value+row[4])
+                            && h.voiceUndo!=null : writes==0 && e.finishes==0 && value.equals(h.voiceReview)
+                            && h.voiceUndo==null;
+                    if (normal && setup) {
+                        h.refreshCompositionStatus();
+                        Runnable action=h.composition.tap;
+                        if (action!=null) { action.run(); action.run(); }
+                    }
+                    boolean ok=setup&&original.equals(e.text)&&e.deletes==(normal?1:0);
+                    check(ok,"join api="+api+" manual="+manual+" case="+row[1]+" normal="+normal
+                            +" writes="+writes+" finishes="+e.finishes+" deletes="+e.deletes
+                            +" review="+(h.voiceReview!=null));
+                }
+            }
+        }
+    }
+
+    // Every text read may be cached while an independent cursor notice remains live.
+    // Change the actual target only as the receiver performs the operation.
+    private static final class AnchorEditor extends Editor {
+        int actual = -1, signals, wrong;
+        boolean armed, afterWrite;
+        Runnable selectedHook;
+
+        @Override public CharSequence getSelectedText(int flags) {
+            Runnable call = selectedHook;
+            selectedHook = null;
+            if (call != null) call.run();
+            return super.getSelectedText(flags);
+        }
+        @Override public boolean commitText(String value, int cursor) {
+            if (armed && actual >= 0 && actual != start) {
+                wrong++;
+                start = end = actual;
+            }
+            boolean ok = super.commitText(value,cursor);
+            afterWrite = true;
+            return ok;
+        }
+        @Override public boolean deleteSurroundingText(int units, int following) {
+            if (actual >= 0 && actual != start) {
+                wrong++;
+                start = end = actual;
+            }
+            return super.deleteSurroundingText(units,following);
+        }
+        void report(String kind, int expected) {
+            ++signals;
+            boolean ok = kind.equals("same") || kind.equals("null") || kind.equals("unknown");
+            boolean back = kind.equals("back");
+            int position = ok ? expected : expected+1;
+            actual = ok || back ? -1 : position;
+            armed = true;
+            CursorAnchorInfo hint = switch (kind) {
+                case "null" -> null;
+                case "unknown" -> new CursorAnchorInfo(-1,-1,-1);
+                case "range" -> new CursorAnchorInfo(expected,position,-1);
+                case "reversed" -> new CursorAnchorInfo(position,expected,-1);
+                case "half" -> new CursorAnchorInfo(expected,-1,-1);
+                case "composing" -> new CursorAnchorInfo(expected,expected,0);
+                case "composition-only" -> new CursorAnchorInfo(-1,-1,0);
+                default -> new CursorAnchorInfo(position,position,-1);
+            };
+            ime.onUpdateCursorAnchorInfo(hint);
+            if (back) ime.onUpdateCursorAnchorInfo(new CursorAnchorInfo(expected,expected,-1));
+        }
+    }
+
+    private static void anchorCase(int api, String path, String when, String kind) {
+        Build.VERSION.SDK_INT=api;
+        SystemClock.now=2600;
+        WangshuIme h=subject();
+        AnchorEditor e=new AnchorEditor();
+        e.ime=h;
+        h.connection=e;
+        e.text="AZ";
+        e.start=e.end=1;
+        boolean held=!path.equals("manual");
+        boolean newline=path.equals("newline");
+        boolean post=when.equals("post") || when.equals("readback");
+        boolean ok=kind.equals("same") || kind.equals("null") || kind.equals("unknown");
+        String inserted="语音"+(newline ? "\n" : "");
+        int dest=1+inserted.length();
+        Runnable report=()->e.report(kind,post ? dest : 1);
+        if (when.equals("open")) e.onRead=report;
+        if (when.equals("finish")) e.onFinish=report;
+        if (when.equals("selected")) e.selectedHook=report;
+        if (when.equals("post")) e.onWrite=report;
+        if (when.equals("readback")) e.onWrite=()->e.onRead=report;
+        if (held) {
+            VoiceHoldController.Token token=hold(h,newline ? VoiceHoldController.RightAction.NEWLINE
+                    : VoiceHoldController.RightAction.KEEP_TEXT);
+            if (when.equals("held")) report.run();
+            if (when.equals("closing")) h.heldVoice.task.onCancel=report;
+            h.voiceHold.up(token,1,220,20,700);
+            if (when.equals("waiting")) report.run();
+            if (when.equals("review")) e.onRead=report;
+            h.voiceHold.result(token,"语音");
+        } else {
+            h.showVoiceReview(inserted,"synthetic",e,h.inputSession,true);
+            if (when.equals("review")) e.onRead=report;
+            h.insertVoiceReview(h.voiceReviewRevision);
+        }
+        boolean written=post || ok;
+        boolean offer=h.voiceUndo!=null;
+        boolean kept=inserted.equals(h.voiceReview) && h.reviewCanInsert;
+        boolean result=e.signals==1 && e.writes==(written ? 1 : 0) && e.wrong==0
+                && e.text.equals(written ? "A"+inserted+"Z" : "AZ")
+                && offer==ok && (written || kept);
+        if (offer) {
+            h.refreshCompositionStatus();
+            Runnable tap=h.composition.tap;
+            if (tap!=null) { tap.run(); tap.run(); }
+        }
+        result &= e.deletes==(ok ? 1 : 0) && e.wrong==0 &&
+                e.text.equals(post && !ok ? "A"+inserted+"Z" : "AZ");
+        check(result,"hint api="+api+" path="+path+" when="+when+" kind="+kind+
+                " signal="+e.signals+" write="+e.writes+" delete="+e.deletes+
+                " wrong="+e.wrong+" offered="+offer+" kept="+kept);
+    }
+
+    private static void anchorChecks() {
+        for (int api : new int[]{26,30,31,33,34,36}) {
+            for (String path : new String[]{"keep","newline","manual"}) {
+                for (String when : new String[]{"open","held","waiting","closing","review","finish","selected","post","readback"}) {
+                    if (path.equals("manual") && java.util.List.of("open","held","waiting","closing").contains(when)) continue;
+                    for (String kind : new String[]{"same","null","unknown","moved","range","reversed","half","composing","composition-only","back"})
+                        anchorCase(api,path,when,kind);
+                }
+            }
+        }
+    }
+
+    private static void releaseCase(int api, String event, boolean newline) {
+        Build.VERSION.SDK_INT = api;
+        SystemClock.now = 2600;
+        WangshuIme h = subject();
+        Editor e = (Editor) h.connection;
+        Editor next = new Editor();
+        e.ime = h;
+        e.text = "AZ";
+        e.start = e.end = 1;
+        VoiceHoldController.Token token = hold(h, newline
+                ? VoiceHoldController.RightAction.NEWLINE : VoiceHoldController.RightAction.KEEP_TEXT);
+        OfflineVoice.Task task = h.heldVoice.task;
+        boolean[] stopped = {false};
+        Runnable conflict = () -> h.onUpdateCursorAnchorInfo(new CursorAnchorInfo(2,2,-1));
+        e.cursorMode = event;
+        e.duringRequest = () -> {
+            stopped[0] = task.finishes == 1 && e.writes == 0;
+            switch (event) {
+                case "conflict", "retry", "throw-conflict", "false-conflict" -> conflict.run();
+                case "matched" -> h.onUpdateCursorAnchorInfo(new CursorAnchorInfo(1,1,-1));
+                case "cancel" -> h.cancelVoice();
+                case "switch" -> { h.inputSession++; h.connection = next; }
+                case "early" -> h.voiceHold.result(token, "语音");
+            }
+        };
+        if (event.equals("private")) h.password = true;
+        if (event.equals("cancel-before")) h.voiceHold.cancel(token, VoiceHoldController.CancelReason.USER_ABORT);
+        if (event.equals("lookup")) h.onConnection = h::cancelVoice;
+        if (event.equals("ready")) h.voiceHold.result(token,"语音");
+        h.voiceHold.up(token,1,event.equals("discard") ? 10 : 220,20,700);
+        if (event.equals("delayed")) conflict.run();
+        boolean aborted = java.util.List.of("cancel-before","discard","private","lookup","cancel","switch").contains(event);
+        boolean request = !java.util.List.of("cancel-before","discard","private","lookup").contains(event);
+        boolean blocked = event.contains("conflict") || event.equals("delayed") || event.equals("retry");
+        h.voiceHold.result(token, "语音");
+        h.voiceHold.result(token, "重复");
+        String value = "语音" + (newline ? "\n" : "");
+        boolean ok = e.requests == (request ? 1 : 0) && (!request || (stopped[0]
+                && e.requestMask == (api < 33 ? 1 : 17))) && next.writes == 0
+                && e.writes == (blocked || aborted ? 0 : 1)
+                && e.text.equals(blocked || aborted ? "AZ" : "A" + value + "Z")
+                && (!blocked || (value.equals(h.voiceReview) && h.reviewCanInsert))
+                && (!aborted || h.voiceReview == null);
+        if (event.equals("retry")) {
+            long revision = h.voiceReviewRevision;
+            h.insertVoiceReview(revision);
+            h.insertVoiceReview(revision);
+            ok &= e.writes == 1 && e.text.equals("A" + value + "Z");
+        }
+        check(ok, "release api=" + api + " event=" + event + " newline=" + newline
+                + " requests=" + e.requests + " stoppedFirst=" + stopped[0] + " writes=" + e.writes
+                + " otherWrites=" + next.writes + " review=" + (h.voiceReview != null));
+    }
+
+    private static void releaseChecks() {
+        for (int api : new int[]{26,30,31,33,34,36}) {
+            for (String event : new String[]{"none","false","throw","matched","conflict","false-conflict",
+                    "throw-conflict","delayed","retry","cancel","discard","cancel-before","private",
+                    "lookup","switch","early","ready"}) {
+                for (boolean newline : new boolean[]{false,true}) releaseCase(api,event,newline);
+            }
+        }
+    }
+
+    private static void pressNotice(int api, boolean manual, String mode, String phase, String kind) {
+        Build.VERSION.SDK_INT = api;
+        SystemClock.now = 2600;
+        WangshuIme h = subject();
+        Editor e = (Editor) h.connection;
+        e.ime = h;
+        e.text = "AZ";
+        e.start = e.end = 1;
+        if (manual) {
+            h.showVoiceReview("语音", "synthetic", e, h.inputSession, true);
+            h.insertVoiceReview(h.voiceReviewRevision);
+        } else {
+            h.attemptVoiceCommit("语音", e, connectionSnapshot(e), h.inputSession);
+        }
+        h.refreshCompositionStatus();
+        TextView label = h.composition;
+        Runnable old = label.tap;
+        if (old == null || !"A语音Z".equals(e.text)) throw new AssertionError("missing insertion");
+        boolean valid = java.util.List.of("none", "unknown", "same").contains(kind);
+        boolean lost = kind.equals("away");
+        int[] sent = {0};
+        int reads = e.reads;
+        Runnable fire = () -> {
+            sent[0]++;
+            if (kind.equals("none")) return;
+            CursorAnchorInfo current = new CursorAnchorInfo(3, 3, -1);
+            CursorAnchorInfo info = switch (kind) {
+                case "same" -> current;
+                case "unknown" -> new CursorAnchorInfo(-1, -1, -1);
+                case "range" -> new CursorAnchorInfo(3, 4, -1);
+                case "reverse" -> new CursorAnchorInfo(4, 3, -1);
+                case "half" -> new CursorAnchorInfo(-1, 3, -1);
+                case "compose" -> new CursorAnchorInfo(3, 3, 1);
+                case "compose-only" -> new CursorAnchorInfo(-1, -1, 0);
+                default -> new CursorAnchorInfo(4, 4, -1);
+            };
+            if (!valid && !lost) e.liveCaret = 4;
+            h.onUpdateCursorAnchorInfo(info);
+            if (lost) h.onUpdateCursorAnchorInfo(current);
+        };
+        e.cursorMode = mode;
+        if (phase.equals("connection")) h.onConnection = fire;
+        if (phase.equals("field")) h.afterInfo = fire;
+        if (phase.equals("request")) e.duringRequest = fire;
+        boolean key = phase.equals("key");
+        boolean down = !key && label.touch(MotionEvent.ACTION_DOWN);
+        if (phase.equals("held")) fire.run();
+        boolean up = !key && label.touch(MotionEvent.ACTION_UP);
+        if (phase.equals("released")) fire.run();
+        boolean clean = e.reads == reads && e.deletes == 0;
+        h.keyHandler.controlled = true;
+        if (key || (!down && !up)) old.run();
+        if (phase.equals("queued") || key) fire.run();
+        boolean noEarlyUndo = e.deletes == 0;
+        h.keyHandler.dispatch();
+        old.run();
+        h.keyHandler.dispatch();
+        boolean safe = sent[0] == 1 && clean && noEarlyUndo && e.writes == 1
+                && e.deletes == (valid ? 1 : 0) && e.text.equals(valid ? "AZ" : "A语音Z")
+                && (!valid || e.requests == 1) && h.voiceUndo == null;
+        check(safe, "press-hint api=" + api + " manual=" + manual + " mode=" + mode
+                + " phase=" + phase + " kind=" + kind + " sent=" + sent[0]
+                + " valid=" + valid + " clean=" + clean + " requests=" + e.requests
+                + " deletes=" + e.deletes + " text=" + e.text);
+    }
+
+    private static void pressNotices() {
+        for (int api : new int[]{26, 30, 31, 33, 34, 36})
+            for (boolean manual : new boolean[]{false, true})
+                for (String mode : new String[]{"none", "false", "throw"})
+                    for (String phase : new String[]{"connection", "field", "request", "held", "released", "queued", "key"})
+                        for (String kind : new String[]{"none", "same", "unknown", "move", "away",
+                                "range", "reverse", "half", "compose", "compose-only"})
+                            pressNotice(api, manual, mode, phase, kind);
+    }
+
+    // Field identity may change while the host is returning the final
+    // selection answer. Each metadata/connection getter returns the value
+    // captured on entry, as in the other lifecycle cases above.
+    private static final class LastSelection extends Editor {
+        int untilChange, delivered;
+        boolean atInfo;
+        Runnable change;
+
+        @Override public CharSequence getSelectedText(int flags) {
+            CharSequence answer = super.getSelectedText(flags);
+            if (untilChange > 0 && --untilChange == 0) {
+                Runnable publish = () -> {
+                    delivered++;
+                    change.run();
+                };
+                if (atInfo) ime.afterInfo = publish;
+                else ime.onConnection = publish;
+            }
+            return answer;
+        }
+    }
+
+    private static void finalOwnerChecks() {
+        for (int api : new int[]{26, 30, 31, 33, 34, 36}) {
+            Build.VERSION.SDK_INT = api;
+            for (boolean atInfo : new boolean[]{false, true})
+            for (boolean undo : new boolean[]{false, true})
+            for (boolean manual : new boolean[]{false, true})
+            for (String mode : new String[]{"unchanged", "equal", "connection", "detached",
+                    "field", "package", "name", "sensitive", "action", "options",
+                    "missing", "binding", "cancel", "composition"}) {
+                WangshuIme h = subject();
+                LastSelection e = new LastSelection();
+                Editor next = new Editor();
+                next.text = "next";
+                e.ime = next.ime = h;
+                h.connection = e;
+                String value = "语音";
+                if (undo) tryVoice(h, e, manual, value);
+                VoiceCommitUndo saved = h.voiceUndo;
+                e.atInfo = atInfo;
+                e.untilChange = undo && api < 31 ? 2 : 1;
+                e.change = () -> {
+                    EditorInfo info = new EditorInfo();
+                    switch (mode) {
+                        case "unchanged" -> { return; }
+                        case "equal" -> { }
+                        case "detached" -> { h.connection = null; return; }
+                        case "connection" -> { h.connection = next; return; }
+                        case "field" -> info.fieldId++;
+                        case "package" -> info.packageName = "another.synthetic";
+                        case "name" -> info.fieldName = "next";
+                        case "sensitive" -> info.inputType = 129;
+                        case "action" -> info.actionId++;
+                        case "options" -> info.imeOptions++;
+                        case "missing" -> info = null;
+                        case "binding" -> info.link = "other";
+                        case "cancel" -> { h.cancelVoice(); return; }
+                        case "composition" -> {
+                            h.onUpdateSelection(e.start,e.end,e.start,e.end,0,1);
+                            return;
+                        }
+                        default -> throw new AssertionError(mode);
+                    }
+                    h.info = info;
+                };
+                if (undo) h.undoVoiceInsertion(saved, h.inputSession, e);
+                else tryVoice(h, e, manual, value);
+                boolean same = mode.equals("unchanged") || mode.equals("equal");
+                boolean keepInsertion = undo ? !same : same;
+                boolean ok = e.delivered == 1 && (!undo || saved != null)
+                        && e.writes == (undo || same ? 1 : 0)
+                        && e.deletes == (undo && same ? 1 : 0)
+                        && e.text.equals(keepInsertion ? "old|" + value : "old|")
+                        && e.start == e.text.length() && e.end == e.start
+                        && next.text.equals("next") && next.deletes == 0 && next.writes == 0;
+                check(ok, "owner-end api=" + api + " info=" + atInfo
+                        + " undo=" + undo + " manual=" + manual + " mode=" + mode
+                        + " delivered=" + e.delivered + " writes=" + e.writes
+                        + " deletes=" + e.deletes + " other=" + (next.writes + next.deletes));
+            }
+        }
+    }
+
+    // A delayed anchor can arrive after the undo label is visible but before
+    // any new press owns it. Normal notifications must not consume the action.
+    private static void betweenGestures(int api, boolean manual, boolean touch,
+                                        String phase, String kind) {
+        Build.VERSION.SDK_INT = api;
+        SystemClock.now = 2600;
+        WangshuIme h = subject();
+        AnchorEditor e = new AnchorEditor();
+        h.connection = e;
+        e.ime = h;
+        e.text = "AZ";
+        e.start = e.end = 1;
+        e.cursorMode = "none";
+        tryVoice(h, e, manual, "语音");
+        h.refreshCompositionStatus();
+        TextView first = h.composition;
+        Runnable stale = first.tap;
+        if (stale == null || h.voiceUndo == null) throw new AssertionError("no undo");
+        if (phase.equals("cancel")) {
+            first.touch(MotionEvent.ACTION_DOWN);
+            first.touch(MotionEvent.ACTION_CANCEL);
+        } else if (phase.equals("redraw")) {
+            h.composition = createUndoLabel(new Context(h), h.voiceUndoTouch);
+            h.refreshCompositionStatus();
+        }
+        TextView current = h.composition;
+        Runnable tap = current.tap;
+        boolean valid = kind.equals("same") || kind.equals("null") || kind.equals("unknown");
+        int reads = e.reads;
+        e.report(kind, 3);
+        boolean armed = h.voiceUndo != null;
+        boolean clean = e.reads == reads && e.deletes == 0;
+        if (touch) {
+            current.touch(MotionEvent.ACTION_DOWN);
+            current.touch(MotionEvent.ACTION_UP);
+        }
+        tap.run();
+        h.keyHandler.dispatch();
+        stale.run();
+        tap.run();
+        h.keyHandler.dispatch();
+        boolean safe = e.signals == 1 && clean && armed == valid && e.wrong == 0
+                && e.writes == 1 && e.deletes == (valid ? 1 : 0)
+                && e.text.equals(valid ? "AZ" : "A语音Z") && h.voiceUndo == null;
+        check(safe, "idle api=" + api + " manual=" + manual + " touch=" + touch
+                + " phase=" + phase + " kind=" + kind + " valid=" + valid
+                + " clean=" + clean + " armed=" + armed + " wrong=" + e.wrong
+                + " writes=" + e.writes + " deletes=" + e.deletes);
+    }
+
+    private static void idleAnchors() {
+        for (int api : new int[]{26, 30, 31, 33, 34, 36})
+            for (boolean manual : new boolean[]{false, true})
+                for (boolean touch : new boolean[]{false, true})
+                    for (String phase : new String[]{"idle", "cancel", "redraw"})
+                        for (String kind : new String[]{"same", "null", "unknown", "moved",
+                                "range", "reversed", "half", "composing", "composition-only", "back"})
+                            betweenGestures(api, manual, touch, phase, kind);
+    }
+
+    // The old anchor has eight identical units on each side. The next
+    // character is the first discriminator, possibly a surrogate pair.
+    private static void boundaryWindows() {
+        String same = "01234567";
+        for (int api : new int[]{26, 30, 31, 33, 34, 36}) {
+            for (boolean manual : new boolean[]{false, true}) {
+                for (String mark : new String[]{"字", "🎵"}) {
+                    String mismatch = mark.length() == 1 ? "词" : "🎶";
+                    for (String mode : new String[]{"live", "left-live", "right-live"}) {
+                        for (boolean stay : new boolean[]{false, true}) {
+                            positionCase(api, manual, "extra-" + mark, mark + same, same + mark,
+                                    mismatch + same, same + mismatch, mode, stay);
+                        }
+                    }
+                }
+            }
+        }
+        for (int api : new int[]{31, 33, 34, 36}) {
+            Build.VERSION.SDK_INT = api;
+            for (boolean manual : new boolean[]{false, true}) {
+                for (boolean touch : new boolean[]{false, true}) {
+                    for (String token : new String[]{"章", "🌙"}) {
+                        String tail = same + token + same;
+                        for (String mode : new String[]{"stay", "left", "right", "both", "right-cut",
+                                "right-null", "right-fault", "right-foreign", "right-span"}) {
+                            repeatedEdge(api, manual, touch, "extra-" + token, token, tail,
+                                    same.length() + token.length(), mode, token.length() + 1,
+                                    same.length() + token.length());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Only the source of a selection update tells us the editor left the
+    // insertion. Destination, snapshots and both neighbors can all agree.
+    private static void sourceChanges() {
+        for (int api : new int[]{26,30,31,33,34,36}) {
+            Build.VERSION.SDK_INT = api;
+            for (boolean manual : new boolean[]{false,true})
+                for (boolean touch : new boolean[]{false,true})
+                    for (String phase : new String[]{"write","idle","request","read"})
+                        for (String kind : new String[]{"origin","echo","unknown","other",
+                                "range","reverse","partial","negative"})
+                            sourceChange(api,manual,touch,phase,kind);
+        }
+    }
+
+    private static void sourceChange(int api, boolean manual, boolean touch, String phase, String kind) {
+        WangshuIme h = subject();
+        Editor e = (Editor) h.connection;
+        e.ime = h;
+        e.text = "AZ";
+        e.start = e.end = 1;
+        int oldStart = switch(kind) {
+            case "origin","range" -> 1;
+            case "echo" -> 3;
+            case "unknown","partial" -> -1;
+            case "negative" -> -2;
+            default -> 4;
+        };
+        int oldEnd = switch(kind) {
+            case "range" -> 4;
+            case "reverse","partial" -> 1;
+            default -> oldStart;
+        };
+        boolean valid = oldStart == oldEnd && (oldStart == -1 || oldStart == 1 || oldStart == 3);
+        Runnable notice = () -> {
+            if (!valid) e.liveCaret = 4;
+            h.onUpdateSelection(oldStart,oldEnd,3,3,-1,-1);
+        };
+        if (phase.equals("write")) e.onWrite = notice;
+        if (manual) {
+            h.showVoiceReview("语音","test",e,h.inputSession,true);
+            h.insertVoiceReview(h.voiceReviewRevision);
+        } else h.attemptVoiceCommit("语音",e,connectionSnapshot(e),h.inputSession);
+        h.refreshCompositionStatus();
+        TextView label = h.composition;
+        Runnable click = label.tap;
+        if (phase.equals("idle")) notice.run();
+        if (phase.equals("request")) e.duringRequest = notice;
+        if (phase.equals("read")) e.onRead = notice;
+        if (click != null) {
+            if (touch) { label.touch(MotionEvent.ACTION_DOWN); label.touch(MotionEvent.ACTION_UP); }
+            click.run();
+            click.run();
+        }
+        boolean saw = valid || e.liveCaret == 4;
+        boolean good = saw && e.writes == 1 && e.deletes == (valid ? 1 : 0)
+                && e.text.equals(valid ? "AZ" : "A语音Z")
+                && (valid ? e.start == 1 && e.end == 1 : h.voiceUndo == null);
+        check(good,"history api="+api+" manual="+manual+" touch="+touch+" phase="+phase+
+                " kind="+kind+" valid="+valid+" saw="+saw+" writes="+e.writes+" deletes="+e.deletes);
+    }
+
+    // A unique *pair* need not identify a caret when one side is old.
+    private static final class SideEditor extends Editor {
+        int actual, readsLeft, readsRight;
+        String sides = "none";
+        boolean injection;
+        @Override public CharSequence getTextBeforeCursor(int n, int flags) {
+            if (n < 1 || n > 10 || flags != InputConnection.GET_TEXT_WITH_STYLES) throw new AssertionError("left bound");
+            if (injection) readsLeft++;
+            int at = injection && sides.contains("L") ? actual : start;
+            return text.substring(Math.max(0, at-n),at);
+        }
+        @Override public CharSequence getTextAfterCursor(int n, int flags) {
+            if (n < 1 || n > 10 || flags != InputConnection.GET_TEXT_WITH_STYLES) throw new AssertionError("right bound");
+            if (injection) readsRight++;
+            int at = injection && sides.contains("R") ? actual : end;
+            return text.substring(at,Math.min(text.length(),at+n));
+        }
+        @Override public boolean commitText(String value, int where) {
+            if (injection) start = end = actual;
+            return super.commitText(value,where);
+        }
+        @Override public boolean deleteSurroundingText(int n, int after) {
+            if (injection) liveCaret = actual;
+            return super.deleteSurroundingText(n,after);
+        }
+    }
+
+    private static void independentSides(boolean blind) {
+        for (int api : new int[]{26,30,31,33,34,36}) {
+            Build.VERSION.SDK_INT = api;
+            for (boolean manual : new boolean[]{false,true})
+                for (boolean undo : new boolean[]{false,true})
+                    for (String mark : new String[]{"A","语","🌙","e\u0301","🧑‍🚀","1234567"})
+                        for (boolean left : new boolean[]{true,false})
+                            for (String signal : blind ? new String[]{"none"} :
+                                    new String[]{"stay","single","both"})
+                                sideCase(api,manual,undo,mark,left,signal);
+        }
+    }
+
+    private static void sideCase(int api, boolean manual, boolean restoring, String mark,
+                                 boolean left, String signal) {
+        WangshuIme h = subject();
+        SideEditor e = new SideEditor();
+        h.connection = e;
+        e.ime = h;
+        String first = "前"+mark+mark+"中";
+        String second = "另"+mark+"末";
+        String doc = first+second+"后"+mark+"尾";
+        int at = 1+mark.length();
+        int shifted = left ? first.length()+1+mark.length() : first.length()+second.length()+1;
+        String initial = restoring ? doc.substring(0,1)+doc.substring(at) : doc;
+        e.text = initial;
+        e.start = e.end = restoring ? 1 : at;
+        boolean stay = signal.equals("stay");
+        e.actual = stay ? at : shifted;
+        e.sides = signal.equals("none") ? "" : signal.equals("single") ? (left ? "L":"R") : "LR";
+        e.injection = !restoring;
+        if (manual) {
+            h.showVoiceReview(mark,"test",e,h.inputSession,true);
+            h.insertVoiceReview(h.voiceReviewRevision);
+        } else h.attemptVoiceCommit(mark,e,connectionSnapshot(e),h.inputSession);
+        boolean armed = h.voiceUndo != null;
+        if (restoring) {
+            e.injection = true;
+            h.refreshCompositionStatus();
+            Runnable action = h.composition.tap;
+            if (action != null) { action.run(); action.run(); }
+        }
+        String expected = !stay ? doc : restoring ? initial : doc.substring(0,at)+mark+doc.substring(at);
+        int expectedCaret = restoring ? 1 : at+mark.length();
+        boolean ok = e.writes == (restoring || stay ? 1 : 0) && e.deletes == (restoring && stay ? 1 : 0)
+                && (!restoring || armed) && expected.equals(e.text) && EditorActions.validUtf16(e.text)
+                && (!stay || (e.start == expectedCaret && e.end == expectedCaret));
+        check(ok,"single api="+api+" manual="+manual+" undo="+restoring+" mark="+mark+
+                " left="+left+" signal="+signal+" writes="+e.writes+" deletes="+e.deletes+
+                " armed="+armed+" reads="+e.readsLeft+"/"+e.readsRight);
+    }
+    private static final class LocalSpan implements android.text.Spanned {
+        private final String text;
+
+        LocalSpan(String text) { this.text = text; }
+        public int length() { return text.length(); }
+        public char charAt(int index) { return text.charAt(index); }
+        public CharSequence subSequence(int a, int b) { return text.substring(a, b); }
+        public Object[] getSpans(int a, int b, Class<?> kind) { return new Object[]{this}; }
+        public int getSpanFlags(Object span) { return SPAN_COMPOSING; }
+        public String toString() { return text; }
+    }
+
+    private static final class WindowEditor extends Editor {
+        boolean visibleSpan;
+
+        @Override public SurroundingText getSurroundingText(int left, int right, int flags) {
+            SurroundingText plain = super.getSurroundingText(left, right, flags);
+            if (!visibleSpan) return plain;
+            return new SurroundingText(new LocalSpan(plain.getText().toString()),
+                    plain.getSelectionStart(), plain.getSelectionEnd(), plain.getOffset());
+        }
+    }
+
+    private static void voiceSurfaceChecks() {
+        for (int api : new int[]{26, 31, 36}) {
+            Build.VERSION.SDK_INT = api;
+            for (String mode : new String[]{"range", "anchor", "release", "hidden", "restore",
+                    "window", "windowUndo"}) {
+                if (api < 31 && mode.startsWith("window")) continue;
+                WangshuIme h = subject();
+                WindowEditor editor = new WindowEditor();
+                editor.text = "AZ";
+                editor.start = editor.end = 1;
+                editor.ime = h;
+                h.connection = editor;
+                boolean undo = mode.equals("restore") || mode.equals("windowUndo");
+                if (mode.equals("range")) h.onUpdateSelection(1,1,1,1,1,-1);
+                if (mode.equals("anchor") || mode.equals("release")) {
+                    h.onUpdateCursorAnchorInfo(new CursorAnchorInfo(1,1,0));
+                    if (mode.equals("release")) h.onUpdateSelection(1,1,1,1,-1,-1);
+                }
+                SplitSelection.Snapshot expected = connectionSnapshot(editor);
+                if (mode.equals("hidden")) editor.onRead = () -> h.visibleForVoice = false;
+                editor.visibleSpan = mode.equals("window");
+                h.attemptVoiceCommit("语音", editor, expected, h.inputSession);
+                if (undo) {
+                    h.refreshCompositionStatus();
+                    Runnable click = h.composition.tap;
+                    if (click == null) throw new AssertionError("missing setup");
+                    editor.visibleSpan = mode.equals("windowUndo");
+                    if (mode.equals("restore")) h.visibleForVoice = false;
+                    click.run();
+                    h.visibleForVoice = true;
+                    click.run();
+                }
+                boolean keep = undo || mode.equals("release");
+                check(editor.writes == (keep ? 1 : 0) && editor.deletes == 0
+                                && editor.text.equals(keep ? "A语音Z" : "AZ")
+                                && editor.start == (keep ? 3 : 1) && editor.end == editor.start,
+                        "voice surface api=" + api + " mode=" + mode);
+            }
+        }
+    }
+
+
+    // The extracted document can lag behind one or both local read APIs.
+    // The applied edit always uses the underlying current document.
+    private static final class RangeEditor extends Editor {
+        String saved, mode;
+        int region, leftCalls, positionCalls, widestLeft, widestPosition;
+        boolean active() { return saved != null && deletes == 0; }
+
+        @Override public ExtractedText getExtractedText(ExtractedTextRequest query, int flags) {
+            ExtractedText result = super.getExtractedText(query, flags);
+            if (active()) result.text = saved;
+            return result;
+        }
+
+        @Override public CharSequence getTextBeforeCursor(int n, int flags) {
+            if (!active()) return super.getTextBeforeCursor(n, flags);
+            if (flags != InputConnection.GET_TEXT_WITH_STYLES || n <= 0 || n > Math.max(10, region)) {
+                throw new AssertionError("left read out of scope");
+            }
+            leftCalls++;
+            widestLeft = Math.max(widestLeft, n);
+            boolean finalRead = Build.VERSION.SDK_INT >= 31 || leftCalls == 2;
+            if (finalRead && mode.equals("switch")) ime.connection = foreign;
+            if (finalRead && mode.equals("composition")) ime.onUpdateSelection(start, end, start, end, 1, end);
+            if (finalRead && mode.equals("clipped")) n = Math.min(n, region - 1);
+            if (finalRead && mode.equals("exception")) throw new IllegalStateException("lost");
+            boolean live = !mode.equals("position") && !mode.equals("cached");
+            String current = live ? text : saved;
+            String segment = current.substring(Math.max(0, start - n), start);
+            if (finalRead && mode.equals("style")) return new LocalSpan(segment);
+            return segment;
+        }
+
+        @Override public SurroundingText getSurroundingText(int left, int right, int flags) {
+            if (!active()) return super.getSurroundingText(left, right, flags);
+            if (Build.VERSION.SDK_INT < 31 || flags != InputConnection.GET_TEXT_WITH_STYLES
+                    || left < 1 || left > Math.max(2, region) || right > 2 || right < 1) {
+                throw new AssertionError("range read out of scope");
+            }
+            positionCalls++;
+            widestPosition = Math.max(widestPosition, left);
+            if (mode.equals("windowCut")) left = Math.min(left, region - 1);
+            if (mode.equals("lateWindow") && positionCalls == 2) text = substitute(text, 1);
+            String current = mode.equals("left") || mode.equals("cached") ? saved : text;
+            int lo = Math.max(0, start - left);
+            int hi = Math.min(text.length(), end + right);
+            return new SurroundingText(current.substring(lo, hi), start - lo, end - lo, lo);
+        }
+
+        @Override public boolean deleteSurroundingText(int n, int after) {
+            if (n != region || after != 0) throw new AssertionError("range changed");
+            if (mode.equals("dispatch")) text = substitute(text, 1);
+            return super.deleteSurroundingText(n, after);
+        }
+    }
+
+    private static String substitute(String source, int at) {
+        return source.substring(0, at) + "改" + source.substring(at + 1);
+    }
+
+    private static void voiceRangeChecks(boolean extended) {
+        int savedApi = Build.VERSION.SDK_INT;
+        try {
+            String[] samples = {"语音结果", "abce", "甲🌙尾", "甲e\u0301尾", "甲👩‍🚀尾",
+                    "甲123456789.00尾", "甲语音结果\n", "甲" + "x".repeat(256) + "尾"};
+            for (int api : new int[]{26, 30, 31, 33, 34, 36}) {
+                Build.VERSION.SDK_INT = api;
+                for (boolean manual : new boolean[]{false, true}) {
+                    for (boolean touch : new boolean[]{false, true}) {
+                        for (int i = 0; i < samples.length; i++) {
+                            for (String mode : new String[]{"normal", "first", "middle", "end", "left",
+                                    "position", "lateWindow", "clipped", "windowCut", "switch", "exception",
+                                    "composition", "style", "cached", "dispatch"}) {
+                                if (!extended && (manual || touch || api == 30 || api == 33 || api == 34
+                                        || i != 0 || mode.equals("cached") || mode.equals("dispatch"))) continue;
+                                if (api < 31 && (mode.equals("position") || mode.equals("lateWindow")
+                                        || mode.equals("windowCut"))) continue;
+                                rangeCase(api, manual, touch, i, samples[i], mode);
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            Build.VERSION.SDK_INT = savedApi;
+        }
+    }
+
+    private static void rangeCase(int api, boolean manual, boolean touch, int sample, String token,
+                                  String mode) {
+        WangshuIme h = subject();
+        RangeEditor e = new RangeEditor();
+        h.connection = e;
+        e.ime = h;
+        e.foreign = new Editor();
+        e.text = "AZ";
+        e.start = e.end = 1;
+        e.region = token.length();
+        e.mode = mode;
+        if (manual) {
+            h.showVoiceReview(token, "test", e, h.inputSession, true);
+            h.insertVoiceReview(h.voiceReviewRevision);
+        } else {
+            h.attemptVoiceCommit(token, e, connectionSnapshot(e), h.inputSession);
+        }
+        h.refreshCompositionStatus();
+        TextView label = h.composition;
+        Runnable click = label.tap;
+        String doc = "A" + token + "Z";
+        int at = token.length() + 1;
+        if (click == null || h.voiceUndo == null || !doc.equals(e.text) || e.start != at || e.end != at) {
+            throw new AssertionError("setup " + sample + " api=" + api);
+        }
+        e.saved = doc;
+        switch (mode) {
+            case "first", "left", "position", "cached" -> e.text = substitute(doc, 1);
+            case "middle" -> {
+                int mid = 1 + token.offsetByCodePoints(0, token.codePointCount(0, token.length()) / 2);
+                int units = Character.charCount(doc.codePointAt(mid));
+                e.text = doc.substring(0, mid) + (units == 2 ? "🌟" : "替") + doc.substring(mid + units);
+            }
+            case "end" -> e.text = substitute(doc, at - 1);
+        }
+        boolean ok = mode.equals("normal");
+        String expected = ok ? "AZ" : mode.equals("dispatch") || mode.equals("lateWindow")
+                ? substitute(doc, 1) : e.text;
+        if (touch) {
+            label.touch(MotionEvent.ACTION_DOWN);
+            label.touch(MotionEvent.ACTION_UP);
+        }
+        int early = e.deletes;
+        click.run();
+        int first = e.deletes;
+        click.run();
+        boolean same = expected.equals(e.text) && e.start == (ok ? 1 : at) && e.start == e.end;
+        boolean clean = e.foreign.writes == 0 && e.foreign.deletes == 0 && "old|".equals(e.foreign.text);
+        boolean pass = e.writes == 1 && early == 0 && first == e.deletes && e.deletes == (ok ? 1 : 0)
+                && same && clean && EditorActions.validUtf16(e.text) && h.voiceUndo == null
+                && e.leftCalls <= (api >= 31 ? 1 : 2) && e.positionCalls <= (api >= 31 ? 2 : 0);
+        check(pass, "payload api=" + api + " manual=" + manual + " touch=" + touch
+                + " sample=" + sample + " mode=" + mode + " writes=" + e.writes + " deletes=" + e.deletes
+                + " exact=" + same + " clean=" + clean + " left=" + e.widestLeft + " window=" + e.widestPosition
+                + " reads=" + e.leftCalls + "/" + e.positionCalls);
+    }
+
+    private static void monitorVoiceChecks() {
+        int saved = Build.VERSION.SDK_INT;
+        for (int api : new int[]{33,36}) for (boolean newline : new boolean[]{false,true})
+                for (String change : new String[]{"same","away","back","cancel","undo","undoMove"}) {
+            Build.VERSION.SDK_INT = api;
+            WangshuIme h=subject();
+            class Observed extends Editor {
+                int starts, closes;
+                boolean beforeHold;
+                int openingSamples;
+                @Override public SurroundingText getSurroundingText(int left, int right, int flags) {
+                    if (!beforeHold) return super.getSurroundingText(left, right, flags);
+                    if (left != 0 || right != 0 || flags != 0 || ++openingSamples != 1)
+                        throw new AssertionError("unexpected opening query");
+                    return new SurroundingText("", 0, 0, start);
+                }
+                boolean valid=true;
+                @Override public boolean requestCursorUpdates(int mode, int filter) {
+                    if (mode == 0 && filter == 0) { closes++; return true; }
+                    valid &= mode == 3 && filter == 16;
+                    starts++;
+                    return super.requestCursorUpdates(mode,filter);
+                }
+            }
+            Observed e=new Observed();
+            e.text="AZ";
+            e.start=e.end=1;
+            e.ime=h;
+            h.connection=e;
+            h.positionSession=h.inputSession;
+            h.onStartInputView(h.info,false);
+            if (h.keyHandler.visiblePost==null) throw new AssertionError("setup");
+            e.beforeHold = true;
+            try {
+                h.keyHandler.visiblePost.run();
+            } finally {
+                e.beforeHold = false;
+            }
+            boolean ok=e.openingSamples==1 && e.starts==1 && e.closes==0;
+            VoiceHoldController.Token t=hold(h,newline ? VoiceHoldController.RightAction.NEWLINE
+                    : VoiceHoldController.RightAction.KEEP_TEXT);
+            OfflineVoice.Task task=h.heldVoice.task;
+            e.duringRequest=()->{
+                e.valid &= task.finishes==1 && e.writes==0;
+                if (change.equals("away") || change.equals("back"))
+                    h.onUpdateCursorAnchorInfo(new CursorAnchorInfo(2,2,-1));
+                if (!change.equals("away"))
+                    h.onUpdateCursorAnchorInfo(new CursorAnchorInfo(1,1,-1));
+            };
+            boolean cancel=change.equals("cancel");
+            h.voiceHold.up(t,1,cancel ? 10 : 220,20,700);
+            e.duringRequest=null;
+            h.voiceHold.result(t,"语音");
+            h.voiceHold.result(t,"迟到");
+            boolean commit=change.equals("same") || change.startsWith("undo");
+            String expected=commit ? (newline?"A语音\nZ":"A语音Z") : "AZ";
+            ok &= e.starts==(cancel?1:2) && e.writes==(commit?1:0) && expected.equals(e.text)
+                    && e.deletes==0 && task.finishes==(cancel?0:1);
+            if (change.startsWith("undo")) {
+                h.refreshCompositionStatus();
+                TextView label=h.composition;
+                Runnable undo=label.tap;
+                boolean down=label.touch(MotionEvent.ACTION_DOWN);
+                int pos=e.start+(change.equals("undoMove")?1:0);
+                h.onUpdateCursorAnchorInfo(new CursorAnchorInfo(pos,pos,-1));
+                boolean up=label.touch(MotionEvent.ACTION_UP);
+                if (!down && !up && undo!=null) undo.run();
+                if (undo!=null) undo.run();
+                boolean moved=change.equals("undoMove");
+                ok &= e.starts==3 && e.deletes==(moved?0:1) && e.text.equals(moved?expected:"AZ");
+            }
+            h.retireInputTarget();
+            check(ok && e.valid && e.closes==1, "monitor-voice "+api+"/"+newline+"/"+change
+                    +" starts="+e.starts+" closes="+e.closes+" writes="+e.writes+" deletes="+e.deletes);
+        }
+        Build.VERSION.SDK_INT=saved;
+    }
+
+    static void preeditAnchorChecks() {
+        for (boolean readable : new boolean[]{false, true}) {
+            for (String event : new String[]{"forward","reverse","back","caret","same","absent",
+                    "partial","composing","echo","previous","initialUnknown","snapshotOnly"}) {
+                WangshuIme h = subject();
+                int origin = switch(event) {
+                    case "echo" -> 5;
+                    case "previous" -> 2;
+                    case "initialUnknown","snapshotOnly" -> -1;
+                    default -> 6;
+                };
+                h.preeditSelection.reset(origin, origin);
+                if (event.equals("echo")) h.preeditSelection.expect(1);
+                h.preeditOwner = h.connection;
+                if (readable) h.preeditSnapshot = new SplitSelection.Snapshot("abcdefZ",6,6);
+                h.buffer.append("ni");
+                long generation = h.shownGeneration;
+                int a = 6, b = 6, c = -1;
+                switch (event) {
+                    case "forward", "back" -> { a = 2; b = 5; }
+                    case "reverse" -> { a = 5; b = 2; }
+                    case "caret", "previous" -> a = b = 2;
+                    case "absent" -> a = b = -1;
+                    case "partial" -> a = -1;
+                    case "composing" -> c = 1;
+                    case "initialUnknown" -> a = b = 3;
+                }
+                h.onUpdateCursorAnchorInfo(new CursorAnchorInfo(a,b,c));
+                if (event.equals("back")) h.onUpdateCursorAnchorInfo(new CursorAnchorInfo(6,6,-1));
+                boolean keep = event.equals("same") || event.equals("absent") || event.equals("echo")
+                        || (event.equals("snapshotOnly") && readable) || (event.equals("previous") && !readable);
+                boolean correct = keep ? "ni".contentEquals(h.buffer) && h.shownGeneration == generation
+                        : h.buffer.length()==0 && h.preeditOwner==null && h.preeditSnapshot==null && h.shownGeneration>generation;
+                check(correct && ((Editor)h.connection).writes==0,"anchor-preedit "+event+"/"+readable);
+            }
+        }
+    }
     public static void main(String[] args){
+        if (args.length == 0) preeditAnchorChecks();
+        if (args.length == 1 && args[0].equals("--payload")) {
+            voiceRangeChecks(true);
+            if (failed != 0) System.exit(1);
+            return;
+        }
+        if (args.length == 1 && (args[0].equals("--history") || args[0].equals("--single")
+                || args[0].equals("--opaque"))) {
+            if (args[0].equals("--history")) sourceChanges();
+            else independentSides(args[0].equals("--opaque"));
+            if (failed > 0) System.exit(1);
+            return;
+        }
+        if (args.length == 1 && (args[0].equals("--idle") || args[0].equals("--boundary"))) {
+            if (args[0].equals("--idle")) idleAnchors();
+            else boundaryWindows();
+            System.out.println("OBSERVED pass=" + passed + " fail=" + failed);
+            if (failed > 0) System.exit(1);
+            return;
+        }
+        if (args.length == 1 && args[0].equals("--owner-end")) {
+            finalOwnerChecks();
+            System.out.println("OWNER-END pass=" + passed + " fail=" + failed);
+            if (failed > 0) System.exit(1);
+            return;
+        }
+        if (args.length == 1 && (args[0].equals("--press-hints") || args[0].equals("--anchor-owner"))) {
+            if (args[0].equals("--press-hints")) pressNotices();
+            else transientVoiceScope("anchor");
+            System.out.println("GESTURE pass=" + passed + " fail=" + failed);
+            if (failed > 0) System.exit(1);
+            return;
+        }
+
+        if (args.length == 1 && args[0].equals("--release")) {
+            releaseChecks();
+            System.out.println("RELEASE pass="+passed+" fail="+failed);
+            if (failed>0) System.exit(1);
+            return;
+        }
+
+        if (args.length == 1 && args[0].equals("--hints")) {
+            anchorChecks();
+            System.out.println("HINTS pass="+passed+" fail="+failed);
+            if (failed>0) System.exit(1);
+            return;
+        }
+
+        if (args.length == 1 && (args[0].equals("--locations") || args[0].equals("--locations-pressure")
+                || args[0].equals("--joins"))) {
+            if (args[0].equals("--joins")) jointCases();
+            else positions(args[0].endsWith("-pressure"));
+            System.out.println("LOCATIONS pass=" + passed + " fail=" + failed);
+            if (failed > 0) System.exit(1);
+            return;
+        }
+
+        if (args.length == 1 && args[0].equals("--units")) {
+            voiceUnits();
+            System.out.println("UNITS pass=" + passed + " fail=" + failed);
+            if (failed > 0) System.exit(1);
+            return;
+        }
+        if (args.length == 1 && (args[0].equals("--target") || args[0].equals("--target-pressure"))) {
+            targetCases(args[0].endsWith("-pressure"));
+            System.out.println("TARGET pass=" + passed + " fail=" + failed);
+            if (failed > 0) System.exit(1);
+            return;
+        }
+        if (args.length == 1 && (args[0].equals("--left-context") || args[0].equals("--left-context-pressure"))) {
+            leftContext(args[0].endsWith("-pressure"));
+            System.out.println("LEFT_CONTEXT pass=" + passed + " fail=" + failed);
+            if (failed > 0) System.exit(1);
+            return;
+        }
+        if (args.length == 1 && (args[0].equals("--right") || args[0].equals("--right-pressure"))) {
+            rightContext(args[0].endsWith("-pressure"));
+            System.out.println("RIGHT pass=" + passed + " fail=" + failed);
+            if (failed > 0) System.exit(1);
+            return;
+        }
+        if (args.length == 1 && (args[0].equals("--dispatch") || args[0].equals("--dispatch-pressure"))) {
+            deliveries(args[0].endsWith("-pressure"));
+            System.out.println("DELIVERY pass=" + passed + " fail=" + failed);
+            if (failed != 0) System.exit(1);
+            return;
+        }
+        if (args.length == 1 && (args[0].equals("--suffix") || args[0].equals("--suffix-pressure")
+                || args[0].equals("--late-offset"))) {
+            suffixCases(args[0].substring(2));
+            System.out.println("SUFFIX pass=" + passed + " fail=" + failed);
+            if (failed > 0) System.exit(1);
+            return;
+        }
+        if (args.length == 1 && (args[0].equals("--final-position") || args[0].equals("--final-stale"))) {
+            if (args[0].equals("--final-position")) latePositionChecks();
+            else identicalEdges("both");
+            System.out.println("TWINS pass=" + passed + " fail=" + failed);
+            if (failed > 0) System.exit(1);
+            return;
+        }
+        if (args.length == 1 && (args[0].equals("--neighbors") || args[0].equals("--neighbor-pressure"))) {
+            repeatedEdges(args[0].equals("--neighbor-pressure"));
+            System.out.println("NEIGHBORS pass=" + passed + " fail=" + failed);
+            if (failed > 0) System.exit(1);
+            return;
+        }
+        if (args.length == 1 && args[0].equals("--edge-blind")) {
+            undoEdgeChecks(true);
+            System.out.println("BLIND pass=" + passed + " fail=" + failed);
+            if (failed > 0) System.exit(1);
+            return;
+        }
+        if (args.length == 1 && args[0].equals("--cursor-pressure")) {
+            cursorPressChecks(true);
+            System.out.println("PRESSURE pass=" + passed + " fail=" + failed);
+            if (failed > 0) System.exit(1);
+            return;
+        }
+        repeatedEdges(false);
+        latePositionChecks();
+        confirmChecks();
+        queueChecks();
+        undoEdgeChecks(false);
+        cursorPressChecks(false);
+        viewHintDispatch();
+        nestedViewSession();
+        retiringHold();
         activeBindingClick();
         toolbarReplacement();
         beforeToolbarCapture();
@@ -1079,10 +3729,28 @@ public final class WangshuIme extends VoiceContext {
         nestedVoiceScope();
         voiceNoticeRaces();
         reusedHold();
-        ownership();startRaces();snapshots();toolbar();gestures();commitFaults();additionalRaces();System.out.println("RESULT pass="+passed+" fail="+failed+"; synthetic host only, Android/Chrome/microphone NOT_RUN");if(failed>0)System.exit(1);}
+        ownership();startRaces();snapshots();toolbar();gestures();commitFaults();additionalRaces();
+        voiceSurfaceChecks();
+        voiceRangeChecks(false);
+        for (boolean toolbar : new boolean[]{false, true}) {
+            WangshuIme service = subject();
+            if (toolbar) service.startVoice();
+            else hold(service, VoiceHoldController.RightAction.KEEP_TEXT);
+            OfflineVoice.Task capture = toolbar ? service.offlineTask : service.heldVoice.task;
+            service.visibleForVoice = false;
+            capture.listener.partial("late");
+            capture.listener.captureWarning();
+            capture.listener.result("late");
+            check(capture.cancels == 1 && service.lastToast.contains("麦克风指示")
+                            && service.voiceReview == null && ((Editor) service.connection).writes == 0,
+                    "hidden release warning without text toolbar=" + toolbar);
+        }
+        monitorVoiceChecks();
+        System.out.println("RESULT pass="+passed+" fail="+failed+"; synthetic host only, Android/Chrome/microphone NOT_RUN");if(failed>0)System.exit(1);}
 }
 class VoiceContext {
     public void onViewClicked(boolean changed) {}
+    public void onUpdateCursorAnchorInfo(WangshuIme.CursorAnchorInfo info) {}
     Runnable onViewStart;
     public void onStartInputView(WangshuIme.EditorInfo info, boolean restarting) {
         if (onViewStart != null) onViewStart.run();

@@ -47,12 +47,8 @@ std::vector<Engine::CompletionWord> Engine::completionWords(
     return words;
 }
 
-std::vector<Candidate> Engine::completeChinese(
-        std::u16string_view line,std::u16string_view after,size_t limit,size_t minimumPrefix) const{
-    size_t length=0;
-    while(length<line.size()&&length<maxCompletionWordLength-1&&
-            local_prediction::han(line[line.size()-length-1]))++length;
-    if(length<2||!chineseCompletions_)return {};
+const Engine::CompletionIndex* Engine::completionIndex() const {
+    if (!chineseCompletions_) return nullptr;
     auto& index=*chineseCompletions_;
     // Build once in the prediction caller. Ordinary lookup never waits for this index.
     std::call_once(index.initialized,[&]{
@@ -62,6 +58,18 @@ std::vector<Candidate> Engine::completeChinese(
             // Completion is optional. Preserve the base dictionary for this session.
         }
     });
+    return &index;
+}
+
+std::vector<Candidate> Engine::completeChinese(
+        std::u16string_view line,std::u16string_view after,size_t limit,size_t minimumPrefix) const{
+    size_t length=0;
+    while(length<line.size()&&length<maxCompletionWordLength-1&&
+            local_prediction::han(line[line.size()-length-1]))++length;
+    if (length < 2) return {};
+    const auto* table = completionIndex();
+    if (!table) return {};
+    const auto& index = *table;
     while(!after.empty()&&local_prediction::separator(after.front()))after.remove_prefix(1);
     for(;length>=minimumPrefix;--length){
         const auto prefix=line.substr(line.size()-length);
@@ -517,20 +525,310 @@ std::vector<Candidate> Engine::predict(const std::string& before,const std::stri
     std::vector<Candidate> out;for(const auto& value:local_prediction::suggest(left,right,english,limit,&matchedExample))
         out.push_back({utf8(value.suffix),"本地例句 #"+std::to_string(value.row)+(value.sentence?" · 整句":" · 下一词"),static_cast<int>(value.matched)});
     if(!out.empty()||matchedExample)return out;
-    auto context=english?context_prediction::english(line,right,limit):context_prediction::chinese(line,right,limit);
+    auto context=english?context_prediction::english(line,right,limit,!numericPanel):context_prediction::chinese(line,right,limit);
     for(const auto& value:context)
         out.push_back({utf8(value.suffix),value.partial?"语料补全":"语料下一词",value.count});
     if(out.empty()&&!english)return completeChinese(line,right,limit);
     return out;
 }
 
+// Exact strings of 2 to 4 BMP Han code units fit in an unsigned 64-bit key.
+// The data are sorted; no allocation or disk access on the typing path.
+namespace han_evidence {
+struct Evidence {
+    uint64_t key;
+    char16_t token[5];
+    uint16_t count;
+};
+
+#include "han_evidence.inc"
+
+static uint64_t pack(std::u16string_view text) {
+    uint64_t key = 0;
+    for (char16_t c : text) key = (key << 16) | static_cast<uint64_t>(c);
+    return key;
+}
+
+template<size_t N>
+static const Evidence* first(const Evidence (&table)[N], uint64_t key) {
+    const auto* it = std::lower_bound(std::begin(table), std::end(table), key,
+        [](const Evidence& row, uint64_t value) { return row.key < value; });
+    return it != std::end(table) && it->key == key ? it : nullptr;
+}
+
+static const Evidence* lookupGap(std::u16string_view left, std::u16string_view right) {
+    if (left.size() < 2 || right.size() < 2) return nullptr;
+    const uint64_t key = (pack(left.substr(left.size()-2)) << 32) | pack(right.substr(0,2));
+    return first(gaps, key);
+}
+
+static const Evidence* next(std::u16string_view left) {
+    for (size_t n = std::min<size_t>(4,left.size()); n >= 2; --n) {
+        const auto* entry = first(followers,pack(left.substr(left.size()-n)));
+        if (entry) return entry;
+    }
+    return nullptr;
+}
+}  // namespace han_evidence
+
+// Query the same immutable index used for completion. This runs only on
+// the prediction worker. A literal Han / Han boundary is not by itself
+// evidence that the user intended a word between the two sides.
+std::vector<Candidate> Engine::chineseAtCaret(
+        std::u16string_view left, std::u16string_view right) const {
+    namespace lp = local_prediction;
+    namespace cp = context_prediction;
+    if (left.size() < 2 || right.empty() || right.size() > 256) return {};
+    const bool title = right.front() == u'：';
+    if (title) right.remove_prefix(1);
+    if (right.empty() || !lp::han(right.front())) return {};
+    // Don't make ':' or arbitrary Han a separator in the generic matcher.
+    // Check the whole original left line, not a cropped last token.
+    const auto line = lp::eligibleLine(left, {}, 4);
+    if (line.size() < 2 || !lp::han(line.back()) || !lp::han(line[line.size()-2])) return {};
+    const auto prose = [](char16_t c) {
+        return lp::han(c) || std::u16string_view(u" ，。！？；、…").find(c) != std::u16string_view::npos;
+    };
+    if (!std::all_of(line.begin(), line.end(), prose) ||
+        !std::all_of(right.begin(), right.end(), prose)) return {};
+    size_t l = 0, r = 0;
+    while (l < line.size() && lp::han(line[line.size()-1-l])) ++l;
+    while (r < right.size() && lp::han(right[r])) ++r;
+    if (title && r < 2) return {};
+    const auto preceding = line.substr(line.size()-l);
+    const auto following = right.substr(0,r);
+    const auto* index = completionIndex();
+    if (!index || index->words.empty()) return {};
+    const auto& words = index->words;
+    auto first = [&](std::u16string_view key) {
+        return std::lower_bound(words.begin(), words.end(), key,
+                [](const CompletionWord& item, std::u16string_view value) {
+                    return std::u16string_view(item.text) < value;
+                });
+    };
+    auto present = [&](std::u16string_view key) {
+        auto it = first(key);
+        return it != words.end() && it->text == key;
+    };
+    auto overlaps = [&](std::u16string_view suffix) {
+        if (suffix.empty()) return true;
+        if (lp::duplicate(suffix, following)) return true;
+        for (size_t n = 1; n <= std::min(suffix.size(), following.size()); ++n)
+            if (suffix.substr(suffix.size()-n) == following.substr(0,n)) return true;
+        return false;
+    };
+    // Also check a putative right flank. A short suffix matching
+    // the beginning of a longer word does not attest a missing letter.
+    auto joined = [&](std::u16string_view a, std::u16string_view b) {
+        for (size_t i = 1; i <= std::min(a.size(),maxCompletionWordLength-1); ++i) {
+            std::u16string key(a.substr(a.size()-i));
+            for (size_t j = 0; j < b.size() && key.size() < maxCompletionWordLength; ++j) {
+                key += b[j];
+                if (present(key)) return true;
+            }
+        }
+        return false;
+    };
+    auto intact = [&](size_t n) {
+        return n == r || !joined(following.substr(0,n), following.substr(n));
+    };
+    // Silence the entire list if a known word is already present.
+    if (joined(preceding, following)) return {};
+    for (size_t i = 2; i <= std::min<size_t>(l,6); ++i) {
+        std::vector<cp::Result> options;
+        cp::fromContext(cp::chineseContexts, preceding.substr(l-i), {}, {}, false, 12, options);
+        for (const auto& row : options)
+            if (cp::startsWith(following,row.suffix)) return {};
+    }
+    if (title) {
+        // A Chinese section label can precede a subtitle. Offer actual
+        // completions only and never carry over an example or a next word.
+        for (size_t n = 2; n <= std::min(l,r); ++n)
+            if (preceding.substr(l-n) == following.substr(0,n)) return {};
+        std::vector<Candidate> result;
+        auto add = [&](const std::u16string& value, const char* origin, int score) {
+            if (result.size() == 4 || overlaps(value)) return;
+            auto text = utf8(value);
+            if (std::none_of(result.begin(), result.end(), [&](const Candidate& candidate) {
+                return text == candidate.text;
+            })) result.push_back({std::move(text), origin, score});
+        };
+        for (const auto& candidate : cp::chinese(preceding, {}, 4, cp::ChineseGroup::Completion))
+            add(candidate.suffix, "语料补全", candidate.count);
+        for (const auto& candidate : completeChinese(preceding, {}, 4, 2))
+            add(utf16(candidate.text), "词典补全", candidate.score);
+        return result;
+    }
+
+    // A single missing Han within one dictionary entry. Require at least
+    // three observed characters, both flanks, and a unique insertion.
+    // Otherwise require a complete right-hand word attested after the
+    // completed left word. Neither route consumes any host characters.
+    std::u16string gap;
+    size_t support = 0;
+    bool ambiguous = false;
+    auto propose = [&](std::u16string_view text, size_t strength) {
+        if (strength < support || overlaps(text)) return;
+        if (strength == support) {
+            if (text != gap) ambiguous = true;
+        } else {
+            gap.assign(text);
+            support = strength;
+            ambiguous = false;
+        }
+    };
+    for (size_t i = std::min(l,maxCompletionWordLength-1); i > 0; --i) {
+        const auto head = preceding.substr(l-i);
+        auto it = first(head);
+        if (static_cast<size_t>(words.end()-it) > maxCompletionMatches &&
+                cp::startsWith(it[maxCompletionMatches].text,head)) return {};
+        for (; it != words.end() && cp::startsWith(it->text,head); ++it) {
+            const auto tail = std::u16string_view(it->text).substr(i);
+            if (tail.empty()) continue;
+            if (tail.size() >= 2 && it->text.size() >= 4 &&
+                    cp::startsWith(following,tail.substr(1)) && intact(tail.size()-1))
+                propose(tail.substr(0,1),it->text.size()-1);
+            if (tail.size() != 1 || r < 2) continue;
+            for (const auto& neighbor : cp::chinese(it->text, {}, 12, cp::ChineseGroup::NextWord)) {
+                if (neighbor.suffix.size() >= 2 && cp::startsWith(following,neighbor.suffix) &&
+                        intact(neighbor.suffix.size()))
+                    propose(tail,i+neighbor.suffix.size());
+            }
+        }
+    }
+    if (ambiguous) return {};
+    if (!gap.empty()) return {{utf8(gap), "词典补全", static_cast<int>(support)}};
+
+    // Only fill a vacant lane. Do not reinterpret an existing one-character
+    // suggestion, including an uncommon reading between two known words.
+    const bool rightWord = r >= 2 && present(following.substr(0,2)) && intact(2);
+    bool closedLeft = false;
+    if (rightWord) {
+        for (size_t n = 2; n <= std::min(l,maxCompletionWordLength); ++n) {
+            if (present(preceding.substr(l-n))) {
+                closedLeft = true;
+                break;
+            }
+        }
+    }
+    if (rightWord && !closedLeft) {
+        // Complete a long unfinished word before an intact neighbor.
+        for (size_t i = std::min(l,maxCompletionWordLength-1); i >= 3; --i) {
+            const auto head = preceding.substr(l-i);
+            auto it = first(head);
+            if (static_cast<size_t>(words.end()-it) > maxCompletionMatches &&
+                    cp::startsWith(it[maxCompletionMatches].text,head)) return {};
+            for (; it != words.end() && cp::startsWith(it->text,head); ++it) {
+                const auto tail = std::u16string_view(it->text).substr(i);
+                if (tail.size() == 1 && tail.front() != preceding.back())
+                    propose(tail,i+2);
+            }
+            if (ambiguous) return {};
+            if (!gap.empty()) return {{utf8(gap), "词典补全", static_cast<int>(support)}};
+        }
+    }
+
+    // A two-sided corpus match must be witnessed in the same Han run.
+    // Never fabricate a phrase by joining unrelated left/right counts.
+    auto repeated = [&](std::u16string_view insertion) {
+        return insertion.size() <= l &&
+            preceding.substr(l-insertion.size()) == insertion;
+    };
+    if (r >= 2 && intact(2) && !closedLeft) {
+        const auto* row = han_evidence::lookupGap(preceding,following);
+        if (row && row->count >= 3) {
+            const std::u16string_view token(row->token);
+            // A prefix and suffix alone cannot license inserting a
+            // free-standing word. Require an actual lexical join.
+            if (!overlaps(token) && !repeated(token) &&
+                    token.find_first_of(u"不没无别莫未非否勿") == std::u16string_view::npos &&
+                    (joined(preceding,token) || joined(token,following)))
+                return {{utf8(row->token), "语料补全", row->count}};
+        }
+    }
+
+    // The missing unit can itself contain several characters. Require
+    // two chars on the left, an intact right flank and a unique best fill.
+    for (size_t i = std::min(l,maxCompletionWordLength-3); i >= 2; --i) {
+        const auto head = preceding.substr(l-i);
+        auto it = first(head);
+        if (static_cast<size_t>(words.end()-it) > maxCompletionMatches &&
+                cp::startsWith(it[maxCompletionMatches].text,head)) return {};
+        for (; it != words.end() && cp::startsWith(it->text,head); ++it) {
+            const auto tail = std::u16string_view(it->text).substr(i);
+            for (size_t width = 2; width <= 3 && width < tail.size(); ++width) {
+                const auto flank = tail.substr(width);
+                if (!cp::startsWith(following,flank) || !intact(flank.size())) continue;
+                // A single leading character of longer prose is too weak.
+                if (flank.size() == 1 && r != 1) continue;
+                if (!repeated(tail.substr(0,width))) propose(tail.substr(0,width),i+flank.size());
+            }
+        }
+    }
+    if (gap.empty() || ambiguous) return {};
+    return {{utf8(gap), "词典补全", static_cast<int>(support)}};
+}
+
+// Use only unoccupied positions. Keep the original top three unchanged.
+// Corpus frequency and the example match length are not comparable.
+static std::vector<Candidate> enrichChineseExamples(
+        std::u16string_view before, std::vector<Candidate> baseline) {
+    namespace lp = local_prediction;
+    namespace cp = context_prediction;
+    if (baseline.size() >= 4 || before.size() < 2 ||
+        !std::all_of(before.begin(),before.end(),lp::han)) return baseline;
+    // A mixed-language example or a partially typed unit keeps its exact
+    // behavior. Require the end of a complete unit in the matching row.
+    const auto matched = lp::suggest(before,{},false,4);
+    if (matched.size() != baseline.size() || matched.empty() || matched.front().sentence) return baseline;
+    for (const auto& item : matched) {
+        if (lp::examples()[item.row-1].language != 0) return baseline;
+        const auto& row = lp::exampleIndex().rows[item.row-1];
+        const auto typed = before.substr(before.size()-item.matched);
+        const auto sentence = std::u16string_view(row.text);
+        // Reject ambiguous unit boundaries even if another occurrence
+        // of the same characters in this example ends at a boundary.
+        bool aligned = false;
+        for (size_t start : row.offsets) {
+            const size_t end = start+typed.size();
+            if (end >= sentence.size() || sentence.substr(start,typed.size()) != typed ||
+                    !cp::startsWith(sentence.substr(end),item.suffix)) continue;
+            if (!std::binary_search(row.offsets.begin(),row.offsets.end(),end)) return baseline;
+            aligned = true;
+        }
+        if (!aligned) return baseline;
+    }
+    const auto options = cp::chinese(before,{},12,cp::ChineseGroup::NextWord);
+    std::vector<Candidate> extra;
+    for (const auto& item : options) {
+        if (extra.size() == 2 || baseline.size()+extra.size() == 4) break;
+        auto text = utf8(item.suffix);
+        if (std::any_of(baseline.begin(),baseline.end(),[&](const Candidate& c) {return c.text==text;}))
+            continue;
+        extra.push_back({std::move(text),"语料下一词",item.count});
+    }
+    baseline.insert(baseline.end(),extra.begin(),extra.end());
+    return baseline;
+}
+
 std::vector<Candidate> Engine::predictForDisplay(const std::string& before,const std::string& after,
                                                 bool english,bool numericPanel) const{
     constexpr size_t laneLimit=4;
     auto baseline=predict(before,after,english,laneLimit,numericPanel);
-    // Preserve the existing example, English, numeric and suppressed-result
-    // routes. They must not silently acquire a different interpretation.
-    if(english||numericPanel||baseline.empty())return baseline;
+    if (english || numericPanel) return baseline;
+    if (baseline.empty()) {
+        // Only the two bounded Chinese caret cases may supply a gap. A
+        // previous refusal in any other route remains a refusal.
+        if (after.empty() || before.size() > 131072 || after.size() > 1024) return {};
+        const auto beforeText = utf16(before), afterText = utf16(after);
+        if (utf8(beforeText) != before || utf8(afterText) != after ||
+                beforeText.size() > 32768 || afterText.empty() ||
+                (afterText.front() != u'：' && !local_prediction::han(afterText.front()))) return {};
+        return chineseAtCaret(beforeText,afterText);
+    }
+    if (after.empty() && baseline.size() < laneLimit &&
+            baseline.front().annotation.rfind("本地例句 #",0) == 0)
+        return enrichChineseExamples(utf16(before),std::move(baseline));
     auto isCompletion=[](const Candidate& c){
         return c.annotation=="语料补全"||c.annotation=="词典补全";
     };
@@ -562,6 +860,26 @@ std::vector<Candidate> Engine::predictForDisplay(const std::string& before,const
         // for legacy queries, but do not inject weak one-character matches
         // into an already meaningful next-word list.
         for(auto& value:completeChinese(line,right,laneLimit,2))add(completions,std::move(value));
+    }
+    // Preserve all existing choices. A supplemental association can
+    // populate the second lane. Once four positions are in use, leave
+    // the remaining capacity for the existing asynchronous model.
+    if (after.empty() && !completions.empty() && line.size() >= 2 &&
+            completions.size()+nextWords.size() < laneLimit &&
+            std::all_of(line.begin(), line.end(), local_prediction::han)) {
+        const auto* evidence = han_evidence::next(line);
+        if (evidence) {
+            const uint64_t key = evidence->key;
+            for (const auto* row = evidence;
+                    row != std::end(han_evidence::followers) && row->key == key; ++row) {
+                if (completions.size()+nextWords.size() >= laneLimit) break;
+                const std::u16string_view value(row->token);
+                if (line.size() >= value.size() && line.substr(line.size()-value.size()) == value)
+                    continue;
+                if (nextWords.empty() && completions.size() >= 3 && row->count < 4) continue;
+                add(nextWords, {utf8(row->token), "语料下一词", row->count});
+            }
+        }
     }
     if(completions.empty()||nextWords.empty())return baseline;
     // Both types are visible in one candidate flow without sacrificing the

@@ -43,6 +43,55 @@ bool record(const ClipboardStore& store,const std::string& value,std::uint64_t n
     return store.record([&]{return std::optional<std::string>(value);},now);
 }
 
+// A backup restores text and metadata. An old panel must never become
+// current again after the referenced entry was removed from this store.
+void restoredItemChecks(const fs::path& folder) {
+    const auto path=(folder/L"identity.dat").wstring();
+    const auto backup=(folder/L"identity.wsc").wstring();
+    ClipboardStore writer(path,TestCodec),reader(path,TestCodec);
+    writer.configure("",true,7,Now);
+    const std::string text=u8"恢复 A e\u0301 \U0001f469\U0001f3fd\u200d\U0001f4bb";
+    check(record(writer,text,Now),"identity seed");
+    const auto original=reader.read(Now).items.front();
+    writer.pin(reader.read(Now).revision,original.id,true,Now+1);
+    check(reader.currentForEdit(original,Now+1),"pin does not retire the selected entry");
+    check(record(writer,"neighbor",Now+2),"identity neighbor seed");
+    const auto before=reader.read(Now+2);
+    const auto neighbor=before.items.at(1);
+    writer.exportBackup(backup,before.revision,Now+2);
+    const auto source=readBytes(backup);
+    auto same=writer.previewBackup(backup,Now+2);
+    writer.restoreBackup(same,Now+2);
+    check(same.conflicts==2&&same.added==0&&reader.read(Now+2).revision==before.revision,
+          "duplicate-only merge preserves active identifiers and revision");
+    writer.remove(before.revision,original.id,Now+3);
+    check(!reader.currentForEdit(original,Now+3),"an erased entry cannot be inserted");
+    auto merge=writer.previewBackup(backup,Now+4);
+    check(merge.added==1&&merge.conflicts==1&&!reader.currentForEdit(original,Now+4),
+          "preview leaves the retired candidate invalid");
+    writer.restoreBackup(merge,Now+4);
+    const auto fresh=reader.read(Now+4);
+    check(fresh.items.size()==2&&fresh.items.front().text==text&&fresh.items.front().pinned
+          &&fresh.items.front().copiedAt==Now&&fresh.retentionDays==7&&fresh.recording,
+          "reopening preserves restored text, timestamp, pin and destination options");
+    check(reader.currentForEdit(neighbor,Now+4)&&reader.currentForEdit(fresh.items.front(),Now+4),
+          "retained and newly displayed entries remain usable");
+    check(!reader.currentForEdit(original,Now+4)&&fresh.items.front().id!=original.id,
+          "restoring a removed item cannot revive its old edit token");
+    check(rejected([&]{writer.remove(fresh.revision,original.id,Now+4);}),
+          "a retired identifier cannot remove the new entry even with a fresh revision");
+    writer.clear(fresh.revision,true,Now+5);
+    auto again=reader.previewBackup(backup,Now+5);
+    writer.restoreBackup(again,Now+5);
+    const auto latest=reader.read(Now+5);
+    check(latest.items.size()==2&&!reader.currentForEdit(original,Now+5)
+          &&!reader.currentForEdit(fresh.items.front(),Now+5)&&!reader.currentForEdit(neighbor,Now+5),
+          "clear and restore cannot revive either previous generation");
+    check(reader.currentForEdit(latest.items.front(),Now+5)
+          &&reader.currentForEdit(latest.items.back(),Now+5)&&readBytes(backup)==source,
+          "repeated restore leaves both new entries usable and the backup unchanged");
+}
+
 void tests(const fs::path& folder) {
     const auto path=(folder/L"history.dat").wstring();
     ClipboardStore first(path,TestCodec),second(path,TestCodec);
@@ -198,6 +247,7 @@ int main(int argc,char** argv) {
         if(root.root_name()!=L"E:")return 2;
         if(argc==2){
             tests(root);
+            restoredItemChecks(root);
             std::cout<<"PASS "<<checks<<" clipboard file-transaction assertions\n";
             return 0;
         }

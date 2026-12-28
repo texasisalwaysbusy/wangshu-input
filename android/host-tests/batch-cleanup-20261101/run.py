@@ -25,17 +25,33 @@ def extract(prefix, text=text):
 methods = '\n'.join(extract(p) for p in [
     'public boolean insert(Object candidate,',
     'private static final class SplitOwner ', 'public Object splitOwner()',
-    'public boolean splitCurrent(', 'public SplitSelection.Snapshot snapshotSplit(',
-    'public boolean replaceSplit(', 'private SplitSelection.Snapshot snapshotFrom(',
+    'public boolean splitCurrent(', 'private boolean splitFieldCurrent(', 'public SplitSelection.Snapshot snapshotSplit(',
+    'private boolean ownedTokenSelected(', 'public boolean replaceSplit(', 'private SplitSelection.Snapshot snapshotFrom(',
     'private static SplitSelection.Snapshot connectionSnapshot(',
     'static SplitSelection.Snapshot connectionSnapshot(InputConnection editor){'] +
-    [name for name in ('private SplitSelection.Snapshot writableSnapshot(', 'private boolean hostReportsComposing(')
+    [name for name in ('private SplitSelection.Snapshot writableSnapshot(', 'private boolean hostReportsComposing(', 'private static boolean voiceComposingSpan(')
      if name in text]).replace('android.icu.text.BreakIterator', 'java.text.BreakIterator')
 editor_actions = src / 'EditorActions.java'
-valid_utf16 = extract('static boolean validUtf16(', editor_actions.read_text(encoding='utf-8'))
+editor_text = editor_actions.read_text(encoding='utf-8')
+valid_utf16 = extract('static boolean validUtf16(', editor_text)
+for signature in ('static boolean hasComposition(', 'boolean unchangedForDeletion(', 'long readMark(', 'boolean unchangedSinceRead(',
+                  'BooleanSupplier trackReplacement(',
+                  'static boolean matchesReplacement('):
+    valid_utf16 += '\n' + extract(signature, editor_text)
 template = Path(__file__).with_name('BatchCleanupChecks.java.in').read_text()
 assert template.count('/* ACTUAL_OWNER_METHODS */') == 1
 out.mkdir(parents=True, exist_ok=True)
+# Share the existing editor-boundary platform stubs.
+import ast
+platform = Path(__file__).parent.parent / 'editor-boundary-20261103' / 'run.py'
+tree = ast.parse(platform.read_text(encoding='utf-8'))
+stubs = ast.literal_eval(next(n.value for n in tree.body if isinstance(n, ast.Assign)
+                         and any(isinstance(t, ast.Name) and t.id == 'stubs' for t in n.targets)))
+boundaries = []
+for key in ('android/os/Build.java', 'android/view/inputmethod/SurroundingText.java'):
+    stub = out / Path(key).name
+    stub.write_text(stubs[key], encoding='utf-8')
+    boundaries.append(str(stub))
 java = out / 'BatchCleanupChecks.java'
 java.write_text(template.replace('/* ACTUAL_OWNER_METHODS */', methods)
                 .replace('/* ACTUAL_UTF16_CHECK */', valid_utf16), encoding='utf-8')
@@ -49,11 +65,11 @@ public interface Spanned extends CharSequence {
 ''', encoding='utf-8')
 classes = out / 'classes'
 classes.mkdir(exist_ok=True)
-sources = [src / 'SplitSelection.java', ime, editor_actions, Path(__file__), Path(__file__).with_name('BatchCleanupChecks.java.in')]
+sources = [platform, src / 'SplitSelection.java', ime, editor_actions, Path(__file__), Path(__file__).with_name('BatchCleanupChecks.java.in')]
 receipt = {'scope': 'Extracted production adapter and actual SplitSelection, synthetic host only; Android NOT_RUN',
            'sha256': {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in sources}}
 (out / 'source-receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
-compile_cmd = ['java', '-XX:-UsePerfData', 'com.sun.tools.javac.Main', '-proc:none', '-d', str(classes), str(src / 'SplitSelection.java'), str(java), str(span)]
+compile_cmd = ['java', '-XX:-UsePerfData', 'com.sun.tools.javac.Main', '-proc:none', '-d', str(classes), str(src / 'SplitSelection.java'), str(java), str(span), *boundaries]
 compiled = subprocess.run(compile_cmd)
 if compiled.returncode:
     sys.exit(compiled.returncode)

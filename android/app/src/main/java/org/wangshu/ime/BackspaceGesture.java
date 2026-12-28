@@ -1,6 +1,7 @@
 package org.wangshu.ime;
 
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 /** Original owner-thread state machine. Host deletes one visible grapheme, never UTF-16 units. */
 public final class BackspaceGesture {
@@ -9,6 +10,9 @@ public final class BackspaceGesture {
     public interface Host {
         default BooleanSupplier captureTarget() { return () -> true; }
         DeleteResult deleteOne(long session);
+        default Supplier<DeleteResult> captureFirstDelete(long session, BooleanSupplier target) {
+            return () -> deleteOne(session);
+        }
         /** Validate unchanged editor/session and a collapsed, bounded snapshot before deleting. */
         boolean deleteBeforeCaret(long session);
         void preview(boolean armed);
@@ -17,12 +21,36 @@ public final class BackspaceGesture {
         public final boolean deleted,newline;
         final String textAfter;
         final int caretAfter;
+        final long noticeBeforeEdit;
+        final BooleanSupplier completion;
+        private final Supplier<DeleteResult> continuePending;
 
         public DeleteResult(boolean changed, boolean line) {
             this(changed, line, null, -1);
         }
 
         DeleteResult(boolean changed, boolean line, String text, int caret) {
+            this(changed, line, text, caret, -1);
+        }
+
+        DeleteResult(boolean changed, boolean line, String text, int caret, long notice) {
+            this(changed, line, text, caret, notice, () -> true);
+        }
+
+        DeleteResult(boolean changed, boolean line, String text, int caret, long notice,
+                     BooleanSupplier completion) {
+            this(changed, line, text, caret, notice, completion, null);
+        }
+
+        static DeleteResult pending(Supplier<DeleteResult> next) {
+            return new DeleteResult(true, false, null, -1, -1, () -> true, next);
+        }
+
+        private DeleteResult(boolean changed, boolean line, String text, int caret,
+                             long notice, BooleanSupplier completion, Supplier<DeleteResult> next) {
+            this.completion = completion;
+            noticeBeforeEdit = notice;
+            continuePending = next;
             deleted = changed;
             newline = line;
             textAfter = text;
@@ -38,6 +66,8 @@ public final class BackspaceGesture {
     private boolean previewActive;private long previewOwner=-1;
     private BooleanSupplier pressedTarget;
     private Handle pending;
+    // Held only from down to the first tap/repeat, or cancellation.
+    private Supplier<DeleteResult> firstDelete;
     // Keep only the last verified result for this press. A new timer or
     // preview must not adopt an editor position it happens to find later.
     private DeleteResult lastRepeat;
@@ -68,7 +98,13 @@ public final class BackspaceGesture {
         try { field=host.captureTarget(); }
         catch (RuntimeException unavailable) { cancel(token);return -1; }
         if (!current(token,id)) return -1;
+        Supplier<DeleteResult> first;
+        try { first = host.captureFirstDelete(session, field); }
+        catch (RuntimeException unavailable) { cancel(token); return -1; }
+        if (!current(token,id)) return -1;
+        if (first == null) { cancel(token); return -1; }
         pressedTarget=field;
+        firstDelete=first;
         schedule(holdMillis,token);return token;
     }
     private boolean current(long token,int id){return bound&&token==generation&&pointer==id&&phase!=Phase.IDLE;}
@@ -94,7 +130,15 @@ public final class BackspaceGesture {
         DeleteResult result;
         deletingToken = token;
         try {
-            result = host.deleteOne(session);
+            Supplier<DeleteResult> first = firstDelete;
+            firstDelete = null;
+            if (first != null) {
+                result = first.get();
+            } else if (lastRepeat != null && lastRepeat.continuePending != null) {
+                result = lastRepeat.continuePending.get();
+            } else {
+                result = host.deleteOne(session);
+            }
         } finally {
             if (deletingToken == token) deletingToken = -1;
         }
@@ -129,11 +173,14 @@ public final class BackspaceGesture {
             // Preserve the host's preview snapshot until its one release action.
             // Invalidate timers first; only then clear the preview and its text.
             lastRepeat = null;
+            firstDelete = null;
             stopTimer();phase=Phase.IDLE;pressedTarget=null;generation++;
             try{if(bound&&session==input)host.deleteBeforeCaret(input);}finally{clearPreview(token);}
             return;
         }
-        cancel();if(bound&&session==input&&tap&&!deleted)host.deleteOne(input);
+        Supplier<DeleteResult> first = firstDelete;
+        cancel();
+        if (bound && session == input && tap && !deleted && first != null) first.get();
     }
     public void cancel(long token){thread();if(token==generation)cancel();}
     public void cancel() {
@@ -143,6 +190,7 @@ public final class BackspaceGesture {
         long owner = previewOwner;
         phase = Phase.IDLE;
         pressedTarget = null;
+        firstDelete = null;
         generation++;
         clearPreview(owner);
     }

@@ -174,6 +174,65 @@ inline std::int64_t sportNumber(std::wstring text) {
 
 // Same explicit contexts as Android VoiceNumberFormat. Uncertain forms and
 // existing punctuation are preserved.
+inline size_t classifierLink(std::wstring_view text, size_t at) {
+    if (text.substr(at, 2) == L"接着") return 2;
+    return at < text.size() && std::wstring_view(L"接比又").find(text[at]) != std::wstring_view::npos ? 1 : 0;
+}
+
+// Keep lexical 一 in classifier phrases. A direction alone can also be
+// the end of a verb or location (剩下, 桌上), followed by a real count.
+inline bool lexicalOne(std::wstring_view text, size_t start) {
+    const wchar_t unit = text[start + 1];
+    if (unit != L'个' && unit != L'件') return false;
+    const auto has = [](std::wstring_view set, wchar_t c) { return set.find(c) != set.npos; };
+    size_t left = start;
+    while (left && (text[left - 1] == L' ' || text[left - 1] == L'\t')) --left;
+    const wchar_t previous = left ? text[left - 1] : L'\0';
+    const size_t end = start + 2;
+    // Before a pause, 红色的一个 is a count. A following noun can form 的一个样品.
+    if (previous == L'的' && end < text.size() && text[end] >= L'\u4e00' && text[end] <= L'\u9fff')
+        return true;
+    if (has(L"每任同另这那哪某第逐又", previous) || (left >= 2 && text.substr(left - 2, 2) == L"没有"))
+        return true;
+    if (has(L"上下前后", previous)) {
+        if (left == 1) return true;
+        const wchar_t cue = text[left - 2];
+        if (has(L" \t\r\n，。！？：、；,;:!?“‘（(", cue)) return true;
+        if (text.substr(left - 2, 2) == L"最后" || text.substr(left - 2, 2) == L"最前") return true;
+        if (has(L"把与和同跟比从到是的或及", cue)
+                || has(L"看读听说查选等播讲谈念翻跳转轮挑问论", cue)) return true;
+    }
+
+    if (end < text.size() && text[end] == unit) {
+        // The second classifier can start a noun (个人, 件号, 件数).
+        if (end + 1 >= text.size()) return true;
+        const wchar_t tail = text[end + 1];
+        if (unit == L'个') return !has(L"人性体案别税例股", tail);
+        if (tail == L'数') {
+            // A result or aspect after 数 makes it a verb (一件件数清).
+            return end + 2 >= text.size() || has(L"清完好过着到出一，。！？、,.!?", text[end + 2]);
+        }
+        return !has(L"号重价码名型", tail);
+    }
+    const size_t next = end + classifierLink(text, end);
+    if (next + 1 < text.size() && text[next] == L'一' && text[next + 1] == unit) return true;
+    size_t prior = start;
+    if (prior >= 2 && text.substr(prior - 2, 2) == L"接着") prior -= 2;
+    else if (prior && classifierLink(text, prior - 1) == 1) --prior;
+    if (prior >= 2 && text[prior - 2] == L'一' && text[prior - 1] == unit
+            && (prior == 2 || (!numberCharacter(text[prior - 3]) && text[prior - 3] != L'两'))) return true;
+
+    if (text.substr(end, 2) == L"不落" || (end + 1 < text.size()
+            && has(L"也都", text[end]) && has(L"别不没未无", text[end + 1]))) return true;
+    if (text.substr(end, 1) == L"在" && (!left || has(L"，,。！？!?；;：:、", previous))) return true;
+    if (previous == L'是' || previous == L'有') {
+        const auto hint = text.substr(end, 2);
+        if (text.substr(end, 1) == L"很" || hint == L"非常" || text.substr(end, 1) == L"挺"
+                || hint == L"比较" || hint == L"值得") return true;
+    }
+    return false;
+}
+
 inline std::wstring numbers(const std::wstring& text) {
     if (text.size()>8192) return text;
     static const std::wstring digitClass=L"0-9零〇一二三四五六七八九";
@@ -241,6 +300,7 @@ inline std::wstring numbers(const std::wstring& text) {
         if (!match[2].matched&&asciiDigits(whole)) return match.str();
         const bool negative=whole.front()==L'负';
         if (embeddedQuantity(percentages,start,negative)) return match.str();
+        if (!match[2].matched && whole == L"一" && lexicalOne(percentages, start)) return match.str();
         const auto value=integer(std::wstring_view(whole).substr(negative?1:0));
         if (value<0||(!value&&!match[2].matched&&!negative)) return match.str();
         return (negative?L"-":L"")+std::to_wstring(value)+

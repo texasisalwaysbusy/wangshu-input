@@ -53,22 +53,48 @@ public class RenderChecks extends Base {
      void request(){requests++;}
      void selectionChanged(int a,int b,boolean composing,boolean refresh){if(refresh)request();}
  } Association mathAssociation,phraseAssociation;
- static final class VoiceUndo {boolean atCaret(int a,int b){return false;}}VoiceUndo voiceUndo,checkingVoiceUndo;int pendingVoiceCaret=-1;void clearVoiceUndo(){}
+ VoiceCommitUndo voiceUndo,checkingVoiceUndo;int pendingVoiceCaret=-1;void clearVoiceUndo(){}
  static final class Undo {boolean observeSelection(int a,int b,boolean span){return false;}boolean hasUndo(){return false;}void invalidate(){}}Undo beforeCaret=new Undo();boolean hasVoiceWork(){return false;}void cancelVoice(){}
  static final class BackspaceGesture {long currentToken(){return 0;}DeleteResult lastRepeat(){return null;}
   static final class DeleteResult {
-   String textAfter;int caretAfter;
+   String textAfter;int caretAfter;long noticeBeforeEdit;BooleanSupplier completion;
+   static DeleteResult pending(java.util.function.Supplier<DeleteResult> next) {
+    return new DeleteResult(true, false);
+   }
    DeleteResult(boolean a,boolean b){}
-   DeleteResult(boolean a,boolean b,String text,int caret){}
+   DeleteResult(boolean a,boolean b,String text,int caret,long notice,BooleanSupplier receipt){
+    textAfter=text;caretAfter=caret;noticeBeforeEdit=notice;completion=receipt;
+   }
   }
   enum Phase {BULK_PREVIEW,IDLE,REPEATING}Phase phase(){return Phase.IDLE;}}BackspaceGesture backspaceGesture;
+ boolean password;
+ // An ordinary external editor with no field token. Production receivers
+ // are exercised by the Chromium and voice connection suites.
+ int positionSession;
+ String typingConnectionId;
+ static final class VoiceEditChannel {
+     static boolean type(String local, String value, java.util.function.BooleanSupplier fallback) {
+         if (local != null) throw new AssertionError("unexpected registered receiver");
+         return fallback.getAsBoolean();
+     }
+ }
  boolean privateInput(){throw new AssertionError("unexpected repeat");}
  static final class EditorActions {
   // Render tests never start voice work. Fail if this contract changes.
   BooleanSupplier captureTarget(){throw new AssertionError("unexpected voice capture in render test");}
-  boolean selecting;static final class Failure {String message="unavailable";}static final class Deletion {boolean accepted=true,changed,newline;Failure failure;String textAfter;int caretAfter;}
-  Deletion deleteDetails(boolean b){return new Deletion();}
-  Deletion deleteDetails(boolean b,String text,int caret){throw new AssertionError("unexpected repeat");}void selection(int a,int b){}}EditorActions editorActions=new EditorActions();
+  boolean selecting;static final class Failure {String message="unavailable";}static final class Deletion {boolean accepted=true,changed,newline;Failure failure;String textAfter;int caretAfter;long noticeBeforeEdit;BooleanSupplier completion=()->{throw new AssertionError("unexpected render receipt");};}
+  static final class Press {
+   Press withDocument(Connection owner,String text,int start,int end) {
+    throw new AssertionError("unexpected hold");
+   }
+  }
+  Deletion deleteDetails(boolean b,String text,int caret,Press press,BooleanSupplier active,BooleanSupplier previous){
+   if(previous!=null||press!=null||caret!=-1||text!=null||!active.getAsBoolean())throw new AssertionError("unexpected touch in render test");return new Deletion();
+  }
+  void observeDeletion(int oldStart,int oldEnd,int start,int end,boolean composing) {}
+        void observeDeletion(int a,int b,boolean composing){}
+  boolean unchangedForDeletion(long n,int start,int end){throw new AssertionError("unexpected hold");}
+  void selection(int a,int b){}}EditorActions editorActions=new EditorActions();
  static final class Snapshot {int start,end;}static final class HeldVoice {Snapshot before;boolean contextChanged;}HeldVoice heldVoice;
  interface InputConnection {} // replaced below to use the fake typed connection
 '''+ '\n'.join(fragments.values()).replace('InputConnection c=getCurrentInputConnection()','Connection c=getCurrentInputConnection()').replace('InputConnection connection=getCurrentInputConnection()','Connection connection=getCurrentInputConnection()').replace('InputConnection owner,','Connection owner,')+'''
@@ -92,20 +118,20 @@ public class RenderChecks extends Base {
  still.onUpdateSelection(5,5,5,5,-1,-1);
  check(still.mathAssociation.requests==3,"a stale composing session is not a transition");
  RenderChecks f=new RenderChecks();f.buffer.append("nihao`OpenAI`zhongwen");f.updateEntryComposition(new TextWrite(f.owner,f.buffer.toString()));check(f.owner.document.equals("ORIGINAL")&&f.owner.writes==0,"mixed preedit is visible only in the keyboard");check(f.buffer.toString().equals("nihao`OpenAI`zhongwen"),"internal grammar remains exact");f.onUpdateSelection(19,19,0,0,0,19);check(f.buffer.length()==0,"caret-away production callback clears internal composition");check(f.owner.document.equals("ORIGINAL")&&f.owner.finishes==0,"caret-away leaves the document and composition untouched");
- f=new RenderChecks();f.buffer.append("`");f.owner.document="SELECTED";f.backspaceStep();check(f.buffer.length()==0&&f.owner.document.equals("SELECTED")&&f.owner.writes==0,"marker-only Backspace does not clear selected host text");
- f=new RenderChecks();f.buffer.append("`A");f.backspaceStep();check(f.buffer.toString().equals("`")&&f.owner.document.equals("ORIGINAL")&&f.owner.writes==0,"literal backspace edits only pending input");
+ f=new RenderChecks();f.buffer.append("`");f.owner.document="SELECTED";f.backspaceStep(null);check(f.buffer.length()==0&&f.owner.document.equals("SELECTED")&&f.owner.writes==0,"marker-only Backspace does not clear selected host text");
+ f=new RenderChecks();f.buffer.append("`A");f.backspaceStep(null);check(f.buffer.toString().equals("`")&&f.owner.document.equals("ORIGINAL")&&f.owner.writes==0,"literal backspace edits only pending input");
  f=new RenderChecks();f.buffer.append("ni");f.updateEntryComposition(new TextWrite(f.owner,"ni"));check(f.owner.writes==0&&f.owner.document.equals("ORIGINAL")&&f.buffer.toString().equals("ni"),"unconfirmed ni never enters the document");
  f=new RenderChecks();f.buffer.append("nihao`OpenAI");f.owner.accept=false;f.updateEntryComposition(new TextWrite(f.owner,f.buffer.toString()));check(f.owner.writes==0&&f.buffer.toString().equals("nihao`OpenAI"),"pending input does not depend on host acceptance");
  f=new RenderChecks();f.buffer.append("ni");f.onUpdateSelection(1,1,1,1,-1,-1);check(f.buffer.toString().equals("ni"),"selection notification with no move preserves the pending key sequence");
  f=new RenderChecks();f.preeditSelection.reset(1,1);f.preeditSelection.expect(2);f.preeditSelection.expect(1);f.buffer.append("hao");f.onUpdateSelection(1,1,4,4,-1,-1);check(f.buffer.toString().equals("hao"),"coalesced caret feedback from earlier writes preserves newer preedit");f.onUpdateSelection(4,4,0,1,-1,-1);check(f.buffer.length()==0&&f.owner.writes==0&&f.owner.finishes==0,"new selection discards preedit without changing the document");
  f=new RenderChecks();f.hostSnapshot=new SplitSelection.Snapshot("ORIGINAL",2,2);f.buffer.append("ni");f.updateEntryComposition(new TextWrite(f.owner,"ni"));f.onUpdateSelection(0,0,2,2,-1,-1);check(f.buffer.toString().equals("ni"),"delayed selection callback with the same document snapshot preserves preedit");f.hostSnapshot=new SplitSelection.Snapshot("ORIGINAL",1,1);f.onUpdateSelection(2,2,1,1,-1,-1);check(f.buffer.length()==0&&f.owner.writes==0,"changed document snapshot discards local preedit");
- f=new RenderChecks();f.buffer.append("ni");f.pendingCommitInFlight=true;f.backspaceStep();check(f.buffer.toString().equals("ni")&&f.owner.writes==0,"reentrant backspace cannot change preedit during a pending commit");
+ f=new RenderChecks();f.buffer.append("ni");f.pendingCommitInFlight=true;f.backspaceStep(null);check(f.buffer.toString().equals("ni")&&f.owner.writes==0,"reentrant backspace cannot change preedit during a pending commit");
  System.out.println("TOTAL "+n+" checks; failures="+failures+"; actual entry/update/selection production methods, synthetic Android only");if(failures>0)System.exit(1);
  }
 }
 '''
 p=out/'RenderChecks.java';p.write_text(code,encoding='utf-8')
-for label,cmd in [('compile',['java','-m','jdk.compiler/com.sun.tools.javac.Main','-d',str(out/'classes'),str(p),str(source/'android/app/src/main/java/org/wangshu/ime/MixedComposition.java'),str(source/'android/app/src/main/java/org/wangshu/ime/PreeditSelection.java'),str(source/'android/app/src/main/java/org/wangshu/ime/SplitSelection.java')]),('run',['java','-cp',str(out/'classes'),'org.wangshu.ime.RenderChecks'])]:
+for label,cmd in [('compile',['java','-m','jdk.compiler/com.sun.tools.javac.Main','-d',str(out/'classes'),str(p),str(source/'android/app/src/main/java/org/wangshu/ime/MixedComposition.java'),str(source/'android/app/src/main/java/org/wangshu/ime/VoiceCommitUndo.java'),str(source/'android/app/src/main/java/org/wangshu/ime/PreeditSelection.java'),str(source/'android/app/src/main/java/org/wangshu/ime/SplitSelection.java')]),('run',['java','-cp',str(out/'classes'),'org.wangshu.ime.RenderChecks'])]:
  x=subprocess.run(cmd,capture_output=True,text=True,encoding='utf-8');(out/(label+'.txt')).write_text(x.stdout+x.stderr,encoding='utf-8');print(x.stdout+x.stderr,end='')
  if label=='compile' and x.returncode:raise SystemExit(x.returncode)
 (out/'receipt.json').write_text(json.dumps({'source_sha256':hashlib.sha256(s.encode()).hexdigest(),'fragments':{n:hashlib.sha256(v.encode()).hexdigest() for n,v in fragments.items()},'test_exit':x.returncode,'scope':'Production entry/update/selection methods extracted. Android framework/runtime NOT_RUN.'},indent=2))

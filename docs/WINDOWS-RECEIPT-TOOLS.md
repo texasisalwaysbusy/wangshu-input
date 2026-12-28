@@ -158,3 +158,43 @@ mode also requires that flag and creates only
 `SYNTHETIC-CONTRACT-NOT-FOR-INSTALLATION.zip`, with a synthetic evidence kind.
 All synthetic fixture roots, receipts and raw logs are labeled and retained.
 No synthetic check is a MinGW, Windows, Wine or real TSF execution result.
+
+## Joint voice tree check
+
+Run the base receipt and archive checks before staging either companion. Keep
+the original ZIP, its separate receipt and its independently recorded SHA-256.
+The standard extracted-directory check applies to the unmodified base only.
+
+After staging both speech folders in a fresh directory, use the exact source
+tree of the production and helper builds. The additional read-only command is
+
+```text
+python -B tools/verify_windows_voice_bundle.py <base.zip> --receipt <base-receipt.json> --sha256 <base-hash> --extracted <combined-directory> --voice-lock <companion.json> --voice-sha256 <trusted-companion-hash> --x86-build <voice-helper-source-attestation.json>
+```
+
+Run the verifier from trusted sources,
+never from an unverified download. Test the contract with
+`python -I -B tests/windows_voice_bundle_test.py`. No install or registration is
+part of either command.
+
+The external JSON companion receipt contains schema_version 1, kind
+`wangshu-windows-dual-voice`, base_sha256, helper_receipt_sha256 (x86),
+dependencies_sha256 and model_manifest_sha256 (the two project JSON files),
+version matching the dependency manifest, archives with independent x64 and
+x86 release archive hashes, and members_sha256 keyed by complete paths.
+Use the reviewed handoff to obtain the companion digest independently.
+Do not generate a trust record from the staged directory. The upstream
+archive identities must match sherpa-windows-asr and sherpa-windows-asr-x86
+in docs/speech-dependencies.json. A missing entry blocks the paired release.
+The verifier checks these bindings, not a download, upstream signatures or
+the provenance of a DLL inside an archive.
+
+Each of voice/ and voice/voice-x86/ contains its own wangshu-voice-helper.exe,
+onnxruntime.dll, sherpa-onnx-c-api.dll, optional locked
+onnxruntime_providers_shared.dll, and models/ containing the four selected
+files plus NOTICE.txt. The x64 helper must match the root production helper.
+The x86 helper requires the voice-helper-only build receipt on identical inputs.
+Both notices must match. Every staged file must belong to the verified union.
+An x86 application on x64 Windows uses voice/, native 32-bit Windows uses
+voice/voice-x86/. Keep installation, actual model checks, rollback and real
+host testing separate. On failure leave the current installation untouched.

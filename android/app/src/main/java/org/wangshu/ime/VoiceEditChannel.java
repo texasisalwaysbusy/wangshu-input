@@ -6,6 +6,7 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 
 import java.util.UUID;
+import java.util.WeakHashMap;
 import java.util.function.BooleanSupplier;
 
 /** Optional, same-UI-thread voice edits for Wangshu's own fields. */
@@ -21,15 +22,131 @@ final class VoiceEditChannel {
 
     private VoiceEditChannel() {}
 
+    // Only the opt-in view and IME on the same UI thread can share a revision.
+    // A weak key is the random connection id held by Link. No view or editor
+    // contents are retained here, even if a link never receives closeConnection.
+    private static final ThreadLocal<WeakHashMap<String, Revision>> fields =
+            ThreadLocal.withInitial(WeakHashMap::new);
+
+    // A synchronous receipt for a single pending key. No second edit is
+    // allowed on the basis of an acknowledgement of transport alone.
+    static BooleanSupplier observePrefix(String key, String prefix) {
+        if (key == null) return () -> true;
+        if (prefix.isEmpty()) return unchangedField(key);
+        Revision field = fields.get().get(key);
+        if (field == null || field.writing || field.writer == null) return () -> false;
+        Writer writer = field.writer.get();
+        if (writer == null) return () -> false;
+        Thread owner = Thread.currentThread();
+        BooleanSupplier accepted = writer.observePrefix(prefix);
+        return () -> owner == Thread.currentThread() && !field.writing
+                && fields.get().get(key) == field && field.writer.get() == writer
+                && accepted.getAsBoolean();
+    }
+
+    // The process-local view can apply the key now, without queuing an
+    // ordinary transport message that could outlive the active selection.
+    // Never replay an attempted local write, including a rejected write.
+    static boolean type(String key, String value, BooleanSupplier ordinary) {
+        if (key == null) return ordinary.getAsBoolean();
+        Revision field = fields.get().get(key);
+        if (field == null || field.writing) return false;
+        if (field.writer == null) return ordinary.getAsBoolean();
+        Writer writer = field.writer.get();
+        if (writer == null) return false;
+        if (!writer.acceptsTyping()) return ordinary.getAsBoolean();
+        field.writing = true;
+        try {
+            return writer.typeHere(value);
+        } finally {
+            field.writing = false;
+        }
+    }
+
+    interface Writer {
+        default boolean acceptsTyping() { return false; }
+        default boolean typeHere(String value) { return false; }
+        default BooleanSupplier observePrefix(String prefix) { return () -> false; }
+        boolean replace(String expected, int anchor, int caret, int from, int to,
+                        String value, int after, BooleanSupplier current);
+    }
+
+    private static final class Revision {
+        long count;
+        java.lang.ref.WeakReference<Writer> writer;
+        boolean writing;
+    }
+
+    static void attach(String key, Writer link) {
+        Revision field = fields.get().get(key);
+        if (field == null || field.writer != null) throw new IllegalStateException("Inactive editor");
+        field.writer = new java.lang.ref.WeakReference<>(link);
+    }
+
+    // No text or edit permission crosses a process boundary. Only the live
+    // connection registered by our own EditText on this UI thread can answer.
+    static Writer capture(String key) {
+        Revision field = fields.get().get(key);
+        BooleanSupplier stable = unchangedField(key);
+        return new Writer() {
+            private boolean consumed;
+            @Override public boolean replace(String expected, int anchor, int caret, int from, int to,
+                                             String value, int after, BooleanSupplier current) {
+                if (consumed || field == null || field.writing || field.writer == null
+                        || !stable.getAsBoolean()) return false;
+                consumed = true;
+                Writer receiver = field.writer.get();
+                if (receiver == null) return false;
+                field.writing = true;
+                try {
+                    return receiver.replace(expected, anchor, caret, from, to, value, after,
+                            () -> stable.getAsBoolean() && current.getAsBoolean() && stable.getAsBoolean());
+                } finally {
+                    field.writing = false;
+                }
+            }
+        };
+    }
+
+    static boolean fieldAvailable(String key) {
+        return key == null || fields.get().containsKey(key);
+    }
+
+    static BooleanSupplier unchangedField(String key) {
+        if (key == null) return () -> true;
+        Revision field = fields.get().get(key);
+        if (field == null) return () -> false;
+        long before = field.count;
+        Thread owner = Thread.currentThread();
+        return () -> owner == Thread.currentThread() && field.count == before
+                && fields.get().get(key) == field;
+    }
+
+    static void fieldChanged(String key) {
+        Revision field = fields.get().get(key);
+        if (field != null) field.count++;
+    }
+
+    static void retireField(String key) {
+        fields.get().remove(key);
+    }
+
     static String open(EditorInfo info) {
         String connection = UUID.randomUUID().toString();
         info.extras = info.extras == null ? new Bundle() : new Bundle(info.extras);
         info.extras.putString(CONNECTION, connection);
+        fields.get().put(connection, new Revision());
         return connection;
     }
 
     static String connection(EditorInfo info) {
-        if (info == null || !"org.wangshu.ime".equals(info.packageName) || info.extras == null) return null;
+        if (info == null || !"org.wangshu.ime".equals(info.packageName)) return null;
+        return editConnection(info);
+    }
+
+    static String editConnection(EditorInfo info) {
+        if (info == null || info.extras == null || (!"org.wangshu.ime".equals(info.packageName)
+                && !"org.wangshu.ime.typingpreview".equals(info.packageName))) return null;
         try {
             String token = info.extras.getString(CONNECTION);
             return token != null && token.length() == UUID_LENGTH ? token : null;
@@ -95,10 +212,16 @@ final class VoiceEditChannel {
         boolean claim(CharSequence document, int caret) {
             if (used || pending.get() != this || expected.start != caret || expected.end != caret
                     || !expected.text.contentEquals(document)) return false;
-            long now = SystemClock.elapsedRealtime();
-            if (now < sent || now - sent > MAX_DELAY_MS || !current.getAsBoolean()) return false;
+            // Reserve before calling the owner. Reentrant forwarding must
+            // never execute the same operation twice, even on rejection.
             used = true;
-            return true;
+            if (!inTime() || !current.getAsBoolean()) return false;
+            return pending.get() == this && inTime();
+        }
+
+        private boolean inTime() {
+            long now = SystemClock.elapsedRealtime();
+            return now >= sent && now - sent <= MAX_DELAY_MS;
         }
     }
 

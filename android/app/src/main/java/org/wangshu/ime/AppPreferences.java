@@ -324,7 +324,8 @@ final class AppPreferences {
             Map<SettingsBackup.Key,Object> checked=SettingsBackup.decode(SettingsBackup.encode(preview.incoming::get));
             File saved=SettingsRecoveryFiles.preserve(preview.evidence);
             // No editor is constructed before all observed surviving bytes are preserved.
-            if(!preview.before.equals(memory(store)))throw new IOException("保存故障证据时本机设置已变化；尚未写入设置，故障副本保留");
+            if (!preview.before.equals(memory(store))) throw new IOException("保存故障证据时本机设置已变化，尚未写入设置。请保留现场。");
+            SettingsRecoveryFiles.verifyArchive(preview.evidence, saved);
             // The fence survives failed commits and rejects an older consent-bearing XML
             // after restart. Any failure from here is uncertain and is never retried here.
             store.recoveryAttempted=true;
@@ -337,11 +338,16 @@ final class AppPreferences {
                 edit.putBoolean("clipboard:enabled",false).putBoolean("candidate-learning:enabled",false).putBoolean(MIGRATED,true).putString(RECOVERY_FENCE,fence);
                 // commit(false) can still replace process memory. Never retry in this process,
                 // and keep all Group views fail-closed even after a successful recovery.
-                if(!edit.commit())throw new IOException("修复保存结果未确认；内存或磁盘可能已变化，不能视作回滚。故障副本已保留；未自动重试，请自行重启应用及输入法后核对");
+                SettingsRecoveryFiles.checkBeforeCommit(preview.evidence, saved, fence);
+                if (!edit.commit()) throw new IOException("修复写入未确认");
                 Map<String,Object> readback=memory(store);
-                if(!fence.equals(readback.get(RECOVERY_FENCE))||!fence.equals(SettingsRecoveryFiles.currentFence(store.context.getFilesDir()))||!Boolean.TRUE.equals(readback.get(MIGRATED))||!Boolean.FALSE.equals(readback.get("clipboard:enabled"))||!Boolean.FALSE.equals(readback.get("candidate-learning:enabled")))throw new IOException("修复读回未确认；故障副本已保留，未自动重试，请自行重启应用及输入法后核对");
-                for(Map.Entry<SettingsBackup.Key,Object> item:checked.entrySet())if(!item.getValue().equals(readback.get(item.getKey().group+':'+item.getKey().name)))throw new IOException("修复读回未确认；故障副本已保留，未自动重试，请自行重启应用及输入法后核对");
-            }catch(IOException|RuntimeException uncertain){throw new IOException("修复保存结果未确认；内存或磁盘可能已变化，不能视作回滚。故障副本已保留（"+saved.getName()+"）；未自动重试，请自行重启应用及输入法后核对",uncertain);}
+                if(!fence.equals(readback.get(RECOVERY_FENCE))||!fence.equals(SettingsRecoveryFiles.currentFence(store.context.getFilesDir()))||!Boolean.TRUE.equals(readback.get(MIGRATED))||!Boolean.FALSE.equals(readback.get("clipboard:enabled"))||!Boolean.FALSE.equals(readback.get("candidate-learning:enabled")))throw new IOException("修复读回未确认");
+                for(Map.Entry<SettingsBackup.Key,Object> item:checked.entrySet())if(!item.getValue().equals(readback.get(item.getKey().group+':'+item.getKey().name)))throw new IOException("修复读回未确认");
+                SettingsRecoveryFiles.verifyArchive(preview.evidence, saved);
+            } catch (IOException | RuntimeException uncertain) {
+                throw new IOException("修复结果未确认，内存或磁盘可能已变化。请保留现场和故障目录（"
+                        + saved.getName() + "），自行重启应用及输入法后核对。未自动重试。", uncertain);
+            }
             return saved;
         }
     }

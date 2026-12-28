@@ -560,6 +560,48 @@
                         + " event=" + event + " reply=" + reply + " first=" + first + " next=" + next);
     }
 
+    private static void reviewConnectionReturns() {
+        for (int api : new int[]{26,31,33,36}) {
+            for (boolean missing : new boolean[]{false,true}) {
+                for (String event : new String[]{"before","after","return"}) {
+                    android.os.Build.VERSION.SDK_INT = Build.VERSION.SDK_INT = api;
+                    android.os.SystemClock.now = 12000;
+                    VoiceCommitChecks h = new VoiceCommitChecks();
+                    InputConnection p = h.a;
+                    p.view = new VoiceEditText(new android.content.Context());
+                    p.destination = p.view.onCreateInputConnection(h.info);
+                    h.voiceConnectionId = VoiceEditChannel.connection(h.info);
+                    h.voiceField = new EntryField(h.info);
+                    h.prepare("语音");
+                    long revision = h.voiceReviewRevision;
+                    Runnable leave = () -> h.active = missing ? null : h.b;
+                    boolean before = event.equals("before");
+                    if (before) leave.run();
+                    else if (event.equals("after")) p.afterInsert = leave;
+                    else p.returning = leave;
+                    h.press(revision);
+                    boolean retired = h.active != p && h.voiceReview == null
+                            && h.voiceReviewRevision != revision && h.voiceUndo == null;
+                    h.active = p;
+                    p.afterInsert = p.returning = () -> {};
+                    h.press(revision);
+                    String label = "review link api=" + api + " missing=" + missing + " event=" + event;
+                    check(retired && h.b.writes == 0 && p.writes == (before ? 0 : 1)
+                            && p.view.getText().toString().equals(before ? "AZ" : "A语音Z"),
+                            label + " old writes=" + p.writes + " document=" + p.view.getText());
+                    h.prepare("新");
+                    long next = h.voiceReviewRevision;
+                    h.press(revision);
+                    h.press(next);
+                    h.press(next);
+                    check(h.b.writes == 0 && p.writes == (before ? 1 : 2)
+                            && p.view.getText().toString().equals(before ? "A新Z" : "A语音新Z"),
+                            label + " next writes=" + p.writes);
+                }
+            }
+        }
+    }
+
     private static void returnMatrix() {
         for (int api : new int[]{26, 31, 33, 36}) for (boolean manual : new boolean[]{false, true})
             for (boolean undo : new boolean[]{false, true}) for (boolean applied : new boolean[]{false, true})
@@ -568,7 +610,373 @@
                         returnChecks(api, manual, undo, applied, event, reply);
     }
 
+    private static void keyBeforeReceipt(int api, boolean manual, String phase, String signal) {
+        android.os.Build.VERSION.SDK_INT = Build.VERSION.SDK_INT = api;
+        android.os.SystemClock.now = 11000;
+        VoiceCommitChecks h = new VoiceCommitChecks();
+        InputConnection p = h.a;
+        p.view = new VoiceEditText(new android.content.Context());
+        p.destination = p.view.onCreateInputConnection(h.info);
+        h.voiceConnectionId = VoiceEditChannel.connection(h.info);
+        h.voiceField = new EntryField(h.info);
+        if (manual) h.prepare("语音");
+        boolean pending = phase.equals("send") || phase.equals("applied");
+        boolean control = signal.equals("old-key") || signal.equals("stable");
+        int[] hits = {0};
+        Runnable[] key = {null};
+        Runnable bind = () -> {
+            key[0] = h.boundKeyAction(() -> { throw new AssertionError("lost key executed"); });
+            if (signal.equals("old-key")) ++h.emojiViewGeneration;
+        };
+        Runnable reject = () -> {
+            hits[0]++;
+            if (signal.equals("other")) h.active = h.b;
+            if (signal.equals("gap")) h.active = null;
+            if (signal.equals("field")) ++h.info.fieldId;
+            if (!signal.equals("stable")) key[0].run();
+            if (signal.equals("field")) --h.info.fieldId;
+            h.active = p;
+        };
+        if (pending) bind.run();
+        if (phase.equals("send")) p.beforeInsert = reject;
+        if (phase.equals("applied")) p.afterInsert = reject;
+        if (manual) h.press(h.voiceReviewRevision); else h.auto();
+        p.beforeInsert = p.afterInsert = () -> {};
+        boolean armed = h.voiceUndo != null;
+        if (!pending) {
+            if (!armed) throw new AssertionError("missing original receipt");
+            bind.run();
+            if (phase.equals("claim")) p.beforeExecution = reject;
+            else reject.run();
+        }
+        h.undo();
+        h.undo();
+        p.beforeExecution = () -> {};
+        p.refresh();
+        String expected = control || phase.equals("send") ? "AZ" : "A语音Z";
+        boolean ok = hits[0] == 1 && armed == (control || !pending)
+                && expected.equals(p.document) && p.start == expected.length()-1 && p.end == p.start
+                && p.writes == 1 && p.deletes == 0 && p.view.getText().deletes == (control ? 1 : 0)
+                && p.requests == (control || phase.equals("claim") ? 1 : 0)
+                && h.voiceReview == null && h.voiceUndo == null && h.checkingVoiceUndo == null;
+        String label = "lost-receipt api=" + api + " manual=" + manual + " phase=" + phase + " signal=" + signal
+                + " doc=" + p.document + " armed=" + armed + " requests=" + p.requests
+                + " deletes=" + p.view.getText().deletes;
+        h.prepare("新");
+        h.press(h.voiceReviewRevision);
+        boolean next = h.voiceUndo != null && h.voiceUndo.receipt != null;
+        h.undo();
+        p.refresh();
+        check(ok && next && expected.equals(p.document) && p.writes == 2 && p.deletes == 0
+                && p.view.getText().deletes == (control ? 2 : 1)
+                && h.b.writes == 0 && h.b.deletes == 0, label + " next=" + next);
+    }
+
+    private static void lostKeyReceipts() {
+        for (int api : new int[]{26,31,33,36})
+            for (boolean manual : new boolean[]{false,true})
+                for (String phase : new String[]{"send","applied","armed","claim"})
+                    for (String signal : new String[]{"other","gap","field","old-key","stable"})
+                        keyBeforeReceipt(api, manual, phase, signal);
+    }
+
+    // These deliberately reentrant ownership suppliers stress the edit boundary,
+    // independently of what the service's current local predicate happens to do.
+    private static void duringClaim(int api, boolean undo, String value, String signal) {
+        android.os.Build.VERSION.SDK_INT = Build.VERSION.SDK_INT = api;
+        android.os.SystemClock.now = 3300;
+        VoiceEditText field = new VoiceEditText(new android.content.Context());
+        EditorInfo info = new EditorInfo();
+        android.view.inputmethod.InputConnection target = field.onCreateInputConnection(info);
+        String token = VoiceEditChannel.issue(VoiceEditChannel.connection(info), 1);
+        if (undo && !send(target, token, value, "AZ", 1)) throw new AssertionError("prepare insert");
+        String original = undo ? "A" + value + "Z" : "AZ";
+        int at = undo ? 1 + value.length() : 1;
+        if (!original.contentEquals(field.getText()) || field.getSelectionStart() != at) {
+            throw new AssertionError("wrong starting state");
+        }
+        class Forward extends android.view.inputmethod.InputConnectionWrapper {
+            String action;
+            android.os.Bundle payload;
+            Forward() { super(target, false); }
+            @Override public boolean performPrivateCommand(String a, android.os.Bundle data) {
+                action = a;
+                payload = new android.os.Bundle(data);
+                return super.performPrivateCommand(a, data);
+            }
+        }
+        Forward transport = new Forward();
+        int[] claims = {0};
+        boolean[] nested = {false};
+        boolean answered = VoiceEditChannel.send(transport, token, undo ? null : value,
+                new SplitSelection.Snapshot(original, at, at), () -> {
+                    if (++claims[0] > 1) return true;
+                    switch (signal) {
+                        case "replay" -> nested[0] = target.performPrivateCommand(transport.action, transport.payload);
+                        case "select" -> field.select(0, at);
+                        case "away" -> field.select(0, 0);
+                        case "back" -> { field.select(0, 0); field.select(at, at); }
+                        case "same" -> field.select(at, at);
+                        case "version" -> field.replace(original, at);
+                        case "context" -> field.replace("B" + original.substring(1), at);
+                        case "silent" -> field.getText().text = "B" + original.substring(1);
+                        case "span" -> field.getText().composing = 0;
+                        case "span-back" -> target.setComposingRegion(0, 1);
+                        case "focus-back" -> { field.focus(false); field.focus(true); }
+                        case "window-back" -> { field.onWindowFocusChanged(false); field.onWindowFocusChanged(true); }
+                        case "disabled" -> field.enabled = false;
+                        case "detached" -> field.detach();
+                        case "restart" -> field.onCreateInputConnection(new EditorInfo());
+                        case "close" -> target.closeConnection();
+                        case "expired" -> android.os.SystemClock.now += 1001;
+                        case "edge" -> android.os.SystemClock.now += 1000;
+                        case "clock" -> --android.os.SystemClock.now;
+                        case "deny" -> { return false; }
+                        case "normal" -> {}
+                        default -> throw new AssertionError("unknown signal");
+                    }
+                    return true;
+                });
+        boolean allowed = signal.equals("same") || signal.equals("normal")
+                || signal.equals("edge") || signal.equals("replay");
+        String expected = allowed ? (undo ? "AZ" : "A" + value + "Z")
+                : (signal.equals("context") || signal.equals("silent")) ? "B" + original.substring(1) : original;
+        int expectedStart = allowed ? (undo ? 1 : 1 + value.length())
+                : (signal.equals("select") || signal.equals("away")) ? 0 : at;
+        int expectedEnd = signal.equals("select") ? at : expectedStart;
+        boolean replay = target.performPrivateCommand(transport.action, transport.payload);
+        String actual = field.getText().toString();
+        int deletes = field.getText().deletes;
+        boolean ok = !replay && !nested[0] && claims[0] == 1 && answered == allowed
+                && expected.equals(actual) && field.getSelectionStart() == expectedStart
+                && field.getSelectionEnd() == expectedEnd && deletes == (allowed && undo ? 1 : 0);
+        // A new genuine connection must still work after either outcome.
+        field.enabled = true;
+        field.attached = true;
+        field.getText().composing = -1;
+        field.replace("AZ", 1);
+        EditorInfo fresh = new EditorInfo();
+        android.view.inputmethod.InputConnection next = field.onCreateInputConnection(fresh);
+        String newToken = VoiceEditChannel.issue(VoiceEditChannel.connection(fresh), 1);
+        boolean recovered = send(next, newToken, "新", "AZ", 1)
+                && send(next, newToken, null, "A新Z", 2) && "AZ".contentEquals(field.getText());
+        check(ok && recovered, "during-claim api=" + api + " undo=" + undo + " units=" + value.length()
+                + " event=" + signal + " claims=" + claims[0] + " nested=" + nested[0]
+                + " returned=" + answered + " deletes=" + deletes + " rightText=" + expected.equals(actual)
+                + " fresh=" + recovered);
+    }
+
+    private static void claimCases() {
+        for (int api : new int[]{26, 31, 33, 36}) {
+            for (boolean undo : new boolean[]{false, true}) {
+                for (String value : new String[]{"语音", "👩‍🚀e\u0301\n"}) {
+                    for (String signal : new String[]{"normal", "same", "deny", "edge", "expired", "clock",
+                            "away", "back", "select", "version", "context", "silent", "span", "span-back",
+                            "focus-back", "window-back", "disabled", "detached", "restart", "close", "replay"}) {
+                        duringClaim(api, undo, value, signal);
+                    }
+                }
+            }
+        }
+        System.out.println("CLAIM tests=" + tests + " failures=" + failures);
+        if (tests != 336 || failures != 0) throw new AssertionError("claim checks");
+    }
+
+    private static void changeState(VoiceEditText field, String mode, int point, int alias) {
+        switch (mode) {
+            case "stay" -> {}
+            case "same" -> field.select(point, point);
+            case "move" -> field.select(alias, alias);
+            case "move-back" -> { field.select(alias, alias); field.select(point, point); }
+            case "rewrite" -> field.replace(field.getText().toString(), point);
+            case "off" -> field.setEnabled(false);
+            case "off-back" -> { field.setEnabled(false); field.setEnabled(true); }
+            case "hidden" -> field.setVisibility(android.view.View.INVISIBLE);
+            case "hidden-back" -> {
+                field.setVisibility(android.view.View.GONE);
+                field.setVisibility(android.view.View.VISIBLE);
+            }
+            case "window" -> field.setWindowState(android.view.View.INVISIBLE);
+            case "window-back" -> {
+                field.setWindowState(android.view.View.INVISIBLE);
+                field.setWindowState(android.view.View.VISIBLE);
+            }
+            case "focus-back" -> { field.focus(false); field.focus(true); }
+            case "new-link" -> field.onCreateInputConnection(new EditorInfo());
+            default -> throw new AssertionError(mode);
+        }
+    }
+
+    private static void scopeCase(int api, boolean manual, boolean undo, String mode,
+                                  String kind, String tail, int shift) {
+        android.os.Build.VERSION.SDK_INT = Build.VERSION.SDK_INT = api;
+        android.os.SystemClock.now = 4700;
+        VoiceCommitChecks h = new VoiceCommitChecks();
+        InputConnection proxy = h.a;
+        VoiceEditText field = new VoiceEditText(new android.content.Context());
+        String original = "A" + tail;
+        String inserted = "A甲" + tail;
+        field.replace(original, 1);
+        proxy.view = field;
+        proxy.refresh();
+        proxy.destination = field.onCreateInputConnection(h.info);
+        h.voiceConnectionId = VoiceEditChannel.connection(h.info);
+        h.voiceField = new EntryField(h.info);
+        int at = undo ? 2 : 1;
+        int other = at + shift;
+        Runnable change = () -> changeState(field, mode, at, other);
+        if (!undo) proxy.beforeInsert = change;
+        if (manual) { h.prepare("甲"); h.press(h.voiceReviewRevision); }
+        else h.attemptVoiceCommit("甲", proxy, new SplitSelection.Snapshot(original,1,1), h.inputSession);
+        if (undo) {
+            if (!inserted.equals(proxy.document) || h.voiceUndo == null || h.voiceUndo.receipt == null)
+                throw new AssertionError("no receipt " + kind);
+            proxy.beforeExecution = change;
+            h.undo();
+            h.undo();
+        }
+        boolean permitted = mode.equals("stay") || mode.equals("same");
+        String expected = permitted == undo ? original : inserted;
+        int expectedCaret = permitted ? (undo ? 1 : 2) : mode.equals("move") ? other : at;
+        int deletes = field.getText().deletes;
+        boolean ok = expected.contentEquals(field.getText())
+                && field.getSelectionStart() == expectedCaret && field.getSelectionEnd() == expectedCaret
+                && deletes == (undo && permitted ? 1 : 0) && proxy.deletes == 0
+                && proxy.writes == 1 && proxy.requests == (undo ? 1 : 0)
+                && (undo || (permitted == (h.voiceUndo != null)))
+                && h.b.deletes == 0 && h.b.writes == 0;
+        check(ok, "scope api=" + api + " manual=" + manual + " undo=" + undo + " mode=" + mode
+                + " sample=" + kind + " removed=" + deletes + " changed="
+                + !(undo ? inserted : original).contentEquals(field.getText())
+                + " caret=" + field.getSelectionStart() + " expected=" + expectedCaret);
+    }
+
+    private static void scopeCases() {
+        for (int api : new int[]{31, 33, 34, 36})
+            for (boolean manual : new boolean[]{false, true})
+                for (boolean undo : new boolean[]{false,true})
+                    for (String mode : new String[]{"stay","same","move","move-back","rewrite","off",
+                            "off-back","hidden","hidden-back","window","window-back","focus-back","new-link"}) {
+                        scopeCase(api, manual, undo, mode, "budget9", "12345678甲12345678", 9);
+                        scopeCase(api, manual, undo, mode, "pair9", "1234567😀甲1234567😃", 10);
+                        scopeCase(api, manual, undo, mode, "all-old", "aba甲abb", 4);
+                    }
+        System.out.println("FIELD_SCOPE tests=" + tests + " failures=" + failures);
+        if (tests != 624 || failures != 0) System.exit(1);
+    }
+
+    private static void typedEndpoints() {
+        for (int sdk : new int[]{26, 36}) {
+            for (int[] span : new int[][]{{1,1},{3,3},{1,3},{2,2},{1,2},{2,3}}) {
+                android.os.Build.VERSION.SDK_INT=sdk;
+                VoiceEditText field=new VoiceEditText(new android.content.Context());
+                android.view.inputmethod.EditorInfo info=new android.view.inputmethod.EditorInfo();
+                android.view.inputmethod.InputConnection dest=field.onCreateInputConnection(info);
+                field.replace("A🌳Z",1);
+                field.select(span[0],span[1]);
+                String key=VoiceEditChannel.editConnection(info);
+                boolean ok=VoiceEditChannel.type(key,"x",()->{throw new AssertionError("transport");});
+                boolean allowed=span[0]!=2&&span[1]!=2;
+                String expected=allowed?"A🌳Z".substring(0,span[0])+"x"+"A🌳Z".substring(span[1]):"A🌳Z";
+                if(ok!=allowed||!expected.contentEquals(field.getText()))throw new AssertionError("UTF-16 split");
+                System.out.println("PASS typing offsets "+sdk+" "+span[0]+"/"+span[1]);
+                dest.closeConnection();
+            }
+        }
+    }
+    private static void directTypingChecks() {
+        typedEndpoints();
+        for (int sdk : new int[]{26, 36}) for (String mode : new String[]{
+                "plain", "emoji", "range", "suffix", "filter", "ignored", "compose",
+                "disabled", "blur", "window", "closed", "replaced", "other", "moved"}) {
+            android.os.Build.VERSION.SDK_INT = sdk;
+            VoiceEditText field = new VoiceEditText(new android.content.Context());
+            android.view.inputmethod.EditorInfo info = new android.view.inputmethod.EditorInfo();
+            android.view.inputmethod.InputConnection link = field.onCreateInputConnection(info);
+            String key = VoiceEditChannel.editConnection(info);
+            if (mode.equals("range")) field.select(0, 1);
+            String value = mode.equals("emoji") ? "🌳" : "你";
+            java.util.function.BooleanSupplier receipt = VoiceEditChannel.observePrefix(key, value);
+            java.util.function.BooleanSupplier forbidden = () -> {
+                throw new AssertionError("duplicate ordinary transport " + mode);
+            };
+            switch (mode) {
+                case "compose": field.getText().composing = 0; break;
+                case "closed": link.closeConnection(); break;
+                case "disabled": field.setEnabled(false); break;
+                case "blur": field.focus(false); break;
+                case "window": field.window=false; break;
+                case "replaced": field.onCreateInputConnection(new android.view.inputmethod.EditorInfo()); break;
+                case "filter": field.getText().mode="filter"; break;
+                case "ignored": field.getText().mode="ignore"; break;
+                case "other": VoiceEditChannel.fieldChanged(VoiceEditChannel.open(new android.view.inputmethod.EditorInfo())); break;
+            }
+            boolean sent = VoiceEditChannel.type(key, value, forbidden);
+            boolean valid = mode.equals("plain") || mode.equals("emoji") || mode.equals("range")
+                    || mode.equals("suffix") || mode.equals("other") || mode.equals("moved");
+            boolean forwarded = valid || mode.equals("filter") || mode.equals("ignored");
+            String expected = !valid ? (mode.equals("filter") ? "A示例Z" : "AZ")
+                    : (mode.equals("range") ? "" : "A") + value + "Z";
+            if (mode.equals("moved")) field.select(0, 1);
+            if (sent != forwarded || receipt.getAsBoolean() != (valid && !mode.equals("moved")))
+                throw new AssertionError("acceptance " + sdk + "/" + mode + " sent=" + sent);
+            if (mode.equals("suffix")) {
+                if (!VoiceEditChannel.type(key, "，", forbidden)) throw new AssertionError("suffix");
+                expected = "A你，Z";
+                if (receipt.getAsBoolean()) throw new AssertionError("consumed position");
+            }
+            if (!expected.contentEquals(field.getText())) throw new AssertionError("content " + mode);
+            System.out.println("PASS typing via receiver " + sdk + " " + mode);
+            link.closeConnection();
+        }
+    }
+    private static void prefixChecks() {
+        for(int api:new int[]{26,36}) for (String event:new String[]{
+                "normal","emoji","ignored","filtered","wrong-range","back","same-text",
+                "composing","close","blur","other","reconnect","before","late"}) {
+            android.os.Build.VERSION.SDK_INT=api;
+            VoiceEditText field=new VoiceEditText(new android.content.Context());
+            android.view.inputmethod.EditorInfo info=new android.view.inputmethod.EditorInfo();
+            android.view.inputmethod.InputConnection dest=field.onCreateInputConnection(info);
+            String key=VoiceEditChannel.editConnection(info);
+            String value=event.equals("emoji")?"🍀":"你";
+            java.util.function.BooleanSupplier guard=VoiceEditChannel.observePrefix(key,value);
+            if (guard.getAsBoolean()) throw new AssertionError("premature receipt");
+            switch(event) {
+                case "ignored":field.getText().mode="ignore";break;
+                case "filtered":field.getText().mode="filter";break;
+                case "wrong-range":field.misreport=true;break;
+                case "before":field.select(0,0);field.select(1,1);break;
+            }
+            if (!dest.commitText(value,1)) throw new AssertionError("transport");
+            switch(event) {
+                case "late":
+                    if(!guard.getAsBoolean())throw new AssertionError("missing receipt");
+                case "back":field.select(0,0);field.select(2,2);break;
+                case "same-text":field.replace(field.getText().toString(),2);break;
+                case "composing":field.getText().composing=0;break;
+                case "close":dest.closeConnection();break;
+                case "blur":field.focus(false);field.focus(true);break;
+                case "other":VoiceEditChannel.fieldChanged(VoiceEditChannel.open(new android.view.inputmethod.EditorInfo()));break;
+                case "reconnect":field.onCreateInputConnection(new android.view.inputmethod.EditorInfo());break;
+            }
+            boolean expected=event.equals("normal")||event.equals("emoji")||event.equals("other");
+            if(guard.getAsBoolean()!=expected)throw new AssertionError("prefix "+api+" "+event);
+            System.out.println("PASS receiver prefix "+api+" "+event);
+            dest.closeConnection();
+        }
+    }
     public static void main(String[] args) {
+        directTypingChecks();
+        prefixChecks();
+        if (args.length == 1 && args[0].equals("--scope")) {
+            scopeCases();
+            return;
+        }
+        if (args.length == 1 && args[0].equals("--claim")) {
+            claimCases();
+            return;
+        }
         runDelivery();
         for(int api:new int[]{26,31,33,36}) for(boolean manual:new boolean[]{false,true})
             for(String mode:new String[]{"normal","move","restore","replace","other"}) repeated(api,manual,mode);
@@ -605,4 +1013,10 @@
         returnMatrix();
         System.out.println("VOICE_EDIT_RETURN tests="+tests+" failures="+failures);
         if (failures!=0 || tests!=1376) throw new AssertionError("incomplete or failed returns");
+        reviewConnectionReturns();
+        System.out.println("VOICE_EDIT_REVIEW tests="+tests+" failures="+failures);
+        if (failures!=0 || tests!=1424) throw new AssertionError("incomplete or failed review scope");
+        lostKeyReceipts();
+        System.out.println("VOICE_EDIT_LOST_KEY tests="+tests+" failures="+failures);
+        if (failures!=0 || tests!=1584) throw new AssertionError("incomplete or failed lost key checks");
     }

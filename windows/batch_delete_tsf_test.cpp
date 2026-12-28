@@ -1,19 +1,32 @@
 // Production TSF key routing against synthetic text, without IME registration.
+#define UNICODE
+#define _UNICODE
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <functional>
+#include <utility>
+namespace batch_paint {
+static thread_local std::function<void(HWND)> after;
+static BOOL update(HWND window) {
+    const BOOL result = ::UpdateWindow(window);
+    if (after) std::exchange(after, {})(window);
+    return result;
+}
+}
+#define UpdateWindow batch_paint::update
 #define main unused_basic_tsf
 #include "../tests/tsf_edit_test.cpp"
 #undef main
+#undef UpdateWindow
 #include "../tests/tsf_edit_record.h"
 
 namespace {
+// Use the same thread-local modifier snapshot as the basic editing tests.
+// Host callbacks during a single synthetic key must see the same chord.
 struct Keyboard {
-    BYTE saved[256]{};
-    explicit Keyboard(bool chord, bool ctrlOnly = false) {
-        BYTE keys[256]{};
-        if (chord) keys[VK_SHIFT] = 0x80;
-        if (chord || ctrlOnly) keys[VK_CONTROL] = 0x80;
-        if (!GetKeyboardState(saved) || !SetKeyboardState(keys)) throw std::runtime_error("keyboard fixture");
-    }
-    ~Keyboard() { SetKeyboardState(saved); }
+    ScriptedKeyboardState keys;
+    explicit Keyboard(bool chord, bool ctrlOnly = false)
+        : keys(chord, chord || ctrlOnly) {}
 };
 
 struct Fixture {
@@ -367,7 +380,1596 @@ static int overlapSuite() {
     return failures;
 }
 
-int main() {
+static int releaseOwnershipSuite() {
+    int failed = 0;
+    for (bool undo : {false, true}) {
+        for (const std::string stage : {"lock", "status", "scope", "read"}) {
+            int boundary = 0;
+            for (const std::string event : {"control", "escape", "escape-test", "focus", "next", "claim", "after-escape"}) {
+                if (event == "after-escape" && stage != "lock") continue;
+                if (undo && (event == "next" || event == "claim")) continue;
+                Fixture f;
+                Keyboard keys(true);
+                auto* host = f.context;
+                auto& doc = host->doc;
+                if (!f.press() || (undo && !f.release())) return 2;
+                const auto original = doc.value;
+                const auto caret = doc.cursor;
+                const auto writes = doc.textAttempts, moves = doc.selectionAttempts;
+                const bool post = event == "after-escape";
+                bool fired = false, accepted = false;
+                int seen = 0;
+                auto intervene = [&] {
+                    if (fired) return;
+                    fired = true;
+                    if (event == "escape" || post) accepted = f.press(VK_ESCAPE, false, 5);
+                    if (event == "escape-test") accepted = f.preflight(VK_ESCAPE, 5);
+                    if (event == "focus") f.service->OnSetFocus(FALSE);
+                    if (event == "next") accepted = f.press(VK_BACK, true, 6);
+                    if (event == "claim") accepted = f.preflight(VK_BACK, 6);
+                };
+                auto hook = [&] {
+                    if (doc.textAttempts == writes && !fired && ++seen == boundary) intervene();
+                };
+                std::function<void()> status;
+                status = [&] { hook(); host->onStatus = status; };
+                if (post) doc.afterWrite = intervene;
+                else if (stage == "lock") host->onLockQuery = hook;
+                else if (stage == "status") host->onStatus = status;
+                else if (stage == "scope") host->onInputScope = hook;
+                else doc.onRangeRead = [&](LONG, LONG) { hook(); };
+                const bool consumed = undo ? f.press('Z') : f.release();
+                host->onLockQuery = {}; host->onStatus = {}; host->onInputScope = {};
+                doc.onRangeRead = {}; doc.afterWrite = {};
+                if (event == "control") boundary = seen;
+                const auto delta = doc.textAttempts - writes;
+                const auto movement = doc.selectionAttempts - moves;
+                const bool changed = doc.value != original;
+                const bool positive = event == "control" || post;
+                bool ok = consumed && boundary > 0 && (event == "control" || fired) &&
+                    (event == "control" || event == "focus" || accepted);
+                if (positive) {
+                    ok &= delta == 1 && movement == 1 && doc.value == (undo ? L"beforeafter" : L"after") &&
+                          doc.cursor == (undo ? 6 : 0);
+                    if (!undo) ok &= f.press('Z') && doc.value == L"beforeafter" && doc.cursor == 6;
+                } else {
+                    ok &= !delta && !movement && !changed && doc.cursor == caret;
+                    if (ok && event == "escape-test") ok &= f.dispatch(VK_ESCAPE, 5);
+                    if (ok && !undo && event != "focus") {
+                        if (event == "claim") ok &= f.dispatch(VK_BACK, 6);
+                        else if (event != "next") ok &= f.press();
+                        ok &= TextServiceTestAccess::batchPreview(f.service) && f.release() &&
+                              doc.value == L"after" && doc.cursor == 0 && f.press('Z') &&
+                              doc.value == L"beforeafter" && doc.cursor == 6;
+                    }
+                }
+                std::cout << "OWN undo=" << undo << " stage=" << stage << " event=" << event
+                          << " boundary=" << boundary << " fired=" << fired << " accepted=" << accepted
+                          << " writes=" << delta << " changed=" << changed << " moves=" << movement
+                          << " ok=" << ok << '\n';
+                failed += !ok;
+            }
+        }
+    }
+    return failed;
+}
+
+static int missingEscapeDispatchSuite() {
+    int failed = 0;
+    for (const std::string timing : {"test-up", "direct-up", "both"}) {
+        for (const std::string event : {"missing", "replaced", "fresh", "late", "unrelated", "repeat"}) {
+            Fixture f;
+            Keyboard keys(true);
+            auto* c = f.context;
+            auto& doc = c->doc;
+            auto escapeUp = [&] {
+                if (timing != "direct-up") f.preflightUp(VK_ESCAPE);
+                if (timing != "test-up") {
+                    BOOL consumed = FALSE;
+                    check(f.service->OnKeyUp(c, VK_ESCAPE, 2, &consumed) == S_OK, "Escape up");
+                }
+            };
+            auto untouched = [&] {
+                return doc.value == L"beforeafter" && doc.cursor == 6 &&
+                       !doc.textAttempts && !doc.selectionAttempts;
+            };
+            auto valid = [&] {
+                return TextServiceTestAccess::batchPreview(f.service) && f.release() &&
+                       doc.value == L"after" && doc.cursor == 0 && doc.textAttempts == 1 &&
+                       doc.selectionAttempts == 1 && f.press('Z') && doc.value == L"beforeafter" &&
+                       doc.cursor == 6 && doc.textAttempts == 2 && doc.selectionAttempts == 2;
+            };
+            if (!f.press()) return 2;
+            bool ok = true;
+            if (event == "missing") {
+                ok = f.preflight(VK_ESCAPE, 5);
+                escapeUp();
+                ok = ok && f.release() && untouched();
+            } else if (event == "replaced") {
+                ok = f.preflight(VK_ESCAPE, 5) && f.press(VK_BACK, true, 6);
+                escapeUp();
+                ok = ok && f.dispatch(VK_ESCAPE, 5) && untouched() &&
+                     TextServiceTestAccess::batchPreview(f.service) && f.release() && f.release() &&
+                     f.press(VK_RETURN, true, 7) && doc.textAttempts == 1 && doc.value == L"after" &&
+                     f.press('Z') && doc.value == L"beforeafter" && doc.textAttempts == 2;
+            } else {
+                bool fired = false, accepted = false;
+                c->onStatus = [&] { fired = true; accepted = f.preflight(VK_ESCAPE, 5); };
+                ok = f.release() && fired && accepted && untouched();
+                c->onStatus = {};
+                if (event != "repeat") escapeUp();
+                if (event == "unrelated") {
+                    Keyboard plain(false);
+                    ok = ok && !f.preflight(VK_ESCAPE, 5) && untouched();
+                } else {
+                    ok = ok && f.press(VK_BACK, true, 6);
+                    if (event == "late") ok = ok && f.dispatch(VK_ESCAPE, 5) && valid();
+                    if (event == "repeat") {
+                        ok = ok && f.preflight(VK_ESCAPE, 5) && f.dispatch(VK_ESCAPE, 5);
+                        escapeUp();
+                        ok = ok && valid();
+                    }
+                    if (event == "fresh")
+                        ok = ok && f.press(VK_ESCAPE, false, 5) && f.release() && untouched();
+                }
+            }
+            const auto writes = doc.textAttempts, moves = doc.selectionAttempts;
+            if (ok && (event == "missing" || event == "unrelated" || event == "fresh"))
+                ok = f.press() && valid();
+            std::cout << "ESCAPE timing=" << timing << " event=" << event << " writes=" << writes
+                      << " moves=" << moves << " final=" << doc.textAttempts << " ok=" << ok << '\n';
+            failed += !ok;
+        }
+    }
+    return failed;
+}
+
+static int undoPublicationSuite() {
+    int bad = 0;
+    for (const std::string phase : {"closing", "returned", "checking", "ready"}) {
+        for (const std::string mode : {"normal", "empty", "own-text", "own-selection", "own-twice",
+                                       "external-text", "external-selection", "scope", "unknown",
+                                       "own-rewrite", "own-then-scope", "own-then-empty", "own-then-rewrite"}) {
+            // With our own write lock still held, only our own end notification
+            // (or a duplicate of it) is meaningful to this fixture.
+            const bool own = mode.compare(0, 4, "own-") == 0;
+            const bool ended = mode.compare(0, 9, "own-then-") == 0;
+            if (phase == "closing" && (!own || ended || mode == "own-rewrite")) continue;
+            if (mode == "own-rewrite" && phase == "returned") continue;
+            Fixture f;
+            auto* c = f.context;
+            auto& doc = c->doc;
+            c->supportsEditSink = true;
+            f.service->OnSetFocus(TRUE);
+            if (!c->editSink || !f.press()) return 1;
+            int calls = 0;
+            auto send = [&](bool selection, bool text, bool scope) {
+                auto* record = new SelectionEditRecord(selection, text ? &doc : nullptr, scope ? &doc : nullptr);
+                record->failUpdates = mode == "unknown";
+                const auto result = c->editSink->OnEndEdit(c, 99, record);
+                record->Release();
+                if (result != S_OK) throw std::runtime_error("edit notification failed");
+                ++calls;
+            };
+            auto notify = [&] {
+                if (mode == "normal") return;
+                const auto old = c->ownWriteSession;
+                c->ownWriteSession = own && mode != "own-then-scope" && mode != "own-then-empty";
+                if (ended || mode == "own-rewrite") {
+                    // A new editor can replace text with identical contents.
+                    if (c->ownWriteSession) doc.value = L"after";
+                    send(false, c->ownWriteSession, mode == "own-then-scope");
+                    c->ownWriteSession = old;
+                    return;
+                }
+                if (mode == "own-twice" || (phase != "closing" && (own || mode == "external-text" ||
+                                                                      mode == "external-selection"))) {
+                    // A later editor operation goes away and returns to the
+                    // exact state left by deletion. Both changes are reported.
+                    const bool selection = mode == "own-selection" || mode == "external-selection";
+                    if (selection) doc.cursor = 1;
+                    else doc.value.at(0) = L'X';
+                    send(selection, !selection, false);
+                    if (mode == "own-twice") doc.cursor = 1;
+                    if (selection) doc.cursor = 0;
+                    else doc.value.at(0) = L'a';
+                    if (mode == "own-twice") doc.cursor = 0;
+                    send(selection || mode == "own-twice", !selection, false);
+                } else {
+                    send(mode == "own-selection", mode == "own-text", mode == "scope");
+                }
+                c->ownWriteSession = old;
+            };
+            bool reached = false;
+            auto inject = [&] {
+                if (reached || doc.textAttempts != 1 || doc.selectionAttempts != 1 ||
+                    doc.value != L"after" || doc.cursor != 0) return;
+                reached = true;
+                notify();
+            };
+            std::function<void()> status;
+            if (ended) c->beforeWriteUnlock = [&] { send(true, true, false); };
+            if (phase == "closing") c->beforeWriteUnlock = inject;
+            if (phase == "returned") c->afterWriteUnlock = inject;
+            if (phase == "checking") {
+                status = [&] {
+                    if (!c->writeClient && doc.textAttempts == 1) inject();
+                    else c->onStatus = status;
+                };
+                c->onStatus = status;
+            }
+            const bool released = f.release();
+            c->onStatus = {};
+            c->beforeWriteUnlock = {};
+            c->afterWriteUnlock = {};
+            if (phase == "ready") inject();
+            const bool deletedOnce = released && reached && doc.textAttempts == 1 &&
+                doc.selectionAttempts == 1 && doc.value == L"after" && doc.cursor == 0;
+            const bool allow = mode == "normal" || mode == "empty" || mode == "own-then-empty" ||
+                (phase == "closing" && mode != "own-twice");
+            const bool consumed = f.press('Z');
+            const bool ok = deletedOnce && (mode == "normal" ? calls == 0 : ended ? calls == 2 : calls > 0) &&
+                (allow ? consumed && doc.textAttempts == 2 && doc.selectionAttempts == 2 &&
+                         doc.value == L"beforeafter" && doc.cursor == 6 :
+                         doc.textAttempts == 1 && doc.selectionAttempts == 1 &&
+                         doc.value == L"after" && doc.cursor == 0);
+            std::cout << "PUBLISH phase=" << phase << " mode=" << mode
+                      << " notices=" << calls << " deleted=" << deletedOnce << " allow=" << allow
+                      << " consumed=" << consumed << " writes=" << doc.textAttempts - 1
+                      << " moves=" << doc.selectionAttempts - 1 << " ok=" << ok << '\n';
+            if (!ok) ++bad;
+        }
+    }
+    return bad;
+}
+
+// A service-owned end notification can also contain independent input-scope
+// updates. The host may already be back to the same text by the next key.
+static int closingScopeSuite() {
+    int failed = 0;
+    for (const std::string event : {"normal", "scope", "private", "unknown", "nested"}) {
+        for (int mask = 0; mask < 4; ++mask) {
+            Fixture f;
+            auto* c = f.context;
+            auto& doc = c->doc;
+            c->supportsEditSink = true;
+            f.service->OnSetFocus(TRUE);
+            if (!c->editSink || !f.press()) {
+                std::cerr << "CLOSING setup event=" << event << " mask=" << mask
+                          << " sink=" << (c->editSink != nullptr) << '\n';
+                ++failed;
+                continue;
+            }
+            int delivered = 0, reads = 0, nested = 0;
+            c->beforeWriteUnlock = [&] {
+                const bool scope = event == "scope" || event == "private";
+                if (scope) c->scope = event == "private" ? IS_PRIVATE : IS_URL;
+                auto* record = new SelectionEditRecord((mask & 1) != 0,
+                    mask & 2 ? &doc : nullptr, scope ? &doc : nullptr);
+                record->failUpdates = event == "unknown";
+                record->onSelection = [&] {
+                    if (event != "nested" || nested) return;
+                    auto* follow = new SelectionEditRecord(false, nullptr, &doc);
+                    if (c->editSink->OnEndEdit(c, 99, follow) == S_OK) ++nested;
+                    follow->Release();
+                };
+                doc.onRangeRead = [&](LONG, LONG) { ++reads; };
+                if (c->editSink->OnEndEdit(c, 99, record) == S_OK) ++delivered;
+                doc.onRangeRead = {};
+                record->Release();
+                // An ordinary scope at undo time cannot explain an intervening
+                // field change. Keep the old suffix and selection identical.
+                c->scope = IS_DEFAULT;
+            };
+            const bool released = f.release();
+            c->beforeWriteUnlock = {};
+            const bool deleted = released && doc.textAttempts == 1 && doc.textWrites == 1 &&
+                doc.selectionAttempts == 1 && doc.value == L"after" && doc.cursor == 0;
+            const bool accepted = f.press('Z');
+            const bool allow = event == "normal";
+            const bool ok = deleted && delivered == 1 && reads == 0 &&
+                nested == (event == "nested" ? 1 : 0) &&
+                (allow ? accepted && doc.textAttempts == 2 && doc.textWrites == 2 &&
+                         doc.selectionAttempts == 2 && doc.value == L"beforeafter" && doc.cursor == 6 :
+                         doc.textAttempts == 1 && doc.textWrites == 1 &&
+                         doc.selectionAttempts == 1 && doc.value == L"after" && doc.cursor == 0);
+            std::cout << "CLOSING event=" << event << " mask=" << mask << " sent=" << delivered
+                      << " nested=" << nested << " reads=" << reads << " deleted=" << deleted
+                      << " accepted=" << accepted << " attempts=" << doc.textAttempts - 1
+                      << " writes=" << doc.textWrites - 1 << " moves=" << doc.selectionAttempts - 1
+                      << " caret=" << doc.cursor << " restored=" << (doc.value == L"beforeafter")
+                      << " ok=" << ok << '\n';
+            if (!ok) ++failed;
+        }
+    }
+    return failed;
+}
+
+// Pressing Z with Ctrl and Shift already held does not exercise either modifier's
+// key routing. Model a complete second chord, including omitted dispatches.
+static int batchChordSuite() {
+    int failures = 0;
+    for (int route = 0; route < 3; ++route) {
+        for (int variant = 0; variant < 6; ++variant) {
+            const WPARAM controls[] = {VK_CONTROL, VK_LCONTROL, VK_RCONTROL};
+            const WPARAM shifts[] = {VK_SHIFT, VK_LSHIFT, VK_RSHIFT};
+            const WPARAM control = controls[variant / 2];
+            const WPARAM shiftKey = shifts[variant / 2];
+            const bool shiftFirst = variant % 2 != 0;
+            const WPARAM first = shiftFirst ? shiftKey : control;
+            const WPARAM second = shiftFirst ? control : shiftKey;
+            for (const std::string mode : {"held", "repress", "late", "queued-text", "queued-selection",
+                                           "queued-empty", "own-scope", "own-text", "ready", "expired",
+                                           "focus", "ordinary", "during-preview", "replay", "direct", "plain"}) {
+                Fixture f;
+                auto* c = f.context;
+                auto& doc = c->doc;
+                c->supportsEditSink = true;
+                f.service->OnSetFocus(TRUE);
+                if (!c->editSink || !f.press()) return 10000;
+                bool ok = true;
+                auto modifier = [&](WPARAM key, bool down, bool shift, bool ctrl) {
+                    ScriptedKeyboardState keys(shift, ctrl);
+                    if (route != 1) ok &= !(down ? f.preflight(key) : f.preflightUp(key));
+                    if (route != 0) {
+                        BOOL consumed = FALSE;
+                        const HRESULT hr = down ? f.service->OnKeyDown(c, key, 1, &consumed)
+                                                : f.service->OnKeyUp(c, key, 2, &consumed);
+                        ok &= hr == S_OK && !consumed;
+                    }
+                };
+                if (mode == "during-preview") {
+                    modifier(second, false, shiftFirst, !shiftFirst);
+                    ok &= f.release() && !doc.textAttempts && !doc.selectionAttempts &&
+                          doc.value == L"beforeafter" && doc.cursor == 6;
+                    std::cout << "CHORD route=" << route << " variant=" << variant << " mode=" << mode
+                              << " writes=" << doc.textAttempts << " moves=" << doc.selectionAttempts
+                              << " ok=" << ok << '\n';
+                    failures += !ok;
+                    continue;
+                }
+                bool queued = false;
+                int notices = 0;
+                auto send = [&](bool selection, bool text, bool scope) {
+                    auto* record = new SelectionEditRecord(selection, text ? &doc : nullptr, scope ? &doc : nullptr);
+                    ok &= c->editSink->OnEndEdit(c, 99, record) == S_OK;
+                    record->Release();
+                    ++notices;
+                };
+                const bool delayed = mode.compare(0, 7, "queued-") == 0;
+                doc.onRangeRead = [&](LONG, LONG) {
+                    if (delayed && c->writeClient && !doc.textAttempts) queued = true;
+                };
+                c->beforeWriteUnlock = [&] {
+                    ok &= c->writeClient.has_value() && doc.textWrites == 1 && doc.value == L"after";
+                    send(true, true, mode == "own-scope");
+                    if (mode == "own-text") {
+                        doc.value[0] = L'X';
+                        send(false, true, false);
+                        doc.value[0] = L'a';
+                        send(false, true, false);
+                    }
+                };
+                c->afterWriteUnlock = [&] {
+                    ok &= !c->writeClient && queued == delayed;
+                    if (!queued) return;
+                    if (mode == "queued-empty") {
+                        send(false, false, false);
+                    } else {
+                        const bool text = mode == "queued-text";
+                        if (text) doc.value[0] = L'X'; else doc.cursor = 1;
+                        send(!text, text, false);
+                        if (text) doc.value[0] = L'a'; else doc.cursor = 0;
+                        send(!text, text, false);
+                    }
+                };
+                ok &= f.release();
+                doc.onRangeRead = {};
+                ok &= doc.textAttempts == 1 && doc.textWrites == 1 && doc.selectionAttempts == 1 &&
+                      doc.value == L"after" && doc.cursor == 0 && !c->writeClient && queued == delayed;
+                if (mode == "ready") {
+                    doc.cursor = 1;
+                    send(true, false, false);
+                    doc.cursor = 0;
+                    send(true, false, false);
+                }
+                const int expectedNotices = mode == "queued-empty" ? 2 :
+                    delayed || mode == "own-text" || mode == "ready" ? 3 : 1;
+                ok &= notices == expectedNotices;
+                if (mode == "expired") TextServiceTestAccess::expireBatch(f.service);
+                if (mode == "focus") {
+                    f.service->OnSetFocus(FALSE);
+                    f.service->OnSetFocus(TRUE);
+                }
+                if (mode == "ordinary") f.press(VK_LEFT, false);
+                const bool late = mode == "late" || mode == "replay" || mode == "direct" || mode == "plain";
+                if (late) {
+                    Keyboard keys(true);
+                    ok &= f.preflight('Z', 3);
+                }
+                int reads = 0;
+                doc.onRangeRead = [&](LONG, LONG) { ++reads; };
+                if (mode != "held") {
+                    modifier(second, false, shiftFirst, !shiftFirst);
+                    modifier(first, false, false, false);
+                    modifier(first, true, shiftFirst, !shiftFirst);
+                    modifier(second, true, true, true);
+                }
+                doc.onRangeRead = {};
+                ok &= !reads && doc.textAttempts == 1 && doc.selectionAttempts == 1;
+                bool swallowed = false;
+                if (late) {
+                    Keyboard keys(true);
+                    swallowed = f.dispatch('Z', 3);
+                    ok &= swallowed && doc.textAttempts == 1 && doc.selectionAttempts == 1 &&
+                          doc.value == L"after" && doc.cursor == 0;
+                    if (mode != "late") {
+                        // No Z-up yet. Even a second non-repeat dispatch cannot
+                        // revive a press whose modifiers have been released.
+                        const bool replay = mode == "direct" ? f.dispatch('Z', 3) :
+                            f.press('Z', mode != "plain", 3);
+                        const bool plain = mode == "plain";
+                        const int writes = plain ? 2 : 1;
+                        const bool safe = replay && doc.textAttempts == writes &&
+                            doc.textWrites == writes && doc.selectionAttempts == writes &&
+                            doc.value == (plain ? L"zafter" : L"after") && doc.cursor == (plain ? 1 : 0);
+                        std::cout << "REPLAY route=" << route << " variant=" << variant << " mode=" << mode
+                                  << " consumed=" << replay << " writes=" << doc.textAttempts
+                                  << " moves=" << doc.selectionAttempts << " ok=" << safe << '\n';
+                        ok &= safe;
+                    }
+                    f.preflightUp('Z');
+                }
+                const bool restored = mode == "held" || mode == "repress" || (late && mode != "plain") ||
+                                      mode == "queued-empty";
+                const bool accepted = f.press('Z', true, 5);
+                const int expected = restored || mode == "plain" ? 2 : 1;
+                ok &= accepted == restored && doc.textAttempts == expected && doc.textWrites == expected &&
+                      doc.selectionAttempts == expected && doc.value == (restored ? L"beforeafter" : mode == "plain" ? L"zafter" : L"after") &&
+                      doc.cursor == (restored ? 6 : mode == "plain" ? 1 : 0);
+                f.preflightUp('Z');
+                const bool again = f.press('Z', true, 7);
+                ok &= !again && doc.textAttempts == expected && doc.selectionAttempts == expected;
+                std::cout << "CHORD route=" << route << " variant=" << variant << " mode=" << mode
+                          << " queued=" << queued << " sent=" << notices << " reads=" << reads
+                          << " late=" << swallowed << " expected=" << restored << " accepted=" << accepted
+                          << " again=" << again << " writes=" << doc.textAttempts << " moves=" << doc.selectionAttempts
+                          << " cursor=" << doc.cursor << " original=" << (doc.value == L"beforeafter")
+                          << " ok=" << ok << '\n';
+                failures += !ok;
+            }
+        }
+    }
+    return failures;
+}
+
+// An up dispatch can overtake a claimed down, even when the host
+// never issues an up inquiry. It must not turn into a host deletion.
+static int earlyDispatchSuite() {
+    int failed = 0;
+    for (int queries : {0, 1, 2}) {
+        for (int prior : {0, 1, 2}) {
+            for (const std::string mode : {"late", "no-modifiers", "drain-first", "omitted",
+                                           "ordinary", "ctrl", "changed-focus", "repeat"}) {
+                if (mode == "repeat" && prior != 1) continue;
+                Fixture f;
+                Keyboard keys(true);
+                auto* c = f.context;
+                auto& doc = c->doc;
+                const bool repeat = mode == "repeat";
+                const LPARAM message = repeat ? 0x40000001 : 1;
+                auto up = [&] {
+                    BOOL taken = FALSE;
+                    return f.service->OnKeyUp(c, VK_BACK, 2, &taken) == S_OK && taken;
+                };
+                bool ok = true;
+                for (int i = 0; i < prior; ++i) ok &= f.press();
+                ok &= f.preflight(VK_BACK, message);
+                for (int i = 0; i < queries; ++i) ok &= f.preflightUp(VK_BACK);
+                const int before = c->fullReads;
+                const bool consumed = up();
+                auto drain = [&] {
+                    if (!repeat) for (int i = 0; i < prior; ++i) ok &= up();
+                };
+                if (mode == "drain-first") drain();
+                if (mode == "changed-focus") {
+                    f.service->OnSetFocus(FALSE);
+                    f.service->OnSetFocus(TRUE);
+                }
+                const bool ordinary = mode == "ordinary" || mode == "ctrl";
+                const bool delayed = !ordinary && mode != "omitted";
+                const int reads = c->fullReads;
+                bool routed = false;
+                if (delayed) {
+                    Keyboard current(mode != "no-modifiers");
+                    routed = f.dispatch(VK_BACK, message);
+                    ok &= routed && c->fullReads == reads;
+                }
+                if (mode != "drain-first") drain();
+                const int moves = doc.selectionAttempts;
+                const int writes = doc.textAttempts;
+                const int expected = repeat ? 1 : 0;
+                const bool clean = consumed && !TextServiceTestAccess::batchPreview(f.service) &&
+                    moves == expected && writes == expected && doc.textWrites == expected &&
+                    doc.value == (repeat ? L"after" : L"beforeafter") && doc.cursor == (repeat ? 0 : 6) &&
+                    (repeat || reads == before);
+                if (ordinary) {
+                    Keyboard current(false, mode == "ctrl");
+                    routed = f.preflight(VK_BACK, message);
+                    ok &= !routed && !doc.textAttempts && !doc.selectionAttempts;
+                }
+                const bool fresh = repeat || (f.press() && f.release());
+                const bool recovered = fresh && doc.textAttempts == 1 && doc.selectionAttempts == 1 &&
+                    doc.value == L"after" && doc.cursor == 0 && f.press('Z') &&
+                    doc.value == L"beforeafter" && doc.cursor == 6 && doc.textAttempts == 2 &&
+                    doc.selectionAttempts == 2 && !f.preflightUp(VK_BACK);
+                ok &= clean && recovered;
+                std::cout << "EARLY queries=" << queries << " prior=" << prior << " mode=" << mode
+                          << " up=" << consumed << " delayed=" << delayed << " routed=" << routed
+                          << " writes=" << writes << " moves=" << moves << " clean=" << clean
+                          << " recovered=" << recovered << " ok=" << ok << '\n';
+                failed += !ok;
+            }
+        }
+    }
+    return failed;
+}
+
+// An edit record may contain changes beyond the one prefix the service
+// removed. The final suffix alone cannot identify that document version.
+static int batchUpdateSuite() {
+    int failed = 0;
+    for (bool selection : {false, true}) {
+        for (const std::string mode : {"start", "wide", "empty", "additional", "offset", "no-start",
+                                       "error", "count", "unreported", "nested", "no-first", "bad-first"}) {
+            Fixture f;
+            auto* c = f.context;
+            auto& doc = c->doc;
+            c->supportsEditSink = true;
+            f.service->OnSetFocus(TRUE);
+            if (!c->editSink || !f.press()) return 100;
+            const bool allow = mode == "start" || mode == "wide" || mode == "empty";
+            int sent = 0, reads = 0, requests = 0, nested = 0;
+            c->beforeWriteUnlock = [&] {
+                if (mode == "additional" || mode == "offset") {
+                    doc.value[2] = L'X';
+                    doc.value[2] = L't';
+                }
+                doc.noFull = mode == "no-start";
+                doc.onRangeRead = [&](LONG, LONG) { ++reads; };
+                auto* record = new SelectionEditRecord(selection, &doc, nullptr);
+                record->onTextNext = [&](ITfRange** out, ULONG* count) -> HRESULT {
+                    if (++requests == 1) {
+                        if (mode == "empty") return S_FALSE;
+                        if (mode == "no-first") return E_FAIL;
+                        if (mode == "bad-first") return S_OK;
+                        *out = mode == "offset" ? new Range(doc, 2, 3) :
+                            new Range(doc, 0, mode == "wide" ? static_cast<LONG>(doc.value.size()) : 0);
+                        *count = 1;
+                        return S_OK;
+                    }
+                    if (requests > 2 || mode == "error") return E_FAIL;
+                    if (mode == "count") *count = 1;
+                    if (mode == "nested") {
+                        auto* other = new SelectionEditRecord(false, &doc, nullptr);
+                        if (c->editSink->OnEndEdit(c, 99, other) == S_OK) ++nested;
+                        other->Release();
+                    }
+                    if (mode == "additional" || mode == "unreported") {
+                        *out = new Range(doc, 2, 3);
+                        if (mode == "additional") {
+                            *count = 1;
+                            return S_OK;
+                        }
+                    }
+                    return S_FALSE;
+                };
+                if (c->editSink->OnEndEdit(c, 99, record) == S_OK) ++sent;
+                record->Release();
+                doc.noFull = false;
+                doc.onRangeRead = {};
+            };
+            const bool deleted = f.release() && doc.textAttempts == 1 && doc.textWrites == 1 &&
+                doc.selectionAttempts == 1 && doc.value == L"after" && doc.cursor == 0;
+            c->beforeWriteUnlock = {};
+            const bool accepted = f.press('Z');
+            const int expected = allow ? 2 : 1;
+            const bool needsSecond = mode == "start" || mode == "wide" || mode == "additional" ||
+                mode == "error" || mode == "count" || mode == "unreported" || mode == "nested";
+            const bool safe = deleted && sent == 1 && !reads && accepted == allow &&
+                doc.textAttempts == expected && doc.textWrites == expected && doc.selectionAttempts == expected &&
+                doc.value == (allow ? L"beforeafter" : L"after") && doc.cursor == (allow ? 6 : 0);
+            const bool ok = safe && requests == (needsSecond ? 2 : 1) && nested == (mode == "nested" ? 1 : 0);
+            std::cout << "UPDATES selection=" << selection << " mode=" << mode << " sent=" << sent
+                      << " requests=" << requests << " nested=" << nested << " reads=" << reads
+                      << " allow=" << allow << " accepted=" << accepted << " writes=" << doc.textAttempts
+                      << " moves=" << doc.selectionAttempts << " safe=" << safe << " ok=" << ok << '\n';
+            failed += !ok;
+        }
+    }
+    return failed;
+}
+
+// Compare every endpoint callback on the ordinary path, then separately
+// exercise the last answer from each other kind of host query. Calibrate
+// on this build so adding an earlier check cannot hide a late failure.
+static int batchBoundarySuite(bool notify = false) {
+    int cases = 0, failures = 0;
+    for (bool undo : {false, true}) {
+        for (const std::string phase : {"endpoint", "start", "selection", "origin", "extent",
+                                        "head", "tail", "clone", "lock", "scope", "status", "read"}) {
+            int boundary = 0;
+            auto probe = [&](int index, const std::string& event) {
+                Fixture f;
+                Keyboard keys(true);
+                auto* host = f.context;
+                host->supportsStatus = notify;
+                host->supportsEditSink = true;
+                f.service->OnSetFocus(TRUE);
+                if (!host->editSink) throw std::runtime_error("synthetic sink");
+                auto& doc = host->doc;
+                doc.tracked = std::make_shared<std::vector<Range*>>();
+                if (!f.press() || (undo && !f.release())) throw std::runtime_error("batch setup");
+                const int writes = doc.textAttempts, moves = doc.selectionAttempts;
+                if (writes != int(undo)) throw std::runtime_error("batch baseline");
+                const bool normal = event == "normal";
+                int seen = 0, forbidden = 0, shifted = 0;
+                bool changed = false;
+                auto expected = doc.value;
+                LONG position = doc.cursor, selection = doc.selectionEnd;
+                auto interrupt = [&] {
+                    if (doc.textAttempts != writes || ++seen != index || normal || changed) return;
+                    changed = true;
+                    if (event == "word") doc.value.front() = L'X';
+                    if (event == "next") doc.value.back() = L'!';
+                    if (event == "append") doc.value.push_back(L'!');
+                    if (event == "trim") doc.value.pop_back();
+                    if (event == "move") position = doc.cursor = undo ? 1 : 5;
+                    if (event == "range") selection = doc.selectionEnd = position + 1;
+                    if (event == "extra") host->extraRange = true;
+                    if (event == "interim") host->selectionStyle.fInterimChar = TRUE;
+                    if (event == "private") host->scope = IS_PRIVATE;
+                    if (event == "readonly") host->documentStatus.dwDynamicFlags = TS_SD_READONLY;
+                    if (event == "loading") host->documentStatus.dwDynamicFlags = TS_SD_LOADING;
+                    if (event == "unlock") host->writeClient.reset();
+                    if (notify) host->signalStatus();
+                    if (event == "notice") {
+                        auto* record = new SelectionEditRecord(true, nullptr, nullptr);
+                        const auto result = host->editSink->OnEndEdit(host, 99, record);
+                        record->Release();
+                        if (result != S_OK) throw std::runtime_error("edit notification");
+                    }
+                    if (event == "drift") {
+                        // Shift both live copies together, including the original
+                        // caret for undo. Leave the actual selection alone.
+                        for (auto* item : *doc.tracked) {
+                            if (item->start == 0 && item->end == position) {
+                                ++item->end;
+                                ++shifted;
+                            }
+                        }
+                    }
+                    expected = doc.value;
+                };
+                std::function<void()> status;
+                status = [&] { interrupt(); host->onStatus = status; };
+                if (phase == "status") host->onStatus = status;
+                if (phase == "lock") host->onLockQuery = interrupt;
+                if (phase == "scope") host->onInputScope = interrupt;
+                if (phase == "selection") doc.afterSelectionQuery = interrupt;
+                if (phase == "origin") doc.afterDocumentStart = interrupt;
+                if (phase == "extent") doc.afterDocumentEnd = interrupt;
+                if (phase == "head") doc.afterHeadMove = interrupt;
+                if (phase == "tail") doc.afterTailMove = interrupt;
+                if (phase == "clone") doc.afterCopy = interrupt;
+                if (phase == "start") doc.afterRangeStart = interrupt;
+                if (phase == "endpoint") doc.onEndpoint = [&](LONG,LONG,LONG,LONG) { interrupt(); };
+                doc.onRangeRead = [&](LONG, LONG) {
+                    if (doc.textAttempts != writes) return;
+                    if (changed && (event == "private" || event == "loading" ||
+                                    event == "readonly" || event == "unlock")) ++forbidden;
+                    if (phase == "read") interrupt();
+                };
+                const bool consumed = undo ? f.press('Z') : f.release();
+                host->onStatus = {}; host->onLockQuery = {}; host->onInputScope = {};
+                doc.afterSelectionQuery = {}; doc.afterDocumentStart = {}; doc.afterDocumentEnd = {};
+                doc.afterHeadMove = {}; doc.afterTailMove = {}; doc.afterCopy = {};
+                doc.afterRangeStart = {}; doc.onEndpoint = {}; doc.onRangeRead = {};
+                if (normal) boundary = seen;
+                const int delta = doc.textAttempts - writes, movement = doc.selectionAttempts - moves;
+                const bool preserved = !delta && !movement && expected == doc.value &&
+                                       doc.cursor == position && doc.selectionEnd == selection;
+                const bool placed = delta == 1 && movement == 1 && doc.cursor == (undo ? 6 : 0) &&
+                                    doc.value == (undo ? L"beforeafter" : L"after");
+                bool stale = false;
+                if (!undo && event == "word" && delta == 1 && f.press('Z')) {
+                    stale = doc.value == L"beforeafter" && doc.textAttempts == writes + 2;
+                }
+                const bool ok = consumed && (normal ? placed : changed && preserved && !forbidden);
+                ++cases;
+                if (!ok) ++failures;
+                std::cout << "BOUNDARY undo=" << undo << " phase=" << phase
+                          << " trigger=" << index << " total=" << boundary << " event=" << event
+                          << " fired=" << changed << " shifted=" << shifted << " reads=" << forbidden
+                          << " writes=" << delta << " moves=" << movement << " stale=" << stale
+                          << " consumed=" << consumed;
+                if (notify) std::cout << " deliveries=" << host->statusDeliveries;
+                std::cout << " ok=" << ok << "\n";
+            };
+            probe(0, "normal");
+            if (boundary == 0) continue;
+            for (int index = phase == "endpoint" ? 1 : boundary; index <= boundary; ++index) {
+                if (notify) {
+                    probe(index, "readonly");
+                    probe(index, "loading");
+                    continue;
+                }
+                for (const std::string event : {"word", "next", "append", "trim", "move", "range",
+                                                "extra", "interim", "private", "readonly", "loading",
+                                                "unlock", "notice"}) probe(index, event);
+                if (index == boundary && phase != "head") probe(index, "drift");
+            }
+        }
+    }
+    std::cout << "BOUNDARY_RESULT count=" << cases << " failures=" << failures << "\n";
+    return failures ? 1 : 0;
+}
+
+// The last query before a write is often later than the last query
+// before a read. Locate the individual reads on a normal key path, then
+// replay every injection in a new service and store. No real text is used.
+static int batchReadSuite(bool notify = false) {
+    int cases = 0, failures = 0;
+    for (const std::string action : {"prepare", "delete", "undo"}) {
+        const bool prepare = action == "prepare", undo = action == "undo";
+        for (const std::string phase : {"selection", "scope", "status", "endpoint", "lock"}) {
+            if (prepare && phase == "lock") continue;
+            std::vector<int> markers;
+            auto probe = [&](int slot, int index, const std::string& event) {
+                Fixture f;
+                Keyboard keys(true);
+                auto* host = f.context;
+                host->supportsStatus = notify;
+                host->supportsEditSink = true;
+                f.service->OnSetFocus(TRUE);
+                if (!host->editSink) throw std::runtime_error("missing synthetic sink");
+                auto& doc = host->doc;
+                doc.tracked = std::make_shared<std::vector<Range*>>();
+                if (!prepare && (!f.press() || (undo && !f.release())))
+                    throw std::runtime_error("read probe setup");
+                const int writes = doc.textAttempts, moves = doc.selectionAttempts;
+                if (writes != int(undo)) throw std::runtime_error("wrong write baseline");
+                const bool control = event == "control";
+                const auto initial = doc.value;
+                const LONG cursor = doc.cursor, end = doc.selectionEnd;
+                int seen = 0, reads = 0, denied = 0;
+                bool changed = false;
+                auto interrupt = [&] {
+                    if (doc.textAttempts != writes || ++seen != index || control || changed) return;
+                    changed = true;
+                    if (event == "private") host->scope = IS_PRIVATE;
+                    if (event == "readonly") host->documentStatus.dwDynamicFlags = TS_SD_READONLY;
+                    if (event == "loading") host->documentStatus.dwDynamicFlags = TS_SD_LOADING;
+                    if (event == "unlock") host->writeClient.reset();
+                    if (notify) host->signalStatus();
+                };
+                std::function<void()> status = [&] { interrupt(); host->onStatus = status; };
+                if (phase == "selection") doc.afterSelectionQuery = interrupt;
+                if (phase == "scope") host->onInputScope = interrupt;
+                if (phase == "status") host->onStatus = status;
+                if (phase == "lock") host->onLockQuery = interrupt;
+                if (phase == "endpoint") doc.onEndpoint = [&](LONG,LONG,LONG,LONG) { interrupt(); };
+                doc.onRangeRead = [&](LONG, LONG) {
+                    if (doc.textAttempts != writes) return;
+                    if (control) markers.push_back(seen);
+                    ++reads;
+                    if (changed) ++denied;
+                };
+                const bool consumed = prepare ? f.press() : undo ? f.press('Z') : f.release();
+                host->onStatus = {}; host->onLockQuery = {}; host->onInputScope = {};
+                doc.afterSelectionQuery = {}; doc.onEndpoint = {}; doc.onRangeRead = {};
+                const int written = doc.textAttempts - writes, moved = doc.selectionAttempts - moves;
+                const bool untouched = !written && !moved && doc.value == initial &&
+                    doc.cursor == cursor && doc.selectionEnd == end;
+                const bool normal = prepare ? untouched : written == 1 && moved == 1 &&
+                    doc.value == (undo ? L"beforeafter" : L"after") && doc.cursor == (undo ? 6 : 0);
+                // A preview rejected before the key is claimed must not
+                // advertise an action. Report consumption independently.
+                const bool refused = notify && prepare && !control && !consumed &&
+                    !TextServiceTestAccess::batchPreview(f.service);
+                const bool ok = (consumed || refused) &&
+                    (control ? normal && reads : changed && untouched && !denied);
+                ++cases;
+                if (!ok) ++failures;
+                std::cout << "PRE_READ action=" << action << " phase=" << phase
+                          << " slot=" << slot << " trigger=" << index << " event=" << event
+                          << " fired=" << changed << " reads=" << reads << " denied=" << denied
+                          << " writes=" << written << " moves=" << moved << " consumed=" << consumed;
+                if (notify) std::cout << " deliveries=" << host->statusDeliveries;
+                std::cout << " ok=" << ok << "\n";
+            };
+            probe(0, 0, "control");
+            int last = 0;
+            for (size_t i = 0; i < markers.size(); ++i) {
+                const int index = markers[i];
+                // Only distinct, observed callbacks can be injected.
+                if (index <= last) continue;
+                last = index;
+                for (const std::string event : {"private", "readonly", "loading", "unlock"}) {
+                    if (notify && event != "readonly" && event != "loading") continue;
+                    if (prepare && event == "unlock") continue;
+                    probe(static_cast<int>(i + 1), index, event);
+                }
+            }
+        }
+    }
+    std::cout << "PRE_READ_RESULT count=" << cases << " failures=" << failures << "\n";
+    return failures ? 1 : 0;
+}
+
+// Supply the two context flags through the same interfaces used by TSF.
+// The harness owns one reference for the duration of a synchronous key.
+namespace {
+struct TestFlag final : ITfCompartment {
+    ULONG refs = 1;
+    std::string mode;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (id != IID_IUnknown && id != IID_ITfCompartment) return E_NOINTERFACE;
+        *out = static_cast<ITfCompartment*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override { return --refs; }
+    HRESULT STDMETHODCALLTYPE SetValue(TfClientId, const VARIANT*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetValue(VARIANT* value) override {
+        if (!value) return E_POINTER;
+        VariantInit(value);
+        if (mode == "unset") return S_FALSE;
+        if (mode == "cleared") return E_UNEXPECTED;
+        if (mode == "error") return E_ACCESSDENIED;
+        if (mode == "empty-success") return S_OK;
+        if (mode == "type") {
+            value->vt = VT_BOOL;
+            value->boolVal = VARIANT_TRUE;
+            return S_OK;
+        }
+        value->vt = VT_I4;
+        value->lVal = mode == "blocked" ? -1 : 0;
+        return mode == "partial" ? S_FALSE : S_OK;
+    }
+};
+
+struct TestFlags final : ITfCompartmentMgr {
+    ULONG refs = 1;
+    TestFlag flags[2];
+    int field = -1;
+    bool active = false, fired = false;
+    std::string mode;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (id != IID_IUnknown && id != IID_ITfCompartmentMgr) return E_NOINTERFACE;
+        *out = static_cast<ITfCompartmentMgr*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override { return --refs; }
+    HRESULT STDMETHODCALLTYPE ClearCompartment(TfClientId, REFGUID) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE EnumCompartments(IEnumGUID**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetCompartment(REFGUID id, ITfCompartment** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        const int which = id == GUID_COMPARTMENT_KEYBOARD_DISABLED ? 0 :
+                          id == GUID_COMPARTMENT_EMPTYCONTEXT ? 1 : -1;
+        if (which < 0) return E_INVALIDARG;
+        const bool match = active && which == field;
+        if (match) fired = true;
+        if (match && mode == "lookup") return E_FAIL;
+        if (match && mode == "null") return S_OK;
+        if (match && mode == "null-partial") return S_FALSE;
+        auto& flag = flags[which];
+        flag.mode = match || mode == "unset" ? mode : "clear";
+        *out = &flag;
+        flag.AddRef();
+        return match && mode == "lookup-partial" ? S_FALSE : S_OK;
+    }
+};
+}
+
+static int batchFlagSuite(bool nullOnly) {
+    int cases = 0, failed = 0;
+    for (const std::string action : {"prepare", "delete", "undo"}) {
+        const bool prepare = action == "prepare", undo = action == "undo";
+        int firstRead = 0, lastQuery = 0;
+        auto run = [&](int trigger, int field, const std::string& mode) {
+            TestFlags manager;
+            manager.mode = mode;
+            manager.field = field;
+            Fixture f;
+            Keyboard keys(true);
+            auto* host = f.context;
+            host->supportsEditSink = true;
+            f.service->OnSetFocus(TRUE);
+            auto& doc = host->doc;
+            doc.tracked = std::make_shared<std::vector<Range*>>();
+            if (!host->editSink || (!prepare && (!f.press() || (undo && !f.release()))))
+                throw std::runtime_error("flag probe setup");
+            const auto initial = doc.value;
+            const LONG cursor = doc.cursor, end = doc.selectionEnd;
+            const int writes = doc.textAttempts, moves = doc.selectionAttempts;
+            int queries = 0, reads = 0, extra = 0;
+            if (writes != int(undo)) throw std::runtime_error("flag probe baseline");
+            host->queryFlags = [&](void** out) -> HRESULT {
+                if (!out) return E_POINTER;
+                *out = nullptr;
+                if (doc.textAttempts == writes) ++queries;
+                manager.active = trigger && queries == trigger && doc.textAttempts == writes;
+                if (mode == "unsupported") return E_NOINTERFACE;
+                if (manager.active && field < 0) {
+                    manager.fired = true;
+                    if (mode == "denied") return E_ACCESSDENIED;
+                    if (mode == "null") return S_OK;
+                    if (mode == "null-partial") return S_FALSE;
+                }
+                const HRESULT hr = manager.QueryInterface(IID_ITfCompartmentMgr, out);
+                return manager.active && field < 0 && mode == "partial" ? S_FALSE : hr;
+            };
+            doc.onRangeRead = [&](LONG, LONG) {
+                if (doc.textAttempts != writes) return;
+                if (!reads && mode == "clear") firstRead = queries;
+                ++reads;
+                if (manager.fired) ++extra;
+            };
+            const bool consumed = prepare ? f.press() : undo ? f.press('Z') : f.release();
+            host->queryFlags = {};
+            doc.onRangeRead = {};
+            if (mode == "clear") lastQuery = queries;
+            const int written = doc.textAttempts - writes, moved = doc.selectionAttempts - moves;
+            const bool balanced = manager.refs == 1 && manager.flags[0].refs == 1 && manager.flags[1].refs == 1;
+            const bool untouched = !written && !moved && doc.value == initial &&
+                                   doc.cursor == cursor && doc.selectionEnd == end;
+            const bool normal = prepare ? untouched : written == 1 && moved == 1 &&
+                doc.value == (undo ? L"beforeafter" : L"after") && doc.cursor == (undo ? 6 : 0);
+            const bool ok = balanced && (trigger ? manager.fired && !extra && untouched :
+                                         consumed && queries && reads && normal);
+            ++cases;
+            if (!ok) ++failed;
+            std::cout << "FLAGS action=" << action << " slot=" << trigger << " field=" << field
+                      << " mode=" << mode << " fired=" << manager.fired << " queries=" << queries
+                      << " reads=" << reads << " extra=" << extra << " writes=" << written
+                      << " moves=" << moved << " consumed=" << consumed << " balanced=" << balanced
+                      << " ok=" << ok << "\n";
+        };
+        run(0, -1, "clear");
+        if (firstRead <= 1 || lastQuery <= firstRead) throw std::runtime_error("flag calibration");
+        if (!nullOnly) {
+            run(0, -1, "unset");
+            run(0, -1, "unsupported");
+        }
+        for (int slot : {1, firstRead, lastQuery}) {
+            if (nullOnly) {
+                for (int field : {-1, 0, 1}) {
+                    run(slot, field, "null");
+                    run(slot, field, "null-partial");
+                }
+            } else {
+                run(slot, -1, "denied");
+                run(slot, -1, "partial");
+                for (int field : {0, 1})
+                    for (const std::string mode : {"blocked", "lookup", "lookup-partial", "cleared",
+                                                   "error", "empty-success", "type", "partial"})
+                        run(slot, field, mode);
+            }
+        }
+    }
+    std::cout << "flag_cases=" << cases << " failed=" << failed << "\n";
+    return failed ? 1 : 0;
+}
+
+// A host's two HRESULTs need not describe what the callback actually did.
+// Keep all three observations separate, including a late retained callback.
+static int batchRequestSuite() {
+    int cases = 0, failures = 0;
+    for (const std::string action : {"prepare", "delete", "undo"}) {
+        const bool preparing = action == "prepare", undo = action == "undo";
+        for (const std::string mode : {"normal", "partial", "failed", "partial-result",
+                                      "failed-result", "skipped", "deferred", "masked", "applied-error"}) {
+            if (preparing && mode == "applied-error") continue;
+            Fixture f;
+            Keyboard keyboard(true);
+            auto* host = f.context;
+            auto& doc = host->doc;
+            if (!preparing && (!f.press() || (undo && !f.release())))
+                throw std::runtime_error("request setup");
+            const int baseline = doc.textAttempts, moves = doc.selectionAttempts;
+            const auto initial = doc.value;
+            const bool skipped = mode == "skipped", late = mode == "deferred";
+            const bool masked = mode == "masked", applied = mode == "applied-error";
+            const bool normal = mode == "normal";
+            int replies = 0;
+            HRESULT actual = E_UNEXPECTED;
+            host->deferSynchronous = skipped || late;
+            doc.noRead = masked;
+            doc.writeThenFail = applied;
+            host->sessionReply = [&](DWORD flags, HRESULT* result) -> HRESULT {
+                const bool write = (flags & TF_ES_READWRITE) == TF_ES_READWRITE;
+                if (write == preparing || replies) return S_OK;
+                ++replies;
+                actual = *result;
+                if (skipped) {
+                    auto retained = std::exchange(host->queued, {});
+                    for (auto* call : retained) call->Release();
+                }
+                if (skipped || late || masked || applied) *result = S_OK;
+                if (mode == "partial-result") *result = S_FALSE;
+                if (mode == "failed-result") *result = E_FAIL;
+                if (mode == "partial") return S_FALSE;
+                return mode == "failed" ? E_FAIL : S_OK;
+            };
+            const bool consumed = preparing ? f.press() : undo ? f.press('Z') : f.release();
+            host->sessionReply = {};
+            host->deferSynchronous = doc.noRead = doc.writeThenFail = false;
+            const int attempts = doc.textAttempts, placements = doc.selectionAttempts;
+            const auto after = doc.value;
+            const bool preview = TextServiceTestAccess::batchPreview(f.service);
+            const bool offered = TextServiceTestAccess::batchUndoOffered(f.service);
+            const bool success = TextServiceTestAccess::batchUndoConfirmed(f.service);
+            const auto delayed = host->flush();
+            const bool drained = delayed.size() == size_t(late) && (!late || delayed.front() == E_ABORT) &&
+                doc.textAttempts == attempts && doc.selectionAttempts == placements && doc.value == after;
+            const bool didWrite = !preparing && !skipped && !late && !masked;
+            const bool exact = attempts == baseline + int(didWrite) &&
+                placements == moves + int(didWrite && !applied) &&
+                after == (didWrite ? (undo ? L"beforeafter" : L"after") : initial);
+            // A host may independently arrive at the expected post-delete text.
+            // A skipped/failed deletion must never resurrect the previous prefix.
+            bool taken = false;
+            if (!preparing && !undo) {
+                doc.value = L"after";
+                doc.cursor = 0;
+                doc.selectionEnd = -1;
+                taken = f.press('Z');
+            }
+            const bool restored = !preparing && !undo && doc.value == L"beforeafter";
+            const bool realUndo = !preparing && !undo && normal;
+            const bool ok = replies == 1 && drained && exact &&
+                ((skipped || late) ? actual == TF_S_ASYNC : masked || applied ? FAILED(actual) : actual == S_OK) &&
+                (preparing ? preview == normal : consumed) && offered == realUndo &&
+                success == (normal && undo) && taken == realUndo && restored == realUndo &&
+                doc.textAttempts == attempts + int(realUndo);
+            ++cases;
+            if (!ok) ++failures;
+            std::cout << "REPLY action=" << action << " mode=" << mode << " calls=" << replies
+                      << " actual=" << actual << " consumed=" << consumed << " preview=" << preview
+                      << " offered=" << offered << " confirmed=" << success << " drained=" << drained
+                      << " writes=" << attempts - baseline << " moves=" << placements - moves
+                      << " exact=" << exact << " restored=" << restored << " ok=" << ok << "\n";
+        }
+    }
+    std::cout << "REPLY_RESULT count=" << cases << " failures=" << failures << "\n";
+    return failures ? 1 : 0;
+}
+
+// Exercise the last full read, including a host with a smaller transfer limit.
+// Moving reads used for the initial snapshot keep their normal implementation.
+static int batchTransferSuite(bool lateCopy) {
+    int total = 0, failures = 0;
+    for (bool undo : {false, true}) {
+        for (const std::string mode : {"normal", "short", "empty", "partial", "over",
+                                      "error", "changed", "secret", "large", "partial-secret",
+                                      "short-front", "short-tail", "short-partial", "short-zero",
+                                      "short-limited", "zero", "stale-copy", "copy-notice"}) {
+            if (lateCopy != (mode == "stale-copy" || mode == "copy-notice")) continue;
+            Fixture f;
+            Keyboard keys(true);
+            auto* host = f.context;
+            host->supportsEditSink = true;
+            f.service->OnSetFocus(TRUE);
+            if (!host->editSink) throw std::runtime_error("transfer sink");
+            auto& doc = host->doc;
+            const std::wstring prefix = mode == "large" ? std::wstring(16384, L'甲') : L"before";
+            const std::wstring suffix = mode == "empty" ? L"" :
+                mode == "large" ? std::wstring(16384, L'乙') : L"after";
+            doc.value = prefix + suffix;
+            doc.cursor = static_cast<LONG>(prefix.size());
+            if (!f.press() || (undo && !f.release())) throw std::runtime_error("transfer setup");
+            const int start = doc.textAttempts, moves = doc.selectionAttempts;
+            int calls = 0, extra = 0;
+            bool secret = false;
+            auto expected = doc.value;
+            doc.onRangeRead = [&](LONG,LONG) { if (secret) ++extra; };
+            bool partial = false;
+            doc.afterTransfer = [&](DWORD flags, WCHAR* text, ULONG capacity, ULONG* count) {
+                if (flags && !partial) return S_OK;
+                if (flags && doc.textAttempts != start) return S_OK;
+                ++calls;
+                if (calls > 1) {
+                    if (mode == "short-partial") return S_FALSE;
+                    if (mode == "short-zero") *count = 0;
+                    if (mode == "short-limited") *count = std::min<ULONG>(2, *count);
+                    return S_OK;
+                }
+                if (lateCopy) {
+                    expected.front() = doc.value.front() = L'!';
+                    if (mode == "copy-notice") {
+                        auto* record = new SelectionEditRecord(true, nullptr, nullptr);
+                        const HRESULT hr = host->editSink->OnEndEdit(host, 99, record);
+                        record->Release();
+                        if (hr != S_OK) throw std::runtime_error("transfer notice");
+                    }
+                    return S_OK;
+                }
+                if (mode == "zero") *count = 0;
+                if (mode.find("short-") == 0) {
+                    partial = true;
+                    *count = 2;
+                    if (mode == "short-front") expected.front() = doc.value.front() = L'!';
+                    if (mode == "short-tail") expected.back() = doc.value.back() = L'!';
+                }
+                if (mode == "error") return E_FAIL;
+                if (mode == "partial") return S_FALSE;
+                if (mode == "over") *count = capacity + 1;
+                if (mode == "changed") expected.front() = doc.value.front() = text[0] = L'!';
+                if (mode == "short" || mode == "partial-secret") *count = 2;
+                if (mode == "secret" || mode == "partial-secret") {
+                    secret = true;
+                    host->scope = IS_PASSWORD;
+                }
+                return S_OK;
+            };
+            const bool consumed = undo ? f.press('Z') : f.release();
+            doc.onRangeRead = {};
+            doc.afterTransfer = {};
+            const bool positive = mode == "normal" || mode == "short" || mode == "large" ||
+                                  mode == "empty" || mode == "short-limited";
+            const bool ok = consumed && calls >= 1 && !extra &&
+                doc.textAttempts == start + int(positive) && doc.selectionAttempts == moves + int(positive) &&
+                doc.value == (positive ? (undo ? prefix + suffix : suffix) : expected) &&
+                TextServiceTestAccess::batchUndoOffered(f.service) == (positive && !undo);
+            ++total;
+            if (!ok) ++failures;
+            std::cout << "TRANSFER undo=" << undo << " mode=" << mode << " calls=" << calls
+                      << " extra=" << extra << " writes=" << doc.textAttempts - start
+                      << " moves=" << doc.selectionAttempts - moves << " ok=" << ok << "\n";
+        }
+    }
+    std::cout << "TRANSFER_RESULT count=" << total << " failures=" << failures << "\n";
+    return failures ? 1 : 0;
+}
+
+// Calibrate again on each executable. A first transfer and a final one
+// are separate tests even when the provider currently sees just one.
+static int batchTransactionSuite() {
+    int total = 0, failures = 0;
+    for (bool undo : {false, true}) {
+        for (const std::string stage : {"copy", "transfer", "selection", "start", "endpoint",
+                                        "extent", "scope", "lock", "wrote", "placed", "closing"}) {
+            int last = 0;
+            auto probe = [&](const std::string& event, bool first = false) {
+                Fixture f;
+                Keyboard keys(true);
+                auto* host = f.context;
+                host->supportsEditSink = host->supportsTransactions = true;
+                f.service->OnSetFocus(TRUE);
+                auto& doc = host->doc;
+                if (!host->editSink || !host->transactions || !f.press() || (undo && !f.release()))
+                    throw std::runtime_error("batch transaction setup");
+                const int writes = doc.textAttempts, moves = doc.selectionAttempts;
+                auto expected = doc.value;
+                const bool normal = event == "normal";
+                const bool closing = stage == "closing";
+                const bool written = stage == "wrote" || stage == "placed" || closing;
+                int calls = 0, extra = 0;
+                bool fired = false;
+                auto interrupt = [&] {
+                    if ((!written && doc.textAttempts != writes) || ++calls != (first ? 1 : last) ||
+                        normal || fired) return;
+                    fired = true;
+                    if (event == "other") {
+                        auto* other = new Context;
+                        host->boundary(false, other);
+                        other->Release();
+                        return;
+                    }
+                    if (event == "silent" || event == "replace")
+                        expected.front() = doc.value.front() = L'!';
+                    if (event == "silent") return;
+                    if (event == "private") host->scope = IS_PASSWORD;
+                    if (event != "start") host->boundary(false);
+                    if (event != "end") host->boundary(true);
+                };
+                doc.onRangeRead = [&](LONG, LONG) {
+                    if (fired && event == "private") ++extra;
+                };
+                doc.afterTransfer = [&](DWORD flags, WCHAR*, ULONG, ULONG*) {
+                    if (stage == "transfer" || (stage == "copy" && !flags)) interrupt();
+                    return S_OK;
+                };
+                if (stage == "selection") doc.afterSelectionQuery = interrupt;
+                if (stage == "start") doc.afterRangeStart = interrupt;
+                if (stage == "endpoint") doc.onEndpoint = [&](LONG,LONG,LONG,LONG) { interrupt(); };
+                if (stage == "extent") doc.afterDocumentEnd = interrupt;
+                if (stage == "scope") host->onInputScope = interrupt;
+                if (stage == "lock") host->onLockQuery = interrupt;
+                if (stage == "wrote") doc.afterWrite = interrupt;
+                if (stage == "placed") host->afterSelection = interrupt;
+                if (closing) host->beforeWriteUnlock = [&] {
+                    if (event != "classify") interrupt();
+                    auto* record = new SelectionEditRecord(true, &doc, nullptr);
+                    if (event == "classify") {
+                        record->onTextNext = [&](ITfRange**, ULONG*) -> HRESULT {
+                            interrupt();
+                            return S_FALSE;
+                        };
+                    }
+                    const auto hr = host->editSink->OnEndEdit(host, 99, record);
+                    record->Release();
+                    if (hr != S_OK) throw std::runtime_error("end edit");
+                };
+                const bool consumed = undo ? f.press('Z') : f.release();
+                doc.afterTransfer = {};
+                doc.onRangeRead = {}; doc.afterSelectionQuery = {}; doc.afterRangeStart = {};
+                doc.onEndpoint = {}; doc.afterDocumentEnd = {}; doc.afterWrite = {};
+                host->onInputScope = {}; host->onLockQuery = {}; host->afterSelection = {};
+                host->beforeWriteUnlock = {};
+                if (normal) last = calls;
+                const bool accept = normal || event == "other";
+                const bool offered = TextServiceTestAccess::batchUndoOffered(f.service);
+                const int delta = doc.textAttempts - writes, moved = doc.selectionAttempts - moves;
+                const bool mustWrite = accept || written;
+                const bool mustMove = accept || closing || stage == "placed";
+                const bool ok = last && consumed && (normal || fired) && !extra &&
+                    delta == int(mustWrite) && moved == int(mustMove) &&
+                    doc.value == (mustWrite ? (undo ? L"beforeafter" : L"after") : expected) &&
+                    (!mustMove || doc.cursor == (undo ? 6 : 0)) && offered == (accept && !undo);
+                ++total;
+                if (!ok) ++failures;
+                std::cout << "TX undo=" << undo << " stage=" << stage << " event=" << event
+                          << " first=" << first << " last=" << last << " fired=" << fired
+                          << " extra=" << extra << " consumed=" << consumed << " writes=" << delta
+                          << " moves=" << moved << " offered=" << offered << " ok=" << ok << "\n";
+            };
+            if (undo && stage == "closing") continue;
+            for (const auto* event : {"normal", "other", "start", "end", "rollover"}) probe(event);
+            if (stage == "closing") probe("classify");
+            if (stage == "copy" || stage == "transfer") {
+                for (const auto* event : {"silent", "replace", "private", "rollover"}) {
+                    probe(event, true);
+                    probe(event);
+                }
+            }
+        }
+    }
+    std::cout << "TX_RESULT count=" << total << " failures=" << failures << "\n";
+    return failures ? 1 : 0;
+}
+
+// A temporary status transition can leave the same flags, text and
+// selection as before. Count actual edits separately from notification.
+static int batchStatusSuite() {
+    int cases = 0, failures = 0;
+    for (bool undo : {false, true}) {
+        for (const std::string stage : {"ordinary", "other", "unsupported", "pending", "test",
+                                        "transfer", "wrote", "placed", "unlock", "return"}) {
+            Fixture f;
+            Keyboard keys(true);
+            auto* host = f.context;
+            host->supportsEditSink = host->supportsTransactions = true;
+            host->supportsStatus = stage != "unsupported";
+            f.service->OnSetFocus(TRUE);
+            if (!host->editSink || !host->transactions || !f.press() || (undo && !f.release()))
+                throw std::runtime_error("status setup");
+            auto& doc = host->doc;
+            const auto initial = doc.value;
+            const int writes = doc.textAttempts, moves = doc.selectionAttempts;
+            bool fired = false;
+            int extra = 0;
+            auto flip = [&] {
+                if (fired) return;
+                fired = true;
+                if (stage == "other") {
+                    auto* other = new Context;
+                    host->signalStatus(other);
+                    other->Release();
+                    return;
+                }
+                host->documentStatus.dwDynamicFlags = TS_SD_READONLY;
+                host->signalStatus();
+                host->documentStatus.dwDynamicFlags = 0;
+                host->signalStatus();
+            };
+            if (stage == "pending" || stage == "other") flip();
+            if (stage == "transfer") doc.afterTransfer = [&](DWORD, WCHAR*, ULONG, ULONG*) {
+                flip();
+                return S_OK;
+            };
+            if (stage == "wrote") doc.afterWrite = flip;
+            if (stage == "placed") host->afterSelection = flip;
+            if (stage == "unlock") host->beforeWriteUnlock = flip;
+            if (stage == "return") host->afterWriteUnlock = flip;
+            doc.onRangeRead = [&](LONG,LONG) { if (fired && stage != "other") ++extra; };
+            bool consumed = false;
+            if (stage == "test") {
+                const bool claimed = undo ? f.preflight('Z') : f.preflightUp(VK_BACK);
+                flip();
+                BOOL handled = FALSE;
+                const bool sent = undo ? f.dispatch('Z') :
+                    SUCCEEDED(f.service->OnKeyUp(host, VK_BACK, 2, &handled)) && handled;
+                consumed = claimed && sent;
+            } else {
+                consumed = undo ? f.press('Z') : f.release();
+            }
+            doc.afterTransfer = {}; doc.afterWrite = {}; doc.onRangeRead = {};
+            host->afterSelection = {}; host->beforeWriteUnlock = {}; host->afterWriteUnlock = {};
+            const bool normal = stage == "ordinary" || stage == "other" || stage == "unsupported";
+            const bool placed = normal || stage == "placed" || stage == "unlock" || stage == "return";
+            const bool written = placed || stage == "wrote";
+            const bool offered = TextServiceTestAccess::batchUndoOffered(f.service);
+            const bool confirmed = TextServiceTestAccess::batchUndoConfirmed(f.service);
+            const int delta = doc.textAttempts - writes, moved = doc.selectionAttempts - moves;
+            const bool ok = consumed && (normal || fired) && extra == 0 &&
+                delta == int(written) && moved == int(placed) &&
+                doc.value == (written ? (undo ? L"beforeafter" : L"after") : initial) &&
+                offered == (normal && !undo) && confirmed == (normal && undo);
+            ++cases;
+            if (!ok) ++failures;
+            std::cout << "STATUS undo=" << undo << " stage=" << stage
+                      << " deliveries=" << host->statusDeliveries << " consumed=" << consumed
+                      << " extra=" << extra << " writes=" << delta << " moves=" << moved
+                      << " offered=" << offered << " confirmed=" << confirmed << " ok=" << ok << "\n";
+        }
+    }
+    for (const std::string stage : {"normal", "unsupported", "reentry", "denied"}) {
+        Fixture f;
+        auto* host = f.context;
+        host->supportsEditSink = host->supportsTransactions = true;
+        host->supportsStatus = stage != "unsupported";
+        host->rejectStatus = stage == "denied";
+        if (stage == "reentry") host->duringStatusAdvice = [&] { f.service->OnSetFocus(FALSE); };
+        f.service->OnSetFocus(TRUE);
+        const bool present = host->statusSink != nullptr;
+        const bool bound = host->editSink && host->transactions;
+        f.service->OnSetFocus(FALSE);
+        const bool ok = present == (stage == "normal") && bound == (stage != "reentry") &&
+            !host->statusSink && !host->transactions && !host->editSink &&
+            host->statusDetached == int(stage == "normal" || stage == "reentry");
+        ++cases;
+        if (!ok) ++failures;
+        std::cout << "SUBSCRIPTION stage=" << stage << " present=" << present
+                  << " detached=" << host->statusDetached << " bound=" << bound << " ok=" << ok << "\n";
+    }
+    std::cout << "STATUS_RESULT count=" << cases << " failures=" << failures << "\n";
+    return failures ? 1 : 0;
+}
+
+static int batchPaintSuite() {
+    int failures = 0;
+    for (const std::string stage : {"ordinary", "stale", "other", "replace"}) {
+        Fixture f;
+        Keyboard keys(true);
+        auto* host = f.context;
+        host->supportsEditSink = host->supportsStatus = true;
+        f.service->OnSetFocus(TRUE);
+        if (!host->statusSink) throw std::runtime_error("status sink required");
+        bool fired = false;
+        HWND popup = nullptr;
+        batch_paint::after = [&](HWND window) {
+            popup = window;
+            fired = true;
+            if (stage == "ordinary") return;
+            if (stage == "other") {
+                auto* other = new Context;
+                host->signalStatus(other);
+                other->Release();
+                return;
+            }
+            host->documentStatus.dwDynamicFlags = TS_SD_LOADING;
+            host->signalStatus();
+            host->documentStatus.dwDynamicFlags = 0;
+            host->signalStatus();
+        };
+        const bool consumed = f.press();
+        batch_paint::after = {};
+        const bool armed = TextServiceTestAccess::batchPreview(f.service);
+        const bool active = stage == "ordinary" || stage == "other";
+        const bool released = f.release();
+        const bool safeFirst = host->doc.textAttempts == int(active) &&
+            host->doc.selectionAttempts == int(active) &&
+            host->doc.value == (active ? L"after" : L"beforeafter");
+        bool next = true;
+        int refreshed = 0;
+        if (stage == "replace") {
+            next = f.press() && TextServiceTestAccess::batchPreview(f.service);
+            MSG msg{};
+            while (popup && refreshed < 8 &&
+                   PeekMessageW(&msg, popup, HostEditMessage, HostEditMessage, PM_REMOVE)) {
+                ++refreshed;
+                DispatchMessageW(&msg);
+            }
+            next = next && refreshed > 0 && TextServiceTestAccess::batchPreview(f.service) &&
+                f.release() && host->doc.textAttempts == 1 && host->doc.value == L"after";
+        }
+        const bool ok = consumed && released && fired && popup && armed == active && safeFirst && next &&
+            host->statusDeliveries == (active ? int(stage == "other") : 2);
+        if (!ok) ++failures;
+        std::cout << "PAINT stage=" << stage << " fired=" << fired << " armed=" << armed
+                  << " refreshed=" << refreshed << " next=" << next << " firstSafe=" << safeFirst
+                  << " deliveries=" << host->statusDeliveries << " ok=" << ok << "\n";
+    }
+    std::cout << "PAINT_RESULT count=4 failures=" << failures << "\n";
+    return failures ? 1 : 0;
+}
+
+// Distinguish the status transition from the later sink delivery.
+static int deliverySuite(bool pinned) {
+    int cases = 0, failed = 0;
+    for (const std::string action : {"preview", "delete", "undo"}) {
+        const bool preview = action == "preview", undo = action == "undo";
+        for (const std::string point : {"read", "extent", "selection", "compare", "scope", "lock", "status"}) {
+            const bool reading = point == "read";
+            if (preview && !reading) continue;
+            int boundary = 0, fixed = 0;
+            auto probe = [&](int index, const std::string& state, const std::string& timing) {
+                Fixture f;
+                Keyboard keys(true);
+                auto* host = f.context;
+                host->supportsTransactions = host->supportsEditSink = true;
+                host->supportsStatus = timing != "unsupported";
+                f.service->OnSetFocus(TRUE);
+                if (!host->editSink || !host->transactions ||
+                    (host->statusSink != nullptr) != host->supportsStatus)
+                    throw std::runtime_error("delivery setup");
+                auto& doc = host->doc;
+                doc.tracked = std::make_shared<std::vector<Range*>>();
+                if (!preview && (!f.press() || (undo && !f.release())))
+                    throw std::runtime_error("delivery precondition");
+                const int writes = doc.textAttempts, moves = doc.selectionAttempts;
+                const auto initial = doc.value;
+                const LONG caret = doc.cursor, end = doc.selectionEnd;
+                const bool normal = state == "normal", other = state == "other";
+                const bool lateChange = timing == "post", legal = normal || other;
+                int seen = 0, reads = 0, denied = 0, readAfter = 0;
+                int tick = 0, change = 0, delivery = 0, firstRead = 0, write = 0, move = 0;
+                int readsAtChange = 0, readsAtDelivery = 0;
+                auto deliver = [&] {
+                    if (!change || delivery || timing == "never" || timing == "unsupported") return;
+                    delivery = ++tick;
+                    readsAtDelivery = reads;
+                    if (other) {
+                        auto* foreign = new Context;
+                        host->signalStatus(foreign);
+                        foreign->Release();
+                    } else host->signalStatus();
+                };
+                auto changeNow = [&] {
+                    change = ++tick;
+                    readsAtChange = reads;
+                    if (!other)
+                        host->documentStatus.dwDynamicFlags = state == "readonly" ? TS_SD_READONLY : TS_SD_LOADING;
+                    if (timing == "now" || lateChange) deliver();
+                };
+                auto interrupt = [&] {
+                    if (write || (reading && reads)) return;
+                    ++seen;
+                    if (normal || lateChange || change || seen != index) return;
+                    changeNow();
+                };
+                std::function<void()> status = [&] { interrupt(); host->onStatus = status; };
+                if (point == "status") host->onStatus = status;
+                if (point == "scope" || reading) host->onInputScope = interrupt;
+                if (point == "lock") host->onLockQuery = interrupt;
+                if (point == "extent") doc.afterDocumentEnd = interrupt;
+                if (point == "selection") doc.afterSelectionQuery = interrupt;
+                if (point == "compare") doc.afterRangeStart = interrupt;
+                doc.onRangeRead = [&](LONG, LONG) {
+                    ++reads;
+                    if (!firstRead) firstRead = ++tick;
+                    if (reading && normal && reads == 1) boundary = seen;
+                    if (change && !legal) ++denied;
+                    if (delivery && !legal) ++readAfter;
+                };
+                doc.afterTransfer = [&](DWORD, WCHAR*, ULONG, ULONG*) {
+                    if (reading && timing == "access") deliver();
+                    return S_OK;
+                };
+                doc.afterWrite = [&] {
+                    write = ++tick;
+                    if (!reading && normal) boundary = seen;
+                    if (lateChange) changeNow();
+                    if (!reading && timing == "access") deliver();
+                };
+                host->afterSelection = [&] { move = ++tick; };
+                host->afterWriteUnlock = [&] { if (timing == "unlock") deliver(); };
+                host->afterRead = [&] { if (timing == "unlock") deliver(); };
+                const bool consumed = preview ? f.press() : undo ? f.press('Z') : f.release();
+                const int returned = ++tick;
+                if (timing == "return") deliver();
+                // If the action stopped early, deliver the queued update after return.
+                const bool drained = change && !delivery && timing != "never" && timing != "unsupported";
+                if (drained) deliver();
+                host->onInputScope = {}; host->onLockQuery = {}; host->onStatus = {};
+                host->afterRead = {}; host->afterWriteUnlock = {}; host->afterSelection = {};
+                doc.afterRangeStart = {}; doc.afterSelectionQuery = {}; doc.afterDocumentEnd = {};
+                doc.onRangeRead = {}; doc.afterTransfer = {}; doc.afterWrite = {};
+                const int attempted = doc.textAttempts - writes, moved = doc.selectionAttempts - moves;
+                const bool shown = TextServiceTestAccess::batchPreview(f.service);
+                const bool offered = TextServiceTestAccess::batchUndoOffered(f.service);
+                const bool confirmed = TextServiceTestAccess::batchUndoConfirmed(f.service);
+                const bool untouched = !attempted && !moved && doc.value == initial &&
+                    doc.cursor == caret && doc.selectionEnd == end;
+                const bool placed = attempted == 1 && moved == 1 &&
+                    doc.value == (undo ? L"beforeafter" : L"after") && doc.cursor == (undo ? 6 : 0);
+                const bool key = consumed || (preview && !legal && !shown);
+                const bool response = legal ? (preview ? shown && untouched :
+                    placed && offered == !undo && confirmed == undo) :
+                    !shown && !offered && !confirmed &&
+                    (lateChange ? attempted == 1 && !moved &&
+                        doc.value == (undo ? L"beforeafter" : L"after") : untouched);
+                const bool ok = key && response && denied == 0 && readAfter == 0;
+                if (normal ? !boundary : !change) throw std::runtime_error("unreached event");
+                if (host->statusDeliveries != int(delivery != 0) || attempted != int(write != 0) ||
+                    moved != int(move != 0)) throw std::runtime_error("trace mismatch");
+                ++cases;
+                failed += !ok;
+                std::cout << "DELIVERY action=" << action << " point=" << point << " state=" << state
+                    << " timing=" << timing << " index=" << index << " boundary=" << boundary
+                    << " change=" << change << " delivery=" << delivery << " drain=" << drained
+                    << " first=" << firstRead << " write=" << write << " move=" << move
+                    << " returned=" << returned << " reads=" << reads << " before=" << readsAtChange
+                    << " sent=" << readsAtDelivery << " denied=" << denied << " after=" << readAfter
+                    << " writes=" << attempted << " moves=" << moved << " consumed=" << consumed
+                    << " shown=" << shown << " offered=" << offered << " confirmed=" << confirmed
+                    << " untouched=" << untouched << " placed=" << placed << " ok=" << ok << "\n";
+            };
+            probe(0, "normal", "none");
+            if (action == "preview" && point == "read") fixed = 4;
+            if (action == "delete" && point == "read") fixed = 4;
+            if (action == "delete" && point == "extent") fixed = 3;
+            if (action == "delete" && point == "selection") fixed = 28;
+            if (action == "delete" && point == "compare") fixed = 41;
+            if (action == "delete" && point == "scope") fixed = 18;
+            if (action == "delete" && point == "lock") fixed = 34;
+            if (action == "delete" && point == "status") fixed = 28;
+            if (action == "undo" && point == "read") fixed = 4;
+            if (action == "undo" && point == "extent") fixed = 3;
+            if (action == "undo" && point == "selection") fixed = 19;
+            if (action == "undo" && point == "compare") fixed = 23;
+            if (action == "undo" && point == "scope") fixed = 12;
+            if (action == "undo" && point == "lock") fixed = 22;
+            if (action == "undo" && point == "status") fixed = 19;
+            const int trigger = pinned ? fixed : boundary;
+            if (trigger <= 0) throw std::runtime_error("missing delivery index");
+            probe(trigger, "other", "now");
+            for (const std::string state : {"readonly", "loading"}) {
+                for (const std::string timing : {"now", "access", "unlock", "return", "never", "unsupported"})
+                    probe(trigger, state, timing);
+                if (point == "compare") probe(trigger, state, "post");
+            }
+        }
+    }
+    std::cout << "DELIVERY_RESULT count=" << cases << " failures=" << failed << "\n";
+    return failed ? 1 : 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "delivery") return deliverySuite(false);
+    if (argc == 2 && std::string(argv[1]) == "pinned") return deliverySuite(true);
+    if (argc == 2 && std::string(argv[1]) == "paint") return batchPaintSuite();
+    if (argc == 2 && std::string(argv[1]) == "status") return batchStatusSuite();
+    if (argc == 2 && std::string(argv[1]) == "status-read") return batchReadSuite(true);
+    if (argc == 2 && std::string(argv[1]) == "status-write") return batchBoundarySuite(true);
+    if (argc == 2 && std::string(argv[1]) == "transactions") return batchTransactionSuite();
+    if (argc == 2 && std::string(argv[1]) == "transfer") return batchTransferSuite(false);
+    if (argc == 2 && std::string(argv[1]) == "late-copy") return batchTransferSuite(true);
+    if (argc == 2 && std::string(argv[1]) == "reply") return batchRequestSuite();
+    if (argc == 2 && std::string(argv[1]) == "flags") return batchFlagSuite(false);
+    if (argc == 2 && std::string(argv[1]) == "flags-null") return batchFlagSuite(true);
+    if (argc == 2 && std::string(argv[1]) == "read-boundary") return batchReadSuite();
+    if (argc == 2 && std::string(argv[1]) == "boundary") return batchBoundarySuite();
     int passed = 0;
     int failed=0;
     auto test = [&](const char* name, auto checkBehavior) {
@@ -381,6 +1983,27 @@ int main() {
         std::cout << "PASS " << name << "\n";
     };
     try {
+        test("batch undo cannot inherit unrelated or uncertain update ranges", []{
+            check(batchUpdateSuite() == 0, "batch end notification ownership");
+        });
+        test("an actual release before down dispatch consumes the late Backspace", []{
+            check(earlyDispatchSuite() == 0, "late batch key dispatch");
+        });
+        test("modifier routing preserves a fresh undo and rejects a broken chord", []{
+            check(batchChordSuite() == 0, "batch undo chord ownership");
+        });
+        test("coalesced scope updates invalidate batch undo", []{
+            check(closingScopeSuite() == 0, "batch undo scope boundary");
+        });
+        test("undo cannot adopt notifications after an unrelated edit", []{
+            check(undoPublicationSuite() == 0, "batch undo publication boundary");
+        });
+        test("missing Escape dispatch does not cancel or authorize a later press", []{
+            check(missingEscapeDispatchSuite() == 0, "released Escape ownership");
+        });
+        test("ordinary release and undo keep their own cancellation boundary", []{
+            check(releaseOwnershipSuite() == 0, "in-flight batch ownership");
+        });
         test("confirmation yields to cancellation or a new operation before mutation", []{
             check(pendingConfirmationSuite() == 0, "pending batch confirmation");
         });

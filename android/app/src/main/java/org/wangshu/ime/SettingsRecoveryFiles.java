@@ -121,13 +121,54 @@ final class SettingsRecoveryFiles {
         if(!after.isRegularFile()||before.size()!=length||after.size()!=length||!Objects.equals(before.fileKey(),after.fileKey())||!before.lastModifiedTime().equals(after.lastModifiedTime()))throw new IOException("读取时设置文件已变化；尚未写入设置");
         return new Entry(path,true,length,hash.digest(),after.fileKey(),after.lastModifiedTime());
     }
+    private static byte[] manifest(State expected) {
+        StringBuilder rows = new StringBuilder("WANGSHU-SETTINGS-FAULT\t1\n");
+        for (Entry entry : expected.entries) {
+            rows.append(entry.path.getFileName()).append('\t')
+                    .append(entry.exists ? "present" : "absent").append('\t')
+                    .append(entry.length).append('\t').append(hex(entry.hash)).append('\n');
+        }
+        return rows.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    // Recheck the saved bytes independently of both the live XML and the saved manifest.
+    // The old preferences may cease to exist as soon as the editor commits.
+    static void verifyArchive(State expected, File saved) throws IOException {
+        Path directory = saved.toPath();
+        if (!expected.files.equals(directory.getParent()) || !Files.isDirectory(directory, NOFOLLOW)
+                || !directory.toRealPath().equals(directory))
+            throw new IOException("故障副本目录无法核对");
+        for (Entry source : expected.entries) {
+            Entry copy = inspect(directory.resolve(source.path.getFileName()));
+            if (source.exists != copy.exists || source.length != copy.length
+                    || !Arrays.equals(source.hash, copy.hash))
+                throw new IOException("故障副本与修复前的设置不一致");
+        }
+        byte[] bytes = manifest(expected);
+        Entry index = inspect(directory.resolve("manifest.tsv"));
+        if (!index.exists || index.length != bytes.length || !Arrays.equals(index.hash, digest().digest(bytes)))
+            throw new IOException("故障副本清单无法核对");
+    }
+
+    static void checkBeforeCommit(State expected, File saved, String fence) throws IOException {
+        // The migration marker and the recovery fence may just have been created.
+        // All previously observed preference and permission evidence must still match.
+        Path marker = expected.files.resolve(AppPreferences.FILE + ".migration-attempted");
+        for (Entry original : expected.entries) {
+            if (!original.exists && marker.equals(original.path)) continue;
+            if (!original.equals(inspect(original.path)))
+                throw new IOException("提交前设置文件已变化");
+        }
+        if (fence == null || !fence.equals(currentFence(expected.files.toFile())))
+            throw new IOException("提交前修复凭据已变化");
+        verifyArchive(expected, saved);
+    }
+
     static File preserve(State expected)throws IOException {
         expected.checkCurrent();
         Path directory=Files.createDirectory(expected.files.resolve(PREFIX+UUID.randomUUID()));
         // Keep even partial evidence on any failure. Never reuse an earlier directory.
-        StringBuilder manifest=new StringBuilder("WANGSHU-SETTINGS-FAULT\t1\n");
         for(Entry entry:expected.entries){
-            manifest.append(entry.path.getFileName()).append('\t').append(entry.exists?"present":"absent").append('\t').append(entry.length).append('\t').append(hex(entry.hash)).append('\n');
             if(!entry.exists)continue;
             Path target=directory.resolve(entry.path.getFileName());
             try(FileChannel source=FileChannel.open(entry.path,StandardOpenOption.READ,NOFOLLOW);FileChannel copy=FileChannel.open(target,StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE)){
@@ -135,7 +176,7 @@ final class SettingsRecoveryFiles {
             }
             Entry copied=inspect(target);if(copied.length!=entry.length||!Arrays.equals(copied.hash,entry.hash))throw new IOException("故障文件复制校验失败；尚未写入设置，已生成的证据保留");
         }
-        writeNew(directory.resolve("manifest.tsv"),manifest.toString().getBytes(StandardCharsets.UTF_8));
+        writeNew(directory.resolve("manifest.tsv"),manifest(expected));
         forceDirectory(directory);forceDirectory(expected.files);
         expected.checkCurrent();
         return directory.toFile();

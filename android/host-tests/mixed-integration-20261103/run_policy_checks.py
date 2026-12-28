@@ -9,7 +9,9 @@ d=take('public boolean savedEnabled()',start).replace('public boolean savedEnabl
 e=take('private boolean hostReportsComposing()')
 math_allowed=take('public boolean allowed()',s.index('private void createMathAssociation()')).replace(
     'public boolean allowed()', 'boolean arithmeticAllowed()')
-java='''public class PredictionPolicyChecks {
+java='''package org.wangshu.ime;
+public class PredictionPolicyChecks {
+ final PreeditSelection preeditSelection=new PreeditSelection();
  static final class InputType {static final int TYPE_MASK_CLASS=15,TYPE_CLASS_TEXT=1,TYPE_MASK_VARIATION=4080,TYPE_TEXT_VARIATION_URI=16,TYPE_TEXT_VARIATION_EMAIL_ADDRESS=32,TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS=208;}
  static final class EditorInfo {int inputType=1;}EditorInfo info=new EditorInfo();EditorInfo getCurrentInputEditorInfo(){return info;}
  static final class LearningStore {static boolean paused;static boolean paused(){return paused;}}static final class DataFiles {static boolean ready=true;}
@@ -26,6 +28,10 @@ java='''public class PredictionPolicyChecks {
  }
  static int n;void expect(boolean value,String label){n++;if(allowed()!=value)throw new AssertionError(label);System.out.println("PASS "+label);}
  public static void main(String[]args){PredictionPolicyChecks f=new PredictionPolicyChecks();f.expect(false,"all prediction settings off");f.builtin=true;f.expect(true,"builtin separate opt in");
+ f.preeditSelection.voiceComposition(f.inputSession,true);
+ f.expect(false,"anchor conflict blocks prediction");
+ f.expectMath(false,"anchor conflict blocks arithmetic");
+ f.preeditSelection.voiceComposition(f.inputSession,false);
  f.hostComposing=true;f.composingSession=f.inputSession;
  f.expect(false,"reported composition blocks prediction even with empty local buffer");
  f.expectMath(false,"reported composition blocks arithmetic before context read");
@@ -37,6 +43,6 @@ java='''public class PredictionPolicyChecks {
 }
 '''
 p=out/'PredictionPolicyChecks.java';p.write_text(java);jdk=r.parent/'_local/bin'
-for name,cmd in [('compile',['java','-m','jdk.compiler/com.sun.tools.javac.Main','-d',out,p]),('run',['java','-cp',out,'PredictionPolicyChecks'])]:
+for name,cmd in [('compile',['java','-m','jdk.compiler/com.sun.tools.javac.Main','-d',out,p,src.parent/'PreeditSelection.java']),('run',['java','-cp',out,'org.wangshu.ime.PredictionPolicyChecks'])]:
  v=subprocess.run([str(x) for x in cmd],capture_output=True,text=True);(out/(name+'.txt')).write_text(v.stdout+v.stderr);print(v.stdout+v.stderr,end='');assert not v.returncode
 (out/'source-receipt.json').write_text(json.dumps({'source_sha256':hashlib.sha256(s.encode()).hexdigest(),'fragments':{str(n):hashlib.sha256(x.encode()).hexdigest() for n,x in enumerate([a,b,c,d,e,math_allowed])},'scope':'Actual production eligibility methods. Not Android API resolution, IPC, or UI.'},indent=2))

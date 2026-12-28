@@ -72,6 +72,15 @@ public class Editable implements CharSequence {
     public int composing=-1, deletes, deleteStart, deleteLength, replacement;
     public String mode = "";
     public Runnable onDelete;
+    public Editable replace(int s,int e,CharSequence value){
+        if (mode.equals("ignore")) return this;
+        deleteStart=s;
+        deleteLength=e-s;
+        replacement=value.length();
+        text=text.substring(0,s)+value+text.substring(e);
+        onDelete.run();
+        return this;
+    }
     public Editable delete(int s,int e){
         deletes++;
         if (mode.equals("ignore")) return this;
@@ -119,10 +128,31 @@ public class InputConnectionWrapper implements InputConnection {
     public boolean performPrivateCommand(String action,android.os.Bundle args){return raw.performPrivateCommand(action,args);}
 }
 """,
+    "view/View": """
+public class View {
+    public static final int VISIBLE=0, INVISIBLE=4, GONE=8;
+    private int visibility = VISIBLE;
+    private int windowVisibility = VISIBLE;
+    public boolean isShown() { return visibility == VISIBLE; }
+    public int getWindowVisibility() { return windowVisibility; }
+    protected void onVisibilityChanged(View changed, int visibility) {}
+    protected void onWindowVisibilityChanged(int visibility) {}
+    public void setVisibility(int next) {
+        if (visibility == next) return;
+        visibility = next;
+        onVisibilityChanged(this, next);
+    }
+    public void setWindowState(int next) {
+        windowVisibility = next;
+        onWindowVisibilityChanged(next);
+    }
+}
+""",
     "widget/EditText": """
 import android.view.inputmethod.*;
 import android.text.Editable;
-public class EditText {
+public class EditText extends android.view.View {
+    public void setEnabled(boolean enabled){this.enabled=enabled;}
     final Editable document = new Editable();
     int start=1, end=1;
     public boolean enabled=true, focus=true, window=true, attached=true;
@@ -151,6 +181,7 @@ public class EditText {
     public void focus(boolean b){focus=b;onFocusChanged(b,0,null);}
     public void detach(){attached=false;onDetachedFromWindow();}
     public void select(int a,int b){start=a;end=b;onSelectionChanged(a,b);}
+    public void setSelection(int at){select(at,at);}
     public void replace(String next,int caret){
         String old=document.text;
         document.text=next;

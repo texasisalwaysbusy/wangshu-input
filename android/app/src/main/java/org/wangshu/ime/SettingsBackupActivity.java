@@ -157,7 +157,7 @@ public final class SettingsBackupActivity extends Activity {
         String note=portable?"已验证文件中的共用设置，有 "+changes+" 项不同。其余 Android 设置保留。\n\n":
             recovery==null?"已验证 "+incoming.size()+" 项设置，"+changes+" 项不同。整组一次保存，下次重开键盘生效。\n\n":
             "本地设置暂停，无法可靠比较旧值。以下 "+incoming.size()+" 项将整组写入。先保存当前仍存在的 XML、备份、迁移及修复凭据的故障副本，任何证据保存失败均停止；不从旧配置重新导入。\n\n";
-        String privacy=recovery==null?"自动学习和剪贴板记录开关不改变。":"本次修复强制关闭自动学习及剪贴板记录；旧历史与词频文件不删除、不导入。当前进程继续暂停，需自行重启应用及输入法后核对，再到对应页面分别确认开启。失败或结果不明不会自动重试，故障副本保留。";
+        String privacy=recovery==null?"自动学习和剪贴板记录开关不改变。":"本次修复强制关闭自动学习及剪贴板记录；旧历史与词频文件不删除、不导入。当前进程继续暂停，需自行重启应用及输入法后核对，再到对应页面分别确认开启。失败或结果不明时不会自动重试。请保留现场，核对故障副本。";
         text.setText(getString(R.string.settings_backup_preview,note,details,privacy));
         ScrollView scroll=new ScrollView(this);scroll.addView(text);
         previewDialog=new AlertDialog.Builder(this).setTitle(portable?"预览共用设置":recovery==null?"还原设置预览":"故障修复预览")

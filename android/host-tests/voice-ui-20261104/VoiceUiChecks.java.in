@@ -67,6 +67,12 @@ public final class VoiceUiChecks {
         SharedPreferences getSharedPreferences(String name,int mode){return preferences;}
         int getColor(int color){return color;}int dp(int value){return value;}boolean compact(){return false;}
         void undoBeforeCaret(BeforeCaretEditor.UndoTicket ticket){}
+        // Listener lifetime and deferred activation run in VoiceSafetyChecks.
+        static class StatusBinding {
+            void bind(View label, Object action) {}
+            boolean accepts(View label, Object action) { return true; }
+        }
+        final StatusBinding voiceUndoTouch = new StatusBinding();
         boolean showVoiceUndo(){return false;}
         void toast(String text){}
         void cancelHoldForOtherInput(){holdCancels++;}void voiceToolState(String text,ToolbarIcon.Kind kind){tool=text;toolUpdates++;}

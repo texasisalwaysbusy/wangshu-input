@@ -34,6 +34,7 @@ public final class NativeEditorFixture extends Activity {
     private boolean pending;
     private long revision;
     private long operationSequence;
+    private final long openedAt = android.os.SystemClock.uptimeMillis();
 
     @Override public void onCreate(Bundle saved) {
         setTheme(android.R.style.Theme_Material_Light_NoActionBar);
@@ -173,7 +174,19 @@ public final class NativeEditorFixture extends Activity {
 
     // Sequence numbers reflect the editor-side completion order. Do not copy
     // query results, typed payloads or EditorInfo into the operation history.
+    // A successful editor request is not evidence that an anchor arrived.
+    // Keep both overloads distinct and record only metadata, not payloads.
+    private void observedCursor(int field, int generation, int mode, Integer filter,
+            boolean accepted, boolean threw) {
+        observed(field, generation, "requestCursorUpdates", accepted, null, mode, filter, threw);
+    }
+
     private void observed(int field, int generation, String operation, boolean accepted, int[] window) {
+        observed(field, generation, operation, accepted, window, null, null, false);
+    }
+
+    private void observed(int field, int generation, String operation, boolean accepted, int[] window,
+            Integer mode, Integer filter, boolean threw) {
         ProbeEditor editor = editors[field];
         if (destroyed || editor == null) return;
         try {
@@ -181,7 +194,12 @@ public final class NativeEditorFixture extends Activity {
                     .put("operation", operation).put("accepted", accepted)
                     .put("currentGeneration", editor.generation).put("focused", editor.hasFocus())
                     .put("selectionStart", editor.getSelectionStart()).put("selectionEnd", editor.getSelectionEnd())
+                    .put("elapsedMs", android.os.SystemClock.uptimeMillis() - openedAt)
                     .put("sequence", ++operationSequence);
+            if (mode != null) {
+                row.put("cursorMode", mode.intValue()).put("threw", threw);
+                if (filter != null) row.put("cursorFilter", filter.intValue());
+            }
             if (window != null) {
                 row.put("offset", window[0]).put("relativeStart", window[1]).put("relativeEnd", window[2]);
             }
@@ -241,6 +259,17 @@ public final class NativeEditorFixture extends Activity {
                     observed(index, owner, "getSelectedText", result != null);
                     return result;
                 }
+                @Override public boolean requestCursorUpdates(int mode) {
+                    boolean accepted;
+                    try {
+                        accepted = super.requestCursorUpdates(mode);
+                    } catch (RuntimeException unavailable) {
+                        observedCursor(index, owner, mode, null, false, true);
+                        throw unavailable;
+                    }
+                    observedCursor(index, owner, mode, null, accepted, false);
+                    return accepted;
+                }
                 @Override public void closeConnection() {
                     super.closeConnection();
                     observed(index, owner, "closeConnection", true);
@@ -263,6 +292,11 @@ public final class NativeEditorFixture extends Activity {
                 @Override public boolean commitText(CharSequence text, int position) {
                     boolean accepted = super.commitText(text, position);
                     observed(index, owner, "commitText", accepted);
+                    return accepted;
+                }
+                @Override public boolean deleteSurroundingTextInCodePoints(int before, int after) {
+                    boolean accepted = super.deleteSurroundingTextInCodePoints(before, after);
+                    observed(index, owner, "deleteSurroundingTextInCodePoints", accepted);
                     return accepted;
                 }
                 @Override public boolean deleteSurroundingText(int before, int after) {
@@ -305,6 +339,18 @@ public final class NativeEditorFixture extends Activity {
         private final class AttributeProbe extends WindowProbe {
             AttributeProbe(InputConnection target, int owner) {
                 super(target, owner);
+            }
+
+            @Override public boolean requestCursorUpdates(int mode, int filter) {
+                boolean accepted;
+                try {
+                    accepted = super.requestCursorUpdates(mode, filter);
+                } catch (RuntimeException unavailable) {
+                    observedCursor(index, owner, mode, filter, false, true);
+                    throw unavailable;
+                }
+                observedCursor(index, owner, mode, filter, accepted, false);
+                return accepted;
             }
 
             @Override public boolean commitText(CharSequence text, int position,

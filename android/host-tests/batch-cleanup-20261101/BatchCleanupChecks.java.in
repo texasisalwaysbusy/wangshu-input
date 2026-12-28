@@ -2,6 +2,8 @@ package org.wangshu.ime;
 
 import android.text.Spanned;
 import java.util.Locale;
+import java.util.function.BooleanSupplier;
+import android.view.inputmethod.SurroundingText;
 
 /** Fake local connections with separate text and batch counters. Not Android IPC. */
 public final class BatchCleanupChecks {
@@ -10,6 +12,9 @@ public final class BatchCleanupChecks {
         COMMIT_PRIVATE, COMMIT_QUERY_THROW, COMMIT_THROW, END_SWITCH,
         END_QUERY_THROW, END_FALSE, END_THROW, END_REENTER, BEGIN_FALSE, BEGIN_MUTATION, BEGIN_MOVED,
         SELECT_WRONG, SELECT_NOOP, COMMIT_MUTATION, COMPOSING_AT_SELECT, REPORT_DURING_READ }
+    // Batch lifecycle tests do not attach a keyboard panel.
+    interface Panel { boolean actionCurrent(); }
+    Panel personalPanel;
     int inputSession = 1;
     int composingSession;
     boolean hostComposing;
@@ -27,13 +32,41 @@ public final class BatchCleanupChecks {
     void refresh() {}
     // This adapter fixture models connection and session changes. ChromeChecks
     // exercises the real EditorActions field binding for a reused connection.
+    // This fixture models batch cleanup only. ChromeChecks delivers actual notices.
+    static final class Plain {
+        boolean voiceComposition(int session) { return false; }
+    }
+    final Plain preeditSelection = new Plain();
     final EditorActions editorActions = new EditorActions();
     final class EditorActions {
+        interface LocalWrite {
+            boolean replace(String expected, int anchor, int caret, int from, int to,
+                            String value, int after, BooleanSupplier current);
+        }
+        static LocalWrite localWrite(BooleanSupplier owner) { return null; }
+        static BooleanSupplier unchangedField(BooleanSupplier owner) { return () -> true; }
+        // This batch-only fixture has no selection notifications. ChromeChecks uses the real guard.
+        static BooleanSupplier watchEdit(BooleanSupplier owner, BooleanSupplier prior,
+                                         int anchor, int focus, int after) {
+            return watchResult(owner, after, anchor, focus, after, after);
+        }
+        static boolean confirmsInsertion(BooleanSupplier receipt, int caret) { return false; }
+        static BooleanSupplier watchInsertion(BooleanSupplier owner, BooleanSupplier prior, int caret, int after) {
+            return watchResult(owner, caret, caret, caret, caret, after);
+        }
+        static BooleanSupplier watchResult(BooleanSupplier owner, int initial,
+                                           int from, int to, int previous, int expected) {
+            return () -> true;
+        }
+        static BooleanSupplier selectionOrigin(BooleanSupplier owner, int caret) { return () -> true; }
         java.util.function.BooleanSupplier captureTarget() {
             int session = inputSession;
             InputConnection captured = getCurrentInputConnection();
             return () -> session == inputSession && captured == getCurrentInputConnection();
         }
+        // ChromeChecks binds the actual selection notifications.
+        long deletionNotice, matchingDeletionNotices, lastTransition;
+        int deletionStart = -1, deletionEnd = -1;
         /* ACTUAL_UTF16_CHECK */
     }
     static final class ExtractedTextRequest {
@@ -69,10 +102,19 @@ public final class BatchCleanupChecks {
     void switchOwner() { inputSession++; current = replacement; }
     final class InputConnection {
         static final int GET_TEXT_WITH_STYLES = 1;
+        SurroundingText getSurroundingText(int left, int right, int flags) {
+            int from = Math.max(0, Math.min(start, end) - left);
+            int to = Math.min(text.length(), Math.max(start, end) + right);
+            return new SurroundingText(text.substring(from, to), start - from, end - from, from);
+        }
+        CharSequence getSelectedText(int flags) { return null; }
+        CharSequence getTextBeforeCursor(int length, int flags) { return null; }
+        CharSequence getTextAfterCursor(int length, int flags) { return null; }
         String text = "ROOT";
         int composingStart = -1, composingEnd, partialStart = -1, documentOffset, reads;
         boolean styled;
         boolean commitNoop;
+        boolean honorsCursor;
         ExtractedText getExtractedText(ExtractedTextRequest request, int options) {
             reads++;
             ExtractedText result = new ExtractedText();
@@ -130,7 +172,8 @@ public final class BatchCleanupChecks {
             }
             int first = Math.min(start, end), last = Math.max(start, end);
             text = text.substring(0, first) + value + text.substring(last);
-            start = end = first + value.length();
+            int point = cursor > 0 ? first + value.length() + cursor - 1 : first + cursor;
+            start = end = honorsCursor ? Math.max(0, Math.min(point, text.length())) : first + value.length();
             if (fault == Fault.COMMIT_SWITCH) switchOwner();
             if (fault == Fault.COMMIT_PRIVATE) priv = true;
             if (fault == Fault.COMMIT_QUERY_THROW) queryThrows = true;
@@ -330,6 +373,7 @@ public final class BatchCleanupChecks {
             () -> new BatchCleanupChecks(Fault.NONE).withdrawal(Fault.COMMIT_MUTATION, "ROOTy!", 1));
         run("earlier withdrawal restores caret after remaining token before the suffix", () -> {
             BatchCleanupChecks h = new BatchCleanupChecks(Fault.NONE);
+            h.original.honorsCursor = true;
             h.original.text = "ROOTTAIL";
             h.selection = h.make();
             check(h.selection.toggle(1, "x") && h.selection.toggle(2, "y"), "two tokens inserted");
@@ -338,6 +382,17 @@ public final class BatchCleanupChecks {
             check(h.selection.toggle(2, "y") && h.original.text.equals("ROOTTAIL"), "last token removed");
             check(h.original.start == 4 && h.original.end == 4, "initial caret restored");
         });
+        run("ignored cursor offset stops without a second move", () -> {
+            BatchCleanupChecks h = new BatchCleanupChecks(Fault.NONE);
+            h.original.text = "ROOTTAIL";
+            h.selection = h.make();
+            check(h.selection.toggle(1, "x") && h.selection.toggle(2, "y"), "prepare two");
+            check(!h.selection.toggle(1, "x") && !h.selection.ready(), "wrong caret not confirmed");
+            check(h.original.text.equals("ROOTyTAIL") && h.original.start == 4 && h.original.end == 4,
+                    "unconfirmed editor state preserved");
+            check(h.original.selections == 1 && h.original.commits == 3, "no repair command");
+            check(!h.selection.toggle(2, "y") && h.original.commits == 3, "no replay after failure");
+        });
         run("normal insert and withdrawal pair batches", () -> {
             BatchCleanupChecks h = new BatchCleanupChecks(Fault.NONE); h.selection = h.make();
             check(h.selection.toggle(1, "x") && h.original.text.equals("ROOTx"), "insert observed");
@@ -345,9 +400,14 @@ public final class BatchCleanupChecks {
             check(h.original.begins == 2 && h.original.ends == 2 && h.original.depth == 0 && h.original.commits == 2, "two independent pairs");
             h.untouchedReplacement();
         });
-        for (Fault f : new Fault[]{Fault.BEGIN_SWITCH, Fault.BEGIN_PRIVATE, Fault.BEGIN_QUERY_THROW,
-                Fault.SELECT_SWITCH, Fault.SELECT_THROW, Fault.SELECT_THROW_SWITCH})
+        for (Fault f : new Fault[]{Fault.BEGIN_SWITCH, Fault.BEGIN_PRIVATE, Fault.BEGIN_QUERY_THROW})
             run(f.name(), () -> new BatchCleanupChecks(f).uncertain(0));
+        for (Fault f : new Fault[]{Fault.SELECT_SWITCH, Fault.SELECT_THROW, Fault.SELECT_THROW_SWITCH})
+            run(f.name(), () -> {
+                BatchCleanupChecks test = new BatchCleanupChecks(Fault.NONE);
+                test.withdrawal(f, "ROOTxy", 0);
+                check(test.original.selections == 1, "only withdrawal requests a range");
+            });
         for (Fault f : new Fault[]{Fault.COMMIT_SWITCH, Fault.COMMIT_PRIVATE, Fault.COMMIT_QUERY_THROW,
                 Fault.COMMIT_THROW, Fault.END_SWITCH, Fault.END_QUERY_THROW, Fault.END_FALSE, Fault.END_THROW})
             run(f.name(), () -> new BatchCleanupChecks(f).uncertain(1));

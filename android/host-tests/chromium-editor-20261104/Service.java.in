@@ -1,6 +1,7 @@
 package org.wangshu.ime;
 import android.view.*;import android.view.inputmethod.*;import android.text.InputType;import java.util.*;
 import java.util.function.BooleanSupplier;
+import android.os.Build;
 class BaseService {
  public boolean onKeyDown(int code,KeyEvent e){return false;}
  Runnable bindingHook;
@@ -20,11 +21,19 @@ class BaseService {
  public void onStartInputView(EditorInfo info,boolean restarting){
   if(viewStartHook!=null){Runnable hook=viewStartHook;viewStartHook=null;hook.run();}
  }
+ public void onWindowShown(){}
  public void onWindowHidden(){}Runnable selectionHook;
  public void onUpdateSelection(int a,int b,int c,int d,int e,int f){
   if(selectionHook!=null){Runnable hook=selectionHook;selectionHook=null;hook.run();}
  }}
 final class WangshuIme extends BaseService {
+ static final class ThemeBars { static void navigation(Object app,Object window) {throw new AssertionError("real window");} }
+ static final class NoWindow {Object getWindow(){return null;}}
+ NoWindow getWindow(){return null;}
+ void clearCandidatePages(){}
+ void loadVoiceHoldSettings(){}
+ void showLearningNotice(){}
+ void captureClipboard(boolean explicit){throw new AssertionError("no clipboard");}
  void pressBulkUndo(BeforeCaretEditor.UndoTicket ticket){undoBeforeCaret(ticket);}
  final EnterSequenceTracker hardwareEnterSequences=new EnterSequenceTracker();
  static class EmojiPanel{static class Search{void close(){}void backspace(){}void chooseFirst(){}void append(int c){}}}
@@ -32,19 +41,26 @@ final class WangshuIme extends BaseService {
  void moveCandidatePage(int direction){}
  boolean hardware(char c){return onKeyDown(c==' '?KeyEvent.KEYCODE_SPACE:0,new KeyEvent(c));}
  long voiceEditEpoch, voiceReviewRevision;
- String voiceConnectionId;
+ String voiceReview;int reviewSession=-1;InputConnection reviewConnection;
+ int positionSession=-1;
+ private final CursorWatch cursorWatch = new CursorWatch();
+ int hiddenPositionSession = -1;
+ String typingConnectionId;
+ String getPackageName(){return "org.wangshu.ime";}
+ String voiceConnectionId, localEditConnectionId;
  void observeVoiceSelection(boolean observed, EditorInfo info){} // Exercised with active voice tasks in VoiceSafetyChecks.
- static class VoiceEditChannel {static String connection(EditorInfo info){return null;}}
  SplitSelection.Snapshot preeditSnapshot;EntryField preeditField;InputConnection preeditOwner;final PreeditSelection preeditSelection=new PreeditSelection();boolean pendingCommitInFlight,candidateChoiceInFlight,inputEntryInFlight;final StringBuilder buffer=new StringBuilder();int inputSession,page;long shownGeneration,emojiSelectionRevision;boolean editing,phrasesOpen,password,numbers,math,suppressClipboardUntilChange;
  String[] current={};InputConnection connection;Runnable connectionHook;InputConnection getCurrentInputConnection(){InputConnection saved=connection;if(connectionHook!=null){Runnable r=connectionHook;connectionHook=null;r.run();}return saved;}
  final EditorActions editorActions=new EditorActions(this);BeforeCaretEditor beforeCaret;BeforeCaretEditor.Preview prefixPreview;BackspaceGesture backspaceGesture;
- static final class Handler {final List<Runnable> pending=new ArrayList<>();void postDelayed(Runnable r,long d){pending.add(r);}void removeCallbacks(Runnable r){pending.remove(r);}void removeCallbacksAndMessages(Object o){pending.clear();}void tick(){if(!pending.isEmpty())pending.remove(0).run();}}
+ static final class Handler {final List<Runnable> pending=new ArrayList<>();final List<Runnable> posts=new ArrayList<>();void post(Runnable r){posts.add(r);}void postDelayed(Runnable r,long d){pending.add(r);}void removeCallbacks(Runnable r){pending.remove(r);}void removeCallbacksAndMessages(Object o){pending.clear();}void tick(){if(!pending.isEmpty())pending.remove(0).run();}}
  final Handler keyHandler=new Handler();static class Association {void clear(){}void request(){}void textEdited(){}void selectionChanged(int a,int b,boolean composing,boolean moved){}}Association mathAssociation,phraseAssociation;
  static class Panel{SplitSelection split;PANEL_SELECTION void resetSplit(){}}Panel personalPanel;static class Memory{void reset(int n){}}final Memory emojiScrollMemory=new Memory();static class Voice{void bindInputSession(int n){}void clearInputSession(){}}Voice voiceHold;
  static class HeldVoice{SplitSelection.Snapshot before;boolean contextChanged;}HeldVoice heldVoice;static class LearningStore{static void cancelPendingAutomatic(){}}
- static class VoiceUndo{boolean atCaret(int a,int b){return false;}}VoiceUndo voiceUndo,checkingVoiceUndo;EntryField voiceField;int pendingVoiceCaret=-1;void clearVoiceUndo(){voiceUndo=null;}
+ boolean voiceCommitInFlight;
+ InputConnection voiceCommitOwner;
+ VoiceCommitUndo voiceUndo,checkingVoiceUndo;EntryField voiceField;int pendingVoiceCaret=-1;void clearVoiceUndo(){voiceUndo=null;}
  void clearEmojiSearch(){} // Out of scope: the editor scenarios never enter the emoji panel.
- void stopClipboard(){}void syncClipboard(){}boolean voiceWork;Runnable voiceCancelHook;void cancelVoice(){voiceWork=false;if(voiceCancelHook!=null){Runnable r=voiceCancelHook;voiceCancelHook=null;r.run();}}boolean hasVoiceWork(){return voiceWork;}int keySurfaceSession=-1;
+ void stopClipboard(){}void syncClipboard(){}boolean voiceWork;Runnable voiceCancelHook;void cancelVoice(){voiceWork=false;voiceReview=null;reviewConnection=null;reviewSession=-1;voiceReviewRevision++;if(voiceCancelHook!=null){Runnable r=voiceCancelHook;voiceCancelHook=null;r.run();}}boolean hasVoiceWork(){return voiceWork;}int keySurfaceSession=-1;
  EntryField keySurfaceField;void rebuild(){SURFACE_GUARD keySurfaceSession=inputSession;keySurfaceField=new EntryField(getCurrentInputEditorInfo());refresh();}void refresh(){shownGeneration++;shownInput=buffer.toString();shownSession=inputSession;shownModes=candidateModes();shownPage=page;shownDictionaryReady=DataFiles.ready;current=noCandidates?new String[0]:new String[]{"你","fixture"};}void refreshAfterCandidate(boolean b){refresh();}String message="";void toast(String s){message=s;}boolean hintVisible;void showDeleteHint(boolean b){hintVisible=b;}boolean emojiPanelActive(){return testEmoji;}int candidateModes(){return english?1:0;}int dp(int x){return x;}
  WangshuIme(InputConnection c){connection=c;createBackspace();EditorInfo info=new EditorInfo();ExtractedText initial=c.getExtractedText(new ExtractedTextRequest(),0);if(initial!=null){info.initialSelStart=initial.selectionStart;info.initialSelEnd=initial.selectionEnd;}onStartInput(info,false);}
  void appendPending(String s){buffer.append(s);updateEntryComposition(new TextWrite(this));}

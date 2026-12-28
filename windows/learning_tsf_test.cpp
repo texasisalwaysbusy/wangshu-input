@@ -5,6 +5,7 @@
 #include <fstream>
 #include <thread>
 struct LearningDocument {
+    std::function<void()> onRangeRead;
     std::wstring text=L"beforeafter";LONG start=6,end=6;InputScope scope=IS_DEFAULT;
     int writes=0,selections=0;bool denyText=false,denySelection=false,transform=false,denyReadback=false,nullClone=false,passwordAfterWrite=false,privateAfterWrite=false;
 };
@@ -20,7 +21,10 @@ public:
         LONG next=static_cast<LONG>(std::max<long long>(0,std::min<long long>(last,static_cast<long long>(first)+requested)));
         *actual=next-first;first=next;return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE GetText(TfEditCookie,DWORD flags,WCHAR* out,ULONG maximum,ULONG* count)override{if(d.denyReadback&&d.writes>0)return E_ACCESSDENIED;auto value=d.text.substr(first,last-first);*count=std::min<ULONG>(maximum,value.size());std::copy_n(value.data(),*count,out);if(flags&TF_TF_MOVESTART)first+=*count;return S_OK;}
+    HRESULT STDMETHODCALLTYPE GetText(TfEditCookie,DWORD flags,WCHAR* out,ULONG maximum,ULONG* count)override{if(d.denyReadback&&d.writes>0)return E_ACCESSDENIED;auto value=d.text.substr(first,last-first);*count=std::min<ULONG>(maximum,value.size());std::copy_n(value.data(),*count,out);if(flags&TF_TF_MOVESTART)first+=*count;
+        if (d.onRangeRead) d.onRangeRead();
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE ShiftEndToRange(TfEditCookie,ITfRange* value,TfAnchor anchor)override{auto other=dynamic_cast<LearningRange*>(value);if(!other||&other->d!=&d)return E_INVALIDARG;last=anchor==TF_ANCHOR_END?other->last:other->first;if(first>last)first=last;return S_OK;}
     HRESULT STDMETHODCALLTYPE Clone(ITfRange** out)override{*out=d.nullClone?nullptr:new LearningRange(d,first,last);return S_OK;}
     HRESULT STDMETHODCALLTYPE Collapse(TfEditCookie,TfAnchor anchor)override{if(anchor==TF_ANCHOR_END)first=last;else last=first;return S_OK;}
@@ -35,13 +39,58 @@ public:
     HRESULT STDMETHODCALLTYPE GetStart(TfEditCookie,ITfRange** out)override{*out=new LearningRange(doc,0,0);return S_OK;}
     HRESULT STDMETHODCALLTYPE GetEnd(TfEditCookie,ITfRange** out)override{*out=new LearningRange(doc,doc.text.size(),doc.text.size());return S_OK;}
     HRESULT STDMETHODCALLTYPE GetDocumentMgr(ITfDocumentMgr** out)override{*out=owner;if(owner)owner->AddRef();return owner?S_OK:E_FAIL;}
-    HRESULT STDMETHODCALLTYPE GetAppProperty(REFGUID id,ITfReadOnlyProperty** out)override{if(id!=GUID_PROP_INPUTSCOPE)return E_NOTIMPL;*out=new ScopeProperty(doc.scope);return S_OK;}
-    HRESULT STDMETHODCALLTYPE GetSelection(TfEditCookie,ULONG,ULONG,TF_SELECTION* out,ULONG* count)override{*count=1;out->range=new LearningRange(doc,std::min(doc.start,doc.end),std::max(doc.start,doc.end));out->style={TF_AE_END,FALSE};return S_OK;}
+    // A synthetic store can retain a synchronous request or change state
+    // during an otherwise successful read. Never touch a real TSF document.
+    bool retainRead = false, skipRead = false, interim = false, multiple = false;
+    HRESULT dispatchResult = S_OK, readResult = S_OK, statusResult = S_OK;
+    DWORD dynamic = 0;
+    int selectionReads = 0, scopeReads = 0;
+    std::function<void()> afterRead;
+    HRESULT STDMETHODCALLTYPE GetAppProperty(REFGUID id, ITfReadOnlyProperty** out) override {
+        if (id != GUID_PROP_INPUTSCOPE) return E_NOTIMPL;
+        ++scopeReads;
+        *out = new ScopeProperty(doc.scope);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetSelection(TfEditCookie, ULONG, ULONG maximum,
+                                            TF_SELECTION* out, ULONG* count) override {
+        if (!maximum) return E_INVALIDARG;
+        ++selectionReads;
+        *count = 1;
+        out->range = new LearningRange(doc, std::min(doc.start, doc.end), std::max(doc.start, doc.end));
+        out->style = {TF_AE_END, interim ? TRUE : FALSE};
+        if (multiple && maximum > 1) {
+            *count = 2;
+            out[1].range = new LearningRange(doc, 0, 0);
+            out[1].style = {TF_AE_NONE, FALSE};
+        }
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE SetSelection(TfEditCookie,ULONG n,const TF_SELECTION* value)override{if(doc.denySelection)return E_ACCESSDENIED;if(n!=1)return E_INVALIDARG;auto* range=dynamic_cast<LearningRange*>(value->range);if(!range)return E_INVALIDARG;doc.start=range->first;doc.end=range->last;++doc.selections;return S_OK;}
-    HRESULT STDMETHODCALLTYPE RequestEditSession(TfClientId,ITfEditSession* edit,DWORD flags,HRESULT* result)override{if(deferred&&!(flags&TF_ES_SYNC)){edit->AddRef();queue.push_back(edit);*result=TF_S_ASYNC;}else{*result=edit->DoEditSession(891);if(duplicate)duplicateResult=edit->DoEditSession(891);}return S_OK;}
+    HRESULT STDMETHODCALLTYPE RequestEditSession(TfClientId, ITfEditSession* edit,
+                                                  DWORD flags, HRESULT* result) override {
+        const bool read = (flags & TF_ES_SYNC) && (flags & TF_ES_READWRITE) == TF_ES_READ;
+        if ((read && retainRead) || (deferred && !(flags & TF_ES_SYNC))) {
+            edit->AddRef();
+            queue.push_back(edit);
+            *result = TF_S_ASYNC;
+        } else if (read && skipRead) {
+            *result = S_OK;
+        } else {
+            *result = edit->DoEditSession(891);
+            if (duplicate) duplicateResult = edit->DoEditSession(891);
+            if (read && afterRead) std::exchange(afterRead, {})();
+            if (read && readResult != S_OK) *result = readResult;
+        }
+        return read ? dispatchResult : S_OK;
+    }
     HRESULT STDMETHODCALLTYPE InsertTextAtSelection(TfEditCookie,DWORD flags,const WCHAR*,LONG,ITfRange** out)override{if(!(flags&TF_IAS_QUERYONLY))return E_INVALIDARG;*out=new LearningRange(doc,std::min(doc.start,doc.end),std::max(doc.start,doc.end));return S_OK;}
     HRESULT STDMETHODCALLTYPE StartComposition(TfEditCookie,ITfRange* range,ITfCompositionSink* sink,ITfComposition** out)override{*out=new Composition(range,sink);return S_OK;}
-    HRESULT STDMETHODCALLTYPE GetStatus(TF_STATUS* out)override{*out={};return S_OK;}
+    HRESULT STDMETHODCALLTYPE GetStatus(TF_STATUS* out) override {
+        *out = {};
+        out->dwDynamicFlags = dynamic;
+        return statusResult;
+    }
     std::vector<HRESULT> flush(){auto pending=queue;queue.clear();std::vector<HRESULT> results;for(auto* edit:pending){results.push_back(edit->DoEditSession(891));edit->Release();}return results;}
 };
 struct WindowsPersonalTestAccess {
@@ -76,7 +125,257 @@ struct LearningStorageHold {
     ~LearningStorageHold(){unlock();CloseHandle(ready);CloseHandle(stop);}
 };
 #ifndef WANGSHU_LEARNING_FIXTURES_ONLY
-int main(){
+// Observe queue submission, live session state and the reopened store
+// independently. A successful HRESULT alone proves none of these.
+static int manualActionChecks() {
+    int cases = 0, failures = 0;
+    for (const std::string action : {"pin", "unpin", "forget", "pause", "resume"}) {
+        for (const std::string event : {
+                "normal", "duplicate", "late", "late-failed", "missing", "return-failed",
+                "return-partial", "callback-failed", "callback-partial", "callback-async",
+                "start-private", "start-password", "start-blocked", "start-loading",
+                "start-readonly", "start-focus", "start-interim", "start-multiple",
+                "read-focus", "read-status", "read-partial", "read-private", "read-readonly",
+                "read-loading", "read-text", "read-caret", "read-multiple", "read-interim",
+                "after-focus", "after-status", "after-partial", "after-private", "after-readonly",
+                "after-loading", "after-text", "after-caret", "after-multiple", "after-interim"}) {
+            Fixture f;
+            auto* service = f.service;
+            auto* host = f.context;
+            auto& doc = host->doc;
+            const bool pin = action == "pin", unpin = action == "unpin", forget = action == "forget";
+            const bool persistent = pin || unpin || forget, resume = action == "resume";
+            const bool valid = event == "normal" || event == "duplicate";
+            const bool late = event == "late" || event == "late-failed";
+            const auto command = pin ? LearningCommand::Pin : unpin ? LearningCommand::Unpin :
+                forget ? LearningCommand::Forget : LearningCommand::Pause;
+            if (unpin || forget) {
+                auto state = f.store->readLearningFresh();
+                f.store->modifyLearning(state.revision, [&](wangshu::LearningData& data) {
+                    if (forget) data.record("nihao", "second", wangshu::WindowsPersonalStore::learningNow());
+                    else data.pin("nihao", "second", true, wangshu::WindowsPersonalStore::learningNow());
+                });
+            }
+            f.type();
+            if (resume) {
+                expect(WindowsPersonalTestAccess::action(service, host, 0, LearningCommand::Pause) == S_OK &&
+                       WindowsPersonalTestAccess::paused(service), "Could not seed paused session");
+                WindowsPersonalTestAccess::refresh(service);
+            }
+            const auto before = f.store->readLearningFresh();
+            const auto index = unpin || forget ? 0u : 1u;
+            expect(WindowsPersonalTestAccess::first(service) == (index ? "first" : "second"),
+                   "Unexpected fixture ranking");
+            auto* previous = f.manager->document;
+            bool fired = false;
+            int extra = 0;
+            auto change = [&](const std::string& value) {
+                fired = true;
+                if (value == "focus") f.manager->document = nullptr;
+                if (value == "private") doc.scope = IS_PRIVATE;
+                if (value == "password") doc.scope = IS_PASSWORD;
+                if (value == "status" || value == "blocked") host->statusResult = E_FAIL;
+                if (value == "partial") host->statusResult = S_FALSE;
+                if (value == "readonly") host->dynamic = TS_SD_READONLY;
+                if (value == "loading") host->dynamic = TS_SD_LOADING;
+                if (value == "multiple") host->multiple = true;
+                if (value == "interim") host->interim = true;
+                if (value == "text") doc.text[6] = L'x';
+                if (value == "caret") doc.start = doc.end = 0;
+            };
+            if (event.find("start-") == 0) change(event.substr(6));
+            if (event.find("after-") == 0) host->afterRead = [&] { change(event.substr(6)); };
+            doc.onRangeRead = [&] {
+                // A silent text replacement can require a second legal read to detect it.
+                if (fired && event != "read-text" && event != "after-text") ++extra;
+                if (!fired && event.find("read-") == 0) change(event.substr(5));
+            };
+            host->duplicate = event == "duplicate";
+            host->retainRead = late;
+            host->skipRead = event == "missing";
+            if (event == "late-failed" || event == "return-failed") host->dispatchResult = E_FAIL;
+            if (event == "return-partial") host->dispatchResult = S_FALSE;
+            if (event == "callback-failed") host->readResult = E_FAIL;
+            if (event == "callback-partial") host->readResult = S_FALSE;
+            if (event == "callback-async") host->readResult = TF_S_ASYNC;
+            const auto result = WindowsPersonalTestAccess::action(service, host, index, command);
+            const auto selections = host->selectionReads, scopes = host->scopeReads;
+            if (late) fired = true;
+            const auto callbacks = host->flush();
+            const int lateCalls = host->selectionReads - selections + host->scopeReads - scopes;
+            host->afterRead = {};
+            doc.onRangeRead = {};
+            f.manager->document = previous;
+            WindowsPersonalTestAccess::idle(service);
+            const auto queue = WindowsPersonalTestAccess::queue(service);
+            const auto saved = queue ? queue->stats().saved : 0;
+            const bool paused = WindowsPersonalTestAccess::paused(service);
+            wangshu::WindowsPersonalStore reopened(f.store->path());
+            const auto after = reopened.readLearningFresh();
+            const bool changed = before.revision != after.revision;
+            const bool overwritten = changed || paused != resume;
+            const bool expected = valid && persistent;
+            const bool state = expected ? (pin ? after.data.pinned("nihao", "second") :
+                after.data.entries.empty()) : !changed;
+            const bool trigger = event.find("start-") == 0 || event.find("read-") == 0 ||
+                event.find("after-") == 0 || late;
+            const bool ok = fired == trigger && !doc.writes && !doc.selections &&
+                !after.fromBackup && state && changed == expected && saved == unsigned(expected) &&
+                bool(queue) == expected && paused == (valid && !persistent ? !resume : resume) &&
+                (valid ? result == S_OK : FAILED(result)) && !extra &&
+                (late ? callbacks.size() == 1 && FAILED(callbacks[0]) && !lateCalls : callbacks.empty()) &&
+                (!host->duplicate || FAILED(host->duplicateResult));
+            ++cases;
+            failures += !ok;
+            std::cout << "action=" << action << " event=" << event << " fired=" << fired
+                      << " success=" << SUCCEEDED(result) << " extra=" << extra
+                      << " lateCalls=" << lateCalls << " queue=" << bool(queue)
+                      << " saved=" << saved << " disk=" << changed << " paused=" << paused
+                      << " effect=" << overwritten << " writes=" << doc.writes
+                      << " moves=" << doc.selections << " ok=" << ok << std::endl;
+        }
+    }
+    std::cout << "cases=" << cases << " failures=" << failures << std::endl;
+    return failures ? 1 : 0;
+}
+
+// Each stage runs in a fresh process, with a private, caller-owned test store.
+static int manualRestartCheck(const std::filesystem::path& folder, int step) {
+    expect(step >= 0 && step <= 5 && folder.is_absolute() &&
+           folder.parent_path() == std::filesystem::path(modulePath()).parent_path() &&
+           folder.filename().wstring().find(L"-learning-data") != std::wstring::npos,
+           "Unexpected test folder or step");
+    Fixture f(false);
+    auto* service = f.service;
+    auto* host = f.context;
+    const auto path = (folder / L"reopen-test.json").wstring();
+    f.store = std::make_unique<wangshu::WindowsPersonalStore>(path);
+    if (step == 0) {
+        expect(!std::filesystem::exists(path), "Reopen target already present");
+        wangshu::PersonalData manual;
+        manual.words = {{"nihao", "first"}, {"nihao", "second"}};
+        f.store->merge(manual);
+    }
+    WindowsPersonalTestAccess::store(service, path);
+    auto before = f.store->readLearningFresh();
+    const bool pinned = step == 1 || step == 3;
+    expect(!before.fromBackup && !before.data.enabled &&
+           before.data.pinned("nihao", "second") == pinned &&
+           !WindowsPersonalTestAccess::paused(service), "Prior process did not leave the intended state");
+    f.type();
+    expect(WindowsPersonalTestAccess::first(service) == (pinned ? "second" : "first"),
+           "Prior change not visible in the live candidate list");
+    if (step != 5) {
+        auto command = step == 1 ? LearningCommand::Unpin : step == 3 ? LearningCommand::Forget :
+            step == 4 ? LearningCommand::Pause : LearningCommand::Pin;
+        expect(WindowsPersonalTestAccess::action(service, host, pinned ? 0u : 1u, command) == S_OK,
+               "Action not accepted");
+        WindowsPersonalTestAccess::idle(service);
+    }
+    const auto state = f.store->readLearningFresh();
+    expect(!state.fromBackup && !state.data.enabled && !host->doc.writes && !host->doc.selections &&
+           state.data.pinned("nihao", "second") == (step == 0 || step == 2) &&
+           WindowsPersonalTestAccess::paused(service) == (step == 4) &&
+           (state.revision != before.revision) == (step < 4), "Unexpected persisted action");
+    std::cout << "step=" << step << " priorPin=" << pinned
+              << " pin=" << state.data.pinned("nihao", "second")
+              << " paused=" << WindowsPersonalTestAccess::paused(service)
+              << " disk=" << (state.revision != before.revision) << " ok=1" << std::endl;
+    return 0;
+}
+
+// The confirmation pass must not inherit a successful first pass.
+// Exercise both a TSF composition and a local preedit over a live selection.
+static int manualConfirmationChecks() {
+    int failures = 0, cases = 0;
+    for (bool selected : {false, true}) {
+        for (bool pause : {false, true}) {
+            for (const std::string event : {
+                    "normal", "duplicate", "retained", "omitted", "failed", "partial",
+                    "new-row", "focus", "denied", "read-private", "read-moved", "read-status",
+                    "first-return-text", "first-return-private", "first-return-multiple"}) {
+                Fixture f;
+                auto* host = f.context;
+                auto* service = f.service;
+                auto& doc = host->doc;
+                if (selected) doc.end = doc.start + 2;
+                f.type();
+                const auto original = doc.text;
+                const auto before = f.store->readLearningFresh();
+                auto* prior = f.manager->document;
+                int passes = 0, reads = 0, lateReads = 0;
+                bool fired = false, late = false;
+                const bool valid = event == "normal" || event == "duplicate";
+                doc.onRangeRead = [&] {
+                    ++reads;
+                    if (late) ++lateReads;
+                    if (passes != 1 || fired || event.find("read-") != 0) return;
+                    fired = true;
+                    if (event == "read-private") doc.scope = IS_PRIVATE;
+                    if (event == "read-moved") doc.start = doc.end = 0;
+                    if (event == "read-status") host->statusResult = E_FAIL;
+                };
+                host->afterRead = [&] {
+                    ++passes;
+                    if (event.find("first-return-") == 0) {
+                        fired = true;
+                        if (event == "first-return-text") doc.text[6] = L'x';
+                        if (event == "first-return-private") doc.scope = IS_PRIVATE;
+                        if (event == "first-return-multiple") host->multiple = true;
+                    }
+                    if (event == "retained") fired = host->retainRead = true;
+                    if (event == "omitted") fired = host->skipRead = true;
+                    if (event == "duplicate") host->duplicate = true;
+                    host->afterRead = [&] {
+                        ++passes;
+                        if (event == "failed") { host->dispatchResult = E_FAIL; fired = true; }
+                        if (event == "partial") { host->readResult = S_FALSE; fired = true; }
+                        if (event == "new-row") { WindowsPersonalTestAccess::refresh(service); fired = true; }
+                        if (event == "focus") { f.manager->document = nullptr; fired = true; }
+                        if (event == "denied") { host->statusResult = E_ACCESSDENIED; fired = true; }
+                    };
+                };
+                const auto result = WindowsPersonalTestAccess::action(service, host, 1,
+                    pause ? LearningCommand::Pause : LearningCommand::Pin);
+                late = true;
+                const auto callbacks = host->flush();
+                host->afterRead = {};
+                doc.onRangeRead = {};
+                f.manager->document = prior;
+                WindowsPersonalTestAccess::idle(service);
+                wangshu::WindowsPersonalStore reopened(f.store->path());
+                const auto after = reopened.readLearningFresh();
+                const auto queue = WindowsPersonalTestAccess::queue(service);
+                const bool disk = before.revision != after.revision;
+                const bool paused = WindowsPersonalTestAccess::paused(service);
+                const bool saved = valid && !pause;
+                const bool ok = (valid ? result == S_OK && passes == 2 : FAILED(result) && fired) &&
+                    !doc.writes && !doc.selections && (event == "first-return-text" || doc.text == original) &&
+                    (!selected || original == L"beforeafter") && disk == saved &&
+                    after.data.pinned("nihao", "second") == saved && bool(queue) == saved &&
+                    (!queue || queue->stats().saved == 1) && paused == (valid && pause) && !lateReads &&
+                    (event != "duplicate" || FAILED(host->duplicateResult)) &&
+                    (event == "retained" ? callbacks.size() == 1 && FAILED(callbacks.front()) : callbacks.empty());
+                ++cases;
+                failures += !ok;
+                std::cout << "selected=" << selected << " pause=" << pause << " event=" << event
+                          << " passes=" << passes << " fired=" << fired << " reads=" << reads
+                          << " late=" << lateReads << " disk=" << disk << " paused=" << paused
+                          << " writes=" << doc.writes << " moves=" << doc.selections
+                          << " ok=" << ok << std::endl;
+            }
+        }
+    }
+    std::cout << "cases=" << cases << " failures=" << failures << std::endl;
+    return failures ? 1 : 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--confirmation") return manualConfirmationChecks();
+    if (argc == 2 && std::string(argv[1]) == "--manual") return manualActionChecks();
+    if (argc == 4 && std::string(argv[1]) == "--restart")
+        return manualRestartCheck(std::filesystem::path(argv[2]), std::stoi(argv[3]));
+    if (argc != 1) return 2;
     test("default-off selection commits text without creating ranking file",[]{Fixture f(false);f.type();expect(SUCCEEDED(f.choose())&&f.context->doc.text==L"beforesecondafter"&&!std::filesystem::exists(f.store->learningPath()),"Default-off selection learned or failed");});
     test("confirmed sync selection learns once and next lookup promotes term",[]{Fixture f;f.type();expect(f.key('2')&&f.count("second")==1&&f.context->doc.text==L"beforesecondafter","Confirmed key selection not learned");f.type();expect(WindowsPersonalTestAccess::first(f.service)=="second","Frequency absent from next actual TSF lookup");});
     test("queued selection does not learn until actual successful callback",[]{Fixture f;f.type();f.context->deferred=true;expect(SUCCEEDED(f.choose())&&f.count("second")==0,"Queueing learned prematurely");auto results=f.context->flush();expect(results.size()==1&&SUCCEEDED(results[0])&&f.count("second")==1&&f.context->doc.text==L"beforesecondafter","Async confirmed callback not learned exactly once");});

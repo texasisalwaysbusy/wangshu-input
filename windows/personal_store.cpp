@@ -1,3 +1,11 @@
+// FileRenameInfoEx declarations start at the Windows 10 RS1 SDK level.
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#ifndef NTDDI_VERSION
+#define NTDDI_VERSION 0x0A000002
+#endif
+#include <new>
 #include "personal_store.h"
 #include "local_store_io.h"
 #include <filesystem>
@@ -266,14 +274,82 @@ std::string personalStamp(const std::wstring& path, bool watchProof) {
     return main + "/" + backup + "/" + proof;
 }
 
+// Only explicit dictionary imports use this path. A conflicting reader must
+// fail before either the restore archive or the canonical file is published.
+// Existing compatible readers retain the old file. No share-write window
+// between the access check and the rename of the staged file.
+class ImportDestination {
+    std::optional<Handle> reservation_, readGuard_;
+    std::vector<DWORD_PTR> rename_;
+    DWORD requestSize_ = 0;
+public:
+    explicit ImportDestination(const std::wstring& path) {
+        if (!metadata(path).exists) return;
+        reservation_.emplace(CreateFileW(path.c_str(), GENERIC_READ | DELETE, FILE_SHARE_READ,
+            nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        BY_HANDLE_FILE_INFORMATION info{};
+        DWORD flags = 0;
+        const HANDLE h = reservation_->value;
+        if (h == INVALID_HANDLE_VALUE || GetFileType(h) != FILE_TYPE_DISK ||
+                !GetFileInformationByHandle(h, &info) ||
+                (info.dwFileAttributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_REPARSE_POINT)))
+            throw std::runtime_error("本机词库或备份正被占用或无法替换，请核对后重新预览");
+        if (!GetVolumeInformationByHandleW(h, nullptr, 0, nullptr, nullptr, &flags, nullptr, 0) ||
+                !(flags & FILE_SUPPORTS_POSIX_UNLINK_RENAME))
+            throw std::runtime_error("本机卷不支持受保护的词库替换，未导入");
+        readGuard_.emplace(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        if (readGuard_->value == INVALID_HANDLE_VALUE)
+            throw std::runtime_error("无法保护本机词库或备份，未导入");
+        // Prepare both rename requests up front, including all allocation.
+        const auto name = std::filesystem::absolute(path).wstring();
+        if (name.empty() || name.size() >= 32768)
+            throw std::runtime_error("词库路径无效，未导入");
+        const DWORD length = static_cast<DWORD>(name.size() * sizeof(wchar_t));
+        requestSize_ = sizeof(FILE_RENAME_INFO) + length;
+        rename_.resize((requestSize_ + sizeof(DWORD_PTR) - 1) / sizeof(DWORD_PTR));
+        auto* request = new (rename_.data()) FILE_RENAME_INFO{};
+        request->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+        request->FileNameLength = length;
+        std::copy(name.begin(), name.end(), request->FileName);
+    }
+
+    bool reserved() const { return reservation_.has_value(); }
+
+    void publish(OwnedTemporary& file, const std::wstring& path) {
+        if (!reservation_) {
+            // A file that appeared after the preview must not be replaced.
+            file.publish(path, false);
+            return;
+        }
+        // The target has to permit rename. Keep the independent read guard
+        // through publication. This is not a two-file crash transaction.
+        reservation_.reset();
+        if (!SetFileInformationByHandle(file.handle.value, FileRenameInfoEx, rename_.data(), requestSize_))
+            throw std::runtime_error("未能替换本机词库文件，请刷新后核对");
+        file.owned = false;
+        const HANDLE handle = file.handle.value;
+        file.handle.value = INVALID_HANDLE_VALUE;
+        if (!CloseHandle(handle))
+            throw std::runtime_error("替换后无法确认文件关闭，请刷新后核对");
+    }
+};
+
+struct ImportDestinations {
+    ImportDestination primary, backup;
+    explicit ImportDestinations(const std::wstring& path) : primary(path), backup(path + L".bak") {}
+};
+
 // Keep the previous backup in place until the new canonical file is published.
 // Both files are published from flushed siblings under the store's write lock.
 class PendingBackup {
+    ImportDestinations* targets_;
     std::wstring backup_;
     std::optional<Handle> existing_;
     std::optional<OwnedTemporary> staged_;
 public:
-    PendingBackup(const std::wstring& canonical,bool preserveInvalid,const std::string* previous=nullptr):backup_(canonical+L".bak"){
+    PendingBackup(const std::wstring& canonical,bool preserveInvalid,const std::string* previous=nullptr,
+                  ImportDestinations* targets=nullptr):targets_(targets),backup_(canonical+L".bak"){
         if(!metadata(canonical).exists)return;
         if(preserveInvalid){
             const auto archive=canonical+L"."+uniqueSuffix()+L".invalid";
@@ -282,7 +358,7 @@ public:
                 throw std::runtime_error("Cannot verify retained original; restore cancelled");
             return;
         }
-        if(metadata(backup_).exists){
+        if(!targets_ && metadata(backup_).exists){
             existing_.emplace(CreateFileW(backup_.c_str(),GENERIC_WRITE|DELETE,
                 FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
                 FILE_ATTRIBUTE_NORMAL,nullptr));
@@ -294,8 +370,14 @@ public:
     }
     template<class Verify>
     void publishChecked(OwnedTemporary& primary, const std::wstring& path, Verify verify) {
+        // Do not replace a backup that first appeared after staging began.
+        // A later race is handled by the no-replace publish and retainPrevious.
+        const bool replaceBackup = targets_ ? targets_->backup.reserved() : existing_.has_value();
+        if (staged_ && !replaceBackup && metadata(backup_).exists)
+            throw std::runtime_error("Backup appeared during save; refresh before retrying");
         try {
-            primary.publish(path);
+            if (targets_) targets_->primary.publish(primary, path);
+            else primary.publish(path);
             verify();
         } catch (...) {
             // A rename transfers ownership before close and readback. The old
@@ -306,7 +388,8 @@ public:
         if (!staged_) return;
         existing_.reset();
         try {
-            staged_->publish(backup_);
+            if (targets_) targets_->backup.publish(*staged_, backup_);
+            else staged_->publish(backup_, replaceBackup);
         } catch (...) {
             if (!staged_->owned)
                 throw std::runtime_error("Data was saved but backup closure was not confirmed; refresh before retrying");
@@ -381,22 +464,62 @@ PersonalSnapshot WindowsPersonalStore::read() {
     return fresh;
 }
 PersonalSnapshot WindowsPersonalStore::readFresh(){auto fresh=readUncached();std::lock_guard<std::mutex> guard(cacheGate_);haveCache_=false;return fresh;}
-void WindowsPersonalStore::writeAtomic(const PersonalSnapshot& old,const PersonalData& input){
-    auto data=normalizeWords(input);auto bytes=data.serialize();auto parent=std::filesystem::path(file_).parent_path();if(!parent.empty())std::filesystem::create_directories(parent);
+namespace {
+std::string fullPersonalBackup(const PersonalData& data);
+enum class PersonalWrite { Edit, MergeImport, Restore };
+}
+static void publishPersonal(const std::wstring& file_, std::mutex& cacheGate_, bool& haveCache_,
+                            const PersonalSnapshot& old, const PersonalData& input,
+                            ImportDestinations* targets, PersonalWrite mode) {
+    const auto data = WindowsPersonalStore::normalizeWords(input);
+    const auto bytes = data.serialize();
+    const bool special = hasSpecialWord(data);
+    // Replacing an unchanged primary would evict the previous distinct backup.
+    // Compare the actual bytes too: an empty store can mean no file at all,
+    // and a valid older representation can have the same canonical revision.
+    if (mode != PersonalWrite::Restore && !old.fromBackup && old.revision == bytes &&
+            metadata(file_).exists && readBytes(file_) == bytes &&
+            (!special || verifiedWordFile(file_, bytes))) {
+        // Keep the same fresh-read contract as a successful publication.
+        std::lock_guard<std::mutex> guard(cacheGate_);
+        haveCache_ = false;
+        return;
+    }
+    const auto parent = std::filesystem::path(file_).parent_path();
+    if (!parent.empty()) std::filesystem::create_directories(parent);
     OwnedTemporary temporary(file_+L"."+uniqueSuffix()+L".tmp");
     temporary.write(bytes);
-    PendingBackup backup(file_,old.fromBackup);
+    PendingBackup backup(file_,old.fromBackup,nullptr,targets);
     if (!old.fromBackup && hasSpecialWord(old.data)) retainLegacyBackup(file_);
-    const bool special = hasSpecialWord(data);
     if (special) stageWordProof(file_, temporary, bytes);
-    backup.publishChecked(temporary, file_, [&] {
-        {
-            std::lock_guard<std::mutex> guard(cacheGate_);
-            haveCache_ = false;
-        }
-        if (readBytes(file_) != bytes || (special && !verifiedWordFile(file_, bytes)))
-            throw std::runtime_error("Personal-data save outcome not confirmed; refresh without retrying");
-    });
+    // A V1 .bak cannot be used for an exact restore. Keep a complete
+    // recovery file until rotation finishes, only for explicit imports.
+    std::optional<OwnedTemporary> recovery;
+    if (mode == PersonalWrite::MergeImport && targets && targets->primary.reserved()) {
+        const auto previous = fullPersonalBackup(old.data);
+        recovery.emplace(file_ + L"." + uniqueSuffix() + L".before-merge.json");
+        recovery->write(previous);
+    }
+    try {
+        backup.publishChecked(temporary, file_, [&] {
+            {
+                std::lock_guard<std::mutex> guard(cacheGate_);
+                haveCache_ = false;
+            }
+            if (readBytes(file_) != bytes || (special && !verifiedWordFile(file_, bytes)))
+                throw std::runtime_error("Personal-data save outcome not confirmed; refresh without retrying");
+        });
+    } catch (...) {
+        // The main file may already have changed even if its readback failed.
+        if (recovery && !temporary.owned) recovery->owned = false;
+        throw;
+    }
+    if (recovery && !recovery->discard())
+        throw std::runtime_error("词库已保存，合并前副本清理未确认，请核对 .before-merge.json 后再操作");
+}
+void WindowsPersonalStore::writeAtomic(const PersonalSnapshot& old,const PersonalData& input){
+    publishPersonal(file_, cacheGate_, haveCache_, old, input, nullptr,
+                    old.fromBackup ? PersonalWrite::Restore : PersonalWrite::Edit);
 }
 PersonalSnapshot WindowsPersonalStore::modify(const std::string& expected,const std::function<void(PersonalData&)>& action){
     WriteLock guard(file_);
@@ -491,6 +614,8 @@ PersonalSnapshot WindowsPersonalStore::confirmImport(const PersonalImportPreview
     if(preview.path_!=file_)throw std::runtime_error("导入预览已失效，请重新选择文件并预览");
     WriteLock guard(file_);
     auto backup=file_+L".bak";
+    std::optional<ImportDestinations> targets;
+    if (!preview.fromBackup_ && !preview.repair_) targets.emplace(file_);
     if(preview.main_!=inspectFile(file_)||preview.backup_!=inspectFile(backup))
         throw std::runtime_error("预览后本机个人数据已更新，请重新选择文件并预览");
     if(preview.repair_&&preview.backup_){
@@ -505,10 +630,12 @@ PersonalSnapshot WindowsPersonalStore::confirmImport(const PersonalImportPreview
             if (preview.legacyFallback_ != chooseLegacyBackup(file_, *data, preview.main_->content, preview.backup_))
                 throw std::runtime_error("词库版本在预览后已变化，请重新确认");
             prior.data = std::move(*data);
+            prior.revision = prior.data.serialize();
         }
     }
     prior.fromBackup=preview.fromBackup_||preview.repair_;
-    writeAtomic(prior,preview.data_);
+    publishPersonal(file_, cacheGate_, haveCache_, prior, preview.data_,
+                    targets ? &*targets : nullptr, PersonalWrite::MergeImport);
     auto confirmed=readUncached();
     if(confirmed.fromBackup||confirmed.revision!=preview.data_.serialize())
         throw std::runtime_error("导入结果未确认，请重新打开词库核对");
@@ -602,6 +729,7 @@ PersonalRestorePreview WindowsPersonalStore::previewExact(const std::string& sel
 PersonalSnapshot WindowsPersonalStore::confirmExact(const PersonalRestorePreview& plan) {
     if (file_ != plan.path_) throw std::runtime_error("恢复目标已变化，请重新预览");
     WriteLock guard(file_);
+    ImportDestinations targets(file_);
     const auto verify = [&] {
         if (personalStamp(file_, true) != plan.stamp_ || inspectFile(file_) != plan.main_ ||
                 inspectFile(file_ + L".bak") != plan.backup_ ||
@@ -618,7 +746,7 @@ PersonalSnapshot WindowsPersonalStore::confirmExact(const PersonalRestorePreview
         if (plan.backup_) retainForRestore(saved + L".bak", plan.backup_->content);
     }
     verify();
-    writeAtomic(current, plan.data_);
+    publishPersonal(file_, cacheGate_, haveCache_, current, plan.data_, &targets, PersonalWrite::Restore);
     auto confirmed = readUncached();
     if (confirmed.fromBackup || confirmed.revision != plan.data_.serialize())
         throw std::runtime_error("恢复写入后读回不一致，请保留全部文件并停止重试");

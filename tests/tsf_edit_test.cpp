@@ -35,6 +35,10 @@ struct Document{
     std::shared_ptr<std::vector<Range*>> tracked;
     std::function<void(LONG&,LONG&)> afterClone,afterCollapse;
     std::function<void(LONG,LONG,LONG,LONG)> onEndpoint;
+    // The answer is already populated when each synthetic callback runs.
+    std::function<HRESULT(DWORD, WCHAR*, ULONG, ULONG*)> afterTransfer;
+    std::function<void()> afterRangeStart, afterSelectionQuery, afterDocumentEnd;
+    std::function<void()> afterHeadMove, afterTailMove, afterDocumentStart, afterCopy;
     int textAttempts=0,selectionAttempts=0;
     std::wstring value=L"beforeafter";LONG cursor=6,selectionEnd=-1;bool noFull=false,noRead=false,noSelection=false,ignoreMove=false,writeThenFail=false;std::function<void()> onRead,afterWrite,afterShiftEnd;std::function<void(LONG,LONG)> onRangeRead;bool denyText=false,denyComposition=false,denySelection=false,nullComposition=false;int textWrites=0;};
 class Range final:public RangeStub {
@@ -55,7 +59,10 @@ public:
         if(!actual)return E_POINTER;
         if(halt)return E_NOTIMPL;
         LONG next=static_cast<LONG>(std::max<long long>(0,std::min<long long>(end,static_cast<long long>(start)+requested)));
-        *actual=next-start;start=next;return S_OK;
+        *actual=next-start;
+        start=next;
+        if (doc.afterHeadMove) doc.afterHeadMove();
+        return S_OK;
     }
     HRESULT STDMETHODCALLTYPE ShiftEnd(TfEditCookie,LONG requested,LONG* actual,const TF_HALTCOND* halt)override{
         if(!actual)return E_POINTER;
@@ -63,17 +70,36 @@ public:
         LONG next=static_cast<LONG>(std::max<long long>(start,std::min<long long>(doc.value.size(),static_cast<long long>(end)+requested)));
         *actual=next-end;
         end=next;
+        if (doc.afterTailMove) doc.afterTailMove();
         if(doc.afterShiftEnd){
             auto callback=std::exchange(doc.afterShiftEnd,{});
             callback();
         }
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE GetText(TfEditCookie,DWORD flags,WCHAR* out,ULONG max,ULONG* count) override{if(doc.onRead){auto fn=std::move(doc.onRead);doc.onRead={};fn();}if(doc.onRangeRead)doc.onRangeRead(start,end);if(doc.noRead)return E_ACCESSDENIED;auto s=doc.value.substr(start,end-start);*count=std::min<ULONG>(max,s.size());std::copy_n(s.data(),*count,out);if((flags&TF_TF_MOVESTART)&&!doc.ignoreMove)start+=*count;return S_OK;}
+    HRESULT STDMETHODCALLTYPE GetText(TfEditCookie, DWORD flags, WCHAR* out, ULONG max, ULONG* count) override {
+        if (doc.onRead) std::exchange(doc.onRead, {})();
+        if (doc.onRangeRead) doc.onRangeRead(start, end);
+        if (doc.noRead) return E_ACCESSDENIED;
+        const auto s = doc.value.substr(start, end - start);
+        *count = std::min<ULONG>(max, s.size());
+        std::copy_n(s.data(), *count, out);
+        if (doc.afterTransfer) {
+            const HRESULT result = doc.afterTransfer(flags, out, max, count);
+            if (result != S_OK) {
+                if (result == S_FALSE && (flags & TF_TF_MOVESTART) && !doc.ignoreMove)
+                    start += *count;
+                return result;
+            }
+        }
+        if ((flags & TF_TF_MOVESTART) && !doc.ignoreMove) start += *count;
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE ShiftEndToRange(TfEditCookie,ITfRange* value,TfAnchor anchor) override{auto other=dynamic_cast<Range*>(value);if(!other||&other->doc!=&doc)return E_INVALIDARG;end=anchor==TF_ANCHOR_END?other->end:other->start;if(start>end)start=end;return S_OK;}
     HRESULT STDMETHODCALLTYPE Clone(ITfRange** out) override{
         *out=new Range(doc,start,end);
         if(doc.afterClone)doc.afterClone(start,end);
+        if (doc.afterCopy) doc.afterCopy();
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE Collapse(TfEditCookie,TfAnchor anchor) override{
@@ -83,7 +109,9 @@ public:
     }
     HRESULT STDMETHODCALLTYPE CompareStart(TfEditCookie,ITfRange* value,TfAnchor anchor,LONG* result) override{
         if(!result)return E_POINTER;auto other=dynamic_cast<Range*>(value);if(!other||&other->doc!=&doc||(anchor!=TF_ANCHOR_START&&anchor!=TF_ANCHOR_END))return E_INVALIDARG;
-        LONG point=anchor==TF_ANCHOR_END?other->end:other->start;*result=start<point?-1:start>point?1:0;return S_OK;
+        LONG point=anchor==TF_ANCHOR_END?other->end:other->start;*result=start<point?-1:start>point?1:0;
+        if (doc.afterRangeStart) doc.afterRangeStart();
+        return S_OK;
     }
     HRESULT STDMETHODCALLTYPE CompareEnd(TfEditCookie,ITfRange* value,TfAnchor anchor,LONG* result) override{
         if(!result)return E_POINTER;auto other=dynamic_cast<Range*>(value);if(!other||&other->doc!=&doc||(anchor!=TF_ANCHOR_START&&anchor!=TF_ANCHOR_END))return E_INVALIDARG;
@@ -148,10 +176,40 @@ public:
 
 class Context final:public ContextStub, public ITfSource {
 public:
+    std::function<HRESULT(DWORD, HRESULT*)> sessionReply;
+    std::function<HRESULT(void**)> queryFlags;
     bool supportsEditSink=false, ownWriteSession=false;
     ITfTextEditSink* editSink=nullptr;
-    ~Context(){drop(editSink);}
+    bool supportsStatus = false, rejectStatus = false;
+    ITfStatusSink* statusSink = nullptr;
+    int statusDetached = 0, statusDeliveries = 0;
+    std::function<void()> duringStatusAdvice;
+    void signalStatus(ITfContext* other = nullptr) {
+        auto* sink = statusSink;
+        if (!sink) return;
+        sink->AddRef();
+        ++statusDeliveries;
+        const auto hr = sink->OnStatusChange(other ? other : static_cast<ITfContext*>(this),
+                                             documentStatus.dwDynamicFlags);
+        sink->Release();
+        if (hr != S_OK) throw std::runtime_error("status notification");
+    }
+    bool supportsTransactions = false;
+    ITfEditTransactionSink* transactions = nullptr;
+    int unadvised = 0;
+    std::function<void()> duringTransactionAdvice;
+    void boundary(bool start, ITfContext* other = nullptr) {
+        auto* sink = transactions;
+        if (!sink) return;
+        sink->AddRef();
+        auto* target = other ? other : static_cast<ITfContext*>(this);
+        if (start) sink->OnStartEditTransaction(target);
+        else sink->OnEndEditTransaction(target);
+        sink->Release();
+    }
+    ~Context(){drop(statusSink);drop(transactions);drop(editSink);}
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** out) override{
+        if(id==IID_ITfCompartmentMgr && queryFlags)return queryFlags(out);
         if(id!=IID_ITfSource||!supportsEditSink)return ContextStub::QueryInterface(id,out);
         if(!out)return E_POINTER;
         *out=static_cast<ITfSource*>(this);
@@ -161,17 +219,45 @@ public:
     ULONG STDMETHODCALLTYPE AddRef() override{return ContextStub::AddRef();}
     ULONG STDMETHODCALLTYPE Release() override{return ContextStub::Release();}
     HRESULT STDMETHODCALLTYPE AdviseSink(REFIID id,IUnknown* sink,DWORD* cookie) override{
+        if (id == IID_ITfStatusSink && supportsStatus && sink && cookie && !statusSink) {
+            if (rejectStatus) return E_FAIL;
+            const auto result = sink->QueryInterface(id, reinterpret_cast<void**>(&statusSink));
+            if (result == S_OK) {
+                *cookie = 73;
+                if (duringStatusAdvice) std::exchange(duringStatusAdvice, {})();
+            }
+            return result;
+        }
+        if (id == IID_ITfEditTransactionSink && supportsTransactions && sink && cookie && !transactions) {
+            const auto result = sink->QueryInterface(id, reinterpret_cast<void**>(&transactions));
+            if (result == S_OK) {
+                *cookie = 72;
+                if (duringTransactionAdvice) std::exchange(duringTransactionAdvice, {})();
+            }
+            return result;
+        }
         if(!cookie||!sink||editSink||id!=IID_ITfTextEditSink)return E_INVALIDARG;
         auto result=sink->QueryInterface(id,reinterpret_cast<void**>(&editSink));
         if(SUCCEEDED(result))*cookie=71;
         return result;
     }
     HRESULT STDMETHODCALLTYPE UnadviseSink(DWORD cookie) override{
+        if (cookie == 73 && statusSink) {
+            ++statusDetached;
+            drop(statusSink);
+            return S_OK;
+        }
+        if (cookie == 72 && transactions) {
+            ++unadvised;
+            drop(transactions);
+            return S_OK;
+        }
         if(cookie!=71||!editSink)return E_INVALIDARG;
         drop(editSink);
         return S_OK;
     }
     std::optional<TfClientId> writeClient;
+    std::function<void()> beforeWriteUnlock, afterWriteUnlock;
     HRESULT lockResult=S_OK;
     std::function<void()> onLockQuery;
     HRESULT STDMETHODCALLTYPE InWriteSession(TfClientId id, BOOL* own) override {
@@ -184,8 +270,14 @@ public:
     HRESULT STDMETHODCALLTYPE GetDocumentMgr(ITfDocumentMgr** out)override{if(!out)return E_POINTER;*out=documentManager;if(*out)(*out)->AddRef();return *out?S_OK:E_FAIL;}
     Document doc;int starts=0,selections=0,fullReads=0;InputScope scope=IS_DEFAULT;RECT layout{100,200,140,225};BOOL clipped=FALSE;HRESULT layoutResult=S_OK;bool layoutAvailable=false;bool deferred=false,deferSynchronous=false;std::function<void()> afterRead,beforeCompositionReturn,afterSelection;std::vector<ITfEditSession*> queued;
     std::vector<HRESULT> flush(){auto copy=queued;queued.clear();std::vector<HRESULT> results;for(auto* edit:copy){results.push_back(edit->DoEditSession(99));edit->Release();}return results;}
-    HRESULT STDMETHODCALLTYPE GetStart(TfEditCookie,ITfRange** out) override{fullReads++;*out=nullptr;if(doc.noFull)return E_NOTIMPL;*out=new Range(doc,0,0);return S_OK;}
-    HRESULT STDMETHODCALLTYPE GetEnd(TfEditCookie,ITfRange** out) override{*out=nullptr;if(doc.noFull)return E_NOTIMPL;*out=new Range(doc,doc.value.size(),doc.value.size());return S_OK;}
+    HRESULT STDMETHODCALLTYPE GetStart(TfEditCookie,ITfRange** out) override{fullReads++;*out=nullptr;if(doc.noFull)return E_NOTIMPL;*out=new Range(doc,0,0);
+        if (doc.afterDocumentStart) doc.afterDocumentStart();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetEnd(TfEditCookie,ITfRange** out) override{*out=nullptr;if(doc.noFull)return E_NOTIMPL;*out=new Range(doc,doc.value.size(),doc.value.size());
+        if (doc.afterDocumentEnd) doc.afterDocumentEnd();
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE GetActiveView(ITfContextView** out) override{if(!layoutAvailable){*out=nullptr;return E_NOTIMPL;}*out=new ContextView(layout,clipped,layoutResult);return S_OK;}
     std::function<void()> onInputScope;
     HRESULT STDMETHODCALLTYPE GetAppProperty(REFGUID id,ITfReadOnlyProperty** out) override {
@@ -216,6 +308,7 @@ public:
             out[1].style=selectionStyle;
             *count=2;
         }
+        if (doc.afterSelectionQuery) doc.afterSelectionQuery();
         return scan&&partialEnumeration?S_FALSE:S_OK;
     }
     HRESULT STDMETHODCALLTYPE RequestEditSession(TfClientId id, ITfEditSession* edit,
@@ -227,15 +320,20 @@ public:
         }else{
             const auto previous=writeClient;
             if((flags&TF_ES_READWRITE)==TF_ES_READWRITE)writeClient=id;
+            const bool writing = (flags & TF_ES_READWRITE) == TF_ES_READWRITE;
+            if (writing && supportsTransactions) boundary(true);
             *result=edit->DoEditSession(99);
+            if (writing && beforeWriteUnlock) std::exchange(beforeWriteUnlock, {})();
+            if (writing && supportsTransactions) boundary(false);
             writeClient=previous;
+            if (writing && afterWriteUnlock) std::exchange(afterWriteUnlock, {})();
         }
         if((flags&TF_ES_READWRITE)==TF_ES_READ && afterRead){
             auto fn=std::move(afterRead);
             afterRead={};
             fn();
         }
-        return S_OK;
+        return sessionReply ? sessionReply(flags, result) : S_OK;
     }
     HRESULT STDMETHODCALLTYPE InsertTextAtSelection(TfEditCookie,DWORD flags,const WCHAR*,LONG,ITfRange** out) override{
         if(!(flags&TF_IAS_QUERYONLY))return E_INVALIDARG;
@@ -316,6 +414,11 @@ struct TextServiceTestAccess {
     }
     static void mathPanel(TextService* service,bool math){service->math=math;}
     static void recognizeSpeech(TextService* service,std::string text){service->recognizeVoice(std::move(text));}
+    static bool speechPending(TextService* s) { return s->pendingRevision != 0; }
+    static bool speechUnconfirmed(TextService* s) {
+        return s->voiceWriteStarted && s->status == VoiceWriteUnconfirmedHint;
+    }
+    static bool speechUndoConfirmed(TextService* s) { return s->status == L"已撤销本次语音"; }
     static bool canUndoSpeech(TextService* service){return static_cast<bool>(service->voiceUndo);}
     static void resultVoice(TextService* service,const std::string& text){service->reviewVoice(text);}
     static void resumeVoice(TextService* service,ITfContext* c){service->startVoice(c);}
@@ -334,6 +437,12 @@ struct TextServiceTestAccess {
     static void terminateComposition(TextService* service){if(service->composition)service->OnCompositionTerminated(99,service->composition);}
     static bool ownCandidateUI(TextService* service){return service->hostShowsOwnUI;}
     static void expireBatch(TextService* service){if(service->batchDelete)service->batchDelete->expires=0;}
+    static bool batchUndoOffered(TextService* service) {
+        return service->batchDelete && service->batchDelete->undo.has_value();
+    }
+    static bool batchUndoConfirmed(TextService* service) {
+        return service->status == L"已撤销本次批量删除";
+    }
     static bool batchPreview(TextService* service){return service->batchDelete&&service->batchDelete->prompt;}
     static bool hasVoice(TextService* service){return !service->voiceReview.empty();}
 };

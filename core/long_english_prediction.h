@@ -14,6 +14,7 @@ struct Block {
 
 #include "long_english_data.inc"
 
+static_assert(longEnglishSharedRows == std::size(englishContextRows), "English table prefixes changed");
 static_assert(sizeof(Block) == 24, "unexpected English table block layout");
 static_assert(std::size(englishWords) == longEnglishWordCount, "English word IDs changed");
 static_assert(std::size(longEnglishWords) == std::size(longEnglishCounts), "missing English frequencies");
@@ -25,8 +26,16 @@ static_assert(sizeof(longEnglishBlocks) + sizeof(longEnglishKeys) + sizeof(longE
 struct RowIterator {
     uint32_t index = 0;
 
-    Id id() const { return longEnglishWords[index]; }
+    // Original short contexts live in englishContextRows. Read that
+    // shared prefix first, then continue at the packed extension.
+    uint32_t prefix = 0;
+    uint32_t remaining = 0;
+
+    Id id() const {
+        return remaining ? static_cast<Id>(englishContextRows[prefix]) : longEnglishWords[index];
+    }
     uint32_t operator*() const {
+        if (remaining) return englishContextRows[prefix];
         const auto encoded = longEnglishCounts[index];
         unsigned count = encoded + 2u;
         if (encoded == 255) {
@@ -37,10 +46,17 @@ struct RowIterator {
         return (count << 16) | id();
     }
     RowIterator& operator++() {
-        ++index;
+        if (remaining) {
+            ++prefix;
+            --remaining;
+        } else {
+            ++index;
+        }
         return *this;
     }
-    bool operator!=(const RowIterator& other) const { return index != other.index; }
+    bool operator!=(const RowIterator& other) const {
+        return index != other.index || remaining != other.remaining;
+    }
 };
 
 struct Rows {
@@ -51,7 +67,7 @@ struct Rows {
 
 // Each block starts with a complete key. Subsequent keys encode a shared prefix
 // length and a row count in one byte, then store only the changed word IDs.
-inline Rows find(const Key& key) {
+inline Rows findExtension(const Key& key) {
     const auto end = std::end(longEnglishBlocks);
     const auto next = std::upper_bound(std::begin(longEnglishBlocks), end, key,
                                        [](const Key& query, const Block& block) { return query < block.first; });
@@ -82,6 +98,27 @@ inline Rows find(const Key& key) {
     return {};
 }
 
+inline Rows find(const Key& key) {
+    auto rows = findExtension(key);
+    const auto width = key[0];
+    if (width < 1 || width > 3) return rows;
+    uint64_t packed = 0;
+    for (size_t index = 1; index <= width; ++index) {
+        if (!key[index] || key[index] > longEnglishWordCount) return rows;
+        packed = (packed << 16) | key[index];
+    }
+    for (size_t index = width + 1; index < key.size(); ++index)
+        if (key[index]) return rows;
+    const auto end = std::end(englishContextKeys);
+    const auto pos = std::lower_bound(std::begin(englishContextKeys), end, packed);
+    if (pos != end && *pos == packed) {
+        const auto group = pos - std::begin(englishContextKeys);
+        rows.first.prefix = englishContextOffsets[group];
+        rows.first.remaining = englishContextOffsets[group + 1] - rows.first.prefix;
+    }
+    return rows;
+}
+
 inline bool ordinaryWords(std::u16string_view line) {
     if (line.empty() || !local_prediction::letter(line.front()) || line.back() != u' ') return false;
     bool apostrophe = false;
@@ -109,6 +146,50 @@ struct Evidence {
 
 inline Id wordId(uint32_t row) { return static_cast<Id>(row); }
 inline unsigned frequency(uint32_t row) { return row >> 16; }
+
+// Append matching continuations that were outside the short context table.
+// Never move an existing suggestion, even if a longer history also matches.
+inline void extendInitial(std::u16string_view earlier, Id oldest, Id middle, Id last,
+                          std::u16string_view prefix, size_t limit, std::vector<Result>& result) {
+    std::array<Id, 6> history{last, middle, oldest};
+    size_t available = 3;
+    while (available < history.size()) {
+        const Id id = englishWordId(previousWord(earlier));
+        if (!id) break;
+        history[available++] = id;
+    }
+    auto fill = [&](Rows rows) {
+        for (auto row = rows.first; row != rows.end && result.size() < limit; ++row) {
+            const auto entry = *row;
+            const auto word = text(englishWords[wordId(entry) - 1].text);
+            if (word.size() <= prefix.size() || !startsWith(word, prefix)) continue;
+            append(result, std::u16string(word.substr(prefix.size())),
+                   static_cast<int>(frequency(entry)), true, {}, false);
+        }
+    };
+    // Two- and three-word shared rows were tried by fromEnglishContext.
+    for (size_t width = available; width >= 2 && result.size() < limit; --width) {
+        Key key{};
+        key[0] = static_cast<Id>(width);
+        for (size_t i = 0; i < width; ++i) key[1 + i] = history[width - 1 - i];
+        fill(findExtension(key));
+    }
+    // Prefer two adjacent recent words over just one when bridging a gap.
+    for (size_t width : {2, 1}) {
+        for (size_t gap : {1, 2}) {
+            if (result.size() == limit) return;
+            if (width + gap >= available) continue;
+            Key key{};
+            key[0] = static_cast<Id>(6 + (width - 1) * 2 + gap);
+            key[1] = history[width + gap];
+            for (size_t i = 0; i < width; ++i) key[2 + i] = history[width - 1 - i];
+            fill(findExtension(key));
+        }
+    }
+    // A single previous word is weaker evidence. Once the two
+    // context-specific slots are occupied, leave the other slots alone.
+    if (result.size() < 2 && result.size() < limit) fill(find({1, last}));
+}
 
 inline Evidence& evidenceFor(std::vector<Evidence>& scores, Id word) {
     auto found = std::find_if(scores.begin(), scores.end(), [word](const Evidence& item) { return item.word == word; });

@@ -5,6 +5,8 @@ public final class EmojiSelection {
     public enum Outcome { SUBMITTED, STALE, UNCERTAIN, BUSY }
     public interface Host {
         long session();long generation();long selectionRevision();Object connection();boolean active();
+        // Sampled per gesture. A change before the tap does not invalidate a fresh action.
+        default long actionRevision() { return 0; }
         /** Called at most once. Adapter rechecks its owner/session immediately before commitText. */
         boolean send(Object expectedConnection,String exactText);
     }
@@ -21,7 +23,9 @@ public final class EmojiSelection {
         if(exactText==null||exactText.isEmpty()||exactText.length()>128||token==null)return Outcome.STALE;
         synchronized(token){if(token.inFlight)return Outcome.BUSY;token.inFlight=true;}
         try{
-            if(!current(host,token))return Outcome.STALE;
+            if (host == null) return Outcome.STALE;
+            long position = host.actionRevision();
+            if (!current(host,token) || position != host.actionRevision()) return Outcome.STALE;
             return host.send(token.connection,exactText)?Outcome.SUBMITTED:Outcome.UNCERTAIN;
         }catch(RuntimeException error){return Outcome.UNCERTAIN;}
         finally{synchronized(token){token.inFlight=false;}}

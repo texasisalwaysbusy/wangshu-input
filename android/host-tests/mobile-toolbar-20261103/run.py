@@ -109,7 +109,7 @@ generated.write_text(template)
     'project': str(project),
     'kind': 'actual extracted Java methods/fragments with fake Android views',
     'sources': {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in
-                [java / 'WangshuIme.java', java / 'ToolbarIcon.java', java / 'LanguageKeyPosition.java', java / 'CandidatePages.java']},
+                [java / 'WangshuIme.java', java / 'ToolbarIcon.java', java / 'PreeditSelection.java', java / 'LanguageKeyPosition.java', java / 'CandidatePages.java']},
     'fragments': {k: hashlib.sha256(v.encode()).hexdigest() for k, v in parts.items()},
 }, indent=2) + '\n')
 
@@ -129,7 +129,7 @@ classes = out / 'classes'
 classes.mkdir()
 compiled = run('host-compile', ['java', '-m', 'jdk.compiler/com.sun.tools.javac.Main',
                               '-source', '17', '-target', '17', '-d', classes,
-                              generated, java / 'LanguageKeyPosition.java', java / 'MixedComposition.java',
+                              generated, java / 'PreeditSelection.java', java / 'LanguageKeyPosition.java', java / 'MixedComposition.java',
                               java / 'CandidatePages.java'])
 if compiled == 0:
     run('host', ['java', '-cp', classes, 'org.wangshu.ime.MobilePresentationChecks'])

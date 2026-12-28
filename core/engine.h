@@ -40,6 +40,8 @@ private:
         std::vector<CompletionWord> words;
     };
     static std::vector<CompletionWord> completionWords(const std::map<std::string,std::vector<Candidate>>& dictionary);
+    const CompletionIndex* completionIndex() const;
+    std::vector<Candidate> chineseAtCaret(std::u16string_view left, std::u16string_view right) const;
     std::vector<Candidate> completeChinese(std::u16string_view line,std::u16string_view after,size_t limit,
                                             size_t minimumPrefix=1) const;
     std::map<std::string,std::vector<Candidate>> words_;

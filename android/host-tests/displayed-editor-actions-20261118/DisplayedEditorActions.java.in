@@ -50,7 +50,12 @@ final class DisplayedEditorActions {
         final String raw="";
         final int session;
         final InputConnection owner;
-        TextWrite(DisplayedEditorActions host){session=host.inputSession;owner=host.getCurrentInputConnection();}
+        final long position;
+        TextWrite(DisplayedEditorActions host) {
+            session = host.inputSession;
+            position = host.preeditSelection.writeRevision();
+            owner = host.getCurrentInputConnection();
+        }
     }
     boolean textWriteCurrent(TextWrite action,String pending){
         return action.session==inputSession&&action.owner==getCurrentInputConnection()&&action.session==inputSession;

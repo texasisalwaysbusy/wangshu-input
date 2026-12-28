@@ -152,6 +152,100 @@ final class PersonalStoreChecks {
         PersonalStore capacity=new PersonalStore(new File(folder,"capacity.json"));capacity.merge(full);byte[] maximum=capacity.export();JSONObject idempotent=capacity.previewMerge(full);check(idempotent.getJSONArray("words").length()==2000&&idempotent.getJSONArray("phrases").length()==1000&&Arrays.equals(maximum,capacity.export()),"full-capacity repeated preview deduplicates before final capacity checking");capacity.merge(full);check(Arrays.equals(maximum,capacity.export()),"full-capacity repeated commit remains byte stable");
         rejects(()->capacity.merge(PersonalStore.parseImport(utf8("extra\tnew distinct word"))),"combined unique entries over capacity are refused");check(Arrays.equals(maximum,new PersonalStore(new File(folder,"capacity.json")).export()),"over-capacity merge leaves prior complete file unchanged on disk");
     }
+    private static void unchangedEditChecks(File folder) throws Exception {
+        File path = new File(folder, "same-edit.json");
+        PersonalStore store = new PersonalStore(path);
+        store.putWord(-1, "ceshi", "测试");
+        store.putPhrase(-1, "测试短语\n树🌲", "tr");
+        byte[] original = Files.readAllBytes(path.toPath());
+        long revision = store.revision();
+        PersonalStore.BackupPlan plan = store.prepareBackup(false);
+        PersonalStore.ImportPreview preview = store.prepareImport(store.snapshot());
+        store.putWord(0, "ceshi", "测试");
+        store.putPhrase(0, "测试短语\n树🌲", "tr");
+        store.putWord(-1, "ceshi", "测试");
+        store.putPhrase(-1, "测试短语\n树🌲", "tr");
+        check(store.revision() == revision && Arrays.equals(original, Files.readAllBytes(path.toPath())),
+                "unchanged and duplicate edits preserve revision and bytes");
+        check(store.confirmBackup(plan, false).length > 0, "unchanged edit preserves a verified export");
+        store.confirmImport(preview);
+        rejects(() -> store.confirmImport(preview), "unchanged edit cannot enable replay");
+        store.putWord(0, "ceshi", "测式");
+        rejects(() -> store.confirmBackup(plan, false), "actual edit retires the old export");
+        check(Arrays.equals(new PersonalStore(path).export(), store.export()), "changed edit reopens");
+        for (int invalid : new int[]{0, -2, 8193}) {
+            InputStream broken = new InputStream() {
+                int step;
+                @Override public int read() { throw new AssertionError("single byte read"); }
+                @Override public int read(byte[] buffer, int offset, int length) {
+                    if (++step == 1) { buffer[offset] = 65; return 1; }
+                    if (step == 2) return invalid;
+                    throw new AssertionError("continued after invalid read");
+                }
+            };
+            rejects(() -> PersonalStore.read(broken), "invalid provider read refused " + invalid);
+        }
+    }
+
+    private static void unchangedMergeChecks(File folder) throws Exception {
+        File path = new File(folder, "same-import.json");
+        PersonalStore store = new PersonalStore(path);
+        store.putWord(-1, "cafe", "Café");
+        store.putPhrase(-1, "行一\n数学 𝕏", "sh");
+        store.setFavorite("😀", true, store.revision());
+        byte[] original = Files.readAllBytes(path.toPath());
+        long rev = store.revision();
+        PersonalStore.BackupPlan backup = store.prepareBackup(false);
+        byte[] full = store.confirmBackup(backup, false);
+        PersonalStore.ImportPreview words = store.prepareImport(
+                PersonalStore.parseImport(utf8("CAFE\tCafe\u0301")));
+        PersonalStore.ImportPreview all = store.prepareImport(PersonalStore.parseImport(full));
+        store.confirmImport(words);
+        rejects(() -> store.confirmImport(words), "a no-change word import cannot be replayed");
+        store.confirmImport(all);
+        rejects(() -> store.confirmImport(all), "a no-change full merge cannot be replayed");
+        store.merge(store.snapshot());
+        check(store.revision() == rev && Arrays.equals(original, Files.readAllBytes(path.toPath())),
+                "unchanged word, phrase and favorite merges preserve the same data revision");
+        check(Arrays.equals(full, store.confirmBackup(backup, false)),
+                "a pending backup remains usable after an identical merge");
+        PersonalStore.ImportPreview busy = store.prepareImport(store.snapshot());
+        try (PersonalRecoveryFiles.Lock ignored = PersonalRecoveryFiles.lock(path)) {
+            rejects(() -> store.confirmImport(busy), "an identical import still checks the writer lock");
+        }
+        PersonalStore.ImportPreview pending = store.prepareImport(store.snapshot());
+        PersonalStore other = new PersonalStore(path);
+        other.putPhrase(-1, "后写入", "later");
+        rejects(() -> store.confirmImport(pending), "an identical import still checks the live file");
+        check(Arrays.equals(store.export(), other.export()) && store.revision() > rev,
+                "a stale identical preview refreshes the cache without overwriting the new record");
+        rejects(() -> store.confirmBackup(backup, false), "a real change still invalidates the export");
+
+        for (String suffix : new String[]{".new", ".pending", ".bak"}) {
+            File base = new File(folder, "same-import-" + suffix.substring(1) + ".json");
+            PersonalStore guarded = new PersonalStore(base);
+            guarded.putPhrase(-1, "保留原件", "keep");
+            PersonalStore.ImportPreview same = guarded.prepareImport(guarded.snapshot());
+            byte[] saved = Files.readAllBytes(base.toPath());
+            File sidecar = new File(base + suffix);
+            byte[] evidence = PersonalStore.bytes(PersonalStore.empty());
+            Files.write(sidecar.toPath(), evidence);
+            rejects(() -> guarded.confirmImport(same), "a late " + suffix + " blocks the old merge");
+            check(Arrays.equals(saved, Files.readAllBytes(base.toPath()))
+                            && Arrays.equals(evidence, Files.readAllBytes(sidecar.toPath())),
+                    "preserve primary and " + suffix + " evidence during an identical import");
+        }
+
+        File legacy = new File(folder, "legacy-merge.json");
+        byte[] pretty = utf8(" \n" + new String(original, StandardCharsets.UTF_8));
+        Files.write(legacy.toPath(), pretty);
+        PersonalStore upgraded = new PersonalStore(legacy);
+        PersonalStore.ImportPreview normalized = upgraded.prepareImport(upgraded.snapshot());
+        upgraded.confirmImport(normalized);
+        check(Arrays.equals(original, Files.readAllBytes(legacy.toPath())),
+                "identical records do not bypass existing file normalization");
+    }
+
     private static void confirmedImportChecks(File folder)throws Exception {
         File path=new File(folder,"import-confirm.json");
         PersonalStore store=new PersonalStore(path);
@@ -395,6 +489,8 @@ final class PersonalStoreChecks {
         File parentFile=new File(folder,"not-a-directory");try(FileOutputStream out=new FileOutputStream(parentFile)){out.write(1);}PersonalStore unwritable=new PersonalStore(new File(parentFile,"data.json"));rejects(()->unwritable.putWord(-1,"abc","未保存"),"write failure reported rather than claiming success");check(unwritable.words("abc").length==0,"failed write does not publish unsaved in-memory word");
         extended(folder);
         confirmedImportChecks(folder);
+        unchangedEditChecks(folder);
+        unchangedMergeChecks(folder);
         recoveryChecks(folder);
         committedOrderChecks(folder);
         capacityChecks(folder);

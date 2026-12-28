@@ -19,6 +19,8 @@ No source sentence corpus is distributed in the IME.
 The English first-letter completion index uses the same isolated training
 split. It counts each contiguous three-word sequence once per sentence,
 then keeps common continuations per two-word context and initial letter.
+The same split supplies adjacent word pairs for missing initials. The
+index preserves the counts and order of the two-word contexts.
 Generator: tools/build_english_prefix_index.py (pinned training and vocabulary hashes).
 
 Full-spelling pinyin composition also uses adjacent Han character weights
@@ -27,3 +29,14 @@ pair counts, and retains positive weights for observed pairs with at least
 three occurrences. Source: https://downloads.tatoeba.org/exports/per_language/cmn/cmn_sentences.tsv.bz2
 SHA-256: 262a48cacb7693f6e47a2c4c42f216a5c45dd28b9b62014b159628cc908e8fcc
 Generator: tools/generate_pinyin_context.py. CC BY 2.0 FR.
+
+Additional Mandarin context tables in core/han_evidence.inc
+Generator: tools/generate_han_evidence.py. These are aggregate counts of
+bounded, contiguous, repeated Han contexts and multi-character continuations.
+Each distinct run is counted at most once for a given transition. No sentence
+export is included. Inputs are a previously split subset of the above Mandarin
+Tatoeba export (CC BY 2.0 FR), simplified and deduplicated additional Tatoeba
+runs, and Common Voice Sentence Collector Chinese contributions (CC0).
+https://github.com/common-voice/common-voice#licensing-and-content-source
+The preparatory conversion used OpenCC. Segmentation uses the existing
+CC-CEDICT-derived vocabulary. See CC-CEDICT-NOTICE.txt for attribution.

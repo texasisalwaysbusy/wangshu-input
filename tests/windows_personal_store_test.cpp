@@ -371,7 +371,134 @@ static int checkPersonalExact(const std::filesystem::path& parent) {
     return 0;
 }
 
+static int checkPersonalGenerations(const std::filesystem::path& parent) {
+    using wangshu::local_store_io::Handle;
+    namespace fs = std::filesystem;
+    const fs::path folder = parent / guid();
+    if (!fs::create_directory(folder)) throw std::runtime_error("Synthetic folder must be new");
+    const auto bytes = WindowsPersonalStore::readExternal;
+    const auto rejected = [](const auto& callback) {
+        try { callback(); } catch (const std::runtime_error&) { return true; }
+        return false;
+    };
+    const auto id = [](const std::wstring& path) {
+        Handle h(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (h.value == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(h.value, &info) ||
+            (!info.nFileIndexHigh && !info.nFileIndexLow))
+            throw std::runtime_error("File generation unavailable");
+        return std::to_string(info.dwVolumeSerialNumber) + ":" +
+            std::to_string(info.nFileIndexHigh) + ":" + std::to_string(info.nFileIndexLow);
+    };
+    const auto files = [](const fs::path& dir) {
+        size_t total = 0;
+        for (const auto& item : fs::directory_iterator(dir)) {
+            if (!item.is_regular_file()) throw std::runtime_error("Unexpected test directory");
+            ++total;
+        }
+        return total;
+    };
+    unsigned failures = 0, checked = 0;
+    const auto report = [&](bool ok, const std::string& label) {
+        std::cout << (ok ? "PASS " : "FAIL ") << label << std::endl;
+        ++checked;
+        if (!ok) ++failures;
+    };
+    for (const std::string op : {"import", "edit", "merge", "special"}) {
+        const auto dir = folder / op;
+        fs::create_directory(dir);
+        const auto main = (dir / "personal.json").wstring();
+        const auto bak = main + L".bak";
+        const auto proof = main + L".nfc-v1";
+        WindowsPersonalStore store(main);
+        auto first = store.merge(one("earlier"));
+        auto more = one(op == "special" ? u8"A\U0010FFFF\u00E9" : "newer");
+        more.phrases.push_back({"again", "after restore"});
+        more.setFavorite(u8"😀", true);
+        auto live = store.merge(more);
+        const auto a = id(main), b = id(bak);
+        const auto n = files(dir);
+        const auto receipt = op == "special" ? id(proof) : "";
+        auto preview = store.previewImport(more);
+        auto stale = store.previewImport(one("pending"));
+        if (preview.addedWords() || preview.addedPhrases() || preview.addedFavorites() ||
+                first.revision == live.revision || bytes(bak) != first.revision)
+            throw std::runtime_error("Invalid generation fixture");
+        auto result = op == "edit" ? store.modify(live.revision, [](PersonalData&) {}) :
+            op == "merge" ? store.merge(more) : store.confirmImport(preview);
+        auto reopened = WindowsPersonalStore(main).readFresh();
+        report(!result.fromBackup && !reopened.fromBackup && result.revision == live.revision &&
+               reopened.revision == live.revision && bytes(main) == live.revision &&
+               id(main) == a, op + " same main generation");
+        report(bytes(bak) == first.revision && id(bak) == b, op + " previous distinct backup");
+        report(files(dir) == n && (op != "special" || id(proof) == receipt),
+               op + " no extra archives or replaced proof");
+        auto changed = store.confirmImport(store.previewImport(one("third")));
+        report(changed.revision != live.revision && bytes(main) == changed.revision &&
+               bytes(bak) == live.revision, op + " real change still rotates");
+        report(rejected([&] { store.confirmImport(stale); }) && bytes(main) == changed.revision &&
+               bytes(bak) == live.revision, op + " intervening change rejects preview");
+    }
+    const auto main = (folder / L"canonical.json").wstring();
+    const auto backup = main + L".bak";
+    WindowsPersonalStore store(main);
+    const auto empty = store.confirmImport(store.previewImport(PersonalData{}));
+    report(bytes(main) == empty.revision, "first empty import creates a primary");
+    const auto current = store.merge(one("same"));
+    const auto before = bytes(backup);
+    auto plan = store.previewImport(one("same"));
+    {
+        Handle lock(CreateFileW(backup.c_str(), GENERIC_READ, FILE_SHARE_READ,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (lock.value == INVALID_HANDLE_VALUE) throw std::runtime_error("Test backup lock unavailable");
+        report(rejected([&] { store.confirmImport(plan); }), "backup reservation still required");
+    }
+    writeOwned(backup, one("external").serialize());
+    report(rejected([&] { store.confirmImport(plan); }) && bytes(main) == current.revision &&
+           bytes(backup) == one("external").serialize(), "backup change invalidates zero-add preview");
+    writeOwned(backup, before);
+    report(rejected([&] { store.modify(empty.revision, [](PersonalData&) {}); }),
+           "empty edit still checks revision");
+    const auto original = current.revision + " \n";
+    writeOwned(main, original);
+    const auto canonical = store.confirmImport(store.previewImport(one("same")));
+    report(bytes(main) == current.revision && canonical.revision == current.revision &&
+           bytes(backup) == original, "same parsed data still migrates noncanonical bytes");
+    const auto full = (folder / L"full.json").wstring();
+    WindowsPersonalStore::exportFullNew(full, canonical.data);
+    const auto exact = store.previewExact(bytes(full));
+    const auto generation = id(main);
+    const auto restored = store.confirmExact(exact);
+    report(restored.revision == canonical.revision && id(main) != generation &&
+           rejected([&] { store.confirmExact(exact); }), "identical exact restore consumes confirmation");
+    const auto special = one(u8"A\U0010FFFF\u00E9");
+    const auto unverified = (folder / L"new-format.json").wstring();
+    writeOwned(unverified, special.serialize());
+    WindowsPersonalStore upgrade(unverified);
+    auto upgraded = upgrade.confirmImport(upgrade.previewImport(special));
+    report(!upgraded.fromBackup && fs::exists(unverified + L".nfc-v1") &&
+           bytes(unverified) == special.serialize(), "missing special-word proof is still published");
+    writeOwned(main, "{broken");
+    writeOwned(backup, "{damaged");
+    const auto repair = store.previewImport(PersonalData{});
+    auto fixed = store.confirmImport(repair);
+    report(repair.repair() && !fixed.fromBackup && bytes(main) == empty.revision,
+           "damaged primary and backup still require repair");
+    const auto learning = store.readLearningFresh();
+    const auto enabled = store.modifyLearning(learning.revision, [](LearningData& v) { v.enabled = true; });
+    const auto forgotten = store.forgetLearning(enabled.revision, "sync", "same");
+    report(forgotten.revision != enabled.revision &&
+           rejected([&] { store.modifyLearning(enabled.revision, [](LearningData& v) { v.enabled = false; }); }),
+           "forget invalidates old writer even without an existing weight");
+    std::cout << "GENERATIONS " << checked << " CHECKS " << failures << " FAIL" << std::endl;
+    return failures ? 1 : 0;
+}
+
 int wmain(int argc,wchar_t** argv){try{
+    if (argc == 3 && std::wstring(argv[1]) == L"--personal-generations")
+        return checkPersonalGenerations(std::filesystem::path(argv[2]));
     if (argc == 3 && std::wstring(argv[1]) == L"--personal-exact")
         return checkPersonalExact(std::filesystem::path(argv[2]));
     if (argc == 3 && std::wstring(argv[1]) == L"--personal-upgrade")

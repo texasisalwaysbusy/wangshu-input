@@ -150,12 +150,78 @@ final class VoiceNumberFormat {
                 + (fraction == null ? "" : "." + digits(fraction)) + "%";
     }
 
+    // Only an exact, unmodified 一 before a classifier reaches this rule.
+    // A direction can belong to the preceding verb or location (剩下, 桌上).
+    private static boolean lexicalOne(String text, int start) {
+        char unit = text.charAt(start + 1);
+        if (unit != '个' && unit != '件') return false;
+        int left = start;
+        while (left > 0 && (text.charAt(left - 1) == ' ' || text.charAt(left - 1) == '\t')) left--;
+        char previous = left == 0 ? '\0' : text.charAt(left - 1);
+        int end = start + 2;
+        // Before a pause, 红色的一个 is a count. A following noun can form 的一个样品.
+        if (previous == '的' && end < text.length()
+                && text.charAt(end) >= '\u4e00' && text.charAt(end) <= '\u9fff')
+            return true;
+        if ("每任同另这那哪某第逐又".indexOf(previous) >= 0 || text.startsWith("没有", left - 2))
+            return true;
+        if ("上下前后".indexOf(previous) >= 0) {
+            if (left == 1) return true;
+            char cue = text.charAt(left - 2);
+            if (" \t\r\n，。！？：、；,;:!?“‘（(".indexOf(cue) >= 0) return true;
+            if (text.startsWith("最后", left - 2) || text.startsWith("最前", left - 2)) return true;
+            if ("把与和同跟比从到是的或及".indexOf(cue) >= 0
+                    || "看读听说查选等播讲谈念翻跳转轮挑问论".indexOf(cue) >= 0) return true;
+        }
+
+        // Repeated classifiers, including 一个接一个. Do not split 十一个.
+        if (end < text.length() && text.charAt(end) == unit) {
+            // The second classifier can start a noun (个人, 件号, 件数).
+            if (end + 1 >= text.length()) return true;
+            char tail = text.charAt(end + 1);
+            if (unit == '个') return "人性体案别税例股".indexOf(tail) < 0;
+            if (tail == '数') {
+                // A result or aspect after 数 makes it a verb (一件件数清).
+                return end + 2 >= text.length()
+                        || "清完好过着到出一，。！？、,.!?".indexOf(text.charAt(end + 2)) >= 0;
+            }
+            return "号重价码名型".indexOf(tail) < 0;
+        }
+        int next = end + classifierLink(text, end);
+        if (next + 1 < text.length() && text.charAt(next) == '一' && text.charAt(next + 1) == unit)
+            return true;
+        int prior = start;
+        if (text.startsWith("接着", prior - 2)) prior -= 2;
+        else if (prior > 0 && classifierLink(text, prior - 1) == 1) prior--;
+        if (prior >= 2 && text.charAt(prior - 2) == '一' && text.charAt(prior - 1) == unit
+                && (prior == 2 || (digit(text.charAt(prior - 3)) < 0
+                        && "两十百千万亿点负".indexOf(text.charAt(prior - 3)) < 0))) return true;
+
+        if (text.startsWith("不落", end) || (end + 1 < text.length()
+                && "也都".indexOf(text.charAt(end)) >= 0 && "别不没未无".indexOf(text.charAt(end + 1)) >= 0))
+            return true;
+        if (text.startsWith("在", end) && (left == 0 || "，,。！？!?；;：:、".indexOf(previous) >= 0))
+            return true;
+        if (previous == '是' || previous == '有') {
+            if (text.startsWith("很", end) || text.startsWith("非常", end) || text.startsWith("挺", end)
+                    || text.startsWith("比较", end) || text.startsWith("值得", end)) return true;
+        }
+        return false;
+    }
+
+    private static int classifierLink(String text, int at) {
+        if (text.startsWith("接着", at)) return 2;
+        return at < text.length() && "接比又".indexOf(text.charAt(at)) >= 0 ? 1 : 0;
+    }
+
     private static String formatQuantity(MatchResult match, String text) {
         String whole = match.group(1);
         // A rejected percentage owns its numeral. Do not format half of it as a quantity.
         int prefix = match.start() - PERCENT_PREFIX.length();
         if (prefix >= 0 && text.startsWith(PERCENT_PREFIX, prefix)) return match.group();
         if (embeddedQuantity(text, match.start(), whole.startsWith("负"))) return match.group();
+        if (match.group(2) == null && whole.equals("一") && lexicalOne(text, match.start()))
+            return match.group();
         if (match.group(2) == null && whole.matches("[0-9]+")) return match.group();
         boolean negative = whole.startsWith("负");
         if (negative) whole = whole.substring(1);

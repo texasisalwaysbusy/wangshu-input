@@ -46,6 +46,7 @@ public:
     ClipboardHistory read(std::uint64_t now) const;
     // Do not wait for a writer or persist expiry while the TSF edit is locked.
     bool currentForEdit(const ClipboardItem& item,std::uint64_t now) const noexcept;
+    bool currentForDisplay(const ClipboardHistory& history,std::uint64_t now) const noexcept;
     void configure(const std::string& revision,bool recording,unsigned days,std::uint64_t now) const;
     bool record(const ReadText& readText,std::uint64_t now) const;
     void pin(const std::string& revision,const std::string& id,bool pinned,std::uint64_t now) const;

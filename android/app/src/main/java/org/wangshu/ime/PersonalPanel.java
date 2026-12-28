@@ -18,6 +18,26 @@ final class PersonalPanel {
     private final Host host;private final Context c;private boolean phrases;private EntryRef splitSource;private SplitSelection split;private ArrayList<String> tokens;private int tokenPage;
     private ClipboardStore.ClearPreview clearPreview;
     private long viewGeneration;private Object splitEditorOwner;
+    // Each button belongs to one rendering. A read from the editor or
+    // history may synchronously rebuild this panel before the click returns.
+    private boolean dispatching;
+    private long dispatchGeneration;
+
+    boolean actionCurrent() {
+        return !dispatching || dispatchGeneration == viewGeneration;
+    }
+
+    private void dispatch(long generation, Runnable click) {
+        if (dispatching || generation != viewGeneration) return;
+        dispatchGeneration = generation;
+        dispatching = true;
+        try {
+            click.run();
+        } finally {
+            dispatching = false;
+        }
+    }
+
     PersonalPanel(Host value){host=value;c=host.context();}
     void open(){phrases=false;resetSplit();}
     boolean splitSelectionChanged(){
@@ -30,7 +50,7 @@ final class PersonalPanel {
     private int dp(int n){return Math.round(n*c.getResources().getDisplayMetrics().density);}
     private LinearLayout column(){LinearLayout l=new LinearLayout(c);l.setOrientation(LinearLayout.VERTICAL);return l;}
     private LinearLayout row(){LinearLayout l=new LinearLayout(c);l.setGravity(Gravity.CENTER);return l;}
-    private Button button(String text,Runnable click){Button b=new Button(c);b.setText(text);b.setAllCaps(false);b.setTextColor(c.getColor(R.color.ink));b.setTextSize(14);b.setMinWidth(0);b.setMinimumWidth(0);b.setPadding(dp(4),dp(3),dp(4),dp(3));b.setMaxLines(1);b.setEllipsize(android.text.TextUtils.TruncateAt.END);b.setAutoSizeTextTypeUniformWithConfiguration(10,14,1,android.util.TypedValue.COMPLEX_UNIT_SP);KeyboardSkin.key(c,b,false);final long generation=viewGeneration;b.setOnClickListener(v->{if(generation==viewGeneration)click.run();});return b;}
+    private Button button(String text,Runnable click){Button b=new Button(c);b.setText(text);b.setAllCaps(false);b.setTextColor(c.getColor(R.color.ink));b.setTextSize(14);b.setMinWidth(0);b.setMinimumWidth(0);b.setPadding(dp(4),dp(3),dp(4),dp(3));b.setMaxLines(1);b.setEllipsize(android.text.TextUtils.TruncateAt.END);b.setAutoSizeTextTypeUniformWithConfiguration(10,14,1,android.util.TypedValue.COMPLEX_UNIT_SP);KeyboardSkin.key(c,b,false);final long generation=viewGeneration;b.setOnClickListener(v->dispatch(generation, click));return b;}
     private void action(LinearLayout row,String title,float weight,int height,Runnable click){row.addView(button(title,click),new LinearLayout.LayoutParams(0,dp(height),weight));}
     private void text(LinearLayout target,String content){TextView v=new TextView(c);v.setText(content);v.setTextColor(c.getColor(R.color.muted));v.setTextSize(14);v.setPadding(dp(12),dp(10),dp(12),dp(10));target.addView(v);}
     private void failure(Exception error){Toast.makeText(c,error instanceof PersonalStore.UnconfirmedSaveException||error instanceof PersonalStore.StaleDataException||error instanceof ClipboardStore.UnconfirmedSaveException||error instanceof ClipboardStore.StaleClearException||error instanceof ClipboardStore.StaleEntryException?error.getMessage():"操作未完成，请重新打开后检查",Toast.LENGTH_LONG).show();}
@@ -181,7 +201,7 @@ final class PersonalPanel {
                     } catch (Exception e) { failure(e); }
                 });
                 FrameLayout.LayoutParams back=new FrameLayout.LayoutParams(dp(280),dp(100),Gravity.END);card.addView(operations,back);
-                LinearLayout front=row();front.setBackgroundColor(c.getColor(R.color.paper));Button body=button((pin?"置顶 · ":"")+value,()->{if(!current(generation,editorOwner)||!source.available())return;if(!host.insert(source.bind(editorOwner),value))Toast.makeText(c,"插入结果未确认或输入位置已变化，请核对；未自动重试",Toast.LENGTH_LONG).show();});body.setMaxLines(3);body.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);body.setContentDescription((phrases?"插入常用语 ":"插入剪贴板条目 ")+(i+1));front.addView(body,new LinearLayout.LayoutParams(0,-1,1));Button more=button("⋯",()->{float distance=Math.min(dp(280),Math.max(0,card.getWidth()-dp(44)));front.animate().translationX(front.getTranslationX()!=0?0:front.getLayoutDirection()==View.LAYOUT_DIRECTION_RTL?distance:-distance).setDuration(180).start();});more.setContentDescription((phrases?"常用语更多操作 ":"剪贴板更多操作 ")+(i+1));front.addView(more,new LinearLayout.LayoutParams(dp(44),-1));card.addView(front,new FrameLayout.LayoutParams(-1,dp(100)));LinearLayout.LayoutParams entry=new LinearLayout.LayoutParams(-1,dp(100));entry.setMargins(dp(3),dp(3),dp(3),dp(3));list.addView(card,entry);
+                LinearLayout front=row();front.setBackgroundColor(c.getColor(R.color.paper));Button body=button((pin?"置顶 · ":"")+value,()->{if(!current(generation,editorOwner)||!source.available()||!actionCurrent())return;if(!host.insert(source.bind(editorOwner),value))Toast.makeText(c,"插入结果未确认或输入位置已变化，请核对；未自动重试",Toast.LENGTH_LONG).show();});body.setMaxLines(3);body.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);body.setContentDescription((phrases?"插入常用语 ":"插入剪贴板条目 ")+(i+1));front.addView(body,new LinearLayout.LayoutParams(0,-1,1));Button more=button("⋯",()->{float distance=Math.min(dp(280),Math.max(0,card.getWidth()-dp(44)));front.animate().translationX(front.getTranslationX()!=0?0:front.getLayoutDirection()==View.LAYOUT_DIRECTION_RTL?distance:-distance).setDuration(180).start();});more.setContentDescription((phrases?"常用语更多操作 ":"剪贴板更多操作 ")+(i+1));front.addView(more,new LinearLayout.LayoutParams(dp(44),-1));card.addView(front,new FrameLayout.LayoutParams(-1,dp(100)));LinearLayout.LayoutParams entry=new LinearLayout.LayoutParams(-1,dp(100));entry.setMargins(dp(3),dp(3),dp(3),dp(3));list.addView(card,entry);
             }
         }catch(Exception e){text(list,e instanceof ClipboardStore.UnconfirmedSaveException?e.getMessage():"本地数据暂不可读，文件保留，请在设置中检查。");}
         LinearLayout footer=row();action(footer,phrases?"管理常用语":"历史设置",1,40,()->c.startActivity(new Intent(c,phrases?PersonalActivity.class:ClipboardSettingsActivity.class).putExtra("phrases",phrases).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));panel.addView(footer);return panel;
@@ -207,14 +227,15 @@ final class PersonalPanel {
             }
         });
         // A snapshot may synchronously trigger lifecycle cleanup or a newer panel.
-        if(!current(generation,owner)||!source.available())return;
+        if(!current(generation,owner)||!source.available()||generation!=viewGeneration)return;
         splitSource=source;tokens=nextTokens;tokenPage=0;split=next;splitEditorOwner=owner;host.redraw();
     }
     static ArrayList<String> tokenize(String value){ArrayList<String> out=new ArrayList<>();BreakIterator iterator=BreakIterator.getCharacterInstance(Locale.ROOT);iterator.setText(value);StringBuilder latin=new StringBuilder();int previous=iterator.first();for(int next=iterator.next();next!=BreakIterator.DONE;previous=next,next=iterator.next()){String piece=value.substring(previous,next);boolean word=piece.length()==1&&(piece.charAt(0)<128)&&(Character.isLetterOrDigit(piece.charAt(0))||piece.charAt(0)=='_');if(word)latin.append(piece);else{if(latin.length()>0){out.add(latin.toString());latin.setLength(0);}out.add(piece);}}if(latin.length()>0)out.add(latin.toString());return out;}
     private void saveSplitPhrase(SplitSelection active, Object owner, long generation) {
         if (!current(generation, owner) || split != active) return;
         String value = active.selectedText();
-        if (!value.isEmpty() && splitSource.available()) savePhrase(value);
+        if (!value.isEmpty() && splitSource.available() && generation == viewGeneration
+                && split == active && current(generation, owner)) savePhrase(value);
     }
-    private View splitView(boolean compact,int height){final SplitSelection active=split;final Object owner=splitEditorOwner;final long generation=viewGeneration;LinearLayout panel=column(),header=row();action(header,"返回",1,height,()->{resetSplit();host.redraw();});action(header,"＋ 常用语",2,height,()->saveSplitPhrase(active,owner,generation));header.getChildAt(1).setEnabled(active.ready()&&!active.selectedText().isEmpty());panel.addView(header);text(panel,active.ready()?"按点击先后直接输入 · 再点撤回本块":"当前拆词会话暂不可核对；操作已暂停，选中标记已隐藏。文字可能已改变，请检查编辑器；不会自动重试或撤回。");ScrollView scroll=new ScrollView(c);LinearLayout grid=column();scroll.addView(grid);int end=Math.min(tokens.size(),(tokenPage+1)*48);LinearLayout row=null;for(int i=tokenPage*48;i<end;i++){if((i-tokenPage*48)%6==0){row=row();grid.addView(row);}final int index=i;String value=tokens.get(i);Button b=button(value.equals(" ")?"空格":value.equals("\n")?"换行":value,()->{if(!current(generation,owner)||split!=active)return;if(!active.selected(index)&&!splitSource.available())return;if(!active.toggle(index,value))Toast.makeText(c,"操作结果未确认，请核对编辑器；文字可能稍后改变，不会自动重试或撤回",Toast.LENGTH_LONG).show();host.redraw();});b.setContentDescription("拆词块 "+i+" "+value);b.setEnabled(active.ready());KeyboardSkin.key(c,b,active.selected(i));row.addView(b,new LinearLayout.LayoutParams(0,dp(height),1));}if(row!=null)while(row.getChildCount()<6)row.addView(new View(c),new LinearLayout.LayoutParams(0,dp(height),1));panel.addView(scroll,new LinearLayout.LayoutParams(-1,dp(compact?90:150)));LinearLayout paging=row();Button previous=button("上一页",()->{if(tokenPage>0){tokenPage--;host.redraw();}});previous.setEnabled(tokenPage>0);paging.addView(previous,new LinearLayout.LayoutParams(0,dp(height),1));TextView number=new TextView(c);number.setText(c.getString(R.string.personal_page_number,String.valueOf(tokenPage+1),String.valueOf(Math.max(1,(tokens.size()+47)/48))));number.setGravity(Gravity.CENTER);number.setTextColor(c.getColor(R.color.muted));paging.addView(number,new LinearLayout.LayoutParams(dp(60),dp(height)));Button next=button("下一页",()->{if((tokenPage+1)*48<tokens.size()){tokenPage++;host.redraw();}});next.setEnabled((tokenPage+1)*48<tokens.size());paging.addView(next,new LinearLayout.LayoutParams(0,dp(height),1));panel.addView(paging);return panel;}
+    private View splitView(boolean compact,int height){final SplitSelection active=split;final Object owner=splitEditorOwner;final long generation=viewGeneration;LinearLayout panel=column(),header=row();action(header,"返回",1,height,()->{resetSplit();host.redraw();});action(header,"＋ 常用语",2,height,()->saveSplitPhrase(active,owner,generation));header.getChildAt(1).setEnabled(active.ready()&&!active.selectedText().isEmpty());panel.addView(header);text(panel,active.ready()?"按点击先后直接输入 · 再点撤回本块":"当前拆词会话暂不可核对；操作已暂停，选中标记已隐藏。文字可能已改变，请检查编辑器；不会自动重试或撤回。");ScrollView scroll=new ScrollView(c);LinearLayout grid=column();scroll.addView(grid);int end=Math.min(tokens.size(),(tokenPage+1)*48);LinearLayout row=null;for(int i=tokenPage*48;i<end;i++){if((i-tokenPage*48)%6==0){row=row();grid.addView(row);}final int index=i;String value=tokens.get(i);Button b=button(value.equals(" ")?"空格":value.equals("\n")?"换行":value,()->{if(!current(generation,owner)||split!=active)return;if(!active.selected(index)&&!splitSource.available())return;if(!actionCurrent()||split!=active)return;if(!active.toggle(index,value))Toast.makeText(c,"请核对正文和选区，点回要输入的位置。文字可能稍后改变，未自动重试或撤回",Toast.LENGTH_LONG).show();host.redraw();});b.setContentDescription("拆词块 "+i+" "+value);b.setEnabled(active.ready());KeyboardSkin.key(c,b,active.selected(i));row.addView(b,new LinearLayout.LayoutParams(0,dp(height),1));}if(row!=null)while(row.getChildCount()<6)row.addView(new View(c),new LinearLayout.LayoutParams(0,dp(height),1));panel.addView(scroll,new LinearLayout.LayoutParams(-1,dp(compact?90:150)));LinearLayout paging=row();Button previous=button("上一页",()->{if(tokenPage>0){tokenPage--;host.redraw();}});previous.setEnabled(tokenPage>0);paging.addView(previous,new LinearLayout.LayoutParams(0,dp(height),1));TextView number=new TextView(c);number.setText(c.getString(R.string.personal_page_number,String.valueOf(tokenPage+1),String.valueOf(Math.max(1,(tokens.size()+47)/48))));number.setGravity(Gravity.CENTER);number.setTextColor(c.getColor(R.color.muted));paging.addView(number,new LinearLayout.LayoutParams(dp(60),dp(height)));Button next=button("下一页",()->{if((tokenPage+1)*48<tokens.size()){tokenPage++;host.redraw();}});next.setEnabled((tokenPage+1)*48<tokens.size());paging.addView(next,new LinearLayout.LayoutParams(0,dp(height),1));panel.addView(paging);return panel;}
 }

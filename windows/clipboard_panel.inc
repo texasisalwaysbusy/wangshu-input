@@ -13,13 +13,6 @@ std::string clipboardLabel(std::wstring text) {
     return narrow(text);
 }
 
-bool clipboardItemCurrent(const wangshu::ClipboardStore& store,const wangshu::ClipboardItem& item) {
-    const auto latest=store.read(wangshu::WindowsPersonalStore::learningNow());
-    return std::any_of(latest.items.begin(),latest.items.end(),[&](const auto& row){
-        return row.id==item.id&&row.text==item.text;
-    });
-}
-
 HWND clipboardForeground(ITfContext* context) {
     ITfContextView* view=nullptr;
     if (FAILED(context->GetActiveView(&view))||!view) {drop(view);return nullptr;}
@@ -126,9 +119,31 @@ void TextService::clearClipboard() noexcept {
 
 void TextService::publishClipboard(const std::shared_ptr<ClipboardPanel>& panel) {
     if (clipboardPanel!=panel) return;
-    panel->generation=++clipboardGeneration;
+    const bool replacing = panel->generation != 0 || uiCandidates != nullptr;
+    const auto generation=++clipboardGeneration;
+    panel->generation=generation;
     endCandidateUI(false);
-    if (clipboardPanel!=panel) return;
+    // Closing the previous candidate list may reenter this very panel.
+    // Only the newest generation may display its tokens.
+    if (clipboardPanel!=panel||panel->generation!=generation) return;
+    // Ending a list can change focus, selection or input scope. The host
+    // may also reenter verification, so retire only this exact generation.
+    if (replacing) {
+        const bool valid = verifyClipboard(panel,generation);
+        if (clipboardPanel != panel || panel->generation != generation) return;
+        const auto store = clipboardStore;
+        const auto now = wangshu::WindowsPersonalStore::learningNow();
+        if (!valid || !store || !(panel->splitEntry
+                ? store->currentForEdit(*panel->splitEntry,now)
+                : store->currentForDisplay(panel->history,now))) {
+            // The editor may already have accepted an insertion or reversal.
+            // Retire the menu without replaying or compensating that edit.
+            clearClipboard();
+            status = L"编辑位置或剪贴板已变化，请核对正文后重新打开";
+            update();
+            return;
+        }
+    }
     if (panel->splitEntry) status=L"选中即插入 · 再选撤回此块 · PgUp/PgDn 翻页 · 退格返回";
     else if (panel->history.items.empty())
         status=panel->history.recording?L"暂无历史 · 可在此编辑器复制纯文本":L"暂无历史 · 在个人数据管理程序中开启";
@@ -243,7 +258,8 @@ bool TextService::selectClipboard(const CandidateProof& expected,size_t index) {
         const auto item=panel->splitEntry?*panel->splitEntry:panel->history.items[itemIndex];
         if (!panel->splitEntry&&index%2) {
             const auto store=clipboardStore;
-            if (!store||!clipboardItemCurrent(*store,item)||!clipboardCurrent(panel,generation)) {
+            if (!store||!clipboardCurrent(panel,generation)||store!=clipboardStore||
+                !store->currentForEdit(item,wangshu::WindowsPersonalStore::learningNow())) {
                 close(L"剪贴板条目已变化，请重新打开");
                 return false;
             }

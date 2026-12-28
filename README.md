@@ -12,7 +12,7 @@
 
 **当前是供自愿试用的 beta，不是商店稳定版。** Android 包使用调试签名，存在已知编辑、语音和宿主兼容问题。请勿用于密码、敏感信息或重要文本；先用合成内容了解行为，并保留常用输入法作为备选。具体构建、SHA-256 和检查范围以对应发布说明为准。
 
-[Beta.2 源码与候选说明](releases/android/v0.1.0-beta.2/README.md)（正式附件上传待确认） · [已发布 Beta.1 下载](https://github.com/texasisalwaysbusy/wangshu-input/releases/tag/v0.1.0-beta.1) · [已知限制](docs/public/BETA-STATUS.md) · [隐私边界](docs/public/PRIVACY.md) · [构建说明](docs/public/BUILDING.md)
+[Beta.2 源码与候选说明](releases/android/v0.1.0-beta.2/README.md) · [Beta.2 完整版发布页](https://github.com/texasisalwaysbusy/wangshu-input/releases/tag/v0.1.0-beta.2) · [双平台开发计划与验收条件](docs/public/PHASE-ONE.md) · [已发布 Beta.1 下载](https://github.com/texasisalwaysbusy/wangshu-input/releases/tag/v0.1.0-beta.1) · [已知限制](docs/public/BETA-STATUS.md) · [隐私边界](docs/public/PRIVACY.md) · [构建说明](docs/public/BUILDING.md)
 
 ## 这块键盘能做什么
 

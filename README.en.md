@@ -12,7 +12,7 @@ Wangshu is a native input-method project built around local processing. The Andr
 
 **This is an opt-in beta, not a stable store release.** Android builds are debug-signed and have known editing, speech and host-compatibility limitations. Do not use this beta for passwords, sensitive information or important text. Start with synthetic text and keep another keyboard available. Consult each release for its exact build, SHA-256 hashes and verification scope.
 
-[Beta.2 source and candidate notes](releases/android/v0.1.0-beta.2/README.md) (release asset upload not yet confirmed) · [Published Beta.1 download](https://github.com/texasisalwaysbusy/wangshu-input/releases/tag/v0.1.0-beta.1) · [Known limitations](docs/public/BETA-STATUS.en.md) · [Privacy boundaries](docs/public/PRIVACY.en.md) · [Building](docs/public/BUILDING.md)
+[Beta.2 source and candidate notes](releases/android/v0.1.0-beta.2/README.md) · [Full Beta.2 release](https://github.com/texasisalwaysbusy/wangshu-input/releases/tag/v0.1.0-beta.2) · [Phase one plan and criteria (Chinese)](docs/public/PHASE-ONE.md) · [Published Beta.1 download](https://github.com/texasisalwaysbusy/wangshu-input/releases/tag/v0.1.0-beta.1) · [Known limitations](docs/public/BETA-STATUS.en.md) · [Privacy boundaries](docs/public/PRIVACY.en.md) · [Building](docs/public/BUILDING.md)
 
 ## What the keyboard includes
 

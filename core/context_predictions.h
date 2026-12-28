@@ -98,7 +98,16 @@ inline uint16_t englishWordId(std::u16string_view word) {
 }
 
 #include "english_prefix_data.inc"
-static_assert(sizeof(englishPrefixRows) <= 640000, "English prefix index exceeded its offline byte budget");
+static_assert(std::size(englishPrefixOffsets) == std::size(englishPrefixKeys) + 1);
+static_assert(sizeof(englishPrefixKeys) + sizeof(englishPrefixOffsets) + sizeof(englishPrefixRows)
+              <= 640000, "English prefix index exceeded its offline byte budget");
+
+// The generator limits the table to fewer than 131072 entries. Offsets
+// increase monotonically and therefore wrap at most once, even at the end.
+inline constexpr size_t englishPrefixOffset(size_t group) {
+    return englishPrefixOffsets[group] + (group >= englishPrefixWrap ? 65536u : 0u);
+}
+static_assert(englishPrefixOffset(std::size(englishPrefixKeys)) == std::size(englishPrefixRows));
 
 inline void completeEnglishPrefix(uint16_t older, uint16_t previous, std::u16string_view prefix,
                                    std::u16string_view after, bool uppercase,
@@ -106,13 +115,18 @@ inline void completeEnglishPrefix(uint16_t older, uint16_t previous, std::u16str
     // Rows group by the two word IDs. Within a group they sort by decreasing
     // sentence frequency and lexical word ID. At most two match each initial.
     const uint32_t pair = (static_cast<uint32_t>(older) << 16) | previous;
-    const auto end = std::end(englishPrefixRows);
-    auto row = std::lower_bound(std::begin(englishPrefixRows), end, static_cast<uint64_t>(pair) << 32);
-    for (; row != end && (*row >> 32) == pair && result.size() < limit; ++row) {
-        const auto id = static_cast<uint16_t>(*row);
+    const auto begin = std::begin(englishPrefixKeys);
+    const auto end = std::end(englishPrefixKeys);
+    const auto match = std::lower_bound(begin, end, pair);
+    if (match == end || *match != pair) return;
+    const auto group = static_cast<size_t>(match - begin);
+    const auto stop = englishPrefixOffset(group + 1);
+    for (auto index = englishPrefixOffset(group); index < stop && result.size() < limit; ++index) {
+        const auto row = englishPrefixRows[index];
+        const auto id = static_cast<uint16_t>(row);
         const auto word = text(englishWords[id - 1].text);
         if (word.size() <= prefix.size() || !startsWith(word, prefix)) continue;
-        const int count = 65535 - static_cast<uint16_t>(*row >> 16);
+        const int count = 65535 - static_cast<uint16_t>(row >> 16);
         append(result, std::u16string(word.substr(prefix.size())), count, true, after, uppercase);
     }
 }
@@ -169,10 +183,13 @@ inline void completeEnglish(std::u16string_view prefix, std::u16string_view afte
 }
 
 namespace long_english {
+inline void extendInitial(std::u16string_view earlier, uint16_t oldest, uint16_t middle, uint16_t last,
+                          std::u16string_view prefix, size_t limit, std::vector<Result>& result);
 inline std::vector<Result> rerank(std::u16string_view line, std::vector<Result> baseline, size_t limit);
 }
 
-inline std::vector<Result> english(std::u16string_view line, std::u16string_view after, size_t limit) {
+inline std::vector<Result> english(std::u16string_view line, std::u16string_view after, size_t limit,
+                                   bool allowAdjacentFallback = true) {
     std::u16string_view preceding = line;
     std::u16string_view typed;
     if (line.back() != u' ') {
@@ -191,25 +208,59 @@ inline std::vector<Result> english(std::u16string_view line, std::u16string_view
     std::vector<Result> result;
     const auto last = englishWordId(previous);
     const auto middle = last ? englishWordId(older) : 0;
-    if (middle) {
+    const auto first = middle ? englishWordId(oldest) : 0;
+    // Use the same short context when reconstructing the first keystroke.
+    // Matching longer prefixes keep the established context order.
+    auto shortMatches = [&](std::u16string_view search, bool caps, std::vector<Result>& list) {
+        if (!middle) return;
         const uint64_t key = (static_cast<uint64_t>(middle) << 16) | last;
-        const auto first = englishWordId(oldest);
-        if (first) {
-            fromEnglishContext((static_cast<uint64_t>(first) << 32) | key, prefix, after,
-                               uppercase, limit, result);
+        if (first)
+            fromEnglishContext((static_cast<uint64_t>(first) << 32) | key, search, after,
+                               caps, limit, list);
+        if (list.size() < limit) fromEnglishContext(key, search, after, caps, limit, list);
+        if (!search.empty() && list.size() < limit)
+            completeEnglishPrefix(middle, last, search, after, caps, limit, list);
+    };
+    auto initialMatches = [&](std::vector<Result>& list) {
+        auto initial = std::u16string_view(prefix).substr(0, 1);
+        shortMatches(initial, false, list);
+        if (first && after.empty() && list.empty())
+            fromEnglishContext(last, initial, after, false, limit, list);
+        const size_t original = list.size();
+        if (first && after.empty() && list.size() < limit) {
+            long_english::extendInitial(preceding, first, middle, last, initial, limit, list);
+            // Zero is never a vocabulary ID. Use its adjacent-word group only
+            // for an empty English list, outside the numeric panel.
+            if (allowAdjacentFallback && list.empty())
+                completeEnglishPrefix(0, last, initial, {}, false, limit, list);
         }
-        if (result.size() < limit) fromEnglishContext(key, prefix, after, uppercase, limit, result);
+        return original;
+    };
+    if (typed.size() == 1) {
+        initialMatches(result);
+        return result;
     }
-    // Retain matching two-word context before backing off to a single
-    // preceding word or global word frequency as the prefix grows.
-    if (middle && !prefix.empty() && result.size() < limit)
-        completeEnglishPrefix(middle, last, prefix, after, uppercase, limit, result);
-    // A one-letter prefix still requires at least two words of context.
-    if (typed.size() == 1) return result;
+    shortMatches(prefix, uppercase, result);
     if (last && result.size() < limit) fromEnglishContext(last, prefix, after, uppercase, limit, result);
+    if (first && after.empty() && prefix.size() > 1 && result.size() < limit) {
+        // Carry only the new initial alternatives ahead of generic matches.
+        // Recompute them from this text, without retaining editor state.
+        std::vector<Result> initial;
+        const auto original = initialMatches(initial);
+        const auto continuation = std::u16string_view(prefix).substr(1);
+        for (size_t i = original; i < initial.size() && result.size() < limit; ++i) {
+            const auto& item = initial[i];
+            if (item.suffix.size() <= continuation.size() || !startsWith(item.suffix, continuation)) continue;
+            append(result, item.suffix.substr(continuation.size()), item.count, true, after, uppercase);
+        }
+    }
     if (!prefix.empty() && result.size() < limit)
         completeEnglish(prefix, after, uppercase, limit, result);
-    if (prefix.empty() && after.empty()) return long_english::rerank(line, std::move(result), limit);
+    // A single terminal period has no following word to suppress.
+    // Keep the ordinary duplicate filter for all other nonempty right contexts.
+    if (prefix.empty() && (after.empty() || after == u".")) {
+        return long_english::rerank(line, std::move(result), limit);
+    }
     return result;
 }
 }

@@ -14,6 +14,8 @@ def take(text,prefix):
 signatures=[
     "@Override public void onViewClicked(",
     "@Override public void onStartInputView(",
+    "private void resetFocusedInput(",
+    "private void retireInputTarget(",
     "private int refreshInputProtection(",
     "private void protectInputType(",
     "private void observeVoiceSelection(",
@@ -21,6 +23,7 @@ signatures=[
     "private void startVoice(", "private void startBundledVoice(", "private void failToolbarVoice(",
     "private void completeToolbarVoice(",
     "private static final class EntryField",
+ 'private static boolean voiceComposingSpan(', 'private static CharSequence voiceNeighbor(',
  'private boolean verifyVoiceTarget(', 'private boolean showVoiceUndo(', 'private void undoVoiceInsertion(', 'private void refreshCompositionStatus(',
  '@Override public void onUpdateSelection(', 'private void discardPreedit()',
  'private final class HeldVoice', 'private static final class ToolbarVoice', 'private HeldVoice ownedVoice(',
@@ -34,6 +37,11 @@ signatures=[
  'private void dispatchVoiceCommit(', 'private void insertVoiceReview(', 'private boolean releaseDeviceRecognizer(',
  'private void cancelVoice()', 'private void voiceToolState(',
 ]
+if "private final class VoiceUndoTouch " in s:
+    signatures.extend(["private final class VoiceUndoTouch ", "@Override public void onUpdateCursorAnchorInfo("])
+
+signatures.extend(["static class UndoLabelBinding ", "static TextView createUndoLabel("])
+signatures += ['private final class CursorWatch ', 'private boolean observeTypingAnchor(']
 parts={sig:take(s,sig) for sig in signatures}
 actions=src/'EditorActions.java'
 parts['static boolean validUtf16(']=take(actions.read_text(encoding='utf-8'),'static boolean validUtf16(')
@@ -41,6 +49,10 @@ template=(here/'VoiceSafetyChecks.java.in').read_text(encoding='utf-8')
 if "private static final class ToolbarOpening" in s:
     parts["toolbar opening"]=take(s,"private static final class ToolbarOpening")
     template=template.replace('/* PRODUCTION */',parts["toolbar opening"]+'\nprivate ToolbarOpening toolbarOpening;\n/* PRODUCTION */')
+if "private final class VoiceUndoTouch " in s:
+    member = "private final VoiceUndoTouch voiceUndoTouch = new VoiceUndoTouch();"
+    assert s.count(member) == 1
+    template = template.replace("/* PRODUCTION */", member + "\n/* PRODUCTION */")
 template=template.replace('/* UTF16 */',parts['static boolean validUtf16('])
 template=template.replace('/* PRODUCTION */','\n'.join(parts[sig] for sig in signatures))
 template=template.replace('/* SKIN */',take(skin,'static void tool(').replace('Context c','VoiceContext c'))

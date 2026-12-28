@@ -90,6 +90,64 @@ int main(int argc,char** argv) {
         };
 
         bool ownership = true;
+        // These keys must have no previous claim. Run before the inquiry,
+        // release and focus cases, which deliberately leave retired slots.
+        for (bool split : {false,true}) {
+            for (WPARAM key : std::initializer_list<WPARAM>{
+                     '1',VK_RETURN,VK_SPACE,VK_BACK,VK_ESCAPE,VK_NEXT,VK_PRIOR}) {
+                reset();
+                if (!panel() || (split && (!press(first,'2') || !press(first,'1'))))
+                    throw std::runtime_error("unpaired menu key setup");
+                auto& doc = first->doc;
+                const auto body = doc.value;
+                const auto caret = doc.cursor;
+                const auto selection = doc.selectionEnd;
+                const int writes = doc.textAttempts, moves = doc.selectionAttempts;
+                const int begins = manager->begins, ends = manager->ends;
+                // In split mode '1' repeats an already dispatched insertion.
+                const bool used = dispatch(first,key);
+                const bool intact = used && WindowsClipboardTestAccess::visible(service) &&
+                    manager->element && manager->begins == begins && manager->ends == ends &&
+                    doc.value == body && doc.cursor == caret && doc.selectionEnd == selection &&
+                    doc.textAttempts == writes && doc.selectionAttempts == moves;
+                const auto expected = split ? std::wstring(L"Hi AZ") : L"Hi A" + wide(sample) + L"Z";
+                const bool fresh = press(first,'1') && doc.textAttempts == writes + 1 && doc.value == expected;
+                const bool ok = intact && fresh;
+                std::cout << "CLIP_DIRECT split=" << split << " key=" << key << " consumed=" << used
+                          << " intact=" << intact << " fresh=" << fresh << " ok=" << ok << "\n";
+                ownership &= ok;
+            }
+        }
+        for (WPARAM key : std::initializer_list<WPARAM>{'1',VK_BACK,VK_ESCAPE,VK_RETURN,VK_SPACE}) {
+            reset();
+            auto& doc = first->doc;
+            const bool paste = key != VK_BACK && key != VK_ESCAPE;
+            const bool initial = panel() && press(first,key) && !WindowsClipboardTestAccess::visible(service)
+                    && doc.textAttempts == int(paste) && doc.value == (paste ? L"Hi A"+wide(sample)+L"Z" : L"Hi AZ");
+            const auto body = doc.value;
+            const LONG caret = doc.cursor, selection = doc.selectionEnd;
+            const int writes = doc.textAttempts, moves = doc.selectionAttempts;
+            const bool voice = key == VK_RETURN || key == VK_SPACE;
+            if (voice && !TextServiceTestAccess::stageVoice(service,first,"sample"))
+                throw std::runtime_error("synthetic voice review setup");
+            const bool safe = dispatch(first,key) && doc.value == body && doc.cursor == caret
+                    && doc.selectionEnd == selection && doc.textAttempts == writes && doc.selectionAttempts == moves
+                    && (!voice || TextServiceTestAccess::hasVoice(service));
+            const bool fresh = voice ? press(first,key) && !TextServiceTestAccess::hasVoice(service)
+                    && doc.textAttempts == writes + 1
+                    : panel() && press(first,key) && !WindowsClipboardTestAccess::visible(service)
+                      && doc.textAttempts == writes + int(paste);
+            const bool ok = initial && safe && fresh;
+            std::cout << "CLIP_CLOSED key=" << key << " initial=" << initial << " safe=" << safe
+                      << " fresh=" << fresh << " ok=" << ok << "\n";
+            ownership &= ok;
+        }
+        reset();
+        const bool letter = panel() && dispatch(first,'N') && !WindowsClipboardTestAccess::visible(service)
+                && TextServiceTestAccess::pendingText(service) == "n" && first->doc.value == L"Hi AnZ"
+                && first->doc.textAttempts == 1;
+        std::cout << "CLIP_LETTER ok=" << letter << "\n";
+        ownership &= letter;
         for (WPARAM key : std::initializer_list<WPARAM>{'1', VK_SPACE, VK_RETURN}) {
             for (const std::string mode : {"fresh", "again", "next", "next-up", "released",
                                            "voice-test-up", "voice-up", "voice-other"}) {

@@ -9,6 +9,7 @@ class TextUpdates final : public IEnumTfRanges {
     Document& document;
     bool pending=true;
 public:
+    std::function<HRESULT(ITfRange**, ULONG*)> onNext;
     explicit TextUpdates(Document& value):document(value){}
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** out) override{
         if(!out)return E_POINTER;
@@ -29,6 +30,7 @@ public:
         if(count!=1||!out||!fetched)return E_INVALIDARG;
         *out=nullptr;
         *fetched=0;
+        if(onNext)return onNext(out,fetched);
         if(!std::exchange(pending,false))return S_FALSE;
         *out=new Range(document,0,static_cast<LONG>(document.value.size()));
         *fetched=1;
@@ -45,6 +47,7 @@ class SelectionEditRecord final : public ITfEditRecord {
     Document* changedScope;
 public:
     std::function<void()> onSelection;
+    std::function<HRESULT(ITfRange**, ULONG*)> onTextNext;
     bool failUpdates=false;
     SelectionEditRecord(bool selected,Document* edited,Document* scope)
         :changed(selected),updated(edited),changedScope(scope){}
@@ -78,7 +81,9 @@ public:
             return S_OK;
         }
         if(!out||flags!=TF_GTP_INCL_TEXT||properties)return E_INVALIDARG;
-        *out=updated?new TextUpdates(*updated):nullptr;
+        auto* updates=updated?new TextUpdates(*updated):nullptr;
+        if(updates)updates->onNext=onTextNext;
+        *out=updates;
         return S_OK;
     }
 };

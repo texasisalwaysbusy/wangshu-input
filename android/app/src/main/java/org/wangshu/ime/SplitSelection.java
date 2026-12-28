@@ -8,10 +8,27 @@ final class SplitSelection {
     static final class Snapshot {
         final String text;
         final int start, end;
+        private final int from, to;
+        final long readMark;
+        private final AtomicBoolean removal;
         Snapshot(String text, int start, int end) {
+            this(text, start, end, -1, -1, -1);
+        }
+        Snapshot(String text, int start, int end, long readMark) {
+            this(text, start, end, -1, -1, readMark);
+        }
+        private Snapshot(String text, int start, int end, int from, int to, long readMark) {
+            this.readMark = readMark;
             this.text = text;
             this.start = start;
             this.end = end;
+            this.from = from;
+            this.to = to;
+            this.removal = from >= 0 ? new AtomicBoolean(true) : null;
+        }
+        boolean claimRemoval(int first, int last, int nextCaret) {
+            return removal != null && first == from && last == to && from < to
+                    && nextCaret == end - (to - from) && removal.compareAndSet(true, false);
         }
         static boolean matches(Snapshot observed, String text, int start, int end) {
             return observed != null && observed.start == start && observed.end == end && text.equals(observed.text);
@@ -26,7 +43,28 @@ final class SplitSelection {
     private final Editor editor;private final LinkedHashMap<Integer,Span> selected=new LinkedHashMap<>();
     private final AtomicBoolean toggleInFlight=new AtomicBoolean();
     private String expected;private int caret;private volatile boolean valid;
-    SplitSelection(Editor host){editor=host;Snapshot s=readSafely();valid=s!=null&&s.text!=null&&s.start==s.end&&s.text.length()<=32768&&s.start>=0&&s.start<=s.text.length();if(valid){java.text.BreakIterator boundary=java.text.BreakIterator.getCharacterInstance(Locale.ROOT);boundary.setText(s.text);valid=boundary.isBoundary(s.start);}if(valid){expected=s.text;caret=s.end;}}
+    private static final java.util.regex.Pattern CLUSTER = java.util.regex.Pattern.compile("\\X");
+
+    private static boolean initialBoundary(String text, int caret) {
+        if (caret == 0 || caret == text.length()) return true;
+        java.util.regex.Matcher groups = CLUSTER.matcher(text);
+        while (groups.find()) {
+            if (groups.end() >= caret) return groups.end() == caret;
+        }
+        return false;
+    }
+
+    SplitSelection(Editor host) {
+        editor = host;
+        Snapshot first = readSafely();
+        valid = first != null && first.text != null && first.start == first.end
+                && first.text.length() <= 32768 && first.start >= 0 && first.start <= first.text.length()
+                && initialBoundary(first.text, first.start);
+        if (valid) {
+            expected = first.text;
+            caret = first.end;
+        }
+    }
     private boolean invalidate(){
         valid=false;expected=null;caret=0;
         synchronized(selected){selected.clear();}
@@ -82,7 +120,14 @@ final class SplitSelection {
             if(!expected.regionMatches(old.start,old.text,0,old.text.length()))return invalidate();
             int nextCaret=caret-old.text.length();
             String next=expected.substring(0,old.start)+expected.substring(old.start+old.text.length());
-            if(!replaceSafely(actual,old.start,old.start+old.text.length(),"",nextCaret)||!observeAfter(next,nextCaret))return false;
+            int limit = old.start + old.text.length();
+            Snapshot owned = new Snapshot(actual.text, actual.start, actual.end, old.start, limit, actual.readMark);
+            try {
+                if (!replaceSafely(owned, old.start, limit, "", nextCaret)) return false;
+            } finally {
+                owned.removal.set(false);
+            }
+            if (!observeAfter(next, nextCaret)) return false;
             synchronized(selected){selected.remove(id);for(Span span:selected.values())if(span.start>old.start)span.start-=old.text.length();}
             expected=next;caret=nextCaret;return true;
         }finally{toggleInFlight.set(false);}

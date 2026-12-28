@@ -49,7 +49,7 @@ int main(int argc, char** argv) {
         previous = key;
         ++groups;
     }
-    if (groups != 198891 || rows != 677829 || !find(Key{}).empty() ||
+    if (groups != 299039 || rows != 844034 || !find(Key{}).empty() ||
             !find(Key{{11, 1}}).empty()) return 1;
     std::cout << groups << " matching keys and " << rows << " matching rows\n";
 }

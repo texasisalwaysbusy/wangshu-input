@@ -19,6 +19,7 @@ exec(script[script.index("def take("):script.index("fragments=")], namespace)
 text = source.read_text(encoding="utf-8")
 signatures = [
     "private void observeVoiceSelection(",
+    "private final class KeyTarget", "private Runnable boundKeyAction(",
     "private static final class EntryField",
     "static boolean sameVoiceSnapshot(", "static boolean voiceCommitVisible(",
     "private boolean voiceScope(", "private void showVoiceReview(", "private void attemptVoiceCommit(",
@@ -35,7 +36,8 @@ if "private boolean voiceWriteCurrent(" in text:
     signatures.append("private boolean voiceWriteCurrent(")
 if "private boolean voiceResultCurrent(" in text:
     signatures.extend(["private boolean voiceResultCurrent(", "private void dispatchVoiceCommit("])
-signatures.append("private boolean verifyVoiceTarget(")
+signatures.extend(["private static boolean voiceComposingSpan(", "private static CharSequence voiceNeighbor(",
+                   "private boolean verifyVoiceTarget("])
 bodies = [namespace["take"](text, signature) for signature in signatures]
 if "private static final class ToolbarOpening" in text:
     bodies.append(namespace["take"](text, "private static final class ToolbarOpening"))

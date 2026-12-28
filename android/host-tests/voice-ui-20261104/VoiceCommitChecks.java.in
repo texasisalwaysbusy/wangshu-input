@@ -23,6 +23,8 @@ public final class VoiceCommitChecks extends SelectionHost {
     private boolean hasVoiceWork() { return heldVoice != null || voiceReview != null; }
     // Ordinary external editor. The opted-in editor is covered separately.
     private static final class VoiceEditChannel {
+        static boolean fieldAvailable(String id) { return true; }
+        static java.util.function.BooleanSupplier unchangedField(String id) { return () -> true; }
         static String connection(EditorInfo info) { return null; }
         static String issue(String id, int start) { throw new AssertionError("no editor opt-in"); }
         static boolean send(InputConnection owner, String tag, String value, SplitSelection.Snapshot expected,
@@ -31,13 +33,19 @@ public final class VoiceCommitChecks extends SelectionHost {
         }
     }
 
-    private EditorInfo getCurrentInputEditorInfo() { return info; }
+    private EditorInfo getCurrentInputEditorInfo() {
+        Runnable action = beforeInfo;
+        beforeInfo = null;
+        if (action != null) action.run();
+        return info;
+    }
+    private Runnable beforeInfo, afterConnection;
 
 
     // The actual selection callback is extracted with commit and undo.
     private final PreeditSelection preeditSelection = new PreeditSelection();
     private SplitSelection.Snapshot preeditSnapshot;
-    private Object preeditField;
+    private EntryField preeditField;
     private long shownGeneration;
     private void discardPreedit() { throw new AssertionError("Unexpected preedit discard"); }
     private int pendingVoiceCaret = -1;
@@ -46,21 +54,42 @@ public final class VoiceCommitChecks extends SelectionHost {
         Phase phase() { return null; }
     }
     static final class Hooks {
+        // This harness substitutes the non-voice owner. Keep the identity check
+        // so that a cancellation cannot retire a subsequently captured binding.
+        BooleanSupplier editing;
+        BooleanSupplier observedTarget() { return editing; }
+        void verifyTarget(BooleanSupplier captured, boolean retired) {
+            if (captured == null || captured != editing) return;
+            if (retired || !captured.getAsBoolean()) editing = null;
+        }
         InputConnection connection;
         SplitSelection.Snapshot before;
         boolean contextChanged;
         void request() {}
         void selectionChanged(int start,int end,boolean composing,boolean moved) {}
         void selection(int start,int end) {}
+        void observeDeletion(int oldStart,int oldEnd,int start,int end,boolean composing) {}
+        void observeDeletion(int start,int end,boolean composing) {}
         boolean splitSelectionChanged() { return false; }
     }
     private final Hooks editorActions = new Hooks();
     private Hooks mathAssociation, phraseAssociation, personalPanel, heldVoice;
-    static final class BulkEditor { boolean observeSelection(int a,int b,boolean span){return false;} }
+    static final class BulkEditor { void invalidate() {} boolean observeSelection(int a,int b,boolean span){return false;} }
     private BulkEditor beforeCaret;
     private BackspaceGesture backspaceGesture;
     private boolean reconcilePreeditSelection() { throw new AssertionError("No preedit"); }
     private void cancelBackspace() {}
+    private KeyTarget activeKeyTarget;
+    private long emojiViewGeneration;
+    private Runnable onHoldCancel;
+    private boolean shown = true;
+    private boolean isInputViewShown() { return shown; }
+    private boolean adoptPasswordSurface() { return password; }
+    private void cancelHoldForOtherInput() {
+        ++voiceEditEpoch;
+        clearVoiceUndo();
+        if (onHoldCancel != null) onHoldCancel.run();
+    }
     private boolean emojiPanelActive() { return false; }
 
     private final InputConnection a = new InputConnection();
@@ -97,21 +126,26 @@ public final class VoiceCommitChecks extends SelectionHost {
     private final class InputConnection {
         Runnable onProbe = () -> {};
         boolean noWindow, unknownOffset;
-        int offsetError;
+        int offsetError, leftCountdown;
+        Runnable afterLeft;
         public CharSequence getSelectedText(int flags) {
             onProbe.run();
             return start == end ? null : document.substring(Math.min(start, end), Math.max(start, end));
         }
+        int insertedUnits;
         public CharSequence getTextBeforeCursor(int n, int flags) {
-            if (n < 1 || n > 2 || flags != 0) throw new AssertionError("left query");
-            return document.substring(Math.max(0, start - n), start);
+            if (n < 1 || n > Math.max(2, insertedUnits) || flags != InputConnection.GET_TEXT_WITH_STYLES) throw new AssertionError("left query");
+            String answer = document.substring(Math.max(0, start - n), start);
+            if (leftCountdown > 0 && --leftCountdown == 0) afterLeft.run();
+            return leftComposition ? new Styled(answer) : answer;
         }
         public CharSequence getTextAfterCursor(int n, int flags) {
-            if (n < 1 || n > 2 || flags != 0) throw new AssertionError("right query");
-            return document.substring(end, Math.min(document.length(), end + n));
+            if (n < 1 || n > 2 || flags != InputConnection.GET_TEXT_WITH_STYLES) throw new AssertionError("right query");
+            String answer = document.substring(end, Math.min(document.length(), end + n));
+            return rightComposition ? new Styled(answer) : answer;
         }
         public SurroundingText getSurroundingText(int left, int right, int flags) {
-            if (Build.VERSION.SDK_INT < 31 || flags != 0 || left < 1 || left > 2 || right < 1 || right > 2)
+            if (Build.VERSION.SDK_INT < 31 || flags != InputConnection.GET_TEXT_WITH_STYLES || left < 1 || left > Math.max(2, insertedUnits) || right < 1 || right > 2)
                 throw new AssertionError("position query");
             onProbe.run();
             if (noWindow) return null;
@@ -123,6 +157,7 @@ public final class VoiceCommitChecks extends SelectionHost {
         static final int GET_TEXT_WITH_STYLES = 1;
         String document = "AZ";
         boolean styledComposition;
+        boolean leftComposition, rightComposition;
         int reportedCaret = -1;
         boolean plainComposition;
         int start = 1, end = 1, reads, finishes, writes, deletes;
@@ -156,6 +191,7 @@ public final class VoiceCommitChecks extends SelectionHost {
         }
         boolean commitText(String text, int cursor) {
             ++writes;
+            insertedUnits = text.length();
             if (!silentlyIgnoreWrite) {
                 document = document.substring(0, start) + text + document.substring(end);
                 start += text.length();
@@ -192,7 +228,11 @@ public final class VoiceCommitChecks extends SelectionHost {
             a.start = a.end = a.document.length();
             ++emojiSelectionRevision;
         }
-        return active;
+        InputConnection observed = active;
+        Runnable action = afterConnection;
+        afterConnection = null;
+        if (action != null) action.run();
+        return observed;
     }
     private void rebuild() {}
     private void refresh() {}
@@ -280,6 +320,152 @@ public final class VoiceCommitChecks extends SelectionHost {
         }
     }
 
+    private static void reviewConnectionRoundTrip(int api, String event, boolean missing) {
+        Build.VERSION.SDK_INT = api;
+        VoiceCommitChecks h = new VoiceCommitChecks();
+        h.prepare("语音");
+        long revision = h.voiceReviewRevision;
+        Runnable leave = () -> h.active = missing ? null : h.b;
+        boolean dispatched = false;
+        switch (event) {
+            case "before" -> leave.run();
+            case "snapshot" -> h.a.firstRead = leave;
+            case "finish" -> h.a.onFinish = leave;
+            case "ready" -> h.a.secondRead = leave;
+            case "accepted", "refused", "exception" -> {
+                dispatched = true;
+                h.a.onCommit = leave;
+                h.a.acknowledge = !event.equals("refused");
+                h.a.failAfterWrite = event.equals("exception");
+            }
+            case "readback" -> {
+                dispatched = true;
+                h.a.onRead = () -> { if (h.a.writes == 1) leave.run(); };
+            }
+            case "position" -> {
+                dispatched = true;
+                // Move only once the commit has reached the host. There is now
+                // a separate position check before dispatch.
+                h.a.onProbe = () -> { if (h.a.writes == 1) leave.run(); };
+            }
+            case "before-position" -> {
+                h.a.onProbe = leave;
+            }
+            default -> throw new AssertionError(event);
+        }
+        h.press(revision);
+        boolean observed = h.active != h.a;
+        boolean retired = h.voiceReview == null && h.voiceReviewRevision != revision && h.voiceUndo == null;
+        h.active = h.a;
+        h.a.onFinish = h.a.onCommit = h.a.onRead = h.a.onProbe = () -> {};
+        h.a.failAfterWrite = false;
+        h.a.acknowledge = true;
+        h.press(revision);
+        int sent = dispatched ? 1 : 0;
+        String text = dispatched ? "A语音Z" : "AZ";
+        String label = "review scope api=" + api + " event=" + event + " missing=" + missing;
+        check(observed && retired && h.a.writes == sent && h.a.document.equals(text)
+                && h.a.deletes == 0 && h.b.reads == 0 && h.b.writes == 0 && h.b.deletes == 0,
+                label + " old writes=" + h.a.writes + " document=" + h.a.document);
+        h.prepare("新");
+        long next = h.voiceReviewRevision;
+        h.press(revision);
+        h.press(next);
+        h.press(next);
+        check(h.a.writes == sent + 1 && h.b.writes == 0 && h.a.document.equals(
+                dispatched ? "A语音新Z" : "A新Z"), label + " next writes=" + h.a.writes);
+    }
+
+    // Test ownership while the keyboard is deciding whether to display a review.
+    private static void boundReviewChecks() {
+        for (String when : new String[]{"tap", "hold", "metadata", "write", "stable", "newer"}) {
+            VoiceCommitChecks h = new VoiceCommitChecks();
+            h.prepare("语音");
+            long first = h.voiceReviewRevision;
+            Runnable button = h.boundKeyAction(() -> h.press(first));
+            switch (when) {
+                case "tap" -> h.active = h.b;
+                case "hold" -> h.onHoldCancel = () -> h.active = h.b;
+                case "metadata" -> ++h.info.fieldId;
+                case "write" -> h.a.onCommit = () -> h.active = h.b;
+                case "newer" -> h.afterConnection = () -> {
+                    h.prepare("新");
+                    ++h.emojiViewGeneration;
+                };
+            }
+            button.run();
+            h.active = h.a;
+            if (when.equals("metadata")) --h.info.fieldId;
+            h.a.onCommit = () -> {};
+            h.onHoldCancel = null;
+            button.run();
+            boolean once = when.equals("write") || when.equals("stable");
+            boolean newer = when.equals("newer");
+            check(h.a.writes == (once ? 1 : 0) && h.a.document.equals(once ? "A语音Z" : "AZ")
+                    && h.b.writes == 0 && (newer ? "新".equals(h.voiceReview) : h.voiceReview == null),
+                    "bound review " + when + " writes=" + h.a.writes);
+            if (!newer) h.prepare("新");
+            long next = h.voiceReviewRevision;
+            h.boundKeyAction(() -> h.press(next)).run();
+            check(h.a.document.equals(once ? "A语音新Z" : "A新Z") && h.b.writes == 0,
+                    "bound review " + when + " replacement");
+        }
+    }
+
+    private static void nestedReviewLookup() {
+        VoiceCommitChecks h = new VoiceCommitChecks();
+        h.prepare("语音");
+        long old = h.voiceReviewRevision;
+        h.active = h.b;
+        h.beforeInfo = () -> {
+            h.active = h.a;
+            h.press(old);
+        };
+        boolean visible = h.voiceResultCurrent(h.a, h.inputSession, old, h.voiceEditEpoch);
+        h.beforeInfo = null;
+        h.active = h.a;
+        h.press(old);
+        check(!visible && h.unchanged() && h.voiceReview == null,
+                "a later metadata query cannot run an old action after connection loss");
+
+        VoiceCommitChecks fresh = new VoiceCommitChecks();
+        fresh.prepare("语音");
+        long previous = fresh.voiceReviewRevision;
+        fresh.active = fresh.b;
+        fresh.afterConnection = () -> {
+            fresh.active = fresh.a;
+            fresh.prepare("新");
+        };
+        boolean valid = fresh.voiceResultCurrent(fresh.a, fresh.inputSession, previous, fresh.voiceEditEpoch);
+        fresh.press(previous);
+        check(!valid && fresh.unchanged() && "新".equals(fresh.voiceReview),
+                "a new result produced during an older connection lookup survives");
+        fresh.press(fresh.voiceReviewRevision);
+        check(fresh.a.document.equals("A新Z") && fresh.a.writes == 1 && fresh.b.writes == 0,
+                "the replacement has its own working button");
+
+        VoiceCommitChecks other = new VoiceCommitChecks();
+        other.prepare("语音");
+        long current = other.voiceReviewRevision;
+        check(!other.voiceScope(other.inputSession, other.b, true) && other.voiceReviewRevision == current
+                && "语音".equals(other.voiceReview), "an unrelated old connection cannot retire this review");
+        other.press(current);
+        check(other.a.document.equals("A语音Z") && other.a.writes == 1 && other.b.writes == 0,
+                "review remains usable after an unrelated callback");
+    }
+
+    private static void reviewConnectionChecks() {
+        for (int api : new int[]{26, 31, 36}) {
+            for (boolean missing : new boolean[]{false, true}) {
+                for (String event : new String[]{"before", "snapshot", "finish", "ready",
+                        "accepted", "refused", "exception", "readback", "position", "before-position"}) {
+                    reviewConnectionRoundTrip(api, event, missing);
+                }
+            }
+        }
+        Build.VERSION.SDK_INT = 31;
+    }
+
     private static void verifyProbes() {
         for (int version : new int[]{26, 31, 36}) {
             Build.VERSION.SDK_INT = version;
@@ -325,8 +511,8 @@ public final class VoiceCommitChecks extends SelectionHost {
             h.a.start = h.a.end = lead.length();
             h.a.unknownOffset = repeated || fault.equals("unknown");
             h.a.noWindow = fault.equals("null");
-            if (fault.equals("overflow")) h.a.offsetError = Integer.MAX_VALUE;
-            if (fault.equals("off")) h.a.offsetError = 1;
+            if (fault.equals("overflow")) h.a.onCommit = () -> h.a.offsetError = Integer.MAX_VALUE;
+            if (fault.equals("off")) h.a.onCommit = () -> h.a.offsetError = 1;
             h.prepare(voice);
             h.press(h.voiceReviewRevision);
             boolean armed = h.voiceUndo != null;
@@ -335,6 +521,15 @@ public final class VoiceCommitChecks extends SelectionHost {
             check(armed == normal && h.a.writes == 1 && h.a.deletes == (normal ? 1 : 0)
                             && h.a.document.equals(lead + (normal ? "" : voice) + tail),
                     "witness " + fault + " armed=" + armed + " deletes=" + h.a.deletes);
+        }
+        for (int offset : new int[]{1, Integer.MAX_VALUE}) {
+            VoiceCommitChecks h = new VoiceCommitChecks();
+            h.a.offsetError = offset;
+            h.prepare("语音");
+            h.press(h.voiceReviewRevision);
+            check(h.a.writes == 0 && h.a.deletes == 0 && h.a.document.equals("AZ")
+                            && h.voiceUndo == null && "语音".equals(h.voiceReview),
+                    "witness before offset=" + offset + " writes=" + h.a.writes);
         }
     }
 
@@ -431,10 +626,132 @@ public final class VoiceCommitChecks extends SelectionHost {
         Build.VERSION.SDK_INT = 30;
     }
 
+    // A rejected ordinary key can be the only visible signal that A lost
+    // ownership. Other queries, including the last left read, can still say A.
+    private static void lostKeyTarget(int api, boolean manual, String phase, String reason) {
+        Build.VERSION.SDK_INT = api;
+        VoiceCommitChecks h = new VoiceCommitChecks();
+        boolean pending = phase.equals("before") || phase.equals("written");
+        boolean control = reason.equals("stable") || reason.equals("old-key");
+        int[] taps = {0}, hits = {0};
+        Runnable[] key = {null};
+        Runnable bind = () -> {
+            key[0] = h.boundKeyAction(() -> ++taps[0]);
+            if (reason.equals("old-key")) ++h.emojiViewGeneration;
+        };
+        Runnable reject = () -> {
+            if (++hits[0] != 1) throw new AssertionError("repeated injection");
+            switch (reason) {
+                case "other" -> h.active = h.b;
+                case "gap" -> h.active = null;
+                case "field" -> ++h.info.fieldId;
+                case "hidden" -> h.shown = false;
+                case "old-key", "stable" -> {}
+                default -> throw new AssertionError(reason);
+            }
+            if (!reason.equals("stable")) key[0].run();
+            h.active = h.a;
+            if (reason.equals("field")) --h.info.fieldId;
+            h.shown = true;
+            if (phase.equals("last") && !control) h.a.start = h.a.end = h.a.document.length();
+        };
+        if (manual) h.prepare("语音");
+        if (pending) bind.run();
+        if (phase.equals("before")) h.a.secondRead = reject;
+        if (phase.equals("written")) h.a.onCommit = reject;
+        if (manual) h.press(h.voiceReviewRevision); else h.auto();
+        h.a.onCommit = h.a.secondRead = () -> {};
+        int reads = h.a.reads;
+        if (!pending) {
+            if (h.voiceUndo == null) throw new AssertionError("unarmed");
+            bind.run();
+            switch (phase) {
+                case "lookup" -> h.afterConnection = reject;
+                case "armed" -> reject.run();
+                case "read" -> h.a.onRead = () -> {
+                    h.a.onRead = () -> {};
+                    reject.run();
+                };
+                case "last" -> {
+                    h.a.leftCountdown = api < 31 ? 2 : 1;
+                    h.a.afterLeft = reject;
+                }
+                default -> throw new AssertionError(phase);
+            }
+        }
+        boolean armed = h.voiceUndo != null;
+        h.undo();
+        h.undo();
+        String label = "key-loss api=" + api + " manual=" + manual + " phase=" + phase + " signal=" + reason;
+        boolean before = !control && phase.equals("before");
+        check(hits[0] == 1 && taps[0] == 0 && h.a.writes == (before ? 0 : 1)
+                && h.a.deletes == (control ? 1 : 0)
+                && h.b.writes == 0 && h.b.deletes == 0 && "AZ".equals(h.b.document)
+                && h.a.document.equals(control || before ? "AZ" : "A语音Z")
+                && h.voiceUndo == null && h.checkingVoiceUndo == null && h.voiceReview == null
+                && (control || !phase.equals("lookup") || h.a.reads == reads)
+                && (control ? armed : !(pending || phase.equals("armed")) || !armed),
+                label + " armed=" + armed + " writes=" + h.a.writes
+                    + " deletes=" + h.a.deletes + " doc=" + h.a.document + " reads=" + (h.a.reads - reads));
+        String original = h.a.document;
+        int deletes = h.a.deletes;
+        h.prepare("新");
+        h.press(h.voiceReviewRevision);
+        h.undo();
+        check(h.a.deletes == deletes + 1 && h.a.document.equals(original) && h.b.deletes == 0 && h.b.writes == 0,
+                "retry " + label);
+    }
+
+    private static void rejectedKeyCases() {
+        for (int api : new int[]{26, 31, 36})
+            for (boolean manual : new boolean[]{false, true})
+                for (String phase : new String[]{"before", "written", "armed", "lookup", "read", "last"})
+                    for (String reason : new String[]{"other", "gap", "field", "hidden", "old-key", "stable"})
+                        lostKeyTarget(api, manual, phase, reason);
+        for (int api : new int[]{26,31,36}) {
+            Build.VERSION.SDK_INT = api;
+            VoiceCommitChecks h = new VoiceCommitChecks();
+            Runnable key = h.boundKeyAction(() -> { throw new AssertionError("stale key"); });
+            h.active = h.b;
+            h.afterConnection = () -> {
+                h.active = h.a;
+                h.auto();
+            };
+            key.run();
+            h.undo();
+            check(h.a.writes == 1 && h.a.deletes == 1 && "AZ".equals(h.a.document)
+                    && h.b.writes == 0 && h.b.deletes == 0, "new voice in rejected key lookup api=" + api);
+        }
+        Build.VERSION.SDK_INT = 31;
+    }
+
     public static void main(String[] args) {
+        // A plain full snapshot may lag a composing span visible only in a local window.
+        for (boolean left : new boolean[]{true, false}) {
+            VoiceCommitChecks rising = new VoiceCommitChecks();
+            rising.a.leftComposition = left;
+            rising.a.rightComposition = !left;
+            rising.auto();
+            check(rising.unchanged() && "语音".equals(rising.voiceReview) && rising.voiceUndo == null,
+                    "local composition blocks insertion left=" + left);
+
+            VoiceCommitChecks changed = new VoiceCommitChecks();
+            changed.auto();
+            boolean offered = changed.voiceUndo != null;
+            changed.a.leftComposition = left;
+            changed.a.rightComposition = !left;
+            changed.undo();
+            check(offered && changed.a.document.equals("A语音Z") && changed.a.deletes == 0
+                    && changed.b.deletes == 0 && changed.voiceUndo == null,
+                    "local composition blocks undo left=" + left);
+        }
+        rejectedKeyCases();
         postCommitNotice();
         reusedConnection();
 
+        boundReviewChecks();
+        nestedReviewLookup();
+        reviewConnectionChecks();
         verifyProbes();
         for (boolean manual : new boolean[]{false,true})
             for (String mode : new String[]{"no-notice","ack","move","direct","range","unknown","late-ack",

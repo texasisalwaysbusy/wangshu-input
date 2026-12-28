@@ -28,7 +28,7 @@ public class MixedImeEntryChecks {
  static class EditorInfo {int actionId,fieldId,inputType,imeOptions;String fieldName,packageName;}
  interface InputConnection {boolean commitText(String value,int caret);}
  boolean inputEntryInFlight,pendingCommitInFlight,candidateChoiceInFlight,password,english,numbers,math,shownDictionaryReady=true;StringBuilder buffer=new StringBuilder();int page,inputSession,shownSession,shownModes,updates,chooses,directs,refreshes;long shownGeneration;String shownInput="";TextWrite inputEntry;String committed="";Runnable onConnection=()->{};InputConnection owner=(v,c)->{committed+=v;return true;};
- InputConnection preeditOwner;
+ InputConnection preeditOwner;final PreeditSelection preeditSelection=new PreeditSelection();
  InputConnection getCurrentInputConnection(){onConnection.run();return owner;}int candidateModes(){return 0;}boolean prepareTextWrite(TextWrite s,boolean undo){return textWriteCurrent(s,s.raw);}boolean finishEntry(TextWrite s){return s.raw.isEmpty();}void commitEntry(TextWrite s,String value){directs++;owner.commitText(value,1);}boolean candidatesReady(){return true;}void updateEntryComposition(TextWrite s){if(!textWriteCurrent(s,s.raw))throw new AssertionError("stale update");updates++;}boolean chooseEntry(TextWrite s){chooses++;buffer.setLength(0);return true;}void textWriteWarning(PendingTextCommit.Result result){throw new AssertionError(result);}void toast(String value){}void refreshAfterCandidate(boolean b){refreshes++;}void refresh(){refreshes++;}boolean commit(String value){return owner.commitText(value,1);}boolean choose(int index){chooses++;buffer.setLength(0);return true;}
  static final class DataFiles {static boolean ready=true;}static final class NativeBridge {static String punctuation(char c,boolean chinese){return chinese&&c==','?"，":String.valueOf(c);}}
  PendingTextCommit.Result writeBound(TextWrite s,String value,boolean clear){if(!textWriteCurrent(s,s.raw))return PendingTextCommit.Result.STALE;owner.commitText(value,1);if(clear)buffer.setLength(0);return PendingTextCommit.Result.ACCEPTED;}
@@ -47,6 +47,6 @@ public class MixedImeEntryChecks {
 }
 '''
 p=out/'MixedImeEntryChecks.java';p.write_text(code);jdk=r.parent/'_local/bin'
-for name,cmd in [('compile',['java','-m','jdk.compiler/com.sun.tools.javac.Main','-encoding','UTF-8','-d',out,p,src/'MixedComposition.java',src/'PendingTextCommit.java',src/'SplitSelection.java']),('run',['java','-cp',out,'org.wangshu.ime.MixedImeEntryChecks'])]:
+for name,cmd in [('compile',['java','-m','jdk.compiler/com.sun.tools.javac.Main','-encoding','UTF-8','-d',out,p,src/'PreeditSelection.java',src/'MixedComposition.java',src/'PendingTextCommit.java',src/'SplitSelection.java']),('run',['java','-cp',out,'org.wangshu.ime.MixedImeEntryChecks'])]:
  v=subprocess.run([str(x) for x in cmd],capture_output=True,text=True);(out/(name+'.txt')).write_text(v.stdout+v.stderr);print(v.stdout+v.stderr,end='');assert v.returncode==0
 (out/'source-receipt.json').write_text(json.dumps({'source_sha256':hashlib.sha256(s.encode()).hexdigest(),'method_sha256':{k:hashlib.sha256(v.encode()).hexdigest() for k,v in parts.items()},'scope':'Actual method bodies with synthetic boundaries; nested constructor host type renamed to wrapper. No Android API resolution or runtime.'},indent=2))

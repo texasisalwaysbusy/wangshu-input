@@ -122,6 +122,9 @@ public final class VoiceHoldTouchSurface extends FrameLayout {
             return true;
         }
         if (!accepted) {
+            // This DOWN hit the eraser. Keep consuming this contact even
+            // when its binding failed. A child click would start a new edit.
+            if (deleting) return true;
             active = null;
             return super.dispatchTouchEvent(event);
         }

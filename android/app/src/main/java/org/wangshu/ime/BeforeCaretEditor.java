@@ -22,11 +22,21 @@ public final class BeforeCaretEditor {
         public final long id;
         public final boolean privateInput;
         private final BooleanSupplier field;
+        private final EditorActions.LocalWrite local;
+        private BooleanSupplier completion = () -> true;
+        private BooleanSupplier precedingDelete = () -> true;
+        private final boolean imeProxy;
         public InputSession(InputConnection connection,long id,boolean privateInput) {
-            this(connection,id,privateInput,()->true);
+            this(connection,id,privateInput,()->true,false);
         }
         InputSession(InputConnection connection,long id,boolean privateInput,BooleanSupplier field) {
+            this(connection, id, privateInput, field, true);
+        }
+        private InputSession(InputConnection connection, long id, boolean privateInput,
+                             BooleanSupplier field, boolean imeProxy) {
+            this.imeProxy = imeProxy;
             this.connection=connection;this.id=id;this.privateInput=privateInput;this.field=field;
+            this.local = EditorActions.localWrite(field);
         }
     }
     public enum State { APPLIED, NO_OP, REJECTED, UNCERTAIN }
@@ -86,6 +96,10 @@ public final class BeforeCaretEditor {
                 : start == lastStart && end == lastEnd ? matchingNotices + 1 : 1;
         lastStart = start;
         lastEnd = end;
+        if (undo != null && !undo.owner.completion.getAsBoolean()) {
+            invalidate();
+            return true;
+        }
         if (expectedStart < 0 || (usable && start == expectedStart && end == expectedEnd)) {
             return false;
         }
@@ -116,7 +130,7 @@ public final class BeforeCaretEditor {
         undo = null;
         expect(-1, -1);
     }
-    public synchronized UndoTicket undoTicket(){return undo!=null&&undo.generation==generation?undo.ticket:null;}
+    public synchronized UndoTicket undoTicket(){return undo!=null&&undo.generation==generation&&undo.owner.completion.getAsBoolean()?undo.ticket:null;}
     public synchronized boolean hasUndo(){return undoTicket()!=null;}
     private Result result(State state,Reason reason){return new Result(state,reason,hasUndo());}
     private InputSession current(){try{return provider.current();}catch(RuntimeException unavailable){return null;}}
@@ -160,19 +174,25 @@ public final class BeforeCaretEditor {
         }catch(RuntimeException unavailable){return null;}
     }
     public synchronized Preview prepareDelete(){
-        if(Looper.myLooper()!=Looper.getMainLooper())return null;
+        return prepareDelete(() -> true);
+    }
+    synchronized Preview prepareDelete(BooleanSupplier precedingDelete) {
+        if(Looper.myLooper()!=Looper.getMainLooper() || !precedingDelete.getAsBoolean())return null;
         long mark = notices;
         long epoch = generation;
         InputSession owner = current();
         Snapshot before = read(owner, epoch);
         if (before == null || before.start != before.end || !agreesSince(mark, before)) return null;
+        if (!precedingDelete.getAsBoolean()) return null;
+        owner.precedingDelete = precedingDelete;
         expect(before.start, before.end);
         return new Preview(owner, before, epoch);
     }
     /** Side-effect-free guard when moving back from a bulk preview to ordinary repeat. */
     public synchronized boolean matchesPreview(Preview expected){
         if(expected==null||Looper.myLooper()!=Looper.getMainLooper()||expected.generation!=generation)return false;
-        return expected.before.same(read(expected.owner,expected.generation));
+        return expected.before.same(read(expected.owner,expected.generation))
+                && expected.owner.precedingDelete.getAsBoolean();
     }
     public synchronized Result deleteBeforeCaret(){return deleteBeforeCaret(null);}
     public synchronized Result deleteBeforeCaret(Preview expected){
@@ -186,7 +206,8 @@ public final class BeforeCaretEditor {
                 expected==null?Reason.UNAVAILABLE_OR_PRIVATE:Reason.STALE_HOST);
         Snapshot before=read(owner,priorGeneration);if(before==null)return result(State.REJECTED,Reason.UNSAFE_SNAPSHOT);
         if(!agreesSince(mark,before))return result(State.REJECTED,Reason.STALE_HOST);
-        if(expected!=null&&!expected.before.same(before))return result(State.REJECTED,Reason.STALE_HOST);
+        if(expected!=null&&(!expected.before.same(before)||!owner.precedingDelete.getAsBoolean()))
+            return result(State.REJECTED,Reason.STALE_HOST);
         if(before.start!=before.end)return result(State.REJECTED,Reason.NON_COLLAPSED_SELECTION);
         if(before.start==0)return result(State.NO_OP,Reason.AT_START);
         String prefix=before.text.substring(0,before.start),suffix=before.text.substring(before.start);
@@ -195,8 +216,14 @@ public final class BeforeCaretEditor {
         expect(before.start, before.end);
         Result applied=replace(owner,epoch,before,0,before.start,"",new Snapshot(suffix,0,0));
         if(applied.state==State.APPLIED){
-            if(!active(owner,epoch))return result(State.UNCERTAIN,Reason.WRITE_NOT_VERIFIED);
-            undo=new Undo(owner,prefix,suffix,epoch);
+            // The preview write is single use. Bind undo to the version
+            // observed after it succeeds, not the pre-deletion revision.
+            InputSession undoOwner = new InputSession(owner.connection, owner.id, false, owner.field, owner.imeProxy);
+            undoOwner.completion = owner.completion;
+            BooleanSupplier written = EditorActions.unchangedField(owner.field);
+            if (!active(owner, epoch) || !written.getAsBoolean() || !owner.completion.getAsBoolean())
+                return result(State.UNCERTAIN, Reason.WRITE_NOT_VERIFIED);
+            undo=new Undo(undoOwner,prefix,suffix,epoch);
             return result(State.APPLIED,Reason.VERIFIED);
         }
         if (epoch == generation) expect(-1, -1);
@@ -215,7 +242,8 @@ public final class BeforeCaretEditor {
             if (!active(saved.owner, epoch)) return result(State.REJECTED, Reason.UNAVAILABLE_OR_PRIVATE);
             Snapshot expected = new Snapshot(saved.suffix, 0, 0);
             Snapshot actual = read(saved.owner, epoch);
-            if (!expected.same(actual)) return result(State.REJECTED, Reason.STALE_HOST);
+            if (!expected.same(actual) || !saved.owner.completion.getAsBoolean())
+                return result(State.REJECTED,Reason.STALE_HOST);
             String restored = saved.prefix + saved.suffix;
             int caret = saved.prefix.length();
             return replace(saved.owner, epoch, actual, 0, 0, saved.prefix, new Snapshot(restored, caret, caret));
@@ -225,36 +253,71 @@ public final class BeforeCaretEditor {
     }
     private Result replace(InputSession owner,long epoch,Snapshot before,int start,int end,String value,Snapshot after){
         InputConnection connection=owner.connection;
+        if (owner.local != null) {
+            expect(after.start, after.end);
+            try {
+                boolean applied = owner.local.replace(before.text, before.start, before.end, start, end,
+                        value, after.start, () -> active(owner, epoch) && owner.precedingDelete.getAsBoolean());
+                BooleanSupplier written = EditorActions.unchangedField(owner.field);
+                if (applied && after.same(read(owner, epoch)) && written.getAsBoolean())
+                    return result(State.APPLIED, Reason.VERIFIED);
+                return result(State.UNCERTAIN, Reason.WRITE_NOT_VERIFIED);
+            } catch (RuntimeException failure) {
+                return result(State.UNCERTAIN, Reason.HOST_EXCEPTION);
+            }
+        }
         boolean beginCalled=false,selectionSent=false,selectionAccepted=false,commitSent=false,commitAccepted=false,endReturned=false;
         Reason reason=Reason.WRITE_NOT_VERIFIED;
         try{
             beginCalled=true;
             if(!connection.beginBatchEdit())reason=Reason.BATCH_REJECTED;
-            else if(!before.same(read(owner,epoch)))reason=Reason.STALE_HOST;
+            else if (!before.same(read(owner, epoch))
+                    || !EditorActions.matchesReplacement(connection, before.text, before.start, before.end,
+                            () -> active(owner, epoch))
+                    || ((start != before.start || end != before.end) && !before.same(read(owner, epoch))))
+                reason = Reason.STALE_HOST;
             else{
                 expect(start, end);
-                selectionSent=true;
-                selectionAccepted=connection.setSelection(start,end);
-                if(!selectionAccepted)reason=Reason.SELECTION_REJECTED;
-                else if(!new Snapshot(before.text,start,end).same(read(owner,epoch)))reason=Reason.STALE_HOST;
+                // Undo inserts at the verified collapsed point. Do not
+                // republish it or move the caret back after a concurrent edit.
+                selectionSent = start != before.start || end != before.end;
+                // Transfer any unreported backspace origin before dispatch.
+                if (!owner.precedingDelete.getAsBoolean()) return result(State.REJECTED,Reason.STALE_HOST);
+                BooleanSupplier origin = selectionSent
+                        ? EditorActions.watchPrefixSelection(owner.field, owner.precedingDelete,
+                                before.start, start, end) : () -> true;
+                if (!origin.getAsBoolean()) return result(State.REJECTED,Reason.STALE_HOST);
+                if (selectionSent) selectionAccepted = connection.setSelection(start, end);
+                if (selectionSent && !selectionAccepted) reason = Reason.SELECTION_REJECTED;
+                else if (!origin.getAsBoolean()
+                        || !new Snapshot(before.text, start, end).same(read(owner, epoch))
+                        || !EditorActions.matchesReplacement(connection, before.text, start, end,
+                                () -> active(owner, epoch) && origin.getAsBoolean())
+                        // A change between two relative reads can leave both
+                        // replies plausible while selecting extra text.
+                        || !new Snapshot(before.text, start, end).same(read(owner, epoch))
+                        || !origin.getAsBoolean() || !owner.completion.getAsBoolean()) reason = Reason.STALE_HOST;
                 else{
                     // The immediately preceding read checks text, selection, IC and session.
                     // The platform offers no atomic condition-and-write API between these calls.
                     expect(after.start, after.end);
-                    commitSent=true;commitAccepted=connection.commitText(value,1);
+                    owner.completion = EditorActions.watchPrefixResult(owner.field, origin,
+                            before.start, start, end, after.start);
+                     commitSent=true;commitAccepted=connection.commitText(value,1);
                     if(!commitAccepted)reason=Reason.COMMIT_REJECTED;
                 }
             }
         }catch(RuntimeException failure){reason=Reason.HOST_EXCEPTION;}
         finally{
             if(beginCalled)try{
-                // Direct EditText API33+ normally returns false when nesting reaches zero.
-                // A returned false is not a failed edit; verify the actual final snapshot.
-                connection.endBatchEdit();endReturned=true;
+                // Editor-side false can mean nesting reached zero. For an
+                // IME dispatch, false means the request was not delivered.
+                boolean delivered = connection.endBatchEdit();
+                endReturned = delivered || !owner.imeProxy;
             }catch(RuntimeException failure){reason=Reason.HOST_EXCEPTION;}
         }
         Snapshot actual=read(owner,epoch);
-        if(commitSent&&commitAccepted&&endReturned&&after.same(actual))return result(State.APPLIED,Reason.VERIFIED);
+        if(commitSent&&commitAccepted&&endReturned&&after.same(actual)&&owner.completion.getAsBoolean())return result(State.APPLIED,Reason.VERIFIED);
         if(!selectionSent&&!commitSent)return result(State.REJECTED,reason);
         // An accepted/dispatched edit can be delayed or race another host edit.
         // A momentarily unchanged snapshot is not proof that it was rejected.

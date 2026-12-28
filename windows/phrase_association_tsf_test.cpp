@@ -38,7 +38,7 @@ struct WindowsPersonalTestAccess {
      const wangshu::voice_position::Snapshot inserted{L"henew",5};
      auto owner=std::shared_ptr<ITfContext>(retain(context));
      s->voiceUndo=std::make_unique<TextService::VoiceUndo>(TextService::VoiceUndo{
-         std::move(owner),inserted,{2,5,L"",original},GetTickCount64()+20000});
+         std::move(owner),inserted,{2,5,L"",original},GetTickCount64()+20000,{}});
      ++s->voiceUndoGeneration;
  }
  static void dispatchUndo(TextService* s, ITfContext* context) {
@@ -335,19 +335,74 @@ static void voiceEditNotificationChecks() {
         expect(SUCCEEDED(f.s->OnKeyDown(f.c, 'Z', 0, &eaten)) && eaten);
         expect(f.c->doc.value == L"hespeech" && f.c->doc.textWrites == 1);
     });
-    test("own edits and empty notifications preserve a confirmed voice undo", [] {
-        Fixture f(true, true);
-        expect(TextServiceTestAccess::stageVoice(f.s, f.c, "speech") && confirmVoice(f));
-        f.c->ownWriteSession = true;
-        notifySelection(f.c, true, true);
-        f.c->ownWriteSession = false;
-        notifySelection(f.c, false, false);
-        expect(TextServiceTestAccess::canUndoSpeech(f.s));
-        ScriptedKeyboardState modifiers(true, true);
-        BOOL eaten = FALSE;
-        expect(SUCCEEDED(f.s->OnTestKeyDown(f.c, 'Z', 0, &eaten)) && eaten);
-        expect(SUCCEEDED(f.s->OnKeyDown(f.c, 'Z', 0, &eaten)) && eaten);
-        expect(f.c->doc.value == L"he" && f.c->doc.textWrites == 2);
+    test("only the confirmed speech edit and empty notifications preserve its undo", [] {
+        // Model the completion within the original write session. An update
+        // covering the entire document matches only if the insert filled it.
+        for (const bool whole : {false, true}) {
+            Fixture f(true, true);
+            const std::wstring original = whole ? L"" : L"he";
+            f.text(original);
+            expect(TextServiceTestAccess::stageVoice(f.s, f.c, "speech"));
+            unsigned delivered = 0, ranges = 0;
+            const LONG begin = static_cast<LONG>(original.size());
+            f.c->beforeWriteUnlock = [&] {
+                expect(f.c->writeClient && *f.c->writeClient == 409);
+                expect(f.c->doc.value == original + L"speech" && f.c->doc.textWrites == 1);
+                ++delivered;
+                if (whole) {
+                    notifySelection(f.c, true, true);
+                    return;
+                }
+                const auto sink = retain(f.c->editSink);
+                auto* record = new SelectionEditRecord(true, &f.c->doc, nullptr);
+                record->onTextNext = [&](ITfRange** out, ULONG* count) -> HRESULT {
+                    if (ranges++) return S_FALSE;
+                    *out = new Range(f.c->doc, begin, begin + 6);
+                    *count = 1;
+                    return S_OK;
+                };
+                auto result = sink->OnEndEdit(f.c, 99, record);
+                record->Release();
+                expect(result == S_OK);
+            };
+            expect(confirmVoice(f) && delivered == 1 && (whole || ranges == 2));
+            expect(TextServiceTestAccess::canUndoSpeech(f.s));
+            notifySelection(f.c, false, false);
+            expect(TextServiceTestAccess::canUndoSpeech(f.s));
+            ScriptedKeyboardState modifiers(true, true);
+            BOOL eaten = FALSE;
+            expect(SUCCEEDED(f.s->OnTestKeyDown(f.c, 'Z', 0, &eaten)) && eaten);
+            expect(SUCCEEDED(f.s->OnKeyDown(f.c, 'Z', 0, &eaten)) && eaten);
+            expect(f.c->doc.value == original && f.c->doc.cursor == begin);
+            expect(f.c->doc.textAttempts == 2 && f.c->doc.textWrites == 2);
+            expect(!TextServiceTestAccess::canUndoSpeech(f.s));
+        }
+
+        // Preserve the old sequence as a separate conflict. It reports the
+        // whole document, including the earlier "he", after the lock closed.
+        // An identical rewrite and a delayed wide report look the same here.
+        for (const std::string mode : {"wide", "rewrite", "claimed"}) {
+            Fixture f(true, true);
+            expect(TextServiceTestAccess::stageVoice(f.s, f.c, "speech") && confirmVoice(f));
+            expect(!f.c->writeClient && TextServiceTestAccess::canUndoSpeech(f.s));
+            ScriptedKeyboardState modifiers(true, true);
+            BOOL eaten = FALSE;
+            const bool claimed = mode == "claimed";
+            if (claimed) expect(SUCCEEDED(f.s->OnTestKeyDown(f.c, 'Z', 0, &eaten)) && eaten);
+            if (mode != "wide") f.c->doc.value.replace(0, 8, L"hespeech");
+            f.c->ownWriteSession = true;
+            notifySelection(f.c, true, true);
+            f.c->ownWriteSession = false;
+            notifySelection(f.c, false, false);
+            expect(!TextServiceTestAccess::canUndoSpeech(f.s));
+            if (claimed) {
+                expect(SUCCEEDED(f.s->OnKeyDown(f.c, 'Z', 0, &eaten)) && eaten);
+            } else {
+                expect(SUCCEEDED(f.s->OnTestKeyDown(f.c, 'Z', 0, &eaten)) && !eaten);
+            }
+            expect(f.c->doc.value == L"hespeech" && f.c->doc.cursor == 8);
+            expect(f.c->doc.textAttempts == 1 && f.c->doc.textWrites == 1);
+        }
     });
 }
 
@@ -586,6 +641,34 @@ static int preparationSuite(){
 }
 
 static int enhancementSuite(){
+ test("reentrant speech requires a distinct attached and readable editor", [] {
+     for (const std::string change : {"same", "private", "unattached", "readonly", "ordinary"}) {
+         Fixture f(true);
+         auto next = std::shared_ptr<Context>(new Context, [](Context* value) { value->Release(); });
+         next->supportsEditSink = change != "unattached";
+         next->documentManager = f.m->document;
+         next->doc.value = L"second";
+         next->doc.cursor = 6;
+         if (change == "private") next->scope = IS_PRIVATE;
+         if (change == "readonly") next->documentStatus.dwDynamicFlags = TS_SD_READONLY;
+         auto* target = change == "same" ? f.c : next.get();
+         bool called = false, accepted = false;
+         int reads = 0;
+         target->doc.onRangeRead = [&](LONG, LONG) { ++reads; };
+         notifySelection(f.c, false, false, false, [&] {
+             called = true;
+             if (target != f.c) {
+                 static_cast<DocumentManager*>(f.m->document)->setTop(target);
+                 f.s->OnSetFocus(f.m->document, f.m->document);
+             }
+             accepted = TextServiceTestAccess::stageVoice(f.s, target, "review");
+         });
+         target->doc.onRangeRead = {};
+         expect(called && accepted == (change == "ordinary") &&
+                (accepted ? reads > 0 : reads == 0) &&
+                !f.c->doc.textAttempts && !next->doc.textAttempts);
+     }
+ });
  test("cancelled worker cannot deliver a completed result",[]{
      auto task=wangshu::PredictionTask::enhance(
          [](const auto& base,const auto&,const auto&,auto&){return base;},{{"word","",0}},"a","");
@@ -664,8 +747,51 @@ static int enhancementSuite(){
      Fixture f;auto work=DelayedModel::start(f);
      f.c->deferred=true;expect(SUCCEEDED(f.choose()));
      work->finish();f.waitPrediction();
+     // The deferred fixture calls DoEditSession directly. Emulate the host's
+     // write lock here and test the missing-lock case independently below.
+     f.c->ownWriteSession=true;
      auto result=f.c->flush();
+     f.c->ownWriteSession=false;
      expect(result.size()==1&&SUCCEEDED(result[0])&&f.c->doc.value==std::wstring(ModelText)+L"是");
+ });
+ test("deferred candidate without write permission cannot read or edit", [] {
+     Fixture f;
+     f.enabled();
+     f.release();
+     expect(f.first() == L"llo");
+     f.c->deferred = true;
+     expect(SUCCEEDED(f.choose()));
+     bool read = false;
+     f.c->doc.onRead = [&] { read = true; };
+     const auto result = f.c->flush();
+     f.c->doc.onRead = {};
+     expect(result.size() == 1 && FAILED(result.front()) && !read &&
+            !f.c->doc.textAttempts && !f.c->doc.selectionAttempts && f.c->doc.value == L"he");
+ });
+ test("applied candidate survives late host changes without retry or caret movement", [] {
+     for (const std::string change : {"focus", "lock", "private", "notice", "readonly", "failed"}) {
+         Fixture f(true);
+         f.enabled();
+         f.release();
+         expect(f.first() == L"llo");
+         auto* saved = f.m->document;
+         auto& doc = f.c->doc;
+         doc.afterWrite = [&] {
+             if (change == "focus") f.m->document = nullptr;
+             if (change == "lock") f.c->lockResult = E_FAIL;
+             if (change == "private") f.c->scope = IS_PRIVATE;
+             if (change == "notice") notifySelection(f.c);
+             if (change == "readonly") f.c->documentStatus.dwDynamicFlags = TS_SD_READONLY;
+             if (change == "failed") doc.writeThenFail = true;
+         };
+         auto* old = f.ui();
+         old->Finalize();
+         old->Finalize();
+         old->Release();
+         f.m->document = saved;
+         expect(doc.value == L"hello" && doc.textAttempts == 1 && doc.textWrites == 1 &&
+                doc.selectionAttempts == 0 && f.c->queued.empty());
+     }
  });
  test("an enhancement that drops a base next word leaves the base display selectable",[]{
      Fixture f;f.builtin();f.text(ModelText);
@@ -2458,7 +2584,10 @@ static int suggestionDuringNoticeSuite(){
             const auto inspected=c->fullReads-reads;
             if(ordinary&&!early)confirm();
             c->deferred=false;
+            // flush() dispatches directly, outside RequestEditSession.
+            c->ownWriteSession=true;
             const auto queued=c->flush();
+            c->ownWriteSession=false;
             const bool ok=status==S_OK&&attempts==1&&during==0&&inspected==0&&
                 c->doc.textAttempts==writes+int(ordinary)&&
                 c->doc.value==(ordinary?L"hello":L"he")&&c->doc.cursor==(ordinary?5:2)&&
@@ -2781,7 +2910,119 @@ static int selectionReadSuite(){
     return failures||objectCount?1:0;
 }
 
+
+// Exercise the real navigation, timer and candidate UI paths. A rejected
+// document must not supply the next chunk or receive any write or caret move.
+static int candidateAccessChecks() {
+    int cases = 0, failures = 0;
+    for (const std::string kind : {"builtin", "phrase", "math"}) {
+        for (bool choose : {false, true}) {
+            auto probe = [&](int slot, const std::string& change) {
+                Fixture f(true);
+                auto* host = f.c;
+                auto& doc = host->doc;
+                std::wstring suffix;
+                if (kind == "builtin") {
+                    f.builtin();
+                    WindowsPersonalTestAccess::english(f.s);
+                    f.text(L"THE WEATH");
+                    suffix = L"ER";
+                } else if (kind == "phrase") {
+                    f.enabled();
+                    suffix = L"llo";
+                } else {
+                    WindowsPersonalTestAccess::math(f.s);
+                    f.text(L"2+2=");
+                    suffix = L"4";
+                }
+                const auto original = doc.value;
+                const auto cursor = doc.cursor;
+                auto publish = [&] {
+                    f.release();
+                    f.waitPrediction();
+                };
+                if (choose) {
+                    publish();
+                    expect(f.m->element && f.first() == suffix);
+                }
+                const bool normal = change == "normal", late = change == "late";
+                int reads = 0, extra = 0, denied = 0;
+                bool fired = false;
+                auto* previous = f.m->document;
+                auto interrupt = [&] {
+                    if (fired || normal) return;
+                    fired = true;
+                    if (change == "readonly") host->documentStatus.dwDynamicFlags = TS_SD_READONLY;
+                    if (change == "loading") host->documentStatus.dwDynamicFlags = TS_SD_LOADING;
+                    if (change == "status") host->statusResult = E_FAIL;
+                    if (change == "partial") host->statusResult = S_FALSE;
+                    if (change == "scope") host->scope = IS_PRIVATE;
+                    if (change == "focus") f.m->document = nullptr;
+                    if (change == "notice") notifySelection(host);
+                    if (change == "lock") host->lockResult = E_FAIL;
+                };
+                host->queryFlags = [&](void** value) -> HRESULT {
+                    *value = nullptr;
+                    if (fired && change == "denied" && !denied) {
+                        ++denied;
+                        return E_ACCESSDENIED;
+                    }
+                    return E_NOINTERFACE;
+                };
+                if (slot == 0) doc.afterDocumentStart = interrupt;
+                if (slot == 5) {
+                    if (choose) host->beforeInsertionQuery = interrupt;
+                    else host->afterRead = interrupt;
+                }
+                doc.onRangeRead = [&](LONG, LONG) {
+                    if (fired) ++extra;
+                    if (++reads == slot) interrupt();
+                };
+                host->deferSynchronous = late;
+                HRESULT result = S_OK;
+                if (choose) result = f.choose();
+                else publish();
+                host->deferSynchronous = false;
+                if (late) interrupt();
+                const auto callbacks = host->flush();
+                f.m->document = previous;
+                host->queryFlags = {};
+                host->afterRead = {};
+                host->beforeInsertionQuery = {};
+                doc.afterDocumentStart = {};
+                doc.onRangeRead = {};
+                const bool published = !choose && f.m->element;
+                const bool applied = choose && doc.value == original + suffix;
+                const bool unchanged = !doc.textWrites && !doc.selectionAttempts &&
+                    doc.value == original && doc.cursor == cursor;
+                const bool positive = (choose ? applied && SUCCEEDED(result) && doc.textWrites == 1 :
+                    published && f.first() == suffix && unchanged);
+                const bool ok = fired != normal && !extra && (normal ? positive && reads == 4 :
+                    unchanged && !published) && (!late || (callbacks.size() == 1 && FAILED(callbacks[0])));
+                ++cases;
+                failures += !ok;
+                std::cout << "kind=" << kind << " choose=" << choose << " slot=" << slot
+                          << " change=" << change << " fired=" << fired << " denied=" << denied
+                          << " reads=" << reads << " extra=" << extra << " published=" << published
+                          << " applied=" << applied << " writes=" << doc.textWrites
+                          << " moves=" << doc.selectionAttempts << " callbacks=" << callbacks.size()
+                          << " ok=" << ok << std::endl;
+            };
+            probe(-1, "normal");
+            if (!choose) probe(-1, "late");
+            for (int slot = 0; slot <= 5; ++slot) {
+                for (const auto* change : {"focus", "readonly", "loading", "status", "partial",
+                                           "denied", "scope", "notice"}) probe(slot, change);
+                if (choose) probe(slot, "lock");
+            }
+        }
+    }
+    std::cout << "cases=" << cases << " failures=" << failures << std::endl;
+    return failures ? 1 : 0;
+}
+
 int main(int argc,char** argv){
+ if(argc==2&&std::string(argv[1])=="--candidate-access")return candidateAccessChecks();
  if(argc==2&&std::string(argv[1])=="--selection-queue")return selectedQueueSuite();
  if(argc==2&&std::string(argv[1])=="--selection-read")return selectionReadSuite();
  if(argc==2&&std::string(argv[1])=="--selected-notices")return selectedNoticeSuite();

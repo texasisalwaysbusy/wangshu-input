@@ -102,6 +102,37 @@ public final class PresentationPolicyChecks {
                 "文件名是二〇二七年六月六日-8日.txt。文件名百分之五-8%.tsv。","preserve ranges inside filenames");
         eq(VoiceNumberFormat.apply("查询参数是二〇二七年六月六日?key=done。下次 sync 定在二〇二七年二月十号?OK, then."),
                 "查询参数是二〇二七年六月六日?key=done。下次 sync 定在2027年2月10号?OK, then.","distinguish query from punctuation");
+        eq(VoiceNumberFormat.apply("每一个袋子里只能装一个杯子。"),"每一个袋子里只能装1个杯子。","distributive and quota");
+        eq(VoiceNumberFormat.apply("上一件退了，现在只补寄一件。"),"上一件退了，现在只补寄1件。","prior item and replacement");
+        eq(VoiceNumberFormat.apply("柜台上一个样品，橱窗里三个。"),"柜台上1个样品，橱窗里3个。","position and counts");
+        eq(VoiceNumberFormat.apply("门前一个花盆，窗边两个。"),"门前1个花盆，窗边2个。","in front of a location");
+        eq(VoiceNumberFormat.apply("目前一个空座，等会儿还能腾出两个。"),"目前1个空座，等会儿还能腾出2个。","current count");
+        eq(VoiceNumberFormat.apply("还剩下一个半小时。"),"还剩下1个半小时。","remaining duration");
+        eq(VoiceNumberFormat.apply("吃完饭后一个小时再来找我"),"吃完饭后1个小时再来找我","elapsed time");
+        eq(VoiceNumberFormat.apply("一个接一个进来，屋里还剩下一个空位。"),"一个接一个进来，屋里还剩下1个空位。","linked classifiers");
+        eq(VoiceNumberFormat.apply("一件一件地核对，剩下一件。"),"一件一件地核对，剩下1件。","repeated classifiers");
+        eq(VoiceNumberFormat.apply("下一个窗口只剩下一个号。"),"下一个窗口只剩下1个号。","next and remaining");
+        eq(VoiceNumberFormat.apply("每十一个，核实。"),"每11个，核实。","keep eleven intact");
+        eq(VoiceNumberFormat.apply("每 一件都检查，另加一件。"),"每 一件都检查，另加1件。","classifier after a space");
+        eq(VoiceNumberFormat.apply("一个也别落下。"),"一个也别落下。","negative idiom");
+        eq(VoiceNumberFormat.apply("红色的一个，蓝色的两个，共计三个。"),"红色的1个，蓝色的2个，共计3个。","classifier boundary 1");
+        eq(VoiceNumberFormat.apply("限开一个个人账户、两个企业账户。"),"限开1个个人账户、2个企业账户。","classifier boundary 2");
+        eq(VoiceNumberFormat.apply("仓库里破损的一件，合格的五件，共六件。"),"仓库里破损的1件，合格的5件，共6件。","classifier boundary 3");
+        eq(VoiceNumberFormat.apply("每人可领一个个性徽章和两个普通徽章。"),"每人可领1个个性徽章和2个普通徽章。","classifier boundary 4");
+        eq(VoiceNumberFormat.apply("这一个个孩子笑得多开心。"),"这一个个孩子笑得多开心。","classifier boundary 5");
+        eq(VoiceNumberFormat.apply("同一个人只能领取一个名额。"),"同一个人只能领取1个名额。","classifier boundary 6");
+        eq(VoiceNumberFormat.apply("展厅只剩下一个座位。"),"展厅只剩下1个座位。","classifier boundary 7");
+        eq(VoiceNumberFormat.apply("每一个名额都要核对。"),"每一个名额都要核对。","classifier boundary 8");
+        eq(VoiceNumberFormat.apply("这一件比上一件便宜。"),"这一件比上一件便宜。","classifier boundary 9");
+        eq(VoiceNumberFormat.apply("一个个地检查，发现一件次品。"),"一个个地检查，发现1件次品。","classifier boundary 10");
+        eq(VoiceNumberFormat.apply("库里还缺一件件号以甲开头的备件。"),"库里还缺1件件号以甲开头的备件。","count or verb 1");
+        eq(VoiceNumberFormat.apply("核对下来，只有一件件数标错的快递。"),"核对下来，只有1件件数标错的快递。","count or verb 2");
+        eq(VoiceNumberFormat.apply("工人把包裹一件件数清，发现还差一件。"),"工人把包裹一件件数清，发现还差1件。","count or verb 3");
+        eq(VoiceNumberFormat.apply("请把衣服一件件数完。"),"请把衣服一件件数完。","count or verb 4");
+        eq(VoiceNumberFormat.apply("把清单上的物品一件件数。"),"把清单上的物品一件件数。","count or verb 5");
+        eq(VoiceNumberFormat.apply("只寄出一件件号有误的包裹。"),"只寄出1件件号有误的包裹。","count or verb 6");
+        eq(VoiceNumberFormat.apply("逐一检查，只发现一件件数不符的货物。"),"逐一检查，只发现1件件数不符的货物。","count or verb 7");
+        eq(VoiceNumberFormat.apply("货架上有十一件件号相同的产品。"),"货架上有11件件号相同的产品。","count or verb 8");
         String ambiguous="一点点，下午三点五分，一百二个，一万二个，二〇二三年二月二十九日，编号为零九号，型号A三米，001个";
         eq(VoiceNumberFormat.apply(ambiguous),ambiguous,"preserve time, shorthand, invalid dates and ambiguous identifiers");
         eq(VoiceNumberFormat.apply("他说等一等。已经看过了吗？"),"他说等一等。已经看过了吗？",

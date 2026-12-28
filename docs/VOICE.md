@@ -29,3 +29,7 @@ The current development candidate displays live text from the bundled recognizer
 仓库保留本地识别子进程与系统 SAPI 的开发实现。真实 Windows TSF、注册和麦克风尚未验收。本说明不声称 Windows 语音包已经发布或可日用；只有实际发布说明列出的附件才是交付物。
 
 The repository retains development implementations for a local recognition subprocess and system SAPI. Real Windows TSF, registration and microphone acceptance are incomplete. This note does not claim a Windows speech package has been released or is ready for daily use. Only assets actually listed and attached to a release are deliverables.
+
+只有确认未安装可选 voice 目录且未发现散放的模型目录、配套运行库或 voice-x86 时，才尝试系统中文听写。单独随基础包提供的助手不表示已安装语音包。目录不完整、文件为空、架构不支持或目录状态无法判断时，停止本次启动。请核对配套清单并在实际语音目录做模型预检。界面将准备、录音和系统中文听写分开显示。
+
+System Chinese dictation is attempted only when the optional voice directory is absent and the adjacent models directory, companion libraries and voice-x86 are also absent. The standalone helper in the base package does not count as an installed pack. Incomplete layouts, empty components, unsupported architectures or indeterminate directories stop startup. Check the companion manifest and test the model in the actual speech directory. Preparation, recording and system Chinese dictation have separate labels.

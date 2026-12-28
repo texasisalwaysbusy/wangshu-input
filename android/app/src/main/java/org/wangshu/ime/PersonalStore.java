@@ -88,7 +88,12 @@ final class PersonalStore {
     static byte[] read(InputStream stream)throws IOException {
         if(stream==null)throw new IOException("无法读取文件");
         ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] block=new byte[8192];int n;
-        while((n=stream.read(block))!=-1){if(out.size()+n>MAX_BYTES)throw new IOException("文件超过 1 MiB 限制");out.write(block,0,n);}return out.toByteArray();
+        while ((n = stream.read(block)) != -1) {
+            if (n <= 0 || n > block.length) throw new IOException("文件提供方返回了无效的读取长度");
+            if (n > MAX_BYTES - out.size()) throw new IOException("文件超过 1 MiB 限制");
+            out.write(block, 0, n);
+        }
+        return out.toByteArray();
     }
     static String text(String value,int limit,boolean multiline)throws IOException {
         if(value==null||value.trim().isEmpty()||value.codePointCount(0,value.length())>limit)throw new IOException("内容为空或超过长度限制");
@@ -350,16 +355,31 @@ final class PersonalStore {
             throw new IOException("个人数据包含不完整的 Unicode 字符",e);
         }
     }
-    private void save(JSONObject next)throws IOException {
+    private void save(JSONObject next) throws IOException {
         ensureReadable();
         try(PersonalRecoveryFiles.Lock ignored=PersonalRecoveryFiles.lock(path)){
             ensureReadable();
             saveLocked(next);
         }
     }
-    private void saveLocked(JSONObject next)throws IOException {
+    // Edits and merges may leave all collections unchanged. Only a canonical
+    // primary can take this shortcut. A legacy backup is a recovery input.
+    private boolean cleanSaveTarget() {
+        return java.nio.file.Files.notExists(new File(path + ".bak").toPath(),
+                    java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                && java.nio.file.Files.notExists(pendingMarker.toPath(),
+                    java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                && !hasStage();
+    }
+
+    private void saveLocked(JSONObject next) throws IOException {
         JSONObject checked=parse(bytes(next));byte[] payload=bytes(checked);FileOutputStream out=null;boolean reserved=false,started=false,finishInvoked=false;
         try{
+            // Compare the exact persisted bytes under the writer lock. A stale
+            // or noncanonical file must still pass through the normal checks.
+            if (Arrays.equals(payload, bytes(data)) && cleanSaveTarget()
+                    && Arrays.equals(payload, PersonalRecoveryFiles.readForExport(path))
+                    && cleanSaveTarget()) return;
             // The durable marker fails closed if the write stops before confirmation.
             if(!pendingMarker.createNewFile())throw new UnconfirmedSaveException();reserved=true;
             try(FileOutputStream marker=new FileOutputStream(pendingMarker)){marker.write(1);marker.getFD().sync();}
@@ -463,11 +483,14 @@ final class PersonalStore {
             return parse(bytes(merged));
         }catch(JSONException e){throw new IOException("无法合并文件",e);}
     }
-    synchronized void merge(JSONObject incoming)throws IOException {save(previewMerge(incoming));}
+    synchronized void merge(JSONObject incoming) throws IOException {
+        save(previewMerge(incoming));
+    }
     static final class ImportPreview {
         private final PersonalStore owner;
         private final long revision;
         private final byte[] payload;
+        private boolean confirmed;
         final int wordCount,phraseCount,favoriteCount,addedWords,addedPhrases,addedFavorites;
 
         private ImportPreview(PersonalStore owner,long revision,JSONObject merged)throws JSONException,IOException {
@@ -486,9 +509,13 @@ final class PersonalStore {
         try{return new ImportPreview(this,revision,previewMerge(incoming));}
         catch(JSONException invalid){throw new IOException("导入预览未完成",invalid);}
     }
-    synchronized void confirmImport(ImportPreview preview)throws IOException {
-        if(preview==null||preview.owner!=this||preview.revision!=revision)throw new StaleDataException();
+    synchronized void confirmImport(ImportPreview preview) throws IOException {
+        if (preview == null || preview.owner != this || preview.confirmed || preview.revision != revision)
+            throw new StaleDataException();
         save(parse(preview.payload));
+        // A successful no-op consumes its own preview without invalidating
+        // unrelated exports or other views of the unchanged data.
+        preview.confirmed = true;
     }
     static final class ExactPreview {
         private final PersonalStore owner;

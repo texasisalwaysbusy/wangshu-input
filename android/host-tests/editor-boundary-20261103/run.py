@@ -28,6 +28,20 @@ for lifecycle in ('onStartInput', 'onFinishInput', 'onWindowHidden', 'onDestroy'
 editor_source=args.editor_source.resolve() if args.editor_source else src/'EditorActions.java'
 editor_copy=out/'production/EditorActions.java';editor_copy.parent.mkdir();editor_copy.write_bytes(editor_source.read_bytes())
 stubs={
+'android/os/Build.java':'''package android.os;
+public final class Build {public static final class VERSION {public static int SDK_INT=36;}}''',
+'android/view/inputmethod/SurroundingText.java':'''package android.view.inputmethod;
+public final class SurroundingText {
+    final CharSequence text;
+    final int start, end, offset;
+    public SurroundingText(CharSequence text, int start, int end, int offset) {
+        this.text=text; this.start=start; this.end=end; this.offset=offset;
+    }
+    public CharSequence getText(){return text;}
+    public int getSelectionStart(){return start;}
+    public int getSelectionEnd(){return end;}
+    public int getOffset(){return offset;}
+}''',
 'android/icu/text/BreakIterator.java':r'''package android.icu.text;import java.util.*;import java.util.regex.*;public final class BreakIterator {public static final int DONE=-1;private final ArrayList<Integer> points=new ArrayList<>();public static BreakIterator getCharacterInstance(Locale l){return new BreakIterator();}public void setText(String s){points.clear();points.add(0);Matcher m=Pattern.compile("\\X").matcher(s);while(m.find())points.add(m.end());}public boolean isBoundary(int p){return points.contains(p);}public int preceding(int p){int result=DONE;for(int x:points){if(x>=p)break;result=x;}return result;}public int following(int p){for(int x:points)if(x>p)return x;return DONE;}}''',
 'android/os/Looper.java':'''package android.os;public final class Looper {private static final Looper MAIN=new Looper();private static final Thread OWNER=Thread.currentThread();public static Looper getMainLooper(){return MAIN;}public static Looper myLooper(){return Thread.currentThread()==OWNER?MAIN:null;}}''',
 'android/os/SystemClock.java':'''package android.os;public final class SystemClock {public static long uptimeMillis(){return 1;}}''',
@@ -47,9 +61,9 @@ stubs={
   return value.substring(0,offset);
  }
 }''',
-'android/view/inputmethod/InputConnection.java':'''package android.view.inputmethod;import android.view.KeyEvent;public interface InputConnection {int GET_TEXT_WITH_STYLES=1;default ExtractedText getExtractedText(ExtractedTextRequest r,int f){return null;}default CharSequence getSelectedText(int f){return null;}default CharSequence getTextBeforeCursor(int n,int f){return null;}default CharSequence getTextAfterCursor(int n,int f){return null;}default boolean setSelection(int s,int e){return false;}default boolean commitText(CharSequence v,int p){return false;}default boolean deleteSurroundingText(int b,int a){return false;}default boolean sendKeyEvent(KeyEvent e){return false;}default boolean performContextMenuAction(int id){return false;}default boolean finishComposingText(){return false;}default boolean beginBatchEdit(){return false;}default boolean endBatchEdit(){return false;}}''',
+'android/view/inputmethod/InputConnection.java':'''package android.view.inputmethod;import android.view.KeyEvent;public interface InputConnection {int GET_TEXT_WITH_STYLES=1;default SurroundingText getSurroundingText(int left,int right,int flags){return null;}default ExtractedText getExtractedText(ExtractedTextRequest r,int f){return null;}default CharSequence getSelectedText(int f){return null;}default CharSequence getTextBeforeCursor(int n,int f){return null;}default CharSequence getTextAfterCursor(int n,int f){return null;}default boolean setSelection(int s,int e){return false;}default boolean commitText(CharSequence v,int p){return false;}default boolean deleteSurroundingText(int b,int a){return false;}default boolean deleteSurroundingTextInCodePoints(int b,int a){return false;}default boolean sendKeyEvent(KeyEvent e){return false;}default boolean performContextMenuAction(int id){return false;}default boolean finishComposingText(){return false;}default boolean beginBatchEdit(){return false;}default boolean endBatchEdit(){return false;}}''',
 'android/R.java':'''package android;public final class R {public static final class id {public static final int selectAll=1,copy=2,cut=3,paste=4;}}''',
-'org/wangshu/ime/WangshuIme.java':'''package org.wangshu.ime;import android.view.inputmethod.InputConnection;final class WangshuIme {InputConnection connection;int inputSession=1;Runnable onConnection;ACCESSORjava.util.function.BooleanSupplier editorFieldGuard(){return ()->true;}InputConnection getCurrentInputConnection(){InputConnection old=connection;if(onConnection!=null){Runnable r=onConnection;onConnection=null;r.run();}return old;}}'''
+'org/wangshu/ime/WangshuIme.java':'''package org.wangshu.ime;import android.view.inputmethod.InputConnection;final class WangshuIme {InputConnection connection;int inputSession=1;Runnable onConnection;ACCESSOR boolean restricted;public boolean privateInput(){return restricted;}java.util.function.BooleanSupplier editorFieldGuard(){return ()->true;}InputConnection getCurrentInputConnection(){InputConnection old=connection;if(onConnection!=null){Runnable r=onConnection;onConnection=null;r.run();}return old;}}'''
 }
 files=[]
 stubs['org/wangshu/ime/WangshuIme.java']=stubs['org/wangshu/ime/WangshuIme.java'].replace('ACCESSOR',accessor)

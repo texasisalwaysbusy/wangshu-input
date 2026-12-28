@@ -29,7 +29,12 @@ public final class PanelCallbackChecks {
         final InputConnection owner;
         final int session;
         final String raw="";
-        TextWrite(PanelCallbackChecks host){owner=host.getCurrentInputConnection();session=host.inputSession;}
+        final long position;
+        TextWrite(PanelCallbackChecks host) {
+            position = host.preeditSelection.writeRevision();
+            session = host.inputSession;
+            owner = host.getCurrentInputConnection();
+        }
     }
     static class PhraseAssociation {void textEdited(){}}
     static class Button {
@@ -57,7 +62,20 @@ public final class PanelCallbackChecks {
     boolean textWriteCurrent(TextWrite bound,String raw){return bound.owner==editor&&bound.session==inputSession&&raw.isEmpty();}
     boolean hostReportsComposing(){throw new AssertionError("symbol must not inspect composition");}
     boolean textWriteFields(TextWrite action,String raw){return action.session==inputSession&&raw.isEmpty();}
-    boolean prepareTextWrite(TextWrite bound,boolean invalidate){if(invalidate)beforeCaret.invalidate();return textWriteCurrent(bound,bound.raw);}
+    // Isolate view callbacks from the platform's position query.
+    final class PositionCheck {
+        boolean confirmed = true;
+        boolean confirmPosition(InputConnection owner) {
+            return confirmed && owner == editor;
+        }
+    }
+    final PositionCheck cursorWatch = new PositionCheck();
+    Runnable prepareHook;
+    boolean prepareTextWrite(TextWrite bound,boolean invalidate){
+        Runnable hook = prepareHook;
+        prepareHook = null;
+        if (hook != null) hook.run();
+        if(invalidate)beforeCaret.invalidate();return textWriteCurrent(bound,bound.raw);}
     boolean insertEditorText(InputConnection owner,String value){if(owner!=editor)return false;commits++;committed=value;return true;}
     SplitSelection.Snapshot connectionSnapshot(InputConnection owner,boolean text){throw new AssertionError("symbol must not read a snapshot");}
     boolean sameVoiceSnapshot(SplitSelection.Snapshot first,SplitSelection.Snapshot second){return first==second;}
@@ -81,6 +99,20 @@ public final class PanelCallbackChecks {
         HorizontalScrollView noSelection=new HorizontalScrollView();fixture(noSelection).revealSymbolTab(noSelection,null,1,1);check(noSelection.listener==null,"no selected tab registers nothing");
     }
     static void choose(){
+        PanelCallbackChecks uncertain = new PanelCallbackChecks();
+        uncertain.cursorWatch.confirmed = false;
+        uncertain.symbolButton("_","underline",true,1,1,uncertain.editor).press();
+        check(uncertain.commits == 0,"a conflicting position blocks symbol insertion");
+        uncertain.cursorWatch.confirmed = true;
+        uncertain.symbolButton("_","underline",true,1,1,uncertain.editor).press();
+        check(uncertain.commits == 1,"fresh input after position recovery");
+        PanelCallbackChecks moved = new PanelCallbackChecks();
+        moved.preeditSelection.reset(6,6);
+        moved.prepareHook = () -> moved.preeditSelection.externalMove(6,6,2,5,true);
+        moved.symbolButton("_","underline",true,1,1,moved.editor).press();
+        check(moved.prepareHook == null && moved.commits == 0,"selection changed during symbol preparation");
+        moved.symbolButton("_","underline",true,1,1,moved.editor).press();
+        check(moved.commits == 1 && "_".equals(moved.committed),"next explicit symbol press is independent");
         for(String payload:new String[]{"_","\\","\"","，","α"}){PanelCallbackChecks h=new PanelCallbackChecks();h.symbolButton(payload,"name",true,1,1,h.editor).press();check(h.commits==1&&h.committed==payload,"exact one unchanged payload "+payload);check(h.cancellations==1&&h.invalidations==1&&h.holdCancellations==1,"current symbol keeps cancellation semantics once");}
         for(int stale=0;stale<8;stale++){
             PanelCallbackChecks h=new PanelCallbackChecks();InputConnection owner=h.editor;

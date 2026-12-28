@@ -51,9 +51,69 @@ public:
     std::string text,error;
     ~VoiceProcess(){cancel();close(process);}
     VoiceProcess()=default;VoiceProcess(const VoiceProcess&)=delete;VoiceProcess& operator=(const VoiceProcess&)=delete;
-    static bool hasModel(const std::filesystem::path& base) {
-        std::error_code fileError;
-        return std::filesystem::is_regular_file(helperDirectory(base) / L"models" / L"tokens.txt", fileError);
+    enum class Pack { Absent, Present, Incomplete, Unavailable, Unsupported };
+
+    // Startup checks only the expected local layout. The helper verifies
+    // the model digests and loads the runtime before opening the microphone.
+    static Pack inspectPack(const std::filesystem::path& base) noexcept {
+        try {
+            if (!base.is_absolute()) return Pack::Unavailable;
+            SYSTEM_INFO native{};
+            GetNativeSystemInfo(&native);
+            if (native.wProcessorArchitecture != PROCESSOR_ARCHITECTURE_INTEL &&
+                    native.wProcessorArchitecture != PROCESSOR_ARCHITECTURE_AMD64)
+                return Pack::Unsupported;
+
+            auto entry = [](const std::filesystem::path& path, bool directory) {
+                WIN32_FILE_ATTRIBUTE_DATA info{};
+                if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info))
+                    return GetLastError() == ERROR_FILE_NOT_FOUND ? Pack::Absent : Pack::Unavailable;
+                const auto flags = info.dwFileAttributes;
+                if (flags & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_DEVICE))
+                    return Pack::Unavailable;
+                if (((flags & FILE_ATTRIBUTE_DIRECTORY) != 0) != directory)
+                    return Pack::Incomplete;
+                if (!directory && !info.nFileSizeHigh && !info.nFileSizeLow)
+                    return Pack::Incomplete;
+                return Pack::Present;
+            };
+            if (entry(base.parent_path(), true) != Pack::Present) return Pack::Unavailable;
+            const auto root = entry(base, true);
+            if (root == Pack::Absent) {
+                // The base archive includes a helper in its root. The runtime
+                // and model directories, however, belong inside voice/.
+                for (auto name : {L"models", L"voice-x86", L"sherpa-onnx-c-api.dll", L"onnxruntime.dll"}) {
+                    const auto sibling = entry(base.parent_path() / name, false);
+                    if (sibling == Pack::Unavailable) return Pack::Unavailable;
+                    if (sibling != Pack::Absent) return Pack::Incomplete;
+                }
+                return Pack::Absent;
+            }
+            if (root != Pack::Present) return root;
+            const auto folder = helperDirectory(base);
+            auto required = [&](const std::filesystem::path& path, bool directory = false) {
+                const auto state = entry(path, directory);
+                return state == Pack::Absent ? Pack::Incomplete : state;
+            };
+            if (folder != base) {
+                const auto state = required(folder, true);
+                if (state != Pack::Present) return state;
+            }
+            const auto models = folder / L"models";
+            const auto state = required(models, true);
+            if (state != Pack::Present) return state;
+            for (auto name : {L"wangshu-voice-helper.exe", L"sherpa-onnx-c-api.dll", L"onnxruntime.dll"}) {
+                const auto item = required(folder / name);
+                if (item != Pack::Present) return item;
+            }
+            for (auto name : {L"encoder.onnx", L"decoder.onnx", L"joiner.onnx", L"tokens.txt"}) {
+                const auto item = required(models / name);
+                if (item != Pack::Present) return item;
+            }
+            return Pack::Present;
+        } catch (...) {
+            return Pack::Unavailable;
+        }
     }
     DWORD processId()const{return process?GetProcessId(process):0;}
     bool active()const{return state==Starting||state==Recording||state==Finishing||state==WaitingForExit;}

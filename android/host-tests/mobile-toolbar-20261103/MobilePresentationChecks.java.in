@@ -5,6 +5,23 @@ import java.util.*;
 /** Production bodies/fragments are inserted by run.py; Android views are fakes. */
 public final class MobilePresentationChecks {
     KeyTarget activeKeyTarget;
+    long voiceReviewRevision, voiceEditEpoch;
+    boolean voiceCommitInFlight;
+    Object voiceCommitOwner;
+    static class VoiceUndo {
+        boolean belongsTo(Object editor, long session) { return false; }
+    }
+    VoiceUndo voiceUndo, checkingVoiceUndo;
+    void clearVoiceUndo() { voiceUndo = null; }
+    int reviewSession = -1;
+    Object reviewConnection;
+    String voiceReview;
+    void cancelVoice() {
+        voiceReviewRevision++;
+        reviewSession = -1;
+        reviewConnection = null;
+        voiceReview = null;
+    }
     static class Node {
         final List<Node> children=new ArrayList<>();
         String text="",description="",tooltip="",skin="";
@@ -79,6 +96,7 @@ public final class MobilePresentationChecks {
     String candidateInput;
     boolean privateInput(){return privateField;}
     int inputSession;long emojiViewGeneration;Object inputOwner=new Object();Runnable onConnection,onCancel,onHold;
+    final PreeditSelection preeditSelection = new PreeditSelection();
     int cancelCount,holdCount;
     Object getCurrentInputConnection(){
         Object value=inputOwner;
@@ -119,7 +137,7 @@ public final class MobilePresentationChecks {
     boolean isInputViewShown(){return shown;}
     void setToolIcon(ImageButton b,ToolbarIcon.Kind icon){b.icon=icon;}
     private static void staleKeys() {
-        for(int path=0;path<3;path++) for(int condition=0;condition<13;condition++){
+        for(int path=0;path<3;path++) for(int condition=0;condition<14;condition++){
             final int c=condition;
             final int kind=path;
             test("ownership "+kind+" condition "+c,()->{
@@ -146,6 +164,10 @@ public final class MobilePresentationChecks {
                     case 10 -> f.onCancel=()->f.inputSession++;
                     case 11 -> f.onHold=()->f.inputOwner=new Object();
                     case 12 -> f.onConnection=()->f.emojiViewGeneration++;
+                    case 13 -> {
+                        f.preeditSelection.reset(6, 6);
+                        f.onHold = () -> f.preeditSelection.externalMove(6, 6, 2, 5, true);
+                    }
                 }
                 tap.press();
                 boolean fired=kind==2?f.english:f.buffer.toString().equals("a");

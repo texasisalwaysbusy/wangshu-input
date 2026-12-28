@@ -35,3 +35,28 @@ struct ITfCandidateListUIElementBehavior : public ITfCandidateListUIElement {
 };
 inline constexpr IID IID_ITfCandidateListUIElementBehavior={0x85fad185,0x58ce,0x497a,{0x94,0x60,0x35,0x53,0x66,0xb6,0x4b,0x9a}};
 #endif
+
+// Public desktop TSF ABI, omitted by the project's MinGW headers.
+// https://github.com/microsoft/win32metadata/blob/main/generation/WinSDK/RecompiledIdlHeaders/um/msctf.h
+#ifndef __ITfEditTransactionSink_INTERFACE_DEFINED__
+#define __ITfEditTransactionSink_INTERFACE_DEFINED__
+struct ITfEditTransactionSink : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE OnStartEditTransaction(ITfContext*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE OnEndEditTransaction(ITfContext*) = 0;
+};
+inline constexpr IID IID_ITfEditTransactionSink = {
+    0x708fbf70, 0xb520, 0x416b, {0xb0, 0x6c, 0x2c, 0x41, 0xab, 0x44, 0xf8, 0xba}
+};
+#endif
+
+// Public desktop TSF ABI. The bundled MinGW headers omit this interface.
+// https://github.com/microsoft/win32metadata/blob/main/generation/WinSDK/RecompiledIdlHeaders/um/msctf.h
+#ifndef __ITfStatusSink_INTERFACE_DEFINED__
+#define __ITfStatusSink_INTERFACE_DEFINED__
+struct ITfStatusSink : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE OnStatusChange(ITfContext*, DWORD) = 0;
+};
+inline constexpr IID IID_ITfStatusSink = {
+    0x6b7d8d73, 0xb267, 0x4f69, {0xb3, 0x2e, 0x1c, 0xa3, 0x21, 0xce, 0x4f, 0x45}
+};
+#endif

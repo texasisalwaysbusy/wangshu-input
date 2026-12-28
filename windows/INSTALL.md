@@ -32,6 +32,8 @@ Installation scripts change the project's COM/TSF registration state. Source ava
 
 ## 本地语音文件预检
 
+只有确认未安装可选 voice 目录且未发现散放的模型目录、配套运行库或 voice-x86 时，才尝试系统中文听写。单独随基础包提供的助手不表示已安装语音包。目录不完整、文件为空、架构不支持或目录状态无法判断时，停止本次启动。请核对配套清单并在实际语音目录做模型预检。界面将准备、录音和系统中文听写分开显示。
+
 先核对原 ZIP 和解包文件。使用配套语音清单，将 `sherpa-onnx-c-api.dll` 和 `onnxruntime.dll` 放在 `wangshu-voice-helper.exe` 同层，把 `encoder.onnx`、`decoder.onnx`、`joiner.onnx` 和 `tokens.txt` 放入同层的 `models` 子目录。在该目录运行 `wangshu-voice-helper.exe --check-model`，成功时输出 `MODEL READY`。该命令按正常启动规则加载模型和 CPU 运行库，无需麦克风或输入法注册。可再用 `wangshu-voice-helper.exe --wav-preview <合成或公开 WAV 的路径>` 验证文件识别。
 
 基础包中的语音助手为 x64。在 x64 Windows 上，两种位数的应用均从 TSF DLL 旁的 `voice` 目录使用 x64 助手。原生 32 位 Windows 的可选语音配套应置于 `voice\voice-x86`，把 32 位 `wangshu-voice-helper.exe`、匹配的运行库和 `models` 按同样的相对位置放置。可用 `python tools/build_windows_personal.py --voice-helper-only --voice-helper-architecture x86 --cxx-x86 <已有编译器> --output <新目录>` 单独构建助手。该目录须单独核对配套哈希并运行 `--check-model`。当前基础包仍独立交付，原生 32 位系统和宿主待验。预检通过后保留整套原 ZIP、配套语音清单和上一版本目录供升级回退。
@@ -45,6 +47,8 @@ Before approved registration or upgrade, record the default input method and the
 Before uninstalling, confirm the registered DLL path for each architecture. The new DLL checks its registered path and stops on an unresolved or changed owner. Use the registered path as written. Retain previous packages for recovery, and run installation, removal and recovery one at a time. Older uninstallers may lack this check.
 
 ## Local speech file preflight
+
+System Chinese dictation is attempted only when the optional voice directory is absent and the adjacent models directory, companion libraries and voice-x86 are also absent. The standalone helper in the base package does not count as an installed pack. Incomplete layouts, empty components, unsupported architectures or indeterminate directories stop startup. Check the companion manifest and test the model in the actual speech directory. Preparation, recording and system Chinese dictation have separate labels.
 
 Verify the original ZIP and its extracted files first. Follow the matching speech manifest to place `sherpa-onnx-c-api.dll` and `onnxruntime.dll` beside `wangshu-voice-helper.exe`. Put `encoder.onnx`, `decoder.onnx`, `joiner.onnx`, and `tokens.txt` in the `models` subdirectory. Run `wangshu-voice-helper.exe --check-model` and look for `MODEL READY`. This loads the production model and CPU runtime without microphone access or IME registration. To test file recognition, use `wangshu-voice-helper.exe --wav-preview <path to a synthetic or public WAV>`.
 
