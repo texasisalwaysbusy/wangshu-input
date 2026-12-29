@@ -69,6 +69,38 @@ Receipts bind the runner and the receipt-verifier implementation to their
 current hashes. The compiler executable is not required again: its recorded
 identity is checked for consistency, not independently rerun or rehashed.
 
+### Isolation and deferred edits
+
+On native Windows the Python builder defines `WANGSHU_ISOLATED_TSF_HOST` for
+the TSF editing, personal TSF and association test executables only. The tests
+use real COM methods on a simulated store and message-only windows. Modifier
+state comes from the test thread. The fixture suppresses desktop UI, OS
+clipboard, recognizer activation, process launch and registration writes.
+The production DLL, settings UI and voice helper do not use this adapter.
+A passing run covers the mock text store. Keep desktop integration, registration
+and microphone results separate.
+
+The additional regression in `tests/windows_status_epoch_test.cpp` covers a
+typed first letter, keyboard and queued UI choices, and two paths for confirming
+a speech preview. It checks transient status changes, stale or incomplete
+lookups, lock entry, status changes after a write and a fresh retry. To build
+it separately, use the command for `tsf-edit-test.exe` from the same builder's
+`--tests --describe-commands` output. Retain the isolation define, compiler,
+native sources and link options. Replace the test translation unit with
+`tests/windows_status_epoch_test.cpp` and use a fresh output path outside
+the attested test directory. Put the same project's four dictionary files in
+an adjacent `data` directory. Use a fresh working directory and a synthetic
+profile with APPDATA, LOCALAPPDATA, TEMP and TMP redirected there. The
+executable takes no arguments. Require zero exit status and
+`Status checks 51 failures 0`. This extra regression is separate from the
+six-suite receipt.
+
+An observed document transition invalidates old input. An application that
+changes its state silently after returning the last valid range or permission
+reply is a separate failure class. Retain late and absent notification results
+from `windows/batch_delete_tsf_test.cpp` alongside the ordinary regressions.
+They remain a release blocker when an old action can still modify text.
+
 ## Binary development package
 
 ```text

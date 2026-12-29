@@ -1,21 +1,35 @@
 // Executes production TSF editing code against a text-store fixture, not a replacement IME.
 // A synthetic key must see its scripted modifiers throughout dispatch.
-// Keep normal Windows queries outside a ScriptedKeyboardState scope.
+// Isolated checks use neutral modifier keys outside the scripted scope.
 #define UNICODE
 #define _UNICODE
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <cstring>
+#ifdef WANGSHU_ISOLATED_TSF_HOST
+#include "tsf_synthetic_host.h"
+#endif
 namespace tsf_fixture {
 static thread_local const BYTE* scriptedKeys=nullptr;
 static SHORT keyState(int key) {
+#ifdef WANGSHU_ISOLATED_TSF_HOST
+    if (!scriptedKeys) return 0;
+#else
     if (!scriptedKeys) return ::GetKeyState(key);
+#endif
     if (key<0 || key>255) return 0;
     const BYTE value=scriptedKeys[key];
     return static_cast<SHORT>(((value & 0x80u)<<8) | (value & 1u));
 }
 static BOOL keyboardState(BYTE* values) {
+#ifdef WANGSHU_ISOLATED_TSF_HOST
+    if (!scriptedKeys) {
+        std::memset(values, 0, 256);
+        return TRUE;
+    }
+#else
     if (!scriptedKeys) return ::GetKeyboardState(values);
+#endif
     std::memcpy(values,scriptedKeys,256);
     return TRUE;
 }
@@ -257,7 +271,7 @@ public:
         return S_OK;
     }
     std::optional<TfClientId> writeClient;
-    std::function<void()> beforeWriteUnlock, afterWriteUnlock;
+    std::function<void()> beforeWriteSession, beforeWriteUnlock, afterWriteUnlock;
     HRESULT lockResult=S_OK;
     std::function<void()> onLockQuery;
     HRESULT STDMETHODCALLTYPE InWriteSession(TfClientId id, BOOL* own) override {
@@ -322,6 +336,7 @@ public:
             if((flags&TF_ES_READWRITE)==TF_ES_READWRITE)writeClient=id;
             const bool writing = (flags & TF_ES_READWRITE) == TF_ES_READWRITE;
             if (writing && supportsTransactions) boundary(true);
+            if (writing && beforeWriteSession) std::exchange(beforeWriteSession, {})();
             *result=edit->DoEditSession(99);
             if (writing && beforeWriteUnlock) std::exchange(beforeWriteUnlock, {})();
             if (writing && supportsTransactions) boundary(false);
@@ -449,7 +464,9 @@ struct TextServiceTestAccess {
 static int checks=0;
 static void check(bool ok,const char* label){if(!ok)throw std::runtime_error(label);checks++;std::cout<<"PASS "<<label<<std::endl;}
 class ScriptedKeyboardState {
+#ifndef WANGSHU_ISOLATED_TSF_HOST
     BYTE previous[256]{};
+#endif
     BYTE keys[256]{};
     const BYTE* outer=tsf_fixture::scriptedKeys;
 public:
@@ -457,13 +474,17 @@ public:
         if (shift) keys[VK_SHIFT]=0x80;
         if (ctrl) keys[VK_CONTROL]=0x80;
         if (caps) keys[VK_CAPITAL]=1;
+#ifndef WANGSHU_ISOLATED_TSF_HOST
         if (!GetKeyboardState(previous)||!SetKeyboardState(keys))
             throw std::runtime_error("fixture cannot initialize its thread key state");
+#endif
         tsf_fixture::scriptedKeys=keys;
     }
     ~ScriptedKeyboardState(){
         tsf_fixture::scriptedKeys=outer;
+#ifndef WANGSHU_ISOLATED_TSF_HOST
         SetKeyboardState(previous);
+#endif
     }
     ScriptedKeyboardState(const ScriptedKeyboardState&)=delete;
     ScriptedKeyboardState& operator=(const ScriptedKeyboardState&)=delete;

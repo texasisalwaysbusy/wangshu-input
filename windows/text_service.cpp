@@ -228,7 +228,7 @@ class EditSession final:public ITfEditSession {
     HRESULT speechResult = E_ABORT;
     void deliver(HRESULT result);
     HRESULT finishSpeech(HRESULT result);
-    LONG refs=1;TextService* service;ITfContext* context;std::wstring text;bool finish,notify,guarded,executed=false;unsigned long long expectedRevision,voiceGeneration=0,voiceEdits=0;bool speech=false;CandidateProof proof;
+    LONG refs=1;TextService* service;ITfContext* context;std::wstring text;bool finish,notify,guarded,executed=false;unsigned long long expectedRevision,voiceGeneration=0,voiceEdits=0,statusRevision=0;bool speech=false;CandidateProof proof;
 public:
     EditSession(TextService* s,ITfContext* c,std::wstring t,bool f,bool n,unsigned long long revision,const CandidateProof* candidate=nullptr);
     ~EditSession();
@@ -434,6 +434,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     DWORD transactionCookie = TF_INVALID_COOKIE;
     DWORD statusCookie = TF_INVALID_COOKIE;
     unsigned long long batchStatusRevision = 0;
+    unsigned long long rejectedStatusQueries = 0;
     unsigned long long transactionRevision = 0;
     bool lastBoundaryStarted = false;
     unsigned long long textEditBinding=0;
@@ -1262,25 +1263,31 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     }
     enum class StatusCheck { Usual, RequireSuccess };
     bool disabled(ITfContext* c, StatusCheck check=StatusCheck::Usual){
+        const bool rejected = statusDisallowsInput(c, check);
+        if (rejected) ++rejectedStatusQueries;
+        return rejected;
+    }
+    bool statusDisallowsInput(ITfContext* c, StatusCheck check){
         if(!c)return true;
+        const auto observed = batchStatusRevision;
         TF_STATUS status{};
-        const HRESULT result=c->GetStatus(&status);
+        // A failed lookup or a status transition inside the query cannot
+        // establish that a first key, queued click or later edit is writable.
+        if (c->GetStatus(&status) != S_OK || observed != batchStatusRevision ||
+            (status.dwDynamicFlags & (TS_SD_LOADING | TS_SD_READONLY))) return true;
         // Only edits that explicitly enumerate selections may proceed
         // in a host capable of reporting more than one range.
-        if(check==StatusCheck::RequireSuccess &&
-           (result!=S_OK||(status.dwDynamicFlags&TS_SD_LOADING)))return true;
-        if(SUCCEEDED(result)&&((status.dwDynamicFlags&TS_SD_READONLY)||
-           (check==StatusCheck::Usual&&(status.dwStaticFlags&TS_SS_DISJOINTSEL))))return true;
+        if (check == StatusCheck::Usual && (status.dwStaticFlags & TS_SS_DISJOINTSEL)) return true;
         // A store without this interface has no context flags. Once it
         // supplies one, a failed or malformed lookup cannot authorize input.
         ITfCompartmentMgr* flags=nullptr;
         const HRESULT queried=c->QueryInterface(IID_ITfCompartmentMgr,reinterpret_cast<void**>(&flags));
-        if(queried==E_NOINTERFACE&&!flags)return false;
+        if(queried==E_NOINTERFACE&&!flags)return observed != batchStatusRevision;
         if(queried!=S_OK||!flags){drop(flags);return true;}
         const bool blocked=!contextFlagAllows(flags,GUID_COMPARTMENT_KEYBOARD_DISABLED)||
                            !contextFlagAllows(flags,GUID_COMPARTMENT_EMPTYCONTEXT);
         drop(flags);
-        return blocked;
+        return blocked || observed != batchStatusRevision;
     }
     void makeWindow(){
         if(popup||(activationFlags&(TF_TMAE_SECUREMODE|TF_TMAE_UIELEMENTENABLEDONLY)))return;
@@ -3094,12 +3101,15 @@ public:
         const auto local=selectedPreedit;
         const auto stamp=revision,epoch=focusEpoch,voiceEdits=backspaceEditRevision;
         const auto voiceTransaction = transactionRevision;
+        const auto statusAtEntry = batchStatusRevision;
+        bool dispatched = false;
         // TSF host calls can synchronously deliver a focus or composition callback.
         // Never use the service's newer composition to finish an older edit.
         auto* editComposition=composition;
         auto* editContext=composingContext;
         auto sameEdit=[&]{
-            return (!action||currentGesture(action->popupGesture))&&revision==stamp&&
+            return (dispatched || statusAtEntry == batchStatusRevision) &&
+                (!action||currentGesture(action->popupGesture))&&revision==stamp&&
                 focusEpoch==epoch&&selectedPreedit==local&&
                 composingContext==editContext&&composition==editComposition&&
                 (!expectedVoice||(!editNotificationDepth&&voiceEdits==backspaceEditRevision&&
@@ -3248,6 +3258,7 @@ public:
         auto retiredSpeech=std::move(voiceUndo);
         if(retiredSpeech)clearVoiceUndo();
         else ++voiceUndoGeneration; // Undo may already hold the moved record.
+        dispatched = true;
         h=range->SetText(cookie,0,text.c_str(),static_cast<LONG>(text.size()));
         if(!sameEdit()||!currentUppercase()||!sameEdit())return E_ABORT;
         if(SUCCEEDED(h)){
@@ -3256,7 +3267,7 @@ public:
                 if(h!=S_OK||!placeVoiceCaret(c,cookie,range,text,*expectedVoice,stamp,epoch))return E_FAIL;
                 if(!sameEdit())return E_ABORT;
                 selectionPlaced=true;
-            }else{
+            }else if(statusAtEntry == batchStatusRevision){
                 ITfRange* end=nullptr;
                 const auto cloned=range->Clone(&end);
                 wangshu::voice_position::Range endpoint(end);
@@ -3265,7 +3276,7 @@ public:
                     const auto collapsed=end->Collapse(cookie,TF_ANCHOR_END);
                     TF_SELECTION selection{end,{TF_AE_NONE,FALSE}};
                     selectionPlaced=SUCCEEDED(collapsed)&&sameEdit()&&currentUppercase()&&sameEdit()&&
-                        SUCCEEDED(c->SetSelection(cookie,1,&selection));
+                        statusAtEntry==batchStatusRevision&&SUCCEEDED(c->SetSelection(cookie,1,&selection));
                     if(!sameEdit())return E_ABORT;
                     // An applied key is consumed even when later caret confirmation fails.
                     if(!selectionPlaced)try{status=L"文字已写入，编辑器未移动光标，请手动检查位置";}catch(...){}
@@ -3273,7 +3284,7 @@ public:
             }
         }
         if(!sameEdit())return E_ABORT;
-        if(SUCCEEDED(h))captureCaret(c,cookie,range);
+        if(SUCCEEDED(h)&&statusAtEntry==batchStatusRevision)captureCaret(c,cookie,range);
         if(!sameEdit())return E_ABORT;
         if(local&&SUCCEEDED(h))clearSelectedPreedit();
         if(editComposition&&((finish&&SUCCEEDED(h))||(started&&FAILED(h)))){
@@ -3775,8 +3786,13 @@ public:
         // current context can start a fresh composition after that transition.
         leaveCompositionFor(c);
         try{
+            const auto beforeStatus = batchStatusRevision;
+            const auto rejections = rejectedStatusQueries;
             const auto result=keyDownImpl(c,k,l,eat,press);
-            if(claimedReview)*eat=TRUE;
+            // Returning an already claimed letter or space after a rejected
+            // write lock would let it fall through as native application input.
+            if (claimedReview || (press.claimed && (beforeStatus != batchStatusRevision ||
+                                                    rejections != rejectedStatusQueries))) *eat = TRUE;
             return result;
         }
         catch(const std::bad_alloc&){*eat=press.claimed;return E_OUTOFMEMORY;}
@@ -3976,6 +3992,9 @@ public:
         // Notification is evidence of a transition, never a grant. Do not
         // query the host or release the snapshot during a reentrant callback.
         ++batchStatusRevision;
+        // Invalidate outstanding key claims even when the host switches
+        // back to writable before dispatch. A new physical key can retry.
+        ++backspaceEditRevision;
         if (batchDelete && popup) PostMessageW(popup, HostEditMessage, 0, 0);
         return S_OK;
     }
@@ -4204,7 +4223,7 @@ HRESULT CandidateElement::Abort(){
     try{return service->hostCandidateAction(this,true);}catch(const std::bad_alloc&){return E_OUTOFMEMORY;}catch(...){return E_FAIL;}
 }
 
-EditSession::EditSession(TextService* s,ITfContext* c,std::wstring t,bool f,bool n,unsigned long long revision,const CandidateProof* candidate):service(s),context(c),text(std::move(t)),finish(f),notify(n),guarded(candidate!=nullptr),expectedRevision(revision),proof(candidate?*candidate:CandidateProof{}){speech=!s->voiceReview.empty()||(guarded&&!proof.voice.empty());voiceGeneration=s->voiceGeneration;voiceEdits=s->backspaceEditRevision;s->AddRef();c->AddRef();}
+EditSession::EditSession(TextService* s,ITfContext* c,std::wstring t,bool f,bool n,unsigned long long revision,const CandidateProof* candidate):service(s),context(c),text(std::move(t)),finish(f),notify(n),guarded(candidate!=nullptr),expectedRevision(revision),proof(candidate?*candidate:CandidateProof{}){speech=!s->voiceReview.empty()||(guarded&&!proof.voice.empty());voiceGeneration=s->voiceGeneration;voiceEdits=s->backspaceEditRevision;statusRevision=s->batchStatusRevision;s->AddRef();c->AddRef();}
 EditSession::~EditSession(){
     // The host can also release a legitimately queued click without calling
     // it. Drop only our waiting marker; never dispatch a write on release.
@@ -4283,16 +4302,22 @@ HRESULT EditSession::DoEditSession(TfEditCookie cookie){
     };
     HRESULT result=E_FAIL;bool confirmed=false;
     try{
+        // Use the epoch captured before RequestEditSession. A callback
+        // may run after the application went read-only and back.
+        const bool staleStatus = statusRevision != service->batchStatusRevision ||
+            service->disabled(context, speech ? TextService::StatusCheck::RequireSuccess :
+                                               TextService::StatusCheck::Usual);
         HRESULT voiceAllowed=S_OK;
-        if(speech&&currentVoice()&&!service->voiceWriteStarted){
+        if(!staleStatus&&speech&&currentVoice()&&!service->voiceWriteStarted){
             VoiceGuard guard(context);
             voiceAllowed=guard.DoEditSession(cookie);
         }
         // Do not let a queued choice run before the source notification
         // has established whether its local selection is still current.
-        const bool personalScope=!(service->editNotificationDepth&&service->selectedPreedit)&&
+        const bool personalScope=!staleStatus&&!(service->editNotificationDepth&&service->selectedPreedit)&&
             (speech||!guarded||!proof.ranking||service->personalizationAllowed(context,cookie));
-        if(speech&&(!currentVoice()||service->voiceWriteStarted))result=E_ABORT;
+        if(staleStatus||statusRevision!=service->batchStatusRevision)result=E_ABORT;
+        else if(speech&&(!currentVoice()||service->voiceWriteStarted))result=E_ABORT;
         else if(speech&&FAILED(voiceAllowed)){
             if(voiceAllowed==E_ACCESSDENIED)service->updateInputPrivacy(true);
             else service->retainVoice();
@@ -4301,7 +4326,8 @@ HRESULT EditSession::DoEditSession(TfEditCookie cookie){
         else if(!personalScope)result=E_ABORT;
         else if(guarded&&(!service->validCandidate(context,proof)||
                 !service->sameCandidateComposition(context,cookie,proof)))result=E_ABORT;
-        else if(expectedRevision!=service->revision||!service->currentGesture(proof.popupGesture)||
+        else if(statusRevision!=service->batchStatusRevision||
+                expectedRevision!=service->revision||!service->currentGesture(proof.popupGesture)||
                 (speech && !currentVoice()))result=E_ABORT;
         else result=service->edit(context,cookie,text,finish,guarded&&proof.autoLearn?&confirmed:nullptr,
                                   speech?&voiceGeneration:nullptr,nullptr,nullptr,guarded?&proof:nullptr);

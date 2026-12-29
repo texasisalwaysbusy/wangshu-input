@@ -64,7 +64,10 @@ if options.tests:
         ('tests/windows_personal_store_test.cpp','windows-personal-store-test.exe',True),
         ('tests/windows_personal_tsf_test.cpp','windows-personal-tsf-test.exe',False),
         ('windows/phrase_association_tsf_test.cpp','phrase-association-tsf-test.exe',False)]:
-        add('x64',name,['-static']+(['-municode'] if unicode else []),[PROJECT/source]+([] if name=='dll-smoke.exe' else native),libs)
+        flags = ['-static'] + (['-municode'] if unicode else [])
+        if name in {'tsf-edit-test.exe', 'windows-personal-tsf-test.exe', 'phrase-association-tsf-test.exe'}:
+            flags.append('-DWANGSHU_ISOLATED_TSF_HOST')
+        add('x64', name, flags, [PROJECT / source] + ([] if name == 'dll-smoke.exe' else native), libs)
     add('x64','windows-authored-manager-test.exe',
         ['-static','-municode','-Iwindows'],
         [PROJECT/'tests/windows_authored_manager_test.cpp']+native,libs+['-lcomdlg32','-lshell32'])
