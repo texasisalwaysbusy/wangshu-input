@@ -2,6 +2,9 @@
 """Bind synthetic voice/toolbar checks to production method bodies. No device, microphone, user data, installation or network."""
 from pathlib import Path
 import ast,hashlib,json,subprocess,sys
+lifecycle=sys.argv[3:]==['--require-capture-lifecycle']
+if len(sys.argv)!=3 and not lifecycle:
+    raise SystemExit('usage: run.py PROJECT NEW_OUTPUT_DIRECTORY [--require-capture-lifecycle]')
 project,out=map(lambda x:Path(x).resolve(),sys.argv[1:3]); out.mkdir(parents=True,exist_ok=False)
 here=Path(__file__).resolve().parent; src=project/'android/app/src/main/java/org/wangshu/ime'
 s=(src/'WangshuIme.java').read_text(encoding='utf-8'); skin=(src/'KeyboardSkin.java').read_text(encoding='utf-8')
@@ -12,6 +15,9 @@ def take(text,prefix):
   depth+=(text[end]=='{')-(text[end]=='}');end+=1
  return text[start:end]
 signatures=[
+    "@Override public void onWindowHidden(", "@Override public void onFinishInputView(",
+    "@Override public void onFinishCandidatesView(", "@Override public void onFinishInput(",
+    "@Override public void onUnbindInput(", "@Override public void onBindInput(",
     "@Override public void onViewClicked(",
     "@Override public void onStartInputView(",
     "private void resetFocusedInput(",
@@ -39,6 +45,8 @@ signatures=[
 ]
 if "private final class VoiceUndoTouch " in s:
     signatures.extend(["private final class VoiceUndoTouch ", "@Override public void onUpdateCursorAnchorInfo("])
+if "private void warnCaptureCleanup(" in s:
+    signatures.append("private void warnCaptureCleanup(")
 
 signatures.extend(["static class UndoLabelBinding ", "static TextView createUndoLabel("])
 signatures += ['private final class CursorWatch ', 'private boolean observeTypingAnchor(']
@@ -67,13 +75,20 @@ span=out/'android/text/Spanned.java'
 span.parent.mkdir(parents=True)
 span.write_text(table['android/text/Spanned.java'],encoding='utf-8')
 sources=[java,stub,color,span,src/'PreeditSelection.java',src/'VoiceHoldController.java',src/'SplitSelection.java',src/'VoiceCommitUndo.java']
+sources.append(src/'EnterSequenceTracker.java')  # CursorWatch owns a separate physical Delete sequence.
 # A shared complete-snapshot helper, when present, is compiled unmodified.
 for name in ['ExtractedTextSnapshot.java','EditorSnapshot.java','FullTextSnapshot.java']:
  if (src/name).exists():sources.append(src/name)
 inputs=[src/'WangshuIme.java',src/'KeyboardSkin.java',actions,editor_runner,here/'run.py',here/'VoiceSafetyChecks.java.in',*sources]
 receipt={'scope':'Extracted production voice adapter, snapshot/commit/cancel/toolbar methods, actual VoiceHoldController and KeyboardSkin.tool body; synthetic InputConnection/recognizer/drawables. No Android, Chrome, microphone, native renderer, device or real data. Java regex \\X models boundaries, not Android ICU.','source_sha256':{str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs},'fragments_sha256':{n:hashlib.sha256(v.encode()).hexdigest() for n,v in parts.items()},'success':False,'commands':[]}
-for name,cmd in [('compile',['java','-XX:-UsePerfData','-m','jdk.compiler/com.sun.tools.javac.Main','-encoding','UTF-8','-d',str(out/'classes'),*map(str,sources)]),('run',['java','-XX:-UsePerfData','-cp',str(out/'classes'),'org.wangshu.ime.WangshuIme'])]:
+entry='org.wangshu.ime.WangshuIme'+('$CaptureLifecycle' if lifecycle else '')
+receipt['entry']=entry
+for name,cmd in [('compile',['java','-XX:-UsePerfData','-m','jdk.compiler/com.sun.tools.javac.Main','-encoding','UTF-8','-d',str(out/'classes'),*map(str,sources)]),('run',['java','-XX:-UsePerfData','-cp',str(out/'classes'),entry])]:
  r=subprocess.run(cmd,capture_output=True,text=True,encoding='utf-8');(out/(name+'.txt')).write_text(r.stdout+r.stderr,encoding='utf-8');print(r.stdout+r.stderr,end='');receipt['commands'].append({'name':name,'returncode':r.returncode})
  if r.returncode:break
 receipt['success']=r.returncode==0
-(out/'RESULT.json').write_text(json.dumps(receipt,indent=2)+'\n');sys.exit(r.returncode)
+if lifecycle:
+    rows=[line for line in r.stdout.splitlines() if line.startswith(('PASS capture-lifecycle ','FAIL capture-lifecycle '))]
+    receipt['lifecycle']=rows
+    receipt['success'] &= len(rows)==56 and len({row.split()[2] for row in rows})==56 and all(row.startswith('PASS ') for row in rows)
+(out/'RESULT.json').write_text(json.dumps(receipt,indent=2)+'\n');sys.exit(0 if receipt['success'] else 1)

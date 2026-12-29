@@ -65,6 +65,7 @@ public final class PanelCallbackChecks {
     // Isolate view callbacks from the platform's position query.
     final class PositionCheck {
         boolean confirmed = true;
+        boolean awaitingPrefix(){return false;}
         boolean confirmPosition(InputConnection owner) {
             return confirmed && owner == editor;
         }

@@ -701,8 +701,41 @@ final class PersonalStore {
             return bytes(copy);
         }catch(JSONException invalid){throw new IOException("无法导出旧版词库",invalid);}
     }
-    synchronized String[] words(String input)throws IOException {
-        ensureReadable();String k;try{k=key(input);}catch(IOException e){return new String[0];}
-        LinkedHashSet<String> out=new LinkedHashSet<>();try{JSONArray list=data.getJSONArray("words");for(int i=0;i<list.length();i++){JSONObject w=list.getJSONObject(i);if(k.equals(w.getString("pinyin")))out.add(w.getString("text"));}list=data.getJSONArray("phrases");for(int i=0;i<list.length();i++){JSONObject p=list.getJSONObject(i);if(k.equals(p.optString("shortcut","").toLowerCase(Locale.ROOT)))out.add(p.getString("text"));}}catch(JSONException e){throw new IOException("无法读取个人词库",e);}return out.toArray(new String[0]);
+    enum PinyinOrigin { WORD, SHORTCUT }
+
+    // A manual word wins a text collision. The IME keeps this snapshot with
+    // the displayed page so a shortcut is never classified by its label.
+    synchronized Map<String, PinyinOrigin> pinyinSources(String input) throws IOException {
+        ensureReadable();
+        final String normalized;
+        try {
+            normalized = key(input);
+        } catch (IOException invalid) {
+            return Collections.emptyMap();
+        }
+        Map<String, PinyinOrigin> matches = new LinkedHashMap<>();
+        try {
+            JSONArray words = data.getJSONArray("words");
+            for (int i = 0; i < words.length(); i++) {
+                JSONObject row = words.getJSONObject(i);
+                if (normalized.equals(row.getString("pinyin"))) {
+                    matches.put(row.getString("text"), PinyinOrigin.WORD);
+                }
+            }
+            JSONArray phrases = data.getJSONArray("phrases");
+            for (int i = 0; i < phrases.length(); i++) {
+                JSONObject row = phrases.getJSONObject(i);
+                if (normalized.equals(row.optString("shortcut", "").toLowerCase(Locale.ROOT))) {
+                    matches.putIfAbsent(row.getString("text"), PinyinOrigin.SHORTCUT);
+                }
+            }
+        } catch (JSONException invalid) {
+            throw new IOException("无法读取个人词库", invalid);
+        }
+        return Collections.unmodifiableMap(matches);
+    }
+
+    synchronized String[] words(String input) throws IOException {
+        return pinyinSources(input).keySet().toArray(new String[0]);
     }
 }

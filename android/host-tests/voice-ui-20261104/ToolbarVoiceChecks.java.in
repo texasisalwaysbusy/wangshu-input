@@ -7,15 +7,19 @@ import java.util.List;
 public final class ToolbarVoiceChecks {
     private static final class EditorInfo {
         int fieldId = 1, inputType = 1, imeOptions, actionId;
-        String fieldName = "synthetic", packageName = "test";
+        String fieldName = "synthetic", packageName = "test", link;
     }
     private EditorInfo info = new EditorInfo();
     private EntryField voiceField = new EntryField(info);
     private InputConnection voiceCommitOwner;
     private String voiceConnectionId;
-    // Ordinary external editor. The opted-in editor is covered separately.
+    private static final class EditorActions { /* UTF16 */ }
+    // No connected editor in this fixture. The registry stays empty.
     private static final class VoiceEditChannel {
-        static String connection(EditorInfo info) { return null; }
+        private static final ThreadLocal<java.util.WeakHashMap<String, Object>> fields =
+                ThreadLocal.withInitial(java.util.WeakHashMap::new);
+        static String connection(EditorInfo info) { return info == null ? null : info.link; }
+        /* LINK */
     }
 
     private EditorInfo getCurrentInputEditorInfo() { return info; }
@@ -331,6 +335,16 @@ public final class ToolbarVoiceChecks {
     }
 
     public static void main(String[] args) {
+        var malformed = setup(true);
+        malformed.showVoiceReview(String.valueOf((char)0xd800), "", malformed.a, malformed.inputSession, true);
+        check(malformed.voiceReview == null && malformed.clipboardManager.clip == null,
+                "review refuses an isolated surrogate");
+        var disconnected = setup(true);
+        disconnected.info.link = disconnected.voiceConnectionId = "closed";
+        disconnected.showVoiceReview("result", "", disconnected.a, disconnected.inputSession, true);
+        check("result".equals(disconnected.voiceReview) && !disconnected.reviewCanInsert
+                        && disconnected.clipboardManager.clip == null,
+                "expired private link keeps the result for manual review only");
         returnedReviewCopy();
         reusedToolbar();
 

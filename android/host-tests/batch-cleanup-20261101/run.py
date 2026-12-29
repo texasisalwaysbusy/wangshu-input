@@ -38,6 +38,8 @@ for signature in ('static boolean hasComposition(', 'boolean unchangedForDeletio
                   'BooleanSupplier trackReplacement(',
                   'static boolean matchesReplacement('):
     valid_utf16 += '\n' + extract(signature, editor_text)
+if 'static boolean checkReplacement(' in editor_text:
+    valid_utf16 += '\n' + extract('static boolean checkReplacement(', editor_text)
 template = Path(__file__).with_name('BatchCleanupChecks.java.in').read_text()
 assert template.count('/* ACTUAL_OWNER_METHODS */') == 1
 out.mkdir(parents=True, exist_ok=True)

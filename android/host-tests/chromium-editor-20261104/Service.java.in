@@ -3,7 +3,9 @@ import android.view.*;import android.view.inputmethod.*;import android.text.Inpu
 import java.util.function.BooleanSupplier;
 import android.os.Build;
 class BaseService {
- public boolean onKeyDown(int code,KeyEvent e){return false;}
+ int delegatedDown,delegatedUp;
+ public boolean onKeyDown(int code,KeyEvent e){++delegatedDown;return false;}
+ public boolean onKeyUp(int code,KeyEvent e){++delegatedUp;return false;}
  Runnable bindingHook;
  public void onUnbindInput(){if(bindingHook!=null){Runnable task=bindingHook;bindingHook=null;task.run();}}
  public void onBindInput(){if(bindingHook!=null){Runnable task=bindingHook;bindingHook=null;task.run();}}
@@ -46,6 +48,11 @@ final class WangshuIme extends BaseService {
  private final CursorWatch cursorWatch = new CursorWatch();
  long heldTicket(){return cursorWatch.draftTicket;}
  String heldKey(){return cursorWatch.holding()?cursorWatch.draft:"";}
+ int pendingPrefixesForTest(){return cursorWatch.pendingPrefixes.size();}
+ void forgetPrefixConnectionsForTest(){
+  // Deterministic reference clearing on synthetic owners, no VM GC assumptions.
+  for(java.lang.ref.WeakReference<InputConnection> r:cursorWatch.pendingPrefixes)r.clear();
+ }
  boolean insertHeld(long ticket){return cursorWatch.submit(ticket,this::insertEditorText);}
  void cancelHeld(){cursorWatch.discardDraft();}
  Runnable boundDraft(){

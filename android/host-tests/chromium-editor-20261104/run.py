@@ -2,9 +2,22 @@
 """Actual editing classes + extracted service lifecycle, synthetic Android only."""
 import ast, hashlib, json, subprocess, sys
 from pathlib import Path
-if len(sys.argv) not in (3,4) or sys.argv[3:] not in ([],['--require-position']):
-    raise SystemExit('usage: run.py PROJECT NEW_OUTPUT_DIRECTORY [--require-position]')
+# Each independent entry has a fixed denominator and distinct receipt.
+groups={
+    'editable-draft': ('draft',44,None),
+    'draft-ownership': ('ownership',52,'DraftOwnership'),
+    'bulk-recovery': ('bulk',60,'BulkRecovery'),
+    'prefix-follow': ('prefix',44,'PrefixFollow'),
+    'prefix-rebind': ('rebind',56,'PrefixRebind'),
+    'prefix-move': ('move',46,'PrefixMove'),
+    'prefix-notice': ('notice',6,'PrefixNotice'),
+}
 mode_args=sys.argv[3:]
+selected=next((label for label in groups if mode_args==['--require-'+label]),None)
+if len(sys.argv)<3 or (not selected and mode_args not in ([],['--require-position'],
+                                                          ['--require-position','--require-editable-draft'])):
+    raise SystemExit('usage: run.py PROJECT NEW_OUTPUT_DIRECTORY ([--require-position] [--require-editable-draft] | '
+                     +' | '.join('--require-'+label for label in groups)+')')
 root,out=map(lambda x:Path(x).resolve(),sys.argv[1:3]);out.mkdir(parents=True,exist_ok=False)
 here=Path(__file__).resolve().parent;src=root/'android/app/src/main/java/org/wangshu/ime'
 helper=(here.parent/'mixed-integration-20261103/run_render_checks.py').read_text();ns={};exec(helper[helper.index('def take('):helper.index('fragments=')],ns);take=ns['take']
@@ -37,7 +50,7 @@ if 'Runnable click = boundKeyAction(action);' in button:start=button.index('Runn
 listener=button[start:button.index('if(text.equals("空格"))',start)].strip()
 assert listener.endswith(');')
 sigs += [key for key in ['private static boolean passwordType(', 'private void protectInputType(', 'private int refreshInputProtection('] if key in service]
-sigs += ['@Override public boolean onKeyDown(', 'private static boolean isHardwareEnter(']
+sigs += ['@Override public boolean onKeyDown(', '@Override public boolean onKeyUp(', 'private static boolean isHardwareEnter(']
 sigs += [key for key in ['private void resetFocusedInput(', 'private boolean adoptPasswordSurface('] if key in service]
 sigs += ['public boolean insert(Object candidate,', 'private static final class SplitOwner ',
          'public Object bindClipboard(', 'public Object bindPhrase(', 'public Object splitOwner()', 'public boolean splitCurrent(', 'private boolean splitFieldCurrent(',
@@ -65,17 +78,22 @@ stubs['android/text/InputType.java']='package android.text;public class InputTyp
 stubs['android/view/ViewConfiguration.java']='package android.view;public class ViewConfiguration {public static int getLongPressTimeout(){return 500;}public static ViewConfiguration get(Object o){return new ViewConfiguration();}public int getScaledTouchSlop(){return 8;}}'
 stubs['android/view/KeyEvent.java']='''package android.view;
 public final class KeyEvent {
- public static final int META_SHIFT_ON=1,ACTION_DOWN=0,ACTION_UP=1;
+ public static final int META_SHIFT_ON=1,META_ALT_ON=2,META_CTRL_ON=4096,ACTION_DOWN=0,ACTION_UP=1;
  public static final int KEYCODE_ESCAPE=111,KEYCODE_DEL=67,KEYCODE_ENTER=66,KEYCODE_NUMPAD_ENTER=160,
    KEYCODE_SPACE=62,KEYCODE_PAGE_UP=92,KEYCODE_PAGE_DOWN=93;
  public final int action;
  final int unicode;
+ int device=1,repeats,modifiers;long down;
  public KeyEvent(long d,long e,int a,int c,int r,int m){action=a;unicode=0;}
+ public KeyEvent(long d,long e,int a,int c,int r,int m,int id,int scan){
+    this(d,e,a,c,r,m);device=id;down=d;repeats=r;modifiers=m;
+ }
  public KeyEvent(int unicode){this.action=ACTION_DOWN;this.unicode=unicode;}
- public int getDeviceId(){return 1;}public long getDownTime(){return 0;}
- public int getRepeatCount(){return 0;}public int getUnicodeChar(){return unicode;}
- public boolean isAltPressed(){return false;}public boolean isCtrlPressed(){return false;}
- public boolean isShiftPressed(){return false;}
+ public int getDeviceId(){return device;}public long getDownTime(){return down;}
+ public int getRepeatCount(){return repeats;}public int getUnicodeChar(){return unicode;}
+ public boolean isAltPressed(){return (modifiers&META_ALT_ON)!=0;}
+ public boolean isCtrlPressed(){return (modifiers&META_CTRL_ON)!=0;}
+ public boolean isShiftPressed(){return (modifiers&META_SHIFT_ON)!=0;}
 }'''
 panel_source=(src/'PersonalPanel.java').read_text()
 assert 'b.setOnClickListener(v->dispatch(generation, click));' in panel_source
@@ -111,18 +129,38 @@ stubs[meta]=stubs[meta].replace('class EditorInfo {','class EditorInfo {public a
 api='android/view/inputmethod/InputConnection.java'
 stubs[api]=stubs[api].replace('interface InputConnection {',
     'interface InputConnection {default boolean performPrivateCommand(String action, android.os.Bundle args){return false;}')
-files=[src/'VoiceEditChannel.java']
+# Compile the real outer touch surface for the independent DraftOwnership entry.
+# Read only the literal platform doubles. Never execute the other test runner.
+touch_source=(here.parent/'voice-ui-20261104/run_touch.py').read_bytes()
+touch_ast=ast.parse(touch_source)
+touch_stubs=ast.literal_eval(next(n.value for n in touch_ast.body if isinstance(n,ast.Assign)
+                                  and isinstance(n.targets[0],ast.Name) and n.targets[0].id=='stubs'))
+if set(touch_stubs)!=set(['android/content/Context.java','android/graphics/Rect.java',
+                          'android/view/ViewParent.java','android/view/View.java',
+                          'android/view/MotionEvent.java','android/widget/FrameLayout.java',
+                          'org/wangshu/ime/VoiceHoldOverlay.java']) or stubs.keys() & touch_stubs.keys():
+    raise ValueError('Unexpected touch fixture contents or duplicate Android stub')
+stubs.update(touch_stubs)
+files=[src/'VoiceEditChannel.java',src/'VoiceHoldTouchSurface.java',src/'VoiceHoldController.java']
 for name,text in stubs.items():
  p=out/'stubs'/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(text);files.append(p)
 files += [src/name for name in ['EditorActions.java','BeforeCaretEditor.java','BackspaceGesture.java','MixedComposition.java','SplitSelection.java','EmojiSelection.java','PendingTextCommit.java','EnterPolicy.java','EnterSequenceTracker.java','FuzzyPinyin.java','PreeditSelection.java','VoiceCommitUndo.java']]
 files += [here/'ChromeChecks.java']
 receipt={'panel_sha256':hashlib.sha256(panel_source.encode()).hexdigest(),'scope':'Production classes and verbatim extracted service methods, simulated callbacks and snapshots. Java regex \\X replaces Android ICU. Android APK/UI/Binder/Chrome/device NOT_RUN. Device failure is not independently reproduced.','source_sha256':{str(p.relative_to(src)):hashlib.sha256(p.read_bytes()).hexdigest() for p in files if p.is_relative_to(src)},'service_sha256':hashlib.sha256(service.encode()).hexdigest(),'emoji_sha256':hashlib.sha256(emoji.encode()).hexdigest(),'listener_sha256':hashlib.sha256(listener.encode()).hexdigest(),'method_sha256':{k:hashlib.sha256(v.encode()).hexdigest() for k,v in fragments.items()},'test_sha256':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in here.iterdir() if p.is_file()},'commands':[],'success':False}
-receipt['positionMode']='require-position' if mode_args else 'legacy'
+receipt['positionMode']=groups[selected][0]+'-only' if selected else 'require-position' if mode_args else 'legacy'
+receipt['touchStubSourceSha256']=hashlib.sha256(touch_source).hexdigest()
+receipt['editableDraft']='--require-editable-draft' in mode_args
+for field,_,_ in groups.values():receipt[field+'Cases']=[]
 receipt['positionCases']=[]
-for label,cmd in [('compile',['java','-m','jdk.compiler/com.sun.tools.javac.Main','-encoding','UTF-8','-d',out/'classes',*files]),('run',['java','-cp',out/'classes','org.wangshu.ime.ChromeChecks',*mode_args])]:
+entry=groups[selected][2] if selected else None
+main=['org.wangshu.ime.ChromeChecks$'+entry] if entry else ['org.wangshu.ime.ChromeChecks',*mode_args]
+for label,cmd in [('compile',['java','-m','jdk.compiler/com.sun.tools.javac.Main','-encoding','UTF-8','-d',out/'classes',*files]),('run',['java','-cp',out/'classes',*main])]:
  result=subprocess.run(list(map(str,cmd)),capture_output=True,text=True);(out/(label+'.txt')).write_text(result.stdout+result.stderr);print(result.stdout+result.stderr,end='');receipt['commands'].append({'label':label,'command':list(map(str,cmd)),'returncode':result.returncode})
  if label=='run':
   for row in result.stdout.splitlines():
+   if row.startswith(('PASS ','FAIL ')):
+    label=row.split(' ',2)[1]
+    if label in groups:receipt[groups[label][0]+'Cases'].append(row)
    if not row.startswith('OBS_BOUND '):continue
    fields=dict(chunk.split('=',1) for chunk in row.split()[1:])
    receipt['positionCases'].append({key:(int(val) if val.isdecimal() else
@@ -134,4 +172,16 @@ cases=receipt['positionCases']
 receipt['positionCasesComplete']=(len(cases)==len(expected) and
     {(item['kind'],item['signal']) for item in cases}==expected and
     all(item['mode']==receipt['positionMode'] and item['api']==26 for item in cases))
-receipt['success']=receipt['positionCasesComplete'] and all(x['result']=='PASS' for x in cases) and len(receipt['commands'])==2 and all(x['returncode']==0 for x in receipt['commands']);(out/'RESULT.json').write_text(json.dumps(receipt,indent=2)+'\n');sys.exit(0 if receipt['success'] else 1)
+positions_ok=not cases if selected else receipt['positionCasesComplete'] and all(x['result']=='PASS' for x in cases)
+coverage_ok=True
+for label,(field,count,_) in groups.items():
+    rows=receipt[field+'Cases']
+    complete=len(rows)==count and len({row.split()[2] for row in rows})==count
+    receipt[field+'CasesComplete']=complete
+    if '--require-'+label in mode_args:
+        coverage_ok &= complete and all(row.startswith('PASS ') for row in rows)
+    else:
+        coverage_ok &= not rows
+receipt['success']=positions_ok and coverage_ok and len(receipt['commands'])==2 and all(x['returncode']==0 for x in receipt['commands'])
+(out/'RESULT.json').write_text(json.dumps(receipt,indent=2)+'\n')
+sys.exit(0 if receipt['success'] else 1)

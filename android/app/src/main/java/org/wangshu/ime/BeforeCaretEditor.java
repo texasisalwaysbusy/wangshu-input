@@ -73,6 +73,8 @@ public final class BeforeCaretEditor {
         boolean follows(String text, int caret) {
             return before.start == caret && before.end == caret && before.text.equals(text);
         }
+        InputConnection externalOwner() { return owner.local == null ? owner.connection : null; }
+        int prefixEnd() { return before.start; }
     }
     private final Provider provider;
     private long generation;
@@ -288,15 +290,34 @@ public final class BeforeCaretEditor {
                                 before.start, start, end) : () -> true;
                 if (!origin.getAsBoolean()) return result(State.REJECTED,Reason.STALE_HOST);
                 if (selectionSent) selectionAccepted = connection.setSelection(start, end);
+                boolean[] missingPrefix = selectionAccepted && owner.imeProxy && start == 0
+                        && before.start == before.end && before.start == end && value.isEmpty()
+                        ? new boolean[1] : null;
+                Snapshot selected = new Snapshot(before.text, start, end);
                 if (selectionSent && !selectionAccepted) reason = Reason.SELECTION_REJECTED;
                 else if (!origin.getAsBoolean()
-                        || !new Snapshot(before.text, start, end).same(read(owner, epoch))
-                        || !EditorActions.matchesReplacement(connection, before.text, start, end,
-                                () -> active(owner, epoch) && origin.getAsBoolean())
+                        || !selected.same(read(owner, epoch))
+                        || !EditorActions.checkReplacement(connection, before.text, start, end,
+                                () -> active(owner, epoch) && origin.getAsBoolean(), missingPrefix)
                         // A change between two relative reads can leave both
                         // replies plausible while selecting extra text.
-                        || !new Snapshot(before.text, start, end).same(read(owner, epoch))
-                        || !origin.getAsBoolean() || !owner.completion.getAsBoolean()) reason = Reason.STALE_HOST;
+                        || !selected.same(read(owner, epoch))
+                        || !origin.getAsBoolean() || !owner.completion.getAsBoolean()) {
+                    reason = Reason.STALE_HOST;
+                    // The IME opened a temporary prefix selection. A missing
+                    // range receipt must never permit a commit. Collapse it
+                    // only if independent relative reads agreed and a second
+                    // full snapshot still proves our exact text and range.
+                    if (missingPrefix != null && missingPrefix[0] && origin.getAsBoolean()
+                            && owner.completion.getAsBoolean() && selected.same(read(owner, epoch))
+                            && origin.getAsBoolean() && owner.completion.getAsBoolean()) {
+                        expect(before.start, before.end);
+                        owner.completion = EditorActions.watchPrefixResult(owner.field, origin,
+                                before.start, start, end, before.start);
+                        // Still UNCERTAIN, no retry and no undo on any reply.
+                        connection.setSelection(before.start, before.end);
+                    }
+                }
                 else{
                     // The immediately preceding read checks text, selection, IC and session.
                     // The platform offers no atomic condition-and-write API between these calls.

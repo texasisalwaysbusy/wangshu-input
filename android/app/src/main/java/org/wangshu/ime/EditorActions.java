@@ -823,6 +823,14 @@ final class EditorActions {
     // destination from a local reply or retry the write.
     static boolean matchesReplacement(InputConnection connection, String text,
                                       int anchor, int focus, BooleanSupplier active) {
+        return checkReplacement(connection, text, anchor, focus, active, null);
+    }
+
+    // The optional output distinguishes an unavailable prefix range receipt
+    // from a contradictory reply. Neither permits replacing any text.
+    static boolean checkReplacement(InputConnection connection, String text,
+                                    int anchor, int focus, BooleanSupplier active, boolean[] missingPrefix) {
+        if (missingPrefix != null) missingPrefix[0] = false;
         int start = Math.min(anchor, focus), end = Math.max(anchor, focus);
         if (start < 0 || end > text.length() || !active.getAsBoolean()) return false;
         final int radius = 16;
@@ -857,12 +865,14 @@ final class EditorActions {
         CharSequence selected = connection.getSelectedText(flags);
         if (!active.getAsBoolean()) return false;
         if (selected != null) {
+            if (selected.length() != end - start) return false;
             String actual = selected.toString();
             if (actual.length() != end - start || hasComposition(selected)
                     || !text.regionMatches(start, actual, 0, actual.length())) return false;
             rangeSeen = true;
         }
-        if (start != end && !rangeSeen) return false;
+        boolean missingRange = start != end && !rangeSeen;
+        if (missingRange && (missingPrefix == null || anchor != 0 || focus != end)) return false;
 
         // Identical tokens can occur at different offsets. Text equality alone
         // is insufficient after the editor has acknowledged a selection.
@@ -895,6 +905,7 @@ final class EditorActions {
             if (!active.getAsBoolean()) return false;
             if (data == null) continue;
             int available = before ? start : text.length() - end;
+            if (data.length() > Math.min(radius, available)) return false;
             String actual = data.toString();
             int length = actual.length();
             if (length > radius || length > available || hasComposition(data)
@@ -943,6 +954,12 @@ final class EditorActions {
             if (pos == sampleStart) continue;
             if (text.startsWith(left, pos)
                     && text.startsWith(right, pos + sampleEnd - sampleStart - right.length())) return false;
+        }
+        if (missingRange) {
+            // Both relative endpoints must be observed, even the empty side
+            // at the beginning. This can justify only a guarded collapse.
+            if (readLeft && readRight && active.getAsBoolean()) missingPrefix[0] = true;
+            return false;
         }
         return true;
     }

@@ -2574,7 +2574,7 @@ public final class ChromeChecks {
    }
   }
  }
-    static boolean requirePosition;
+    static boolean requirePosition,requireEditableDraft;
     static int opaqueCases;
 
     // Count attempted edits even when the host rejects them. All other
@@ -3641,12 +3641,193 @@ public final class ChromeChecks {
         boolean pending=event.equals("blind") || event.equals("caretdrift") || event.equals("range")
                 || event.equals("lost") || event.equals("sourceChanged");
         String remain=pending?"xy":event.equals("limit")?"xy1234567890123456789012":"";
+        // The two original runners still require delete to cancel the whole draft.
+        boolean singleDelete=requireEditableDraft && event.equals("delete");
+        if(singleDelete)remain="x";
         boolean once=!good || !ime.insertHeld(ticket);
         check(staged && once && dispatched==good && e.commits==(good || event.equals("declined") ? 1:0)
                 && e.text.equals(good?"abcdefxyZ":"abcdefZ") && other.commits==0 && e.deletes==0
                 && remain.equals(ime.heldKey()) && (!event.equals("send") || e.reads==3),
-                "held direct "+event+" staged="+staged+" sent="+dispatched+" calls="+e.commits
+                "held direct "+(singleDelete?"delete-one":event)+" staged="+staged+" sent="+dispatched+" calls="+e.commits
                 +" reads="+e.reads+" pending="+ime.heldKey().length());
+    }
+
+    // The field cannot reveal its initial caret. After the first two letters
+    // it can become fully editable, including a selection or a different field.
+    // Count reads and mutation *attempts*, even if the final text is identical.
+    static class DraftEditor extends PanelEditor {
+        boolean readable,selectedReceipt,hideSelectedWindow;
+        int bodyReads,receipts,selectedReads;
+        public boolean requestCursorUpdates(int mode,int filter){return false;}
+        @Override public ExtractedText getExtractedText(ExtractedTextRequest r,int flags){
+            if(r.hintMaxChars==2)++receipts;else ++bodyReads;
+            return readable?super.getExtractedText(r,flags):null;
+        }
+        @Override public SurroundingText getSurroundingText(int a,int b,int flags){
+            if(a==0&&b==0)++receipts;else ++bodyReads;
+            if(hideSelectedWindow&&start!=end)return null;
+            return readable?super.getSurroundingText(a,b,flags):null;
+        }
+        @Override public CharSequence getSelectedText(int flags){
+            ++bodyReads;
+            ++selectedReads;
+            return readable&&selectedReceipt&&start!=end
+                    ?text.substring(Math.min(start,end),Math.max(start,end)):null;
+        }
+        @Override public CharSequence getTextBeforeCursor(int count,int flags){
+            ++bodyReads;
+            int point=Math.min(start,end);
+            return readable?text.substring(Math.max(0,point-count),point):null;
+        }
+        @Override public CharSequence getTextAfterCursor(int count,int flags){
+            ++bodyReads;
+            int point=Math.max(start,end);
+            return readable?text.substring(point,Math.min(text.length(),point+count)):null;
+        }
+        int mutations(){return commits+deletes+pointDeletes+compositions+positions+batches+ends;}
+        boolean intact(){return text.equals("abcdefZ")&&mutations()==0;}
+    }
+
+    static boolean physicalDelete(WangshuIme h,int device,long down,int repeat,boolean up){
+        int code=android.view.KeyEvent.KEYCODE_DEL;
+        int action=up?android.view.KeyEvent.ACTION_UP:android.view.KeyEvent.ACTION_DOWN;
+        android.view.KeyEvent event=new android.view.KeyEvent(down,down+repeat,action,code,repeat,0,device,0);
+        return up?h.onKeyUp(code,event):h.onKeyDown(code,event);
+    }
+
+    static void draftCase(int sdk,String event){
+        DraftEditor e=new DraftEditor(),other=new DraftEditor();
+        WangshuIme h=new WangshuIme(e);
+        open(h);
+        h.english=true;
+        String source=switch(event){
+            case "lastHold","lastHardware" -> "x";
+            case "limit" -> "123456789012345678901234";
+            case "punctuation" -> "xy ,";
+            default -> "xy";
+        };
+        h.type(source);
+        boolean ok=e.intact()&&source.equals(h.heldKey())&&h.keyHandler.pending.size()==1;
+        long ticket=h.heldTicket();
+        Runnable old=h.boundDraft();
+        Runnable expiry=h.keyHandler.pending.get(0);
+        String expected=source.substring(0,source.length()-1);
+        int reads=e.bodyReads,probes=e.receipts;
+        e.readable=!event.equals("blindTap");
+        if(event.equals("range")){e.start=2;e.end=5;}
+        if(event.equals("reverse")){e.start=5;e.end=2;}
+        int start=e.start,end=e.end;
+        switch(event){
+            case "click","cancel","confirm","limit","punctuation","expiry" -> h.captureKey(3).run();
+            case "physical","lastHardware","differentKey","newPress","physicalFocus" -> {
+                ok &= physicalDelete(h,1,100,0,false);
+                ok &= expected.equals(h.heldKey());
+                if(event.equals("physicalFocus")){
+                    h.connection=other;
+                    h.onStartInput(new EditorInfo(),false);
+                    other.readable=true;
+                    expected="";
+                }
+                if(event.equals("differentKey")){
+                    // Reusing a down time on another keyboard is a new action.
+                    ok &= physicalDelete(h,2,100,0,false);
+                    ok &= physicalDelete(h,2,100,0,true);
+                    expected="";
+                }
+                ok &= physicalDelete(h,1,100,1,false);
+                ok &= physicalDelete(h,1,100,0,false); // duplicated initial DOWN
+                ok &= physicalDelete(h,1,100,0,true);
+                if(event.equals("newPress")){
+                    ok &= physicalDelete(h,1,220,0,false);
+                    ok &= physicalDelete(h,1,220,0,true);
+                    expected="";
+                }
+            }
+            default -> {
+                BackspaceGesture g=h.backspaceGesture;
+                long token=g.down(0,10,100);
+                ok &= token>=0;
+                if(event.equals("expiredDown")){
+                    h.keyHandler.tick();
+                    expected="";
+                }else if(event.equals("cancelledDown")){
+                    h.cancelHeld();
+                    expected="";
+                }else if(event.equals("appendDown")){
+                    h.type("z");
+                    expected="xyz";
+                }else if(event.equals("focusDown")){
+                    h.connection=other;
+                    h.onStartInput(new EditorInfo(),false);
+                    other.readable=true;
+                    expected="";
+                }else if(event.equals("privateDown")){
+                    h.testInfo.imeOptions=EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+                    h.onViewClicked(false);
+                    expected="";
+                }else if(event.equals("hold")||event.equals("lastHold")){
+                    // Handler.tick() is FIFO here. Trigger only the short
+                    // repeat timer, leaving the original 30 s timer in place.
+                    Runnable repeat=null;
+                    for(Runnable task:h.keyHandler.pending)if(task!=expiry)repeat=task;
+                    if(repeat==null)ok=false;
+                    else{
+                        h.keyHandler.pending.remove(repeat);
+                        repeat.run();
+                        repeat.run();
+                    }
+                    ok &= g.phase()==BackspaceGesture.Phase.IDLE&&!h.hintVisible;
+                    g.move(token,0,10,0);
+                }
+                g.up(token,0,10,100);
+                ok &= g.phase()==BackspaceGesture.Phase.IDLE&&!h.hintVisible;
+            }
+        }
+        old.run();
+        String after=h.heldKey();
+        int extraReads=e.bodyReads-reads,extraProbes=e.receipts-probes;
+        ok &= after.equals(expected)&&ticket!=h.heldTicket()&&e.intact()&&other.intact()
+                &&e.start==start&&e.end==end&&extraReads==0&&extraProbes==0;
+        if(!expected.isEmpty()&&!event.equals("appendDown"))
+            ok &= h.keyHandler.pending.size()==1&&h.keyHandler.pending.get(0)==expiry;
+        switch(event){
+            case "expiry" -> {
+                h.keyHandler.tick();
+                ok &= h.heldKey().isEmpty()&&e.intact();
+            }
+            case "cancel" -> {
+                h.cancelHeld();
+                ok &= h.heldKey().isEmpty()&&e.intact()&&h.keyHandler.pending.isEmpty();
+            }
+            case "confirm" -> {
+                Runnable fresh=h.boundDraft();
+                fresh.run();
+                fresh.run();
+                ok &= h.heldKey().isEmpty()&&e.commits==1&&e.text.equals("abcdefxZ")
+                        &&e.receipts-probes>=2&&e.deletes==0&&e.positions==0;
+            }
+            case "range","reverse","blindTap" -> {
+                h.boundDraft().run();
+                ok &= h.heldKey().equals(expected)&&e.intact()&&e.start==start&&e.end==end;
+            }
+        }
+        check(ok,"editable-draft "+sdk+"/"+event+" pending="+after.length()+" kept="+expected.equals(after)
+                +" bodyReads="+extraReads+" probes="+extraProbes+" attempts="+e.mutations()
+                +" other="+other.mutations()+" final="+h.heldKey().length());
+    }
+
+    static void draftChecks(){
+        int saved=android.os.Build.VERSION.SDK_INT,initial=checks;
+        try{
+            for(int api:new int[]{26,36}){
+                android.os.Build.VERSION.SDK_INT=api;
+                for(String event:new String[]{"click","cancel","confirm","limit","punctuation","expiry",
+                        "tap","blindTap","range","reverse","hold","lastHold","expiredDown","cancelledDown",
+                        "appendDown","focusDown","privateDown","physical","lastHardware","differentKey",
+                        "newPress","physicalFocus"})draftCase(api,event);
+            }
+            if(checks-initial!=44)throw new AssertionError("draft coverage changed");
+        }finally{android.os.Build.VERSION.SDK_INT=saved;}
     }
 
     // A valid opening can be withdrawn just before the first confirmation.
@@ -4325,6 +4506,793 @@ public final class ChromeChecks {
  }
 
  // Separate executable group. Historical and position acceptance keep their original denominators.
+ // Independent entry point. These are synthetic key sequences, not injections
+ // into a physical keyboard, application, device or system clipboard.
+ public static final class DraftOwnership {
+    private static final int DEL=android.view.KeyEvent.KEYCODE_DEL;
+    private static final int ENTER=android.view.KeyEvent.KEYCODE_ENTER;
+    private static final int CTRL=android.view.KeyEvent.META_CTRL_ON;
+    private static final int ALT=android.view.KeyEvent.META_ALT_ON;
+    private static final int SHIFT=android.view.KeyEvent.META_SHIFT_ON;
+    private static final int DOWN=android.view.MotionEvent.ACTION_DOWN;
+    private static final int UP=android.view.MotionEvent.ACTION_UP;
+    private static final int MOVE=android.view.MotionEvent.ACTION_MOVE;
+    private static final int CANCEL=android.view.MotionEvent.ACTION_CANCEL;
+    final PositionFallbackChecks.DraftEditor a=new PositionFallbackChecks.DraftEditor();
+    final PositionFallbackChecks.DraftEditor b=new PositionFallbackChecks.DraftEditor();
+    final WangshuIme h=new WangshuIme(a);
+    final int api=android.os.Build.VERSION.SDK_INT;
+
+    DraftOwnership(){
+        PositionFallbackChecks.open(h);
+        h.english=true;
+        h.type("xy");
+        if(!h.heldKey().equals("xy")||!a.intact())throw new AssertionError("draft setup");
+        a.readable=true;
+    }
+    boolean key(int code,long down,int repeat,int modifiers,boolean up){
+        int action=up?android.view.KeyEvent.ACTION_UP:android.view.KeyEvent.ACTION_DOWN;
+        android.view.KeyEvent event=new android.view.KeyEvent(down,down+10+repeat,action,code,repeat,modifiers,0,0);
+        return up?h.onKeyUp(code,event):h.onKeyDown(code,event);
+    }
+    boolean down(long time,int repeat,int mods){return key(DEL,time,repeat,mods,false);}
+    boolean up(long time,int mods){return key(DEL,time,0,mods,true);}
+    void switchTo(boolean readable){
+        b.readable=readable;
+        h.connection=b;
+        h.testInfo.fieldId++;
+        PositionFallbackChecks.open(h);
+    }
+    void report(boolean ok,String event){
+        check(ok,"draft-ownership "+api+"/"+event+" pending="+h.heldKey().length()
+                +" preedit="+h.buffer.length()+" oldCalls="+a.mutations()+" newCalls="+b.mutations()
+                +" oldSize="+a.text.length()+" newSize="+b.text.length()
+                +" oldSelection="+a.start+"/"+a.end+" positions="+a.positions
+                +" selectedReads="+a.selectedReads+" commits="+a.commits+" deletes="+a.deletes
+                +" delegated="+h.delegatedDown+"/"+h.delegatedUp);
+    }
+    void modifiers(int mods,boolean shortcut){
+        boolean ok;
+        if(shortcut){
+            // A Ctrl/Alt chord that went to the parent must not lose its UP
+            // merely because the modifier is released before Delete.
+            ok=!down(100,0,mods);
+            ok &= !down(100,1,mods);
+            ok &= !down(100,2,0);
+            ok &= !up(100,0);
+            ok &= h.delegatedDown==3&&h.delegatedUp==1&&h.heldKey().equals("xy");
+        }else{
+            ok=down(100,0,mods==SHIFT?SHIFT:0);
+            ok &= down(100,1,mods);
+            ok &= down(100,2,0);
+            ok &= up(100,mods);
+            ok &= h.delegatedDown==0&&h.delegatedUp==0&&h.heldKey().equals("x");
+        }
+        report(ok&&a.intact(),(shortcut?"shortcut-":"owned-")+mods);
+    }
+    void focus(String event){
+        boolean ok=down(100,0,0)&&h.heldKey().equals("x");
+        if(event.equals("enter")){
+            ok &= key(ENTER,100,0,0,false)&&key(ENTER,100,0,0,true);
+            ok &= down(100,1,SHIFT)&&up(100,0);
+            ok &= h.heldKey().equals("x")&&h.delegatedUp==0;
+        }else{
+            boolean draft=event.equals("freshDraft");
+            switchTo(!draft);
+            if(draft){h.english=true;h.type("pq");}
+            if(event.equals("freshPinyin")){h.english=false;h.type("ni");}
+            if(event.equals("wrongUp"))ok &= !up(99,0);
+            ok &= down(100,1,ALT)&&down(100,2,CTRL)&&down(100,3,SHIFT);
+            if(!event.equals("missingUp"))ok &= up(100,SHIFT);
+            ok &= b.intact()&&h.delegatedDown==0&&h.delegatedUp==(event.equals("wrongUp")?1:0);
+            if(event.equals("lateRepeat")||event.equals("lateModifier")){
+                // An orphan repeated DOWN after release is deliberately
+                // out of order. It still must not delete in the new field.
+                ok &= down(100,4,event.equals("lateModifier")?CTRL:0)&&b.intact();
+            }
+            ok &= down(event.equals("freshSameTime")?100:220,0,0);
+            if(draft)ok &= h.heldKey().equals("p")&&b.intact()&&up(220,0);
+            else if(event.equals("freshPinyin"))ok &= h.buffer.toString().equals("n")&&b.intact();
+            else ok &= b.text.equals("abcdeZ")&&b.deletes==1&&b.commits==0;
+            if(event.equals("missingUp"))ok &= up(100,0);
+        }
+        report(ok&&a.intact(),event);
+    }
+    void touch(String event){
+        VoiceHoldTouchSurface surface=new VoiceHoldTouchSurface(new android.content.Context());
+        android.view.View erase=new android.view.View();
+        surface.backspaceController(h.backspaceGesture);
+        surface.backspaceKey(erase);
+        boolean missing=event.equals("missingRangeSlide");
+        boolean body=event.equals("ordinarySlide")||event.equals("selectedSlide")||missing;
+        if(body){
+            h.cancelHeld();
+            // Keep the original ordinarySlide control exactly as observed.
+            // The two new fields start readable and differ only in their
+            // ability to return an independent receipt for a selection.
+            a.selectedReceipt=event.equals("selectedSlide");
+            a.hideSelectedWindow=missing;
+            if(!event.equals("ordinarySlide"))PositionFallbackChecks.open(h);
+        }
+        boolean ok=touchEvent(surface,DOWN,100,80)&&erase.pressed&&surface.intercepted;
+        int expected=1;
+        if(event.equals("dragEarly")||event.equals("cancelEarly")){
+            expected=2;
+            if(event.equals("dragEarly"))ok &= touchEvent(surface,MOVE,150,4);
+        }else if(!event.equals("tap")){
+            if(event.equals("expireHold")){h.keyHandler.tick();expected=0;}
+            if(event.equals("switchHold")){switchTo(true);expected=0;}
+            if(!event.equals("switchHold")){
+                // The long press (500 ms) precedes the 30 s expiry.
+                java.util.List<Runnable> queue=h.keyHandler.pending;
+                if(queue.isEmpty())ok=false;
+                else queue.remove(queue.size()-1).run();
+            }
+            ok &= touchEvent(surface,MOVE,650,4);
+            ok &= h.hintVisible==body;
+            if(body)ok &= a.text.equals("abcdeZ");
+            if(event.equals("moveBack"))ok &= touchEvent(surface,MOVE,700,80);
+        }
+        boolean cancel=event.startsWith("cancel");
+        boolean slide=event.endsWith("Slide");
+        ok &= touchEvent(surface,cancel?CANCEL:UP,800,slide?4:80);
+        ok &= !erase.pressed&&!surface.intercepted&&!h.hintVisible
+                &&h.backspaceGesture.phase()==BackspaceGesture.Phase.IDLE;
+        if(missing)ok &= a.text.equals("abcdeZ")&&a.start==5&&a.end==5&&a.commits==0;
+        else if(body)ok &= a.text.equals("Z")&&h.heldKey().isEmpty()&&a.commits==1;
+        else ok &= a.intact()&&b.intact()&&h.heldKey().length()==expected;
+        report(ok,event);
+    }
+    boolean touchEvent(VoiceHoldTouchSurface surface,int action,long time,int y){
+        return surface.dispatchTouchEvent(new android.view.MotionEvent(action,3,100,time,50,y));
+    }
+    public static void main(String[] args){
+        if(args.length!=0)throw new IllegalArgumentException("expected no arguments");
+        for(int api:new int[]{26,36}){
+            android.os.Build.VERSION.SDK_INT=api;
+            for(int mods:new int[]{CTRL,ALT,SHIFT,CTRL|ALT|SHIFT})
+                new DraftOwnership().modifiers(mods,false);
+            for(int mods:new int[]{CTRL,ALT})new DraftOwnership().modifiers(mods,true);
+            for(String event:new String[]{"enter","freshDraft","freshPinyin","freshBody","wrongUp",
+                    "missingUp","lateRepeat","lateModifier","freshSameTime"})new DraftOwnership().focus(event);
+            for(String event:new String[]{"tap","holdSlide","moveBack","dragEarly","cancelEarly",
+                    "cancelHold","expireHold","switchHold","ordinarySlide","selectedSlide",
+                    "missingRangeSlide"})new DraftOwnership().touch(event);
+        }
+        System.out.println("DRAFT OWNERSHIP "+checks+" checks; failures="+failures+"; Android and Chrome NOT_RUN");
+        if(checks!=52||failures!=0)throw new AssertionError("draft ownership");
+    }
+ }
+
+ public static final class BulkRecovery {
+    static final class Probe extends ReceiptEditor {
+        final String event;
+        final ReceiptEditor other=new ReceiptEditor();
+        WangshuIme h;
+        boolean fired;
+        int receipts,left,right;
+        Probe(String action){
+            event=action;
+            if(event.equals("end"))start=end=text.length();
+            if(event.equals("unicode")){text="A😀cafe\u0301Z";start=end=text.length()-1;}
+            rejectCommit=event.equals("commitRejected");
+            throwCommit=event.equals("commitThrew");
+        }
+        @Override public boolean setSelection(int a,int b){
+            if(positions==1&&event.startsWith("collapse")){
+                ++positions;
+                fired=true;
+                if(event.equals("collapseThrows"))throw new IllegalStateException("collapse");
+                return false;
+            }
+            super.setSelection(a,b);
+            if(positions==1&&event.equals("selectionThrows"))throw new IllegalStateException("selection");
+            return !event.equals("selectionRejects");
+        }
+        @Override public ExtractedText getExtractedText(ExtractedTextRequest r,int f){
+            if(positions==1&&batches>ends&&++receipts==2){
+                if(event.equals("secondMove")){fired=true;start=2;end=4;}
+                if(event.equals("secondText")){fired=true;text="ABCDEFZ";}
+                if(event.equals("secondNull")){fired=true;return null;}
+                if(event.equals("secondError")){fired=true;throw new IllegalStateException("read");}
+            }
+            return super.getExtractedText(r,f);
+        }
+        @Override public SurroundingText getSurroundingText(int a,int b,int flags){
+            return start==end?super.getSurroundingText(a,b,flags):null;
+        }
+        @Override public CharSequence getSelectedText(int flags){
+            if(start==end)return null;
+            switch(event){
+                case "works","commitRejected","commitThrew" -> {return super.getSelectedText(flags);}
+                case "badSelected" -> {return "ABCDEF";}
+                case "errorSelected" -> throw new IllegalStateException("selection");
+                case "private" -> h.testInfo.imeOptions=EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+                case "field" -> h.testInfo.fieldId++;
+                case "other" -> h.connection=other;
+                case "move" -> {start=1;end=3;}
+                case "notice" -> {
+                    h.onUpdateSelection(0,6,2,4,-1,-1);
+                    h.onUpdateSelection(2,4,0,6,-1,-1);
+                }
+                case "compose" -> h.onUpdateSelection(0,6,0,6,2,4);
+            }
+            return null;
+        }
+        @Override public CharSequence getTextBeforeCursor(int count,int flags){
+            if(positions==1){
+                ++left;
+                if(event.equals("leftBad")){fired=true;return "x";}
+                if(event.equals("leftNull")){fired=true;return null;}
+            }
+            return super.getTextBeforeCursor(count,flags);
+        }
+        @Override public CharSequence getTextAfterCursor(int count,int flags){
+            if(positions==1){
+                ++right;
+                if(event.equals("rightBad")){fired=true;return "X";}
+                if(event.equals("rightNull")){fired=true;return null;}
+                if(event.equals("rightError")){fired=true;throw new IllegalStateException("right");}
+            }
+            return super.getTextAfterCursor(count,flags);
+        }
+    }
+    static void verify(int api,String event){
+        Probe e=new Probe(event);
+        e.h=new WangshuIme(e);
+        String original=e.text;
+        int caret=e.start;
+        BeforeCaretEditor.Result result=e.h.beforeCaret.deleteBeforeCaret();
+        boolean positive=event.equals("works");
+        boolean written=positive||event.equals("commitThrew");
+        boolean sent=written||event.equals("commitRejected");
+        boolean recover=event.equals("missing")||event.equals("end")||event.equals("unicode");
+        boolean collapse=recover||event.startsWith("collapse");
+        String expected=written?"Z":event.equals("secondText")?"ABCDEFZ":original;
+        boolean ok=e.text.equals(expected)&&e.commits==(sent?1:0)&&e.positions==(collapse?2:1)
+                &&e.deletes==0&&e.other.commits==0&&e.other.deletes==0&&e.other.positions==0
+                &&e.batches==1&&e.ends==1&&result.undoAvailable==positive
+                &&(result.state==BeforeCaretEditor.State.APPLIED)==positive;
+        if(recover)ok &= e.start==caret&&e.end==caret&&e.receipts>=2&&e.left>=1&&e.right>=1;
+        if(event.startsWith("right")||event.startsWith("left")||event.startsWith("second")
+                ||event.startsWith("collapse"))ok &= e.fired;
+        if(event.equals("move"))ok &= e.start==1&&e.end==3;
+        if(event.equals("secondMove"))ok &= e.start==2&&e.end==4;
+        if(event.equals("private")||event.equals("field")||event.equals("other"))
+            ok &= e.left==0&&e.right==0;
+        check(ok,"bulk-recovery "+api+"/"+event+" state="+result.state+" reason="+result.reason
+                +" caret="+e.start+"/"+e.end+" selections="+e.positions+" commits="+e.commits
+                +" receipts="+e.receipts+" relative="+e.left+"/"+e.right+" fired="+e.fired);
+    }
+    static void plainKeys(int api,String event){
+        DraftOwnership d=new DraftOwnership();
+        boolean crossed=event.equals("otherDevice");
+        boolean ok=!crossed||d.down(100,0,0);
+        d.switchTo(true);
+        if(event.equals("shortcut")){
+            ok &= !d.down(100,0,DraftOwnership.CTRL)&&!d.down(100,1,DraftOwnership.CTRL)
+                    &&!d.up(100,0)&&d.h.delegatedDown==2&&d.h.delegatedUp==1&&d.b.intact();
+        }else if(crossed){
+            ok &= PositionFallbackChecks.physicalDelete(d.h,4,100,0,false);
+            ok &= d.down(100,1,0)&&d.up(100,0);
+            ok &= d.b.text.equals("abcdeZ")&&d.b.deletes==1;
+        }else{
+            ok &= PositionFallbackChecks.physicalDelete(d.h,4,100,0,false);
+            ok &= PositionFallbackChecks.physicalDelete(d.h,5,100,0,false);
+            ok &= PositionFallbackChecks.physicalDelete(d.h,4,100,1,false);
+            ok &= d.b.text.equals("abcZ")&&d.b.deletes==3;
+        }
+        check(ok&&d.a.intact(),"bulk-recovery "+api+"/plain-"+event
+                +" deletes="+d.b.deletes+" delegated="+d.h.delegatedDown+"/"+d.h.delegatedUp);
+    }
+    public static void main(String[] args){
+        if(args.length!=0)throw new IllegalArgumentException("expected no arguments");
+        for(int api:new int[]{26,36}){
+            android.os.Build.VERSION.SDK_INT=api;
+            for(String event:new String[]{"works","missing","end","unicode","collapseThrows","collapseRejects",
+                    "commitRejected","commitThrew","selectionThrows","selectionRejects","badSelected",
+                    "errorSelected","private","field","other","move","notice","compose","leftBad",
+                    "leftNull","rightBad","rightNull","rightError","secondMove","secondText",
+                    "secondNull","secondError"})verify(api,event);
+            for(String event:new String[]{"otherDevice","shortcut","repeat"})plainKeys(api,event);
+        }
+        System.out.println("BULK RECOVERY "+checks+" checks; failures="+failures+"; Android and Chrome NOT_RUN");
+        if(checks!=60||failures!=0)throw new AssertionError("bulk recovery");
+    }
+ }
+
+ public static final class PrefixFollow {
+    static class Field extends PositionFallbackChecks.DraftEditor {
+        final String event;
+        int accessed;
+        boolean oversized;
+        Field(String event){
+            this.event=event;
+            readable=true;
+            hideSelectedWindow=true;
+        }
+        @Override public boolean setSelection(int a,int b){
+            if(positions==1&&!event.equals("recover")){
+                ++positions;
+                if(event.equals("throw"))throw new IllegalStateException("collapse");
+                return event.equals("ignored"); // claims success but leaves the prefix selected
+            }
+            return super.setSelection(a,b);
+        }
+        private CharSequence oversized(){
+            oversized=true;
+            return new CharSequence(){
+                public int length(){return 65536;}
+                public char charAt(int i){++accessed;return 'X';}
+                public CharSequence subSequence(int x,int y){++accessed;return "oversized";}
+                public String toString(){++accessed;return "oversized";}
+            };
+        }
+        @Override public CharSequence getSelectedText(int flags){
+            if(positions==1&&event.equals("oversizeSelected"))return oversized();
+            return super.getSelectedText(flags);
+        }
+        @Override public CharSequence getTextBeforeCursor(int n,int flags){
+            if(positions==1&&event.equals("oversizeLeft"))return oversized();
+            return super.getTextBeforeCursor(n,flags);
+        }
+        @Override public CharSequence getTextAfterCursor(int n,int flags){
+            if(positions==1&&event.equals("oversizeRight"))return oversized();
+            return super.getTextAfterCursor(n,flags);
+        }
+    }
+    static void run(int api,String event){
+        Field a=new Field(event),b=new Field("recover");
+        WangshuIme h=new WangshuIme(a);
+        h.testInfo.inputType|=android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE;
+        PositionFallbackChecks.open(h);
+        h.english=true;
+        BackspaceGesture g=h.backspaceGesture;
+        long token=g.down(0,10,100);
+        h.keyHandler.tick();
+        g.move(token,0,10,0);
+        boolean preview=h.hintVisible&&a.text.equals("abcdeZ")&&a.start==5&&a.end==5;
+        g.up(token,0,10,0);
+        boolean oversized=event.startsWith("oversize");
+        boolean recovered=event.equals("recover");
+        boolean ok=preview&&!h.hintVisible&&a.commits==0&&a.deletes==1&&a.text.equals("abcdeZ")
+                &&a.start==(recovered?5:0)&&a.end==5&&a.positions==(oversized?1:2);
+        int atRelease=a.mutations();
+        if(oversized)ok &= a.oversized&&a.accessed==0;
+        else{
+            if(!event.equals("silent"))h.onUpdateSelection(5,5,a.start,a.end,-1,-1);
+            if(event.equals("twice"))h.onUpdateSelection(0,5,0,5,-1,-1);
+            if(event.startsWith("other")){
+                if(event.equals("otherSameRange")){b.start=0;b.end=5;}
+                h.connection=b;
+                if(!event.equals("otherAgain"))++h.testInfo.fieldId;
+                h.testInfo.initialSelStart=b.start;
+                h.testInfo.initialSelEnd=b.end;
+                PositionFallbackChecks.open(h);
+                if(event.equals("otherPinyin")){
+                    h.english=false;h.type("ni");h.confirmCandidate();
+                }else{h.english=true;h.type("x");}
+                String result=event.equals("otherPinyin")?"abcdef你Z":event.equals("otherSameRange")?"xfZ":"abcdefxZ";
+                ok &= b.text.equals(result)&&b.commits==1&&b.deletes==0&&a.mutations()==atRelease;
+            }else if(recovered||event.startsWith("after")){
+                if(event.equals("afterBlocked")){
+                    h.type("x");
+                    ok &= a.mutations()==atRelease&&a.text.equals("abcdeZ");
+                }
+                if(!recovered){
+                    a.start=a.end=3;
+                    h.onViewClicked(false);
+                    h.onUpdateSelection(0,5,3,3,-1,-1);
+                    ok &= a.mutations()==atRelease; // movement cannot replay a key
+                }
+                if(h.heldKey().isEmpty())h.type("x");else h.boundDraft().run();
+                ok &= a.commits==1&&a.deletes==1&&a.text.equals(recovered?"abcdexZ":"abcxdeZ");
+            }else{
+                switch(event){
+                    case "candidate" -> {h.english=false;h.type("ni");h.confirmCandidate();}
+                    case "raw" -> {h.english=false;h.type("ni");h.confirmRaw();}
+                    case "space" -> h.confirmSpace();
+                    case "symbol" -> {h.math=true;h.capturePanelAction("symbol").run();}
+                    case "enter" -> h.confirmEnter();
+                    case "tap" -> tap(h);
+                    case "click" -> h.captureKey(3).run();
+                    default -> h.type("x");
+                }
+                ok &= a.mutations()==atRelease&&a.text.equals("abcdeZ")&&a.start==0&&a.end==5;
+            }
+        }
+        check(ok,"prefix-follow "+api+"/"+event+" preview="+preview+" atRelease="+atRelease
+                +" attempts="+a.mutations()+" commits="+a.commits+" deletes="+a.deletes+" selection="+a.start+"/"+a.end
+                +" size="+a.text.length()+" other="+b.commits+" pending="+h.heldKey().length()
+                +" preedit="+h.buffer.length()+" oversize="+a.oversized+" accessed="+a.accessed);
+    }
+    public static void main(String[] args){
+        if(args.length!=0)throw new IllegalArgumentException("expected no arguments");
+        for(int api:new int[]{26,36}){
+            android.os.Build.VERSION.SDK_INT=api;
+            for(String event:new String[]{"oversizeLeft","oversizeRight","oversizeSelected","silent","notice",
+                    "twice","throw","ignored","candidate","raw","space","symbol","enter","tap","click",
+                    "recover","afterClick","afterBlocked","other","otherSameRange","otherAgain","otherPinyin"})
+                run(api,event);
+        }
+        System.out.println("PREFIX FOLLOW "+checks+" checks; failures="+failures+"; Android and Chrome NOT_RUN");
+        if(checks!=44||failures!=0)throw new AssertionError("prefix follow");
+    }
+ }
+
+ public static final class PrefixRebind {
+    static final class Field extends PrefixFollow.Field {
+        Runnable atCollapse;
+        Field(){super("refused");}
+        @Override public boolean setSelection(int a,int b){
+            if(positions==1&&atCollapse!=null){
+                Runnable action=atCollapse;
+                atCollapse=null;
+                ++positions;
+                action.run();
+                return false;
+            }
+            return super.setSelection(a,b);
+        }
+    }
+    final Field a=new Field();
+    final WangshuIme h=new WangshuIme(a);
+    final EditorInfo info=h.testInfo;
+    void view(boolean restarting){
+        // Run only the observer posted by this view. No clipboard tasks.
+        int at=h.keyHandler.posts.size();
+        h.onStartInputView(info,restarting);
+        if(h.keyHandler.posts.size()>at)h.keyHandler.posts.remove(at).run();
+    }
+    void start(boolean restarting){
+        info.initialSelStart=a.start;
+        info.initialSelEnd=a.end;
+        h.onStartInput(info,restarting);
+        view(restarting);
+        h.english=true;
+    }
+    void hide(boolean show){
+        h.visible=false;
+        h.onWindowHidden();
+        h.visible=true;
+        if(show)h.onWindowShown();
+    }
+    void replaceField(String event){
+        switch(event){
+            case "name" -> info.fieldName="field-b";
+            case "app" -> info.packageName="synthetic.other";
+            default -> info.fieldId=202;
+        }
+        if(!event.equals("newSameText"))a.text="123456!";
+        a.start=0;a.end=5;
+        if(event.equals("otherPrivate"))info.inputType=129;
+    }
+    void reenter(String event){
+        switch(event){
+            case "reenterType" -> h.type("w");
+            case "reenterHide" -> hide(false);
+            case "reenterNew" -> {replaceField(event);start(false);}
+            default -> start(event.equals("reenterRestart"));
+        }
+    }
+    void verify(int api,String event){
+        info.packageName="synthetic.ime";
+        info.fieldName="field-a";
+        info.fieldId=101;
+        info.inputType=1;
+        start(false);
+        if(event.startsWith("reenter"))a.atCollapse=()->reenter(event);
+        BackspaceGesture g=h.backspaceGesture;
+        long token=g.down(0,10,100);
+        h.keyHandler.tick();
+        g.move(token,0,10,0);
+        boolean preview=h.hintVisible&&a.text.equals("abcdeZ")&&a.start==5&&a.end==5;
+        g.up(token,0,10,0);
+        boolean initial=preview&&a.commits==0&&a.deletes==1&&a.start==0&&a.end==5&&a.positions==2
+                &&a.atCollapse==null&&g.phase()==BackspaceGesture.Phase.IDLE;
+        h.onUpdateSelection(5,5,0,5,-1,-1);
+        Runnable prior=null;
+        if(event.startsWith("draft")){
+            h.type("m");
+            initial &= a.commits==0&&h.heldKey().equals("m");
+            prior=h.boundDraft();
+        }
+        int priorReads=a.bodyReads+a.receipts;
+        int deliberate=0;
+        String expected=null;
+        switch(event){
+            case "hide","show" -> {hide(event.equals("show"));view(false);}
+            case "finishView" -> {h.onFinishInputView(false);view(true);}
+            case "view","reenterHide" -> view(true);
+            case "restart" -> start(true);
+            case "fresh","draftSame" -> start(false);
+            case "finish" -> {h.onFinishInput();start(false);}
+            case "focus" -> h.onViewClicked(true);
+            case "rebind" -> {h.onUnbindInput();h.onBindInput();start(false);}
+            case "private","privateBack" -> {
+                info.inputType=129;
+                h.onViewClicked(false);
+                initial &= h.password&&h.heldKey().isEmpty()&&priorReads==a.bodyReads+a.receipts;
+                if(event.equals("privateBack")){info.inputType=1;start(true);}
+            }
+            case "noLearn" -> {info.imeOptions=EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;start(true);}
+            case "newRange","newCaret" -> {
+                a.start=event.equals("newRange")?1:3;
+                a.end=event.equals("newRange")?4:3;
+                start(false);
+                h.onViewClicked(false);
+                h.onUpdateSelection(0,5,a.start,a.end,-1,-1);
+                expected=event.equals("newRange")?"axeZ":"abcxdeZ";
+            }
+            case "id","name","app","hideNew","newSameText","otherPrivate","draftNew" -> {
+                if(event.equals("hideNew"))hide(false);
+                replaceField(event);
+                start(false);
+                expected=event.equals("newSameText")?"xZ":"x6!";
+            }
+            case "reenterNew" -> expected="x6!";
+            case "awayBack" -> {
+                replaceField(event);
+                start(false);
+                h.type("q");
+                initial &= a.text.equals("q6!")&&a.commits==1;
+                deliberate=1;
+                a.text="abcdeZ";a.start=0;a.end=5;
+                info.fieldId=101;
+                start(false);
+            }
+        }
+        if(prior!=null)prior.run();
+        initial &= a.commits==deliberate&&h.heldKey().isEmpty();
+        h.onUpdateSelection(a.start,a.end,a.start,a.end,-1,-1);
+        h.english=true;
+        h.type("x");
+        boolean restricted=event.equals("private")||event.equals("noLearn")||event.equals("otherPrivate");
+        boolean safe=initial&&a.deletes==1&&a.positions==2;
+        if(restricted)safe &= priorReads==a.bodyReads+a.receipts&&h.heldKey().isEmpty();
+        if(expected==null)safe &= a.text.equals("abcdeZ")&&a.commits==deliberate&&a.start==0&&a.end==5;
+        else safe &= a.text.equals(expected)&&a.commits==deliberate+1;
+        check(safe,"prefix-rebind "+api+"/"+event+" ready="+initial+" protected="+(expected==null)
+                +" private="+restricted+" reads="+(a.bodyReads+a.receipts-priorReads)+" commits="+(a.commits-deliberate)
+                +" size="+a.text.length()+" selection="+a.start+"/"+a.end+" held="+h.heldKey().length());
+    }
+    public static void main(String[] args){
+        if(args.length!=0)throw new IllegalArgumentException("expected no arguments");
+        for(int api:new int[]{26,36}){
+            android.os.Build.VERSION.SDK_INT=api;
+            for(String event:new String[]{"hide","show","finishView","view","restart","fresh","finish","focus",
+                    "rebind","private","privateBack","noLearn","reenterType","reenterStart","reenterRestart",
+                    "reenterHide","id","name","app","hideNew","reenterNew","newRange","newCaret",
+                    "newSameText","otherPrivate","awayBack","draftSame","draftNew"})
+                new PrefixRebind().verify(api,event);
+        }
+        System.out.println("PREFIX REBIND "+checks+" checks; failures="+failures+"; Android and Chrome NOT_RUN");
+        if(checks!=56||failures!=0)throw new AssertionError("prefix rebind");
+    }
+ }
+
+ public static final class PrefixMove {
+    static boolean arm(PrefixRebind f) {
+        f.info.packageName="synthetic.ime";
+        f.info.fieldName="field-a";
+        f.info.fieldId=101;
+        f.info.inputType=1;
+        f.start(false);
+        return reject(f.h,f.a);
+    }
+
+    static boolean reject(WangshuIme h,PrefixFollow.Field field) {
+        BackspaceGesture g=h.backspaceGesture;
+        long token=g.down(0,10,100);
+        h.keyHandler.tick();
+        g.move(token,0,10,0);
+        boolean preview=h.hintVisible&&field.start==5&&field.end==5;
+        g.up(token,0,10,0);
+        h.onUpdateSelection(5,5,0,5,-1,-1);
+        return preview&&field.commits==0&&field.deletes==1&&field.start==0&&field.end==5
+                &&field.positions==2&&field.text.equals("abcdeZ")&&g.phase()==BackspaceGesture.Phase.IDLE;
+    }
+
+    static void reopen(PrefixRebind f,PrefixFollow.Field live,boolean restart) {
+        WangshuIme h=f.h;
+        h.connection=live;
+        f.info.initialSelStart=live.start;
+        f.info.initialSelEnd=live.end;
+        h.onStartInput(f.info,restart);
+        f.view(restart);
+        h.english=true;
+    }
+
+    static void one(int api,String event) {
+        PrefixRebind f=new PrefixRebind();
+        WangshuIme h=f.h;
+        boolean ready=arm(f);
+        int released=f.a.mutations();
+        PrefixFollow.Field second=new PrefixFollow.Field("refused");
+        PrefixFollow.Field active=f.a;
+        boolean wrapper=event.startsWith("wrapper")||event.startsWith("collected");
+        if(wrapper) {
+            if(event.startsWith("collected")) {
+                h.forgetPrefixConnectionsForTest();
+                f.info.fieldId=202;
+                reopen(f,second,false);
+                ready &= reject(h,second);
+                f.info.fieldId=101;
+            }
+            active=new PrefixFollow.Field("refused");
+            active.text="abcdeZ";
+            active.start=0;active.end=5;
+        }
+        final PrefixFollow.Field current=active;
+        reopen(f,current,true);
+        boolean user=event.equals("selected")||event.equals("selectedReverse")||event.equals("wrapperSelected")
+                ||event.equals("collectedCaret");
+        boolean reenter=event.startsWith("during");
+        if(event.equals("draftRange")) {
+            h.onUpdateSelection(0,5,0,5,-1,-1);
+            h.type("x");
+            ready &= h.heldKey().equals("x")&&current.commits==0;
+        }
+        int from=0,to=5;
+        switch(event) {
+            case "reverse" -> {from=5;to=0;}
+            case "same","wrapper","collected","sameClick" -> {}
+            case "selectedReverse" -> {from=4;to=1;}
+            case "collectedCaret" -> {from=3;to=3;}
+            default -> {from=1;to=4;}
+        }
+        if(!event.equals("noClick")&&!event.equals("same"))h.onViewClicked(false);
+        current.start=from;
+        current.end=to;
+        if(!event.equals("noMove"))h.onUpdateSelection(0,5,from,to,-1,-1);
+        h.onUpdateSelection(from,to,from,to,-1,-1);
+        if(event.equals("twoMoves")) {
+            current.start=2;
+            h.onUpdateSelection(1,4,2,4,-1,-1);
+        }
+        int calls=current.mutations(),probes=current.receipts,reads=current.bodyReads;
+        int secondPrior=second.mutations();
+        boolean[] entered={false};
+        if(reenter)current.extractHook=()->{
+            entered[0]=true;
+            switch(event) {
+                case "duringSwitch" -> h.connection=second;
+                case "duringIdentity" -> f.info.fieldId=404;
+                case "duringPassword" -> {f.info.inputType=129;h.onViewClicked(false);}
+                case "duringPrivate" -> f.info.imeOptions=EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+                case "duringHide" -> f.hide(false);
+                case "duringRange" -> {current.start=0;current.end=5;}
+                case "duringNotice" -> h.onUpdateSelection(1,4,0,5,-1,-1);
+                default -> throw new AssertionError(event);
+            }
+        };
+        if(event.equals("draftRange"))h.boundDraft().run();else h.type("x");
+        int attempts=current.mutations()-calls;
+        int checks=current.receipts-probes;
+        boolean ok=ready&&reenter==entered[0]&&second.mutations()==secondPrior
+                &&(!wrapper||f.a.mutations()==released)&&current.bodyReads==reads;
+        if(user) {
+            String expected=from==to?"abcxdeZ":"axeZ";
+            ok &= attempts==1&&current.commits==1&&current.text.equals(expected)&&checks>=2;
+        }else ok &= attempts==0&&current.commits==0&&current.text.equals("abcdeZ");
+        if(event.equals("duringPassword")||event.equals("duringPrivate"))
+            ok &= h.heldKey().isEmpty()&&checks==(api>=31?2:1);
+        check(ok,"prefix-move "+api+"/"+event+" ready="+ready+" user="+user+" hook="+entered[0]
+                +" probes="+checks+" body="+(current.bodyReads-reads)+" attempts="+attempts
+                +" size="+current.text.length()+" held="+h.heldKey().length());
+    }
+
+    // A full veto table must not evict a selected field to make room
+    // for another uncertain mutation. Ordinary keys stay independent.
+    static void capacity(int api,String event) {
+        PrefixRebind f=new PrefixRebind();
+        WangshuIme h=f.h;
+        boolean ready=arm(f);
+        PrefixFollow.Field[] fields=new PrefixFollow.Field[32];
+        fields[0]=f.a;
+        for(int i=1;i<fields.length;i++) {
+            fields[i]=new PrefixFollow.Field("refused");
+            f.info.fieldId=101+i;
+            reopen(f,fields[i],false);
+            ready &= reject(h,fields[i]);
+        }
+        int full=h.pendingPrefixesForTest();
+        boolean ok=ready&&full==fields.length;
+        PrefixFollow.Field next=new PrefixFollow.Field("refused");
+        if(event.equals("capacityRelease")) {
+            f.info.fieldId=101;
+            f.a.start=f.a.end=3;
+            reopen(f,f.a,false);
+            h.onViewClicked(false);
+            h.onUpdateSelection(0,5,3,3,-1,-1);
+            h.type("x");
+            ok &= f.a.commits==1&&f.a.text.equals("abcxdeZ")&&h.pendingPrefixesForTest()==full-1;
+            f.info.fieldId=333;
+            reopen(f,next,false);
+            ok &= reject(h,next)&&h.pendingPrefixesForTest()==full;
+        }else{
+            f.info.fieldId=333;
+            reopen(f,next,false);
+            BackspaceGesture g=h.backspaceGesture;
+            long token=g.down(0,10,100);
+            h.keyHandler.tick();
+            g.move(token,0,10,0);
+            g.up(token,0,10,0);
+            ok &= !h.hintVisible&&next.positions==0&&next.deletes==1&&next.commits==0
+                    &&next.text.equals("abcdeZ")&&next.start==5&&next.end==5&&h.pendingPrefixesForTest()==full;
+            if(event.equals("capacityType")) {
+                h.onUpdateSelection(6,6,5,5,-1,-1);
+                h.type("x");
+                ok &= next.text.equals("abcdexZ")&&next.commits==1;
+            }
+        }
+        f.info.fieldId=102;
+        reopen(f,fields[1],false);
+        h.onUpdateSelection(0,5,0,5,-1,-1);
+        h.type("x");
+        for(int i=1;i<fields.length;i++)ok &= fields[i].commits==0&&fields[i].text.equals("abcdeZ");
+        check(ok,"prefix-move "+api+"/"+event+" ready="+ready+" full="+full+" now="+h.pendingPrefixesForTest()
+                +" positions="+next.positions+" attempts="+next.commits+" remaining="+next.text.length());
+    }
+
+    public static void main(String[] args) {
+        if(args.length!=0)throw new IllegalArgumentException("expected no arguments");
+        for(int api:new int[]{26,36}) {
+            android.os.Build.VERSION.SDK_INT=api;
+            for(String event:new String[]{"same","sameClick","reverse","noClick","noMove","twoMoves","draftRange",
+                    "selected","selectedReverse","wrapper","wrapperSelected","collected","collectedCaret",
+                    "duringSwitch","duringIdentity","duringPassword","duringPrivate","duringHide","duringRange","duringNotice"})
+                one(api,event);
+            for(String event:new String[]{"capacity","capacityType","capacityRelease"})capacity(api,event);
+        }
+        System.out.println("PREFIX MOVE "+checks+" checks; failures="+failures+"; Android and Chrome NOT_RUN");
+        if(checks!=46||failures!=0)throw new AssertionError("prefix move");
+    }
+ }
+
+ public static final class PrefixNotice {
+    static void verify(int api,String event) {
+        PrefixRebind f=new PrefixRebind();
+        boolean ready=PrefixMove.arm(f);
+        WangshuIme h=f.h;
+        PrefixFollow.Field a=f.a;
+        int prior=a.mutations();
+        f.start(false);
+        h.onViewClicked(false);
+        a.start=event.equals("changed")?3:1;
+        a.end=event.equals("changed")?3:4;
+        h.onUpdateSelection(0,5,a.start,a.end,-1,-1);
+        if(event.equals("roundTrip")) {
+            a.start=2;
+            a.end=5;
+            h.onUpdateSelection(2,5,2,5,-1,-1);
+        }
+        // A stationary update can describe a different target. We must
+        // bind to the actual movement, including every intervening notice.
+        a.start=1;
+        a.end=4;
+        h.onUpdateSelection(1,4,1,4,-1,-1);
+        h.onUpdateSelection(1,4,1,4,-1,-1);
+        int probes=a.receipts;
+        h.type("x");
+        int attempts=a.mutations()-prior;
+        boolean insert=event.equals("stable");
+        boolean ok=ready&&(insert?attempts==1&&a.commits==1&&a.text.equals("axeZ")&&a.receipts-probes>=2
+                :attempts==0&&a.commits==0&&a.text.equals("abcdeZ")&&a.start==1&&a.end==4);
+        check(ok,"prefix-notice "+api+"/"+event+" ready="+ready+" user="+insert+" probes="+(a.receipts-probes)
+                +" attempts="+attempts+" size="+a.text.length()+" held="+h.heldKey().length());
+    }
+    public static void main(String[] args) {
+        if(args.length!=0)throw new IllegalArgumentException("expected no arguments");
+        for(int api:new int[]{26,36}) {
+            android.os.Build.VERSION.SDK_INT=api;
+            for(String event:new String[]{"stable","changed","roundTrip"})verify(api,event);
+        }
+        System.out.println("PREFIX NOTICE "+checks+" checks; failures="+failures+"; Android and Chrome NOT_RUN");
+        if(checks!=6||failures!=0)throw new AssertionError("prefix notice");
+    }
+ }
+
  public static final class PhraseSourceChecks {
   public static void main(String[] args){
    if(args.length!=0)throw new IllegalArgumentException("expected no arguments");
@@ -4335,8 +5303,16 @@ public final class ChromeChecks {
  }
 
  public static void main(String[] args){
-  requirePosition=args.length==1 && args[0].equals("--require-position");
-  if(args.length!=0&&!requirePosition)throw new IllegalArgumentException("expected optional --require-position");
+  requirePosition=args.length>0 && args[0].equals("--require-position");
+  requireEditableDraft=args.length>0 && args[args.length-1].equals("--require-editable-draft");
+  if(args.length!=(requirePosition?1:0)+(requireEditableDraft?1:0))
+      throw new IllegalArgumentException("expected [--require-position] [--require-editable-draft]");
+  if(requireEditableDraft&&!requirePosition){
+      PositionFallbackChecks.draftChecks();
+      System.out.println("DRAFT "+checks+" checks; failures="+failures+"; Android and Chrome NOT_RUN");
+      if(failures>0)System.exit(1);
+      return;
+  }
   opaqueCases=0;
   reopenedPositionChecks();
   delayedChecks();
@@ -4523,6 +5499,7 @@ public final class ChromeChecks {
   EarlierInsertionChecks.run();
   PositionFallbackChecks.run();
   if(requirePosition)PositionFallbackChecks.recoveryChecks();
+  if(requireEditableDraft)PositionFallbackChecks.draftChecks();
   if(opaqueCases!=14)throw new AssertionError("opaque editor cases: "+opaqueCases);
   System.out.println("TOTAL "+checks+" checks; failures="+failures+"; Android and Chrome NOT_RUN");if(failures>0)System.exit(1);
  }

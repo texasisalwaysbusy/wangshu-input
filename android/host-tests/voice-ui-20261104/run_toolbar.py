@@ -27,9 +27,14 @@ methods += [sig for sig in (
     "private boolean acceptToolbarVoice(", "private boolean releaseDeviceRecognizer(",
     "private void failToolbarVoice(", "private void completeToolbarVoice(",
     "private void startBundledVoice(", "private void startDeviceVoice(",
+    "private void warnCaptureCleanup(",
 ) if sig in original]
 template = Path(__file__).with_name("ToolbarVoiceChecks.java.in")
 text = template.read_text(encoding="utf-8")
+actions = root / "EditorActions.java"
+channel = root / "VoiceEditChannel.java"
+text = text.replace("/* UTF16 */", take(actions.read_text(encoding="utf-8"), "static boolean validUtf16("))
+text = text.replace("/* LINK */", take(channel.read_text(encoding="utf-8"), "static boolean fieldAvailable("))
 copy = "if(revision==voiceReviewRevision)copyVoiceReview();"
 if "private void copyVoiceReview(long " in original:
     copy = "copyVoiceReview(revision);"
@@ -63,7 +68,7 @@ for label, args in commands.items():
     if result.returncode:
         break
 inputs = {str(path): hashlib.sha256(path.read_bytes()).hexdigest()
-          for path in (source, template, Path(__file__), extractor)}
+          for path in (source, template, Path(__file__), extractor, actions, channel)}
 with (output/"RESULT.json").open("x", encoding="utf-8") as receipt:
     json.dump({"scope":"Actual selected methods with synthetic recognition, clipboard and editors",
                "inputs_sha256":inputs,"steps":steps}, receipt, indent=2)

@@ -37,6 +37,9 @@ public final class BatchCleanupChecks {
         boolean voiceComposition(int session) { return false; }
     }
     final Plain preeditSelection = new Plain();
+    // No preceding bulk action in this fixture. PrefixFollow drives the actual guard.
+    final class PositionCheck { boolean readyAfterPrefix(){return true;} }
+    final PositionCheck cursorWatch = new PositionCheck();
     final EditorActions editorActions = new EditorActions();
     final class EditorActions {
         interface LocalWrite {
