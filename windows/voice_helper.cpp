@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <utility>
 #include <condition_variable>
+#include <chrono>
 #include <mutex>
 #include <optional>
 #include "../third_party/sherpa/c-api.h"
@@ -200,6 +201,10 @@ struct Microphone {
  std::array<WAVEHDR,4>& headers=storage->headers;
  std::array<std::array<short,1600>,4>& data=storage->data;
  bool resetConfirmed=false,releaseFailed=false;
+ std::array<size_t,4> tailBytes{};
+ std::mutex queueMutex;
+ std::thread stopWorker;
+ bool shutdownConfirmed=true;
  bool closeInput() noexcept{
   if(!handle)return !releaseFailed;
   // A failed read may unwind directly to close without reaching the normal stop.
@@ -222,11 +227,38 @@ struct Microphone {
   }
   return true;
  }
- ~Microphone(){closeInput();}
- void closeConfirmed(){
-  if(!closeInput())throw std::runtime_error("microphone release not confirmed");
+ // Do not leave input running behind a blocked decoder or output pipe.
+ // Only WinMM queue operations and copies share this lock, never inference.
+ void stopAt(std::chrono::steady_clock::time_point deadline){
+  while(!recordingEnded()&&std::chrono::steady_clock::now()<deadline)
+   std::this_thread::sleep_for(std::chrono::milliseconds(8));
+  finishRecording=true;
+  std::lock_guard<std::mutex> lock(queueMutex);
+  const bool stopped=waveInStop(handle)==MMSYSERR_NOERROR;
+  resetConfirmed=waveInReset(handle)==MMSYSERR_NOERROR;
+  shutdownConfirmed=stopped&&resetConfirmed;
+  // Snapshot returned lengths before unprepare can clear the headers.
+  // The sample arrays remain owned by this object until the worker joins.
+  if(shutdownConfirmed&&!cancelled){
+   for(size_t i=0;i<headers.size();++i){
+    const auto& header=headers[i];
+    if(header.dwFlags&WHDR_DONE)tailBytes[i]=header.dwBytesRecorded;
+   }
+  }
+  if(!closeInput())shutdownConfirmed=false;
  }
- bool start(){
+ void joinStop(){
+  if(!stopWorker.joinable())return;
+  finishRecording=true;
+  stopWorker.join();
+ }
+ ~Microphone(){joinStop();closeInput();}
+ void closeConfirmed(){
+  joinStop();
+  if(!closeInput()||!shutdownConfirmed)
+   throw std::runtime_error("microphone stop or release not confirmed");
+ }
+ bool start(std::chrono::milliseconds limit=std::chrono::seconds(30)){
   if(recordingEnded())return false;
   WAVEFORMATEX format{};
   format.wFormatTag=WAVE_FORMAT_PCM;
@@ -250,6 +282,9 @@ struct Microphone {
   }
   if(recordingEnded())return false;
   if(waveInStart(handle)!=MMSYSERR_NOERROR)throw std::runtime_error("microphone start failed");
+  // Arm before READY. If creating the worker fails, the owning destructor
+  // still resets and closes the device on the calling thread.
+  stopWorker=std::thread(&Microphone::stopAt,this,std::chrono::steady_clock::now()+limit);
   return !recordingEnded();
  }
  bool record(Asr& asr,PreviewReporter& preview){
@@ -259,43 +294,44 @@ struct Microphone {
    bool available=false;
    // Consume in the order queued, including after the circular queue wraps.
    for(size_t i=0;i<headers.size()&&!finishRecording&&!cancelled;++i){
-    auto& h=headers[next];
-    if(!(h.dwFlags&WHDR_DONE))break;
-    available=true;
-    const auto& pcm=data[next];
-    const size_t bytes=h.dwBytesRecorded;
-    if(bytes%sizeof(short)||bytes>pcm.size()*sizeof(short))
-     throw std::runtime_error("invalid live microphone buffer length");
-    std::vector<float> samples(bytes/sizeof(short));
-    for(size_t j=0;j<samples.size();++j)samples[j]=pcm[j]/32768.f;
-    if(finishRecording||cancelled)break;
-    // Advance past consumed audio even if decoding triggers the final drain.
-    h.dwBytesRecorded=0;
-    next=(next+1)%headers.size();
-    if(!samples.empty()){
-     asr.acceptCapture(samples.data(),static_cast<int>(samples.size()));
+    const auto index=next;
+    std::array<float,1600> samples;
+    size_t count=0;
+    {
+     std::lock_guard<std::mutex> lock(queueMutex);
+     if(finishRecording||cancelled)break;
+     auto& h=headers[index];
+     if(!(h.dwFlags&WHDR_DONE))break;
+     available=true;
+     const auto& pcm=data[index];
+     const size_t bytes=h.dwBytesRecorded;
+     count=bytes/sizeof(short);
+     if(bytes%sizeof(short)||count>pcm.size()||count>samples.size())
+      throw std::runtime_error("invalid live microphone buffer length");
+     for(size_t j=0;j<count;++j)samples[j]=pcm[j]/32768.f;
+     // This copy is ours. The stop worker must not drain the same data.
+     h.dwBytesRecorded=0;
+     next=(next+1)%headers.size();
+    }
+    if(count&&!cancelled){
+     asr.acceptCapture(samples.data(),static_cast<int>(count));
      hasAudio=true;
     }
-    if(finishRecording||cancelled)break;
-    if(waveInAddBuffer(handle,&h,sizeof(h))!=MMSYSERR_NOERROR)
-     throw std::runtime_error("microphone requeue failed");
-    preview.afterAudio(asr,static_cast<int>(samples.size()),16000);
+    {
+     std::lock_guard<std::mutex> lock(queueMutex);
+     if(finishRecording||cancelled)break;
+     auto& h=headers[index];
+     if(waveInAddBuffer(handle,&h,sizeof(h))!=MMSYSERR_NOERROR)
+      throw std::runtime_error("microphone requeue failed");
+    }
+    preview.afterAudio(asr,static_cast<int>(count),16000);
    }
    if(!available)Sleep(10);
   }
   // Expire queued previews on a local timeout before any blocking driver calls.
   // The final PCM drain still depends on cancellation alone.
   finishRecording=true;
-  const bool stopped=waveInStop(handle)==MMSYSERR_NOERROR;
-  resetConfirmed=waveInReset(handle)==MMSYSERR_NOERROR;
-  if(!stopped||!resetConfirmed)throw std::runtime_error("microphone stop or buffer return not confirmed");
-  // Save lengths while the returned headers are still prepared. The sample
-  // arrays belong to this object and outlive successful device closure.
-  std::array<size_t,4> tailBytes{};
-  if(!cancelled)for(size_t i=0;i<headers.size();++i){
-   const auto& header=headers[i];
-   if(header.dwFlags&WHDR_DONE)tailBytes[i]=header.dwBytesRecorded;
-  }
+  // Join before reading the saved tail or publishing a final result.
   closeConfirmed();
   for(size_t i=0;i<headers.size()&&!cancelled;++i){
    const size_t index=(next+i)%headers.size();

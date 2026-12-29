@@ -116,6 +116,8 @@ final class OfflineVoice {
         private Capture recording;
         private volatile ScheduledFuture<?> captureDeadline;
         private boolean captureStarted;
+        // Held only while a read may still be using the native recorder.
+        private boolean readPending;
         private volatile String captureFailure;
         private boolean captureFaultReported; // Main thread only.
         private static final String RELEASE_NOT_CONFIRMED="本地录音释放未确认，请核对系统麦克风指示";
@@ -214,7 +216,9 @@ final class OfflineVoice {
             finish=true;
             synchronized(captureLock){
                 if(captureStarted)watchResource();
-                if(!stopCaptureLocked())closeCaptureLocked();
+                // A busy decoder does not own the recorder. A blocking read
+                // still does, except that a failed stop needs emergency release.
+                if(!stopCaptureLocked()||!readPending)releaseStoppedCaptureLocked();
             }
         }
         void cancel(){
@@ -276,6 +280,29 @@ final class OfflineVoice {
                 captureFault(RELEASE_NOT_CONFIRMED);
             }
         }
+        private void releaseStoppedCaptureLocked(){
+            closeCaptureLocked();
+            if(!readPending&&captureFailure==null)clearResourceWatch();
+        }
+
+        private int readSamples(Capture audio,short[] samples){
+            synchronized(captureLock){
+                if(cancelled||finish||!captureStarted||audio!=recording)return -1;
+                readPending=true;
+            }
+            // Never hold captureLock across the blocking platform read. Stop
+            // must be able to interrupt it. Its last PCM still belongs to this
+            // session and will only be decoded if the session was not cancelled.
+            try{
+                return audio.read(samples);
+            }finally{
+                synchronized(captureLock){
+                    readPending=false;
+                    if(!captureStarted)releaseStoppedCaptureLocked();
+                }
+            }
+        }
+
         private void releaseCapture(){
             synchronized(captureLock){
                 if(recording!=null)watchResource();
@@ -468,7 +495,7 @@ final class OfflineVoice {
             boolean published=false;
             String lastPreview="";
             while(!cancelled&&!finish&&SystemClock.elapsedRealtime()<deadline){
-                int size=audio.read(pcm);
+                int size=readSamples(audio,pcm);
                 if(cancelled)break;
                 if(size<0){if(finish)break;throw new IllegalStateException("audio read");}
                 if(size==0){SystemClock.sleep(10);continue;}

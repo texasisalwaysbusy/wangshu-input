@@ -8,19 +8,32 @@
 #include <array>
 #include <algorithm>
 #include <chrono>
+#include <atomic>
+#include <thread>
 
 enum class Scenario {
     Normal, StopError, ResetError, UnprepareError, CloseError, PrepareError,
     Cancel, CancelDuringClose, InvalidTailLength, FinishDuringDecode, CancelDuringDecode,
     InvalidLiveLength, EmptyLiveBuffer, CancelDuringOpen, FinishDuringPrepare,
-    CancelDuringQueue, CancelDuringStart, FinishWithoutAudio, TimedOut
+    CancelDuringQueue, CancelDuringStart, FinishWithoutAudio, TimedOut,
+    FinishStalledDecode, CancelStalledDecode, FinishStalledReady,
+    DeadlineStalledDecode, CancelAtStalledClose, StopErrorStalledDecode
 };
 static Scenario scenario;
 static std::vector<LPWAVEHDR> queued;
 static std::vector<int> decoded;
 static int prepares=0,starts=0,stops=0,resets=0,unprepares=0,closes=0;
 static int addCalls=0,liveCompleted=0,liveDecodes=0;
-static bool captureClosed=false, decodedBeforeClose=false;
+static std::atomic<bool> captureClosed{false};
+static bool decodedBeforeClose=false;
+static std::atomic<bool> stopObserved{false};
+static bool stoppedWhileWaiting=false;
+static void waitForIndependentStop(){
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+    while(!captureClosed && std::chrono::steady_clock::now()<deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    stoppedWhileWaiting=stopObserved.load()&&captureClosed.load();
+}
 static void cancelDuringClose();
 static void requestEnd(bool cancel);
 static HWAVEIN syntheticHandle=reinterpret_cast<HWAVEIN>(1);
@@ -47,7 +60,10 @@ static MMRESULT WINAPI syntheticStart(HWAVEIN){
     return MMSYSERR_NOERROR;
 }
 static MMRESULT WINAPI syntheticStop(HWAVEIN){
-    ++stops;return scenario==Scenario::StopError?MMSYSERR_ERROR:MMSYSERR_NOERROR;
+    ++stops;
+    stopObserved=true;
+    return (scenario==Scenario::StopError||scenario==Scenario::StopErrorStalledDecode)
+        ?MMSYSERR_ERROR:MMSYSERR_NOERROR;
 }
 static MMRESULT WINAPI syntheticReset(HWAVEIN){
     ++resets;
@@ -56,7 +72,7 @@ static MMRESULT WINAPI syntheticReset(HWAVEIN){
     for(auto header:queued){
         auto samples=reinterpret_cast<short*>(header->lpData);
         samples[0]=static_cast<short>(++value);
-        header->dwBytesRecorded=scenario==Scenario::FinishWithoutAudio?0:2;
+        header->dwBytesRecorded=(scenario==Scenario::FinishWithoutAudio||scenario==Scenario::FinishStalledReady)?0:2;
         if(scenario==Scenario::InvalidTailLength)header->dwBytesRecorded=header->dwBufferLength+2;
         header->dwFlags=(header->dwFlags&~WHDR_INQUEUE)|WHDR_DONE;
     }
@@ -71,7 +87,7 @@ static MMRESULT WINAPI syntheticClose(HWAVEIN){
     ++closes;
     if(scenario==Scenario::CloseError||!queued.empty())return WAVERR_STILLPLAYING;
     captureClosed=true;
-    if(scenario==Scenario::CancelDuringClose)cancelDuringClose();
+    if(scenario==Scenario::CancelDuringClose||scenario==Scenario::CancelAtStalledClose)cancelDuringClose();
     return MMSYSERR_NOERROR;
 }
 static unsigned clockReads = 0;
@@ -113,6 +129,12 @@ static void acceptSynthetic(const SherpaOnnxOnlineStream*,int32_t rate,const flo
     decoded.push_back(static_cast<int>(samples[0]*32768.f));
     if(captureClosed)return;
     ++liveDecodes;
+    if(scenario==Scenario::FinishStalledDecode||scenario==Scenario::CancelStalledDecode||
+       scenario==Scenario::DeadlineStalledDecode||scenario==Scenario::CancelAtStalledClose||
+       scenario==Scenario::StopErrorStalledDecode){
+        if(scenario!=Scenario::DeadlineStalledDecode)requestEnd(scenario==Scenario::CancelStalledDecode);
+        waitForIndependentStop();
+    }
     if(scenario==Scenario::CancelDuringDecode)cancelled=true;
     if(scenario==Scenario::FinishDuringDecode||scenario==Scenario::EmptyLiveBuffer||
        scenario==Scenario::InvalidLiveLength)finishRecording=true;
@@ -122,6 +144,7 @@ static void reset(Scenario value){
     scenario=value;queued.clear();decoded.clear();prepares=starts=stops=resets=unprepares=closes=0;
     addCalls=liveCompleted=liveDecodes=0;
     captureClosed=decodedBeforeClose=false;
+    stoppedWhileWaiting=false;stopObserved=false;
     finishRecording=false;cancelled=false;
 }
 static void completeLiveBuffers(){
@@ -143,11 +166,16 @@ static bool successfulCapture(bool finishBeforePoll=true){
         std::ostringstream output;PreviewReporter preview(output);
         {
             Microphone mic;
-            mic.start();
+            if(scenario==Scenario::DeadlineStalledDecode){
+                if(!mic.start(std::chrono::milliseconds(300)))return false;
+            }else mic.start();
             if(finishBeforePoll){
                 // Synthetic finish before the first poll; reset returns queued PCM.
                 finishRecording=true;
-            }else completeLiveBuffers();
+            }else{
+                std::lock_guard<std::mutex> lock(mic.queueMutex);
+                completeLiveBuffers();
+            }
             if(scenario==Scenario::Cancel)cancelled=true;
             mic.record(decoder,preview);
         }
@@ -168,7 +196,10 @@ static bool interruptedStartup(int expectedStarts,int expectedPrepares,int expec
 static bool finishWithoutAudio(){
     class FinishOnReady : public std::stringbuf {
         int sync() override {
-            if(str()=="READY\n")requestEnd(false);
+            if(str()=="READY\n"){
+                requestEnd(false);
+                if(scenario==Scenario::FinishStalledReady)waitForIndependentStop();
+            }
             return std::stringbuf::sync();
         }
     } buffer;
@@ -288,6 +319,29 @@ int main(){
     check(successfulCapture(false)&&liveDecodes==1&&addCalls==4&&stops==1&&closes==1&&
           decoded==std::vector<int>({1}),
           "cancel during decoding stops before requeue and discards remaining PCM");
+    reset(Scenario::FinishStalledDecode);
+    check(successfulCapture(false)&&stoppedWhileWaiting&&liveDecodes==1&&stops==1&&resets==1&&
+          addCalls==4&&closes==1&&decoded==std::vector<int>({1,2,3,4}),
+          "finish stops input during stalled decode and drains once in order");
+    reset(Scenario::CancelStalledDecode);
+    check(successfulCapture(false)&&stoppedWhileWaiting&&liveDecodes==1&&stops==1&&resets==1&&
+          addCalls==4&&closes==1&&decoded==std::vector<int>({1}),
+          "cancel stops input during stalled decode and drops the tail");
+    reset(Scenario::FinishStalledReady);
+    check(finishWithoutAudio()&&stoppedWhileWaiting&&resets==1,
+          "finish stops input even if the READY write has not returned");
+    reset(Scenario::DeadlineStalledDecode);
+    check(successfulCapture(false)&&stoppedWhileWaiting&&stops==1&&resets==1&&closes==1&&
+          decoded==std::vector<int>({1,2,3,4}),
+          "capture deadline closes the device while decoding is stalled");
+    reset(Scenario::CancelAtStalledClose);
+    check(successfulCapture(false)&&stoppedWhileWaiting&&stops==1&&resets==1&&closes==1&&
+          decoded==std::vector<int>({1}),
+          "late cancel during independent close cannot leak the saved tail");
+    reset(Scenario::StopErrorStalledDecode);
+    check(!successfulCapture(false)&&stoppedWhileWaiting&&stops==1&&resets==1&&closes==1&&
+          decoded==std::vector<int>({1}),
+          "failed stop suppresses tail and success after independent cleanup");
     reset(Scenario::InvalidLiveLength);
     check(!successfulCapture(false)&&decoded.empty()&&addCalls==4&&closes==1,
           "misaligned live length is rejected before decoder or requeue");

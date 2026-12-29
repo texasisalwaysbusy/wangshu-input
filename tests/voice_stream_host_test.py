@@ -9,6 +9,8 @@ import subprocess
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("output", type=Path)
+parser.add_argument("--live-stop-only", action="store_true",
+                    help="Only the capture/decoder isolation tests, with synthetic inputs.")
 parser.add_argument("--jni-directory", type=Path,
                     help="Existing host build of production voice_tone_jni.cpp")
 args = parser.parse_args()
@@ -124,7 +126,13 @@ public OnlineRecognizer(Object assets,OnlineRecognizerConfig config){
 }
 public OnlineStream createStream(String s){if(beforeCreateStream!=null)beforeCreateStream.run();return new OnlineStream();}
 public boolean isReady(OnlineStream stream){return stream.pending>0;}
-public void decode(OnlineStream stream){stream.pending--;}public static int blankUntil;
+ public static volatile Runnable duringDecode;
+ public void decode(OnlineStream stream){
+   Runnable action=duringDecode;
+   if(action!=null)action.run();
+   stream.pending--;
+ }
+ public static int blankUntil;
 public Result getResult(OnlineStream stream){return new Result(stream.frames>=blankUntil);}
 public void release(){}public static class Result {
  private final boolean visible;
@@ -349,6 +357,93 @@ public class VoiceStreamChecks {
   }
   Handler.drain();
   require(next.starts==0&&next.reads==0&&next.closes==0,"Expired request never opens a microphone");
+ }
+ enum LiveEnd { FINISH, CANCEL, DEADLINE, STOP_ERROR }
+ static void endInsideLiveDecode(Context context,LiveEnd request)throws Exception {
+  CountDownLatch decoding=new CountDownLatch(1),resume=new CountDownLatch(1),closedSignal=new CountDownLatch(1);
+  Source source=new Source(){
+   public void close(){super.close();closedSignal.countDown();}
+   public int read(short[] samples){
+    // Exercise the live decoder, not the final silence or stream cleanup.
+    for(int i=0;i<samples.length;i++)samples[i]=(short)((i*2131+reads*4177)%15581-7700);
+    reads++;
+    return samples.length;
+   }
+  };
+  source.failStop=request==LiveEnd.STOP_ERROR;
+  Events events=new Events();events.source=source;
+  OfflineVoice.Task task=new OfflineVoice.Task(context,events,()->source,request==LiveEnd.DEADLINE?500:30000);
+  OnlineRecognizer.duringDecode=()->{
+   decoding.countDown();
+   try{require(resume.await(8,TimeUnit.SECONDS),"Test did not resume live decoder");}
+   catch(InterruptedException e){throw new AssertionError(e);}
+  };
+  boolean released,stopConfirmed;
+  int warnings,callbacks;
+  try{
+   task.start();
+   require(decoding.await(2,TimeUnit.SECONDS)&&!source.closed,"Expected active capture inside decoder");
+   if(request==LiveEnd.CANCEL)task.cancel();
+   else if(request!=LiveEnd.DEADLINE)task.finish();
+   released=closedSignal.await(3,TimeUnit.SECONDS);
+   stopConfirmed=source.stopped;
+   // An independent recorder cleanup must disarm the two-second watchdog.
+   if(released&&request==LiveEnd.FINISH)Thread.sleep(2250);
+   Handler.drain();
+   warnings=events.warnings;
+   callbacks=events.partials+events.results+events.failures;
+  }finally{
+   resume.countDown();
+   require(task.awaitStopped(3000),"Live decoder did not finish");
+   OnlineRecognizer.duringDecode=null;
+   Handler.drain();
+  }
+  System.out.println("LIVE-END "+request+" released="+released+" stopped="+stopConfirmed+" warnings="+warnings+
+      " callbacksBeforeResume="+callbacks+" final="+events.results+" failures="+events.failures);
+  require(released&&warnings==0&&callbacks==0,"Recorder must close while decoder is blocked without early callbacks");
+  require(stopConfirmed==(request!=LiveEnd.STOP_ERROR),"Stop and release are distinct observations");
+  require(source.stops==1&&source.closes==1&&events.warnings==0&&events.partials==0,
+      "Stop, release and suppress the preview exactly once");
+  int ok=(request==LiveEnd.FINISH||request==LiveEnd.DEADLINE)?1:0;
+  require(events.results==ok&&events.failures==(request==LiveEnd.STOP_ERROR?1:0),
+      "Only a confirmed stop can deliver the result after decoding");
+ }
+ static void lastReadAfterStop(Context context)throws Exception {
+  CountDownLatch readingSignal=new CountDownLatch(1),stoppedSignal=new CountDownLatch(1),resume=new CountDownLatch(1);
+  Source source=new Source(){
+   @Override public int read(short[] samples){
+    if(reads++==0)return samples.length;
+    // The final read still owns the capture, even after stop has returned.
+    readingSignal.countDown();
+    try{require(resume.await(4,TimeUnit.SECONDS),"Read did not resume");}
+    catch(InterruptedException e){throw new AssertionError(e);}
+    return samples.length;
+   }
+   @Override public void stop(){super.stop();stoppedSignal.countDown();}
+  };
+  Events events=new Events();events.source=source;
+  OfflineVoice.Task task=new OfflineVoice.Task(context,events,()->source);
+  try{
+   task.start();
+   require(readingSignal.await(2,TimeUnit.SECONDS),"Expected second read");
+   task.finish();
+   require(stoppedSignal.await(2,TimeUnit.SECONDS),"Stop must unblock the recorder");
+   require(!source.closed,"A successful stop must not release during an outstanding read");
+  }finally{
+   resume.countDown();
+   require(task.awaitStopped(3000),"Last read did not finish");
+   Handler.drain();
+  }
+  require(source.closes==1&&source.stops==1&&events.results==1&&events.failures==0&&
+      events.warnings==0&&OnlineStream.lastFinishedFrames==11200,"Last read must be retained once before the half-second tail");
+ }
+ static void liveStopCases(Context context){
+  int failures=0;
+  for(LiveEnd request:LiveEnd.values()){
+   failures+=checkCleanup("independent release during "+request,()->endInsideLiveDecode(context,request));
+  }
+  failures+=checkCleanup("successful stop with an outstanding read",()->lastReadAfterStop(context));
+  require(failures==0,"Live decoder stop failures: "+failures);
  }
  static void slowPostReleaseDecode(Context context)throws Exception {
   Source source=new Source();
@@ -782,6 +877,7 @@ public class VoiceStreamChecks {
   if(args.length==3&&args[0].equals("recorder")){
    recorderCase(context,args[1],args[2]);return;
   }
+  if(args.length==1&&args[0].equals("live-stop")){liveStopCases(context);return;}
   if(args.length==1&&args[0].equals("watch")){watchCases(context);return;}
   if(args.length==1&&args[0].equals("cancel-close")){cancelledCleanup(context,true);return;}
   if(args.length==0)firstNonempty(context);endDuringStreamCreation(context,true);endDuringStreamCreation(context,false);
@@ -867,6 +963,8 @@ checks += [('VoiceStreamChecks', ['recorder', scenario, cancel])
 checks += [('VoiceStreamChecks', ['recorder', scenario, 'during'])
            for scenario in ('init-query', 'init-query-release', 'start-query', 'start-query-release',
                             'stop-query', 'stop-query-release')]
+targeted = [('VoiceStreamChecks', ['live-stop'])]
+checks = targeted if args.live_stop_only else targeted + checks
 failed = []
 for name, extra in checks:
     run = subprocess.run(['java', '-XX:-UsePerfData', *jni_options, '-cp', str(classes), 'org.wangshu.ime.' + name, *extra])
@@ -876,6 +974,7 @@ if failed:
     raise SystemExit(f"Voice checks failed: {failed}")
 (out / 'RESULT.json').write_text(json.dumps(dict(
     status='PASS', scope='Production Task with synthetic Android/decoder/capture; not voice quality or phone acceptance',
+    selection='live-stop' if args.live_stop_only else 'complete',
     tone_guard='real JNI' if jni_directory is not None else 'double',
     sources={str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest() for path in inputs}
 ), indent=2), encoding='utf-8')
