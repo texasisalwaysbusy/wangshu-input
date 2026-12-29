@@ -116,9 +116,151 @@ bool exercise(std::string action, std::string region, std::string policy) {
               << " unchanged=" << unchanged << " ok=" << ok << '\n';
     return ok;
 }
+
+// A selected draft has not written any composition. It may retain an original
+// only if every portion of the read, including the next chunk, is permitted.
+bool selectedDraft(const std::string& stage, const std::string& policy) {
+    ScopeFixture f;
+    auto& doc = f.host->doc;
+    doc.value.assign(2110, L'x');
+    doc.cursor = 2;
+    doc.selectionEnd = 2107;
+    const auto original = doc.value;
+    bool active = false;
+    const bool allow = policy == "ordinary" || policy == "missing" || policy == "legacy";
+    int chunks = 0, denied = 0, queries = 0, reads = 0;
+    auto guard = [&] {
+        if (policy == "missing") f.host->appPropertyResult = S_FALSE;
+        if (policy == "legacy") f.host->appPropertyResult = E_NOTIMPL;
+        f.host->scopeForRange = [&](LONG start, LONG end, InputScope& scope) -> HRESULT {
+            if (!active || start > 2050 || end <= 2050) return S_OK;
+            ++queries;
+            if (policy == "mixed") return S_FALSE;
+            if (policy == "failure") return E_FAIL;
+            if (policy == "denied") return E_ACCESSDENIED;
+            if (policy == "private") scope = IS_PRIVATE;
+            if (policy == "password") scope = IS_PASSWORD;
+            if (policy == "pin") scope = IS_NUMERIC_PIN;
+            return S_OK;
+        };
+        doc.onRangeRead = [&](LONG start, LONG end) {
+            if (start == 2050 && end == 2107) ++chunks;
+            if (active && !allow && start <= 2050 && end > 2050) ++denied;
+            if (start == 2 && end == 2107 && ++reads == (stage == "second" ? 2 : 1)) active = true;
+        };
+    };
+    if (stage == "begin") guard();
+    const bool typed = f.key('N');
+    const bool intact = doc.value == original && doc.cursor == 2 && doc.selectionEnd == 2107 &&
+                        doc.textAttempts == 0 && doc.selectionAttempts == 0;
+    if (stage != "begin") guard();
+    const bool commit = f.key(VK_RETURN);
+    const bool unchanged = doc.value == original && doc.cursor == 2 && doc.selectionEnd == 2107 &&
+                           doc.textAttempts == 0 && doc.selectionAttempts == 0;
+    const bool inserted = doc.value == L"xxnxxx" && doc.cursor == 3 && doc.textWrites == 1;
+    const bool ok = typed && intact && active && denied == 0 &&
+                    (allow ? commit && inserted && chunks > 0 : unchanged && queries > 0);
+    std::cout << "PICK stage=" << stage << " scope=" << policy << " typed=" << typed
+              << " intact=" << intact << " commit=" << commit << " active=" << active
+              << " queries=" << queries << " chunks=" << chunks << " denied=" << denied
+              << " attempts=" << doc.textAttempts << " inserted=" << inserted << " ok=" << ok << '\n';
+    return ok;
 }
 
-int main() {
+// Own preedit is still allowed in explicitly private fields, but an existing
+// property giving a mixed or incomplete answer cannot vouch for that range.
+bool composing(const std::string& policy) {
+    ScopeFixture f;
+    auto& doc = f.host->doc;
+    if (policy == "missing") f.host->appPropertyResult = S_FALSE;
+    if (policy == "legacy") f.host->appPropertyResult = E_NOTIMPL;
+    if (policy == "private") f.host->scope = IS_PRIVATE;
+    if (!f.key('N') || doc.value != L"beforenafter") throw std::runtime_error("first key");
+    const auto attempts = doc.textAttempts;
+    const auto moves = doc.selectionAttempts;
+    const bool allow = policy == "ordinary" || policy == "private" || policy == "missing" || policy == "legacy";
+    int reads = 0, queries = 0;
+    f.host->scopeForRange = [&](LONG start, LONG end, InputScope& value) -> HRESULT {
+        if (start != 6 || end != 7) return S_OK;
+        ++queries;
+        if (policy == "mixed") return S_FALSE;
+        if (policy == "failure") return E_FAIL;
+        if (policy == "denied") return E_ACCESSDENIED;
+        if (policy == "password") value = IS_PASSWORD;
+        if (policy == "pin") value = IS_NUMERIC_PIN;
+        return S_OK;
+    };
+    doc.onRangeRead = [&](LONG start, LONG end) {
+        if (start <= 6 && end >= 7) ++reads;
+    };
+    const bool typed = f.key('I');
+    const bool continued = doc.value == L"beforeniafter" && doc.cursor == 8;
+    const bool protectedText = doc.value == L"beforenafter" && doc.cursor == 7 &&
+            doc.textAttempts == attempts && doc.selectionAttempts == moves && queries && !reads;
+    const bool ok = typed && (allow ? continued : protectedText);
+    std::cout << "PREEDIT scope=" << policy << " key=" << typed << " queries=" << queries
+              << " reads=" << reads << " attempts=" << doc.textAttempts - attempts
+              << " continued=" << continued << " ok=" << ok << '\n';
+    return ok;
+}
+
+bool bindReply(std::string route, int slot, std::string reply) {
+    ScopeFixture f;
+    auto& doc = f.host->doc;
+    int count = 0;
+    bool hit = false;
+    f.host->sessionReply = [&](DWORD flags, HRESULT* answer) -> HRESULT {
+        if ((flags & TF_ES_READWRITE) == TF_ES_READ && ++count == slot) {
+            hit = true;
+            if (reply == "outer") return S_FALSE;
+            if (reply == "failure") return E_FAIL;
+            if (reply == "inner") *answer = S_FALSE;
+        }
+        return S_OK;
+    };
+    if (reply == "partial") doc.afterTransfer = [](DWORD, WCHAR*, ULONG, ULONG*) {
+        return S_FALSE;
+    };
+    using Access = TextServiceTestAccess;
+    const bool accepted = route == "voice" ? Access::beginVoice(f.service, f.host) :
+        Access::capturePrediction(f.service, f.host);
+    f.host->sessionReply = {};
+    doc.afterTransfer = {};
+    const bool allow = reply == "ordinary" || reply == "partial";
+    const bool ok = hit && accepted == allow && doc.textAttempts == 0 && doc.selectionAttempts == 0;
+    std::cout << "BIND route=" << route << " request=" << slot << " reply=" << reply
+              << " count=" << count << " hit=" << hit << " accepted=" << accepted
+              << " writes=" << doc.textAttempts << " ok=" << ok << '\n';
+    return ok;
+}
+
+int preeditChecks() {
+    int count = 0, failed = 0;
+    for (std::string policy : {"ordinary", "private", "missing", "legacy",
+                               "password", "pin", "mixed", "failure", "denied"}) {
+        for (std::string stage : {"begin", "first", "second"}) {
+            ++count;
+            if (!selectedDraft(stage, policy)) ++failed;
+        }
+        ++count;
+        if (!composing(policy)) ++failed;
+    }
+    for (std::string route : {"voice", "prediction"}) {
+        for (int slot : {1, 2}) {
+            for (std::string reply : {"ordinary", "outer", "failure", "inner", "partial"}) {
+                ++count;
+                if (!bindReply(route, slot, reply)) ++failed;
+            }
+        }
+    }
+    std::cout << "DRAFT cases=" << count << " failed=" << failed << " objects=" << objectCount << '\n';
+    return count != 56 || failed || objectCount ? 1 : 0;
+}
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "preedit") return preeditChecks();
+    if (argc != 1) return 2;
     int count = 0, failed = 0;
     for (std::string action : {"voice", "prediction", "capital", "clipboard", "editor",
                                "backspace", "backspace-write", "commit", "undo"}) {

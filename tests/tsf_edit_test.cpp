@@ -306,8 +306,13 @@ public:
     HRESULT STDMETHODCALLTYPE GetActiveView(ITfContextView** out) override{if(!layoutAvailable){*out=nullptr;return E_NOTIMPL;}*out=new ContextView(layout,clipped,layoutResult);return S_OK;}
     std::function<void()> onInputScope;
     ScopeProperty::RangeScope scopeForRange;
+    HRESULT appPropertyResult = S_OK;
     HRESULT STDMETHODCALLTYPE GetAppProperty(REFGUID id,ITfReadOnlyProperty** out) override {
         if(id!=GUID_PROP_INPUTSCOPE)return E_NOTIMPL;
+        if (appPropertyResult != S_OK) {
+            *out = nullptr;
+            return appPropertyResult;
+        }
         if(onInputScope)onInputScope();
         *out=new ScopeProperty(scope,scopeForRange);
         return S_OK;

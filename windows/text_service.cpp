@@ -110,13 +110,15 @@ static std::wstring modulePath(){std::vector<wchar_t> p(32768);DWORD n=GetModule
 // Share only immutable built-in words inside this process; each service owns its composition and audio session.
 static std::shared_ptr<const wangshu::Engine> sharedLexicon(const std::wstring& directory){static std::mutex gate;static std::weak_ptr<const wangshu::Engine> cached;static std::wstring cachedDirectory;std::lock_guard<std::mutex> lock(gate);if(directory==cachedDirectory)if(auto existing=cached.lock())return existing;auto fresh=std::make_shared<wangshu::Engine>();if(!fresh->load(narrow(directory)))return {};cachedDirectory=directory;cached=fresh;return fresh;}
 static std::wstring guidString(REFGUID id){wchar_t s[40];StringFromGUID2(id,s,40);return s;}
-static HRESULT inputScopeAllows(ITfContext* context,TfEditCookie cookie,ITfRange* range,bool personalized=false,bool* privateScope=nullptr,bool prediction=false,bool requireExplicitScope=false){
+enum class UnknownScope { Compatible, Reject };
+static HRESULT inputScopeAllows(ITfContext* context,TfEditCookie cookie,ITfRange* range,bool personalized=false,bool* privateScope=nullptr,bool prediction=false,bool requireExplicitScope=false,
+                               UnknownScope ambiguity=UnknownScope::Compatible){
     if(privateScope)*privateScope=false;
     if(!context||!range)return E_POINTER;
     // Missing legacy metadata is compatible. A failed existing query is not
     // permission for optional context capture or personal ranking/learning.
     // A query denial is unknown, not proof of an explicit PRIVATE scope.
-    auto unknown=[&](HRESULT reason=E_FAIL){if(privateScope)*privateScope=true;return personalized?(FAILED(reason)&&reason!=E_ACCESSDENIED?reason:E_FAIL):S_OK;};
+    auto unknown=[&](HRESULT reason=E_FAIL){if(privateScope)*privateScope=true;return (personalized||ambiguity==UnknownScope::Reject)?(FAILED(reason)&&reason!=E_ACCESSDENIED?reason:E_FAIL):S_OK;};
     ITfReadOnlyProperty* property=nullptr;
     HRESULT h=context->GetAppProperty(GUID_PROP_INPUTSCOPE,&property);
     if(h==S_FALSE||h==E_NOTIMPL){drop(property);return requireExplicitScope?E_ACCESSDENIED:S_OK;}
@@ -907,7 +909,10 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         return true;
     }
     bool sameCompositionRange(ITfContext* context,TfEditCookie cookie,ITfRange* range,const std::wstring& expected,size_t maximum=128){
-        if(!range||maximum>256||expected.size()>maximum||FAILED(inputScopeAllows(context,cookie,range)))return false;
+        // An explicit private field permits local composition without learning.
+        // A failed query on an existing range cannot prove it is still ours.
+        if(!range||maximum>256||expected.size()>maximum||
+           inputScopeAllows(context,cookie,range,false,nullptr,false,false,UnknownScope::Reject)!=S_OK)return false;
         WCHAR text[257]{};ULONG count=0;HRESULT h=range->GetText(cookie,0,text,static_cast<ULONG>(expected.size()+1),&count);
         if(FAILED(h)||count!=expected.size()||!std::equal(expected.begin(),expected.end(),text))return false;
         // Context/composition identity does not imply that this remains the user's
@@ -951,18 +956,31 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         auto current=currentSelection(context,cookie);
         return current&&sameSelectionBounds(cookie,current.get(),expected);
     }
+    template<class Current>
+    static bool readSelectedDraft(ITfContext* context,TfEditCookie cookie,ITfRange* range,
+                                  std::wstring& actual,const Current& current){
+        // The policy of the remaining range can change after any partial transfer.
+        auto allowed=[&](ITfRange* span){
+            return current()&&inputScopeAllows(context,cookie,span,true)==S_OK&&current();
+        };
+        return current()&&wangshu::voice_position::readChecked(cookie,range,actual,false,allowed)==S_OK&&current();
+    }
     bool selectedPreeditMatches(ITfContext* context,TfEditCookie cookie,ITfRange* target,
                                 const std::shared_ptr<SelectedPreedit>& selected){
         const auto stamp=revision,epoch=focusEpoch;
+        const auto edit=hostEditRevision,notice=backspaceEditRevision;
+        const auto status=batchStatusRevision,transaction=transactionRevision;
         const auto current=[&]{
-            return revision==stamp&&focusEpoch==epoch&&selectedPreedit==selected&&
-                composingContext==context;
+            return !privateInput&&!editNotificationDepth&&edit==hostEditRevision&&
+                notice==backspaceEditRevision&&status==batchStatusRevision&&
+                transaction==transactionRevision&&revision==stamp&&focusEpoch==epoch&&
+                selectedPreedit==selected&&composingContext==context;
         };
         if(!selected->original||!current()||
                 !sameSelectionBounds(cookie,target,selected->range.get())||
                 FAILED(inputScopeAllows(context,cookie,target,true))||!current())return false;
         std::wstring actual;
-        if(FAILED(wangshu::voice_position::read(cookie,target,actual))||actual!=*selected->original||
+        if(!readSelectedDraft(context,cookie,target,actual,current)||actual!=*selected->original||
                 FAILED(inputScopeAllows(context,cookie,target,true))||
                 !currentSelectionMatches(context,cookie,target))return false;
         auto* top=focused();
@@ -972,7 +990,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         // first text read. Verify the same range again before using it.
         if(!stillFocused||!current()||FAILED(inputScopeAllows(context,cookie,target,true))||
                 !currentSelectionMatches(context,cookie,target)||!current())return false;
-        return SUCCEEDED(wangshu::voice_position::read(cookie,target,actual))&&
+        return readSelectedDraft(context,cookie,target,actual,current)&&
             actual==*selected->original&&currentSelectionMatches(context,cookie,target)&&current();
     }
     // Selection preedit has not modified the document. Once the original
@@ -2914,7 +2932,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             status = permission(cookie);
             collected = status == S_OK;
             return status;
-        });
+        }, true);
         if (read != S_OK || !collected) return FAILED(read) ? read : E_ABORT;
         // RequestEditSession can notify the service after the last read.
         // Check the field once more without acquiring a second text snapshot.
@@ -2924,7 +2942,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             const HRESULT result = permission(cookie);
             verified = result == S_OK;
             return result;
-        });
+        }, true);
         if (checked != S_OK || !verified) return FAILED(checked) ? checked : E_ABORT;
         return current() ? S_OK : E_ABORT;
     }
@@ -3517,11 +3535,16 @@ public:
                 // edits the candidate buffer. Only an explicit confirmation writes.
                 auto pending=std::make_shared<SelectedPreedit>();
                 std::wstring original;
+                const auto initialEdit=hostEditRevision;
+                const auto canRead=[&]{
+                    return sameEdit()&&initialEdit==hostEditRevision&&!privateInput&&!editNotificationDepth&&
+                        (preeditRequest.context!=c||preeditRequest.edit==hostEditRevision);
+                };
                 if(SUCCEEDED(wangshu::voice_position::clone(range,pending->range))&&
                         !privateValue&&!(activationFlags&TF_TMAE_SECUREMODE)&&
                         currentSelectionMatches(c,cookie,range)&&
                         SUCCEEDED(inputScopeAllows(c,cookie,range,true))&&
-                        SUCCEEDED(wangshu::voice_position::read(cookie,range,original)))
+                        readSelectedDraft(c,cookie,range,original,canRead))
                     pending->original=std::move(original);
                 auto* top=focused();
                 const bool elsewhere=top&&top!=c;
