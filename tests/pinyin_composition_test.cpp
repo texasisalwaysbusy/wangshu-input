@@ -4,6 +4,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
+#include <map>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -209,6 +211,48 @@ int main(int argc,char**argv) {
     check(longEngine.load(longFixture.string()),"long-candidate fixture loads independently");
     check(rank(collect(longEngine,"nihh"),longPrefix+"好")>0,"oversized best suffix does not hide a later short valid combination");
     check(rank(collect(longEngine,"nihaohao"),longPrefix+"好")>0,"full-spelling composition enforces length without dropping shorter alternatives");
+    // Dense prefixes exercise short pages, saturated scores and collisions
+    // where the same text and score have different spelling annotations.
+    const auto dense = fixture/"dense-prefixes";
+    std::filesystem::create_directories(dense);
+    std::filesystem::copy_file(fixture/"symbols.tsv", dense/"symbols.tsv");
+    std::ofstream many(dense/"pinyin.tsv");
+    std::map<std::string, std::vector<wangshu::Candidate>> expected;
+    for (const std::string key : {"q", "v", "x"}) {
+        for (int i = 0; i < 625; ++i) {
+            const auto spelling = key + char('a' + i / 26) + char('a' + i % 26);
+            const auto word = "项" + std::to_string(key == "q" ? i : i % 83);
+            const int score = key == "x" ? std::numeric_limits<int>::min() : i + 300;
+            many << spelling << '\t' << word << '\t' << score << '\n';
+            expected[key].push_back({word, spelling, key == "x" ? score : score - 80});
+        }
+    }
+    many.close();
+    wangshu::Engine denseEngine;
+    check(denseEngine.load(dense.string()), "dense prefix dictionary loads");
+    for (auto& [key, rows] : expected) {
+        std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+            if (a.score != b.score) return a.score > b.score;
+            return a.text < b.text;
+        });
+        std::set<std::string> seen;
+        rows.erase(std::remove_if(rows.begin(), rows.end(), [&](const auto& c) {
+            return !seen.insert(c.text).second;
+        }), rows.end());
+        bool same = true;
+        for (size_t width : {1, 3, 9, 25, 49, 50}) {
+            for (size_t page : {0, 1, 2, 5, 11, 50, 100}) {
+                const auto actual = denseEngine.lookup(key, width, page);
+                const size_t start = std::min(rows.size(), page * width);
+                const auto count = std::min(rows.size() - start, width);
+                if (actual.size() != count || !std::equal(actual.begin(), actual.end(), rows.begin() + start,
+                    [](const auto& a, const auto& b) {
+                        return a.text == b.text && a.score == b.score && a.annotation == b.annotation;
+                    })) same = false;
+            }
+        }
+        check(same, "dense prefix ranks, annotations and scores follow full sort " + key);
+    }
     check(e.load(argv[1])&&collect(e,"ceshy")==shortened,"successful dictionary reload rebuilds consistent index");
     std::cout<<"TOTAL "<<checks<<" PASS; portable C++ only; no Android/device/Windows acceptance\n";return 0;
  }catch(const std::exception& failure){std::cerr<<"FAIL "<<failure.what()<<'\n';return 1;}
