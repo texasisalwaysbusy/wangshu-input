@@ -2124,7 +2124,8 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             if (local == null && (!SplitSelection.Snapshot.matches(snapshotSplit(owner),
                     before.text, before.start, before.end) || !position.getAsBoolean()
                     || selection != emojiSelectionRevision || buffer.length() != 0)) return false;
-            if (!editorActions.unchangedSinceRead(readMark, before.start, before.end)) return false;
+            if (!editorActions.unchangedSinceRead(readMark, before.start, before.end)
+                    || !owner.phraseCurrent()) return false;
             BooleanSupplier receipt = local == null
                     ? EditorActions.watchEdit(owner.target, null, before.start, before.end, caret)
                     : () -> true;
@@ -2133,7 +2134,8 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                             () -> ((SplitOwner) candidate).sourceCurrent() && splitCurrent(candidate)
                                     && position.getAsBoolean() && selection == emojiSelectionRevision
                                     && buffer.length() == 0 && !hostReportsComposing()
-                                    && editorActions.unchangedSinceRead(readMark, before.start, before.end));
+                                    && editorActions.unchangedSinceRead(readMark, before.start, before.end)
+                                    && owner.phraseCurrent());
             if (applied && local != null) ((SplitOwner) candidate).confirmRevision();
             // Even a matching final snapshot cannot clear a conflicting
             // transition that arrived inside commit or readback. Never retry.
@@ -2166,6 +2168,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         final int session;
         final InputConnection connection;
         final java.util.function.BooleanSupplier target, clipboard;
+        final boolean phrase;
         private static final class History {
             BooleanSupplier stable = () -> true;
             BooleanSupplier completion = () -> true;
@@ -2177,7 +2180,8 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             history.stable = EditorActions.unchangedField(target);
         }
 
-        SplitOwner(SplitOwner original, BooleanSupplier check) {
+        SplitOwner(SplitOwner original, BooleanSupplier check, boolean phrase) {
+            this.phrase = phrase;
             this.session = original.session;
             this.connection = original.connection;
             this.target = original.target;
@@ -2191,18 +2195,28 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             this.connection = connection;
             this.target = target;
             this.clipboard = clipboard;
+            this.phrase = false;
             this.history = new History();
             confirmRevision();
         }
 
         boolean sourceCurrent() { return clipboard == null || clipboard.getAsBoolean(); }
+
+        // A phrase can be retired during the final host reads. This last check
+        // touches volatile fields only. Never repeat a policy or storage read here.
+        boolean phraseCurrent() { return !phrase || sourceCurrent(); }
     }
 
     public Object bindClipboard(Object candidate, java.util.function.BooleanSupplier check) {
         if (!(candidate instanceof SplitOwner) || check == null) return null;
         SplitOwner owner = (SplitOwner) candidate;
         // Binding a history row must never replace the field that displayed it.
-        return new SplitOwner(owner, check);
+        return new SplitOwner(owner, check, false);
+    }
+
+    public Object bindPhrase(Object candidate, java.util.function.BooleanSupplier check) {
+        if (!(candidate instanceof SplitOwner) || check == null) return null;
+        return new SplitOwner((SplitOwner) candidate, check, true);
     }
 
     public Object splitOwner() {
@@ -2317,7 +2331,8 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             boolean applied = local.replace(before.text, before.start, before.end, start, end, value, caretAfter,
                     () -> owner.sourceCurrent() && splitCurrent(owner) && original.getAsBoolean()
                             && selection == emojiSelectionRevision && !hostReportsComposing()
-                            && owner.history.stable.getAsBoolean() && first.getAsBoolean());
+                            && owner.history.stable.getAsBoolean() && first.getAsBoolean()
+                            && owner.phraseCurrent());
             if (applied) {
                 owner.history.waitingForFirst = false;
                 owner.confirmRevision();
@@ -2386,7 +2401,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                     : SplitSelection.Snapshot.matches(snapshotSplit(owner), before.text, start, end))
                     || !selected.getAsBoolean() || !compatible.getAsBoolean()
                     || owner.history.completion != receipt || !receipt.getAsBoolean()
-                    || !first.getAsBoolean()) return false;
+                    || !first.getAsBoolean() || !owner.phraseCurrent()) return false;
             owner.history.waitingForFirst = false;
             // A positive offset is relative to the end of the inserted text minus one.
             // When withdrawing an earlier block, keep later blocks to the left of

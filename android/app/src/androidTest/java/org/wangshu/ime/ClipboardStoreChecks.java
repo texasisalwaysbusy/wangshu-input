@@ -122,12 +122,63 @@ final class ClipboardStoreChecks {
         check(history.textForEdit(older, 30) == null,
                 "a missing row is distinct from temporarily expired history");
     }
+    // A private fixture exercises the same source checks as the native panel. No OS clipboard.
+    private static void phraseSources(File parent) throws Exception {
+        File folder = new File(parent, "phrase-sources-" + UUID.randomUUID());
+        if (!folder.mkdir()) throw new IOException("Cannot create phrase fixture");
+        File file = new File(folder, "data.json");
+        PersonalStore store = new PersonalStore(file);
+        store.putPhrase(-1, "甲乙", "k");
+        PersonalStore.PhraseRows initial = store.panelPhrases();
+        JSONObject displayed = initial.items.getJSONObject(0);
+        store.putPhrase(0, "甲乙", "k");
+        check(initial.source.getAsBoolean(), "unchanged phrase save keeps the displayed source");
+
+        store.putPhrase(0, "丙丁", "k");
+        store.putPhrase(0, "甲乙", "k");
+        check(!initial.source.getAsBoolean(), "editing and restoring equal bytes retires old actions");
+        try {
+            initial.source.saveSelection("甲");
+            throw new AssertionError("old split re-created text");
+        } catch (PersonalStore.StaleDataException expected) {
+            check(store.panelPhrases().items.length() == 1, "old split cannot append to a changed store");
+        }
+        try {
+            initial.source.removeRow(0, displayed);
+            throw new AssertionError("old row removed an identically named replacement");
+        } catch (PersonalStore.StaleDataException expected) {
+            check(store.panelPhrases().items.length() == 1, "stale row cannot remove a new identical row");
+        }
+
+        PersonalStore.PhraseSource fresh = store.panelPhrases().source;
+        fresh.saveSelection("甲");
+        check(fresh.getAsBoolean() && store.panelPhrases().items.length() == 2,
+                "adding a selected block leaves the current split usable");
+        byte[] backup = store.confirmBackup(store.prepareBackup(false), false);
+        store.putPhrase(0, "丙丁", "k");
+        PersonalStore.PhraseSource beforeRestore = store.panelPhrases().source;
+        store.confirmExact(store.prepareExact(backup), backup);
+        check(!beforeRestore.getAsBoolean() && !fresh.getAsBoolean()
+                        && "甲乙".equals(store.panelPhrases().items.getJSONObject(0).getString("text")),
+                "exact restore retires the previous source and exposes the recovered row");
+
+        PersonalStore.PhraseSource beforeRepair = store.panelPhrases().source;
+        File marker = new File(file + ".pending");
+        if (!marker.createNewFile()) throw new IOException("Cannot simulate interrupted save");
+        store.restore(PersonalRecoveryFiles.prepare(file, null));
+        check(!beforeRepair.getAsBoolean() && store.panelPhrases().source.getAsBoolean(),
+                "local recovery retires earlier actions even when the row did not change");
+        check(new PersonalStore(file).panelPhrases().items.length() == 2,
+                "both synthetic rows survive reopening after recovery");
+    }
+
     static String run(Instrumentation test)throws Exception {
         count=0;log=new StringBuilder();File path=new File(test.getTargetContext().getFilesDir(),"clipboard-checks-"+UUID.randomUUID()+".json");ClipboardStore store=new ClipboardStore(path);long now=100*ClipboardStore.DAY;
         rejectAmbiguousFile(test.getTargetContext().getCacheDir());
         readLegacyHistory(test.getTargetContext().getCacheDir());
         editRetention(test.getTargetContext().getCacheDir());
         reopenEditor(test.getTargetContext().getCacheDir());
+        phraseSources(test.getTargetContext().getCacheDir());
         ClipData plain=ClipData.newPlainText("synthetic clipboard check","数学 α\nEnglish 👩‍🔬");check(ClipboardStore.allowedText(plain,false,false)==null,"recording disabled refuses clipboard text");check(ClipboardStore.allowedText(plain,true,true)==null,"password or private editor refuses history");check(ClipboardStore.allowedText(plain,true,false).equals("数学 α\nEnglish 👩‍🔬"),"enabled normal editor accepts exact multiline Unicode text");
         ClipData sensitive=ClipData.newPlainText("synthetic sensitive flag","TEST-SECRET");PersistableBundle extras=new PersistableBundle();extras.putBoolean("android.content.extra.IS_SENSITIVE",true);sensitive.getDescription().setExtras(extras);check(ClipboardStore.allowedText(sensitive,true,false)==null,"official sensitive-content flag never enters history");
         ClipData uri=new ClipData(new ClipDescription("synthetic URI",new String[]{"text/plain"}),new ClipData.Item(android.net.Uri.parse("content://example.invalid/not-opened")));check(ClipboardStore.allowedText(uri,true,false)==null,"URI reference refused without resolving content provider");

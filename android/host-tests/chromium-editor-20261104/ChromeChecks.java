@@ -4277,6 +4277,63 @@ public final class ChromeChecks {
      }
  }
 
+ static void phraseCommitChecks() {
+  int prior=android.os.Build.VERSION.SDK_INT;
+  try {
+   for(int sdk:new int[]{26,36}) {
+    android.os.Build.VERSION.SDK_INT=sdk;
+    for(boolean token:new boolean[]{false,true}) {
+     for(String event:new String[]{"stable","retired","firstRead","nextRead"}) {
+      PanelEditor field=new PanelEditor(){
+       // API 26 cannot supply SurroundingText. Return both independent slices.
+       @Override public CharSequence getTextBeforeCursor(int count,int flags){
+        int endOfPrefix=Math.min(start,end);
+        return text.substring(Math.max(0,endOfPrefix-count),endOfPrefix);
+       }
+       @Override public CharSequence getTextAfterCursor(int count,int flags){
+        int startOfSuffix=Math.max(start,end);
+        return text.substring(startOfSuffix,startOfSuffix+Math.min(count,text.length()-startOfSuffix));
+       }
+       @Override public CharSequence getSelectedText(int flags){
+        return start==end?null:text.substring(Math.min(start,end),Math.max(start,end));
+       }
+      };
+      WangshuIme ime=new WangshuIme(field);
+      boolean[] live={!event.equals("retired")};
+      int[] sourceReads={0};
+      Runnable retire=()->live[0]=false;
+      Object owner=ime.bindPhrase(ime.splitOwner(),()->{
+       if(++sourceReads[0]==1) {
+        if(event.equals("firstRead"))field.extractHook=retire;
+        if(event.equals("nextRead"))field.extractHook=()->field.extractHook=retire;
+       }
+       return live[0];
+      });
+      boolean accepted=token?split(ime,owner).toggle(1,"戊"):ime.insert(owner,"戊");
+      boolean expected=event.equals("stable");
+      check(sourceReads[0]>0 && live[0]==expected && accepted==expected
+              && field.text.equals(expected?"abcdef戊Z":"abcdefZ")
+              && field.commits==(expected?1:0) && field.batches==field.ends && field.positions==0,
+              "phrase-final sdk="+sdk+" split="+token+" event="+event
+              +" probes="+sourceReads[0]+" attempts="+field.commits+" live="+live[0]);
+     }
+    }
+   }
+  } finally {
+   android.os.Build.VERSION.SDK_INT=prior;
+  }
+ }
+
+ // Separate executable group. Historical and position acceptance keep their original denominators.
+ public static final class PhraseSourceChecks {
+  public static void main(String[] args){
+   if(args.length!=0)throw new IllegalArgumentException("expected no arguments");
+   phraseCommitChecks();
+   System.out.println("PHRASE "+checks+" checks; failures="+failures+"; Android and Chrome NOT_RUN");
+   if(checks!=16||failures!=0)throw new AssertionError("phrase source checks");
+  }
+ }
+
  public static void main(String[] args){
   requirePosition=args.length==1 && args[0].equals("--require-position");
   if(args.length!=0&&!requirePosition)throw new IllegalArgumentException("expected optional --require-position");

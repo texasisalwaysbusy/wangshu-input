@@ -14,6 +14,10 @@ final class PersonalPanel {
         default Object bindClipboard(Object owner,java.util.function.BooleanSupplier check){
             return check.getAsBoolean()?owner:null;
         }
+        // Unlike clipboard policy checks, a phrase receipt is an in-memory identity check.
+        default Object bindPhrase(Object owner, java.util.function.BooleanSupplier check) {
+            return bindClipboard(owner, check);
+        }
         Context context();boolean insert(Object owner,String value);void close();void redraw();boolean privateInput();SplitSelection.Snapshot snapshot();Object splitOwner();boolean splitCurrent(Object owner);SplitSelection.Snapshot snapshotSplit(Object owner);boolean replaceSplit(Object owner,SplitSelection.Snapshot before,int start,int end,String value,int caretAfter);}
     private final Host host;private final Context c;private boolean phrases;private EntryRef splitSource;private SplitSelection split;private ArrayList<String> tokens;private int tokenPage;
     private ClipboardStore.ClearPreview clearPreview;
@@ -64,9 +68,13 @@ final class PersonalPanel {
     private final class EntryRef {
         final ClipboardStore history;
         final String id,text;
-        EntryRef(ClipboardStore history,String id,String text){this.history=history;this.id=id;this.text=text;}
+        final PersonalStore.PhraseSource phrase;
+        EntryRef(ClipboardStore history, PersonalStore.PhraseSource phrase, String id, String text) {
+            this.history=history;this.phrase=phrase;this.id=id;this.text=text;
+        }
         void check()throws java.io.IOException {
-            if (history != null) AppPreferences.withClipboardPolicy(c, false, days -> {
+            if (phrase != null) { phrase.check(); return; }
+            AppPreferences.withClipboardPolicy(c, false, days -> {
                 check(days);
                 return null;
             });
@@ -75,7 +83,7 @@ final class PersonalPanel {
             history.requireVisible(id,text,System.currentTimeMillis(),days);
         }
         Object bind(Object owner){
-            if(history==null)return owner;
+            if(phrase!=null)return host.bindPhrase(owner,phrase);
             return host.bindClipboard(owner,()->{
                 try{
                     return AppPreferences.withClipboardPolicy(c, false, days -> {
@@ -151,7 +159,8 @@ final class PersonalPanel {
         ScrollView scroll=new ScrollView(c);LinearLayout list=column();scroll.addView(list);panel.addView(scroll,new LinearLayout.LayoutParams(-1,dp(compact?100:180)));
         try{
             ClipboardStore history=phrases?null:ClipboardStore.get(c);
-            JSONArray items = phrases ? PersonalStore.get(c).snapshot().getJSONArray("phrases")
+            PersonalStore.PhraseRows phraseRows = phrases ? PersonalStore.get(c).panelPhrases() : null;
+            JSONArray items = phraseRows != null ? phraseRows.items
                     : AppPreferences.withClipboardPolicy(c, false,
                             days -> history.list(System.currentTimeMillis(), days));
             if(!phrases&&!AppPreferences.open(c,"clipboard").getBoolean("enabled",false))text(list,"历史记录已关闭，已有条目仍可管理。可在下方设置中主动开启。");
@@ -159,7 +168,7 @@ final class PersonalPanel {
             for(int i=0;i<items.length();i++){JSONObject item=items.getJSONObject(i);String value=item.getString("text");final int index=i;String id=phrases?"":item.getString("id");boolean pin=!phrases&&item.getBoolean("pinned");
                 FrameLayout card=new FrameLayout(c);LinearLayout operations=column();LinearLayout first=row(),second=row();operations.addView(first);operations.addView(second);
                 final boolean phraseRow = phrases;
-                final EntryRef source=new EntryRef(history,id,value);
+                final EntryRef source=new EntryRef(history,phraseRows==null?null:phraseRows.source,id,value);
                 action(first,"拆词",1,48,()->startSplit(source,generation,editorOwner));
                 action(first,"编辑",1,48,()->{
                     if (!current(generation, editorOwner)) return;
@@ -181,13 +190,13 @@ final class PersonalPanel {
                         } catch (Exception e) { failure(e); }
                     });
                     action(second,"＋ 常用语",2,48,()->{
-                        if (current(generation, editorOwner) && source.available()) savePhrase(value);
+                        if (current(generation, editorOwner) && source.available()) savePhrase(source,value);
                     });
                 }
                 action(second,"删除",1,48,()->{
                     if (!current(generation, editorOwner)) return;
                     try {
-                        if (phraseRow) PersonalStore.get(c).remove("phrases",index,item);
+                        if (phraseRow) source.phrase.removeRow(index,item);
                         else {
                             AppPreferences.withClipboardPolicy(c, false, days -> {
                                 synchronized (history) {
@@ -207,9 +216,10 @@ final class PersonalPanel {
         LinearLayout footer=row();action(footer,phrases?"管理常用语":"历史设置",1,40,()->c.startActivity(new Intent(c,phrases?PersonalActivity.class:ClipboardSettingsActivity.class).putExtra("phrases",phrases).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));panel.addView(footer);return panel;
     }
     private void edit(String id){c.startActivity(new Intent(c,ClipboardEditActivity.class).putExtra("id",id).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));}
-    private void savePhrase(String value) {
+    private void savePhrase(EntryRef source, String value) {
         try {
-            PersonalStore.get(c).putPhrase(-1,value,"");
+            if (source.phrase != null) source.phrase.saveSelection(value);
+            else PersonalStore.get(c).putPhrase(-1,value,"");
             Toast.makeText(c,"已加入常用语",Toast.LENGTH_SHORT).show();
         } catch (Exception e) { failure(e); }
     }
@@ -233,9 +243,10 @@ final class PersonalPanel {
     static ArrayList<String> tokenize(String value){ArrayList<String> out=new ArrayList<>();BreakIterator iterator=BreakIterator.getCharacterInstance(Locale.ROOT);iterator.setText(value);StringBuilder latin=new StringBuilder();int previous=iterator.first();for(int next=iterator.next();next!=BreakIterator.DONE;previous=next,next=iterator.next()){String piece=value.substring(previous,next);boolean word=piece.length()==1&&(piece.charAt(0)<128)&&(Character.isLetterOrDigit(piece.charAt(0))||piece.charAt(0)=='_');if(word)latin.append(piece);else{if(latin.length()>0){out.add(latin.toString());latin.setLength(0);}out.add(piece);}}if(latin.length()>0)out.add(latin.toString());return out;}
     private void saveSplitPhrase(SplitSelection active, Object owner, long generation) {
         if (!current(generation, owner) || split != active) return;
+        EntryRef source = splitSource;
         String value = active.selectedText();
-        if (!value.isEmpty() && splitSource.available() && generation == viewGeneration
-                && split == active && current(generation, owner)) savePhrase(value);
+        if (!value.isEmpty() && source != null && source.available() && generation == viewGeneration
+                && split == active && current(generation, owner)) savePhrase(source, value);
     }
     private View splitView(boolean compact,int height){final SplitSelection active=split;final Object owner=splitEditorOwner;final long generation=viewGeneration;LinearLayout panel=column(),header=row();action(header,"返回",1,height,()->{resetSplit();host.redraw();});action(header,"＋ 常用语",2,height,()->saveSplitPhrase(active,owner,generation));header.getChildAt(1).setEnabled(active.ready()&&!active.selectedText().isEmpty());panel.addView(header);text(panel,active.ready()?"按点击先后直接输入 · 再点撤回本块":"当前拆词会话暂不可核对；操作已暂停，选中标记已隐藏。文字可能已改变，请检查编辑器；不会自动重试或撤回。");ScrollView scroll=new ScrollView(c);LinearLayout grid=column();scroll.addView(grid);int end=Math.min(tokens.size(),(tokenPage+1)*48);LinearLayout row=null;for(int i=tokenPage*48;i<end;i++){if((i-tokenPage*48)%6==0){row=row();grid.addView(row);}final int index=i;String value=tokens.get(i);Button b=button(value.equals(" ")?"空格":value.equals("\n")?"换行":value,()->{if(!current(generation,owner)||split!=active)return;if(!active.selected(index)&&!splitSource.available())return;if(!actionCurrent()||split!=active)return;if(!active.toggle(index,value))Toast.makeText(c,"请核对正文和选区，点回要输入的位置。文字可能稍后改变，未自动重试或撤回",Toast.LENGTH_LONG).show();host.redraw();});b.setContentDescription("拆词块 "+i+" "+value);b.setEnabled(active.ready());KeyboardSkin.key(c,b,active.selected(i));row.addView(b,new LinearLayout.LayoutParams(0,dp(height),1));}if(row!=null)while(row.getChildCount()<6)row.addView(new View(c),new LinearLayout.LayoutParams(0,dp(height),1));panel.addView(scroll,new LinearLayout.LayoutParams(-1,dp(compact?90:150)));LinearLayout paging=row();Button previous=button("上一页",()->{if(tokenPage>0){tokenPage--;host.redraw();}});previous.setEnabled(tokenPage>0);paging.addView(previous,new LinearLayout.LayoutParams(0,dp(height),1));TextView number=new TextView(c);number.setText(c.getString(R.string.personal_page_number,String.valueOf(tokenPage+1),String.valueOf(Math.max(1,(tokens.size()+47)/48))));number.setGravity(Gravity.CENTER);number.setTextColor(c.getColor(R.color.muted));paging.addView(number,new LinearLayout.LayoutParams(dp(60),dp(height)));Button next=button("下一页",()->{if((tokenPage+1)*48<tokens.size()){tokenPage++;host.redraw();}});next.setEnabled((tokenPage+1)*48<tokens.size());paging.addView(next,new LinearLayout.LayoutParams(0,dp(height),1));panel.addView(paging);return panel;}
 }

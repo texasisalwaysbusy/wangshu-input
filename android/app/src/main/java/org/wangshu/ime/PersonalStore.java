@@ -12,7 +12,10 @@ import java.util.*;
 final class PersonalStore {
     static final int MAX_BYTES=1024*1024, MAX_WORDS=2000, MAX_PHRASES=1000, MAX_FAVORITES=64;
     private static final int MAX_JSON_DEPTH=16, MAX_JSON_CONTAINERS=4096, MAX_JSON_SEPARATORS=32000;
-    private static PersonalStore instance;
+    private static volatile PersonalStore instance;
+    // The final editor callback must not acquire the store lock or inspect files.
+    // Drop this receipt before publication, including a write whose outcome is uncertain.
+    private volatile PhraseSource activePhrases;
     private final AtomicFile file;
     private final File path,pendingMarker,staged;
     static final class UnconfirmedSaveException extends IOException {UnconfirmedSaveException(){super("保存结果未确认，个人数据已暂停修改；请保留文件并检查");}UnconfirmedSaveException(Throwable cause){super("保存结果未确认，个人数据已暂停修改；请保留文件并检查",cause);}}
@@ -27,7 +30,11 @@ final class PersonalStore {
     private boolean hasStage(){
         return !java.nio.file.Files.notExists(staged.toPath(),java.nio.file.LinkOption.NOFOLLOW_LINKS);
     }
-    private boolean blocked(){return recovering||pendingMarker.exists()||hasStage();}
+    private boolean blocked(){
+        boolean unavailable = recovering || pendingMarker.exists() || hasStage();
+        if (unavailable) activePhrases = null;
+        return unavailable;
+    }
     private void ensureReadable()throws IOException {if(blocked())throw new UnconfirmedSaveException();}
     synchronized long revision(){return blocked()?-1:revision;}
     private static File target(Context context){return new File(context.getFilesDir(),"personal-v1.json");}
@@ -56,6 +63,7 @@ final class PersonalStore {
                 if (revision != expected) throw new StaleDataException();
             }
             if(recovering)throw new UnconfirmedSaveException();
+            activePhrases = null;
             recovering=true;
         }
         try{
@@ -282,6 +290,55 @@ final class PersonalStore {
         }catch(JSONException e){throw new IOException("第 "+lineNumber+" 行：词条格式不正确",e);}
     }
     synchronized JSONObject snapshot()throws IOException {ensureReadable();return parse(bytes(data));}
+    // A split session retains the receipt and its own row, never the other phrases.
+    final class PhraseSource implements java.util.function.BooleanSupplier {
+        private final boolean shared = instance == PersonalStore.this;
+        private PhraseSource() {}
+
+        @Override public boolean getAsBoolean() {
+            return (!shared || instance == PersonalStore.this) && activePhrases == this;
+        }
+
+        void check() throws StaleDataException {
+            if (!getAsBoolean()) throw new StaleDataException();
+        }
+
+        void saveSelection(String text) throws IOException {
+            synchronized (PersonalStore.this) {
+                check();
+                putPhrase(-1, text, "");
+                // This append cannot change any displayed row. Keep the split usable.
+                activePhrases = this;
+            }
+        }
+
+        void removeRow(int index, JSONObject item) throws IOException {
+            synchronized (PersonalStore.this) {
+                check();
+                remove("phrases", index, item);
+            }
+        }
+    }
+
+    static final class PhraseRows {
+        final JSONArray items;
+        final PhraseSource source;
+        private PhraseRows(JSONArray items, PhraseSource source) {
+            this.items = items;
+            this.source = source;
+        }
+    }
+
+    synchronized PhraseRows panelPhrases() throws IOException {
+        try {
+            JSONArray rows = snapshot().getJSONArray("phrases");
+            if (activePhrases == null) activePhrases = new PhraseSource();
+            return new PhraseRows(rows, activePhrases);
+        } catch (JSONException invalid) {
+            throw new IOException("常用语暂不可读，原数据保留", invalid);
+        }
+    }
+
     synchronized long phraseRevision()throws IOException {ensureReadable();return revision;}
     synchronized PersonalPhraseAssociation.PhraseData associationPhrases()throws IOException {
         ensureReadable();
@@ -380,6 +437,7 @@ final class PersonalStore {
             if (Arrays.equals(payload, bytes(data)) && cleanSaveTarget()
                     && Arrays.equals(payload, PersonalRecoveryFiles.readForExport(path))
                     && cleanSaveTarget()) return;
+            activePhrases = null;
             // The durable marker fails closed if the write stops before confirmation.
             if(!pendingMarker.createNewFile())throw new UnconfirmedSaveException();reserved=true;
             try(FileOutputStream marker=new FileOutputStream(pendingMarker)){marker.write(1);marker.getFD().sync();}

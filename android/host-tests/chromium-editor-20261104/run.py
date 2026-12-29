@@ -40,7 +40,7 @@ sigs += [key for key in ['private static boolean passwordType(', 'private void p
 sigs += ['@Override public boolean onKeyDown(', 'private static boolean isHardwareEnter(']
 sigs += [key for key in ['private void resetFocusedInput(', 'private boolean adoptPasswordSurface('] if key in service]
 sigs += ['public boolean insert(Object candidate,', 'private static final class SplitOwner ',
-         'public Object bindClipboard(', 'public Object splitOwner()', 'public boolean splitCurrent(', 'private boolean splitFieldCurrent(',
+         'public Object bindClipboard(', 'public Object bindPhrase(', 'public Object splitOwner()', 'public boolean splitCurrent(', 'private boolean splitFieldCurrent(',
          'public SplitSelection.Snapshot snapshotSplit(', 'private boolean ownedTokenSelected(', 'public boolean replaceSplit(']
 sigs += ['private Button symbolButton(', 'private void chooseSymbol(', 'private boolean writeDisplayedAction(']
 sigs.append('private void requestOpeningPosition(')
