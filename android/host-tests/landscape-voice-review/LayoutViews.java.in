@@ -1,0 +1,165 @@
+package org.wangshu.ime;
+
+import java.util.ArrayList;
+import java.util.List;
+
+// Only the vertical dimensions exercised by the IME viewport. We do not
+// approximate font measurement, event dispatch, focus or outer app windows.
+class Configuration {
+    static final int ORIENTATION_LANDSCAPE = 2;
+    int orientation, screenHeightDp;
+}
+class Build { static class VERSION { static int SDK_INT; } }
+class Insets { int left, right, top, bottom; }
+class WindowInsets extends Insets {
+    static class Type {
+        static int displayCutout() { return 4; }
+        static int systemBars() { return 1; }
+        static int navigationBars() { return 2; }
+    }
+    int getSystemWindowInsetTop() { return top; }
+    int getSystemWindowInsetBottom() { return bottom; }
+    Insets getInsets(int type) {
+        if ((type & Type.systemBars()) != 0) return this;
+        Insets copy = new Insets();
+        copy.left = left;
+        copy.right = right;
+        copy.bottom = bottom;
+        return copy;
+    }
+}
+class Context {
+    final Configuration config = new Configuration();
+    float density;
+    int targetSdkVersion = 36, heightPixels;
+    Context getApplicationInfo() { return this; }
+    Context getResources() { return this; }
+    Context getDisplayMetrics() { return this; }
+    Configuration getConfiguration() { return config; }
+}
+class View {
+    static final int VISIBLE = 0, GONE = 8, OVER_SCROLL_NEVER = 2;
+    static class MeasureSpec {
+        static final int UNSPECIFIED = 0, EXACTLY = 1 << 30, AT_MOST = 2 << 30;
+        static int getMode(int spec) { return spec & (3 << 30); }
+        static int getSize(int spec) { return spec & ((1 << 30) - 1); }
+        static int makeMeasureSpec(int size, int mode) { return size | mode; }
+    }
+    final Context context;
+    View parent;
+    int top, height, visibility, pl, pt, pr, pb, mode;
+    View(Context c) { context = c; }
+    View(Context c, int h) { context = c; height = h; }
+    Context getResources() { return context; }
+    Context getContext() { return context; }
+    int getPaddingLeft() { return pl; }
+    int getPaddingTop() { return pt; }
+    int getPaddingRight() { return pr; }
+    int getPaddingBottom() { return pb; }
+    void setPadding(int l, int t, int r, int b) { pl = l; pt = t; pr = r; pb = b; }
+    void requestApplyInsets() { }
+    void requestLayout() { }
+    void setVisibility(int v) { visibility = v; }
+    int getVisibility() { return visibility; }
+    int getTop() { return top; }
+    int getHeight() { return height; }
+    int getBottom() { return top + height; }
+    View getParent() { return parent; }
+    boolean isShown() { return visibility == VISIBLE && (parent == null || parent.isShown()); }
+    WindowInsets onApplyWindowInsets(WindowInsets i) { return i; }
+    protected void onLayout(boolean changed, int l, int t, int r, int b) { }
+    int request() { return height; }
+}
+class FrameLayout extends View {
+    static class LayoutParams {
+        static final int MATCH_PARENT = -1, WRAP_CONTENT = -2;
+        int height;
+        LayoutParams(int w, int h) { height = h; }
+        LayoutParams(int w, int h, float weight) { height = h; }
+    }
+    final List<View> children = new ArrayList<>();
+    FrameLayout(Context c) { super(c); }
+    View getChildAt(int i) { return i < children.size() ? children.get(i) : null; }
+    int getChildCount() { return children.size(); }
+    void addView(View v) {
+        if (v.parent != null) throw new AssertionError("view already attached");
+        v.parent = this;
+        children.add(v);
+    }
+    void addView(View v, LayoutParams p) {
+        if (p.height >= 0) v.height = p.height;
+        addView(v);
+    }
+    void removeView(View v) { v.parent = null; children.remove(v); }
+    void removeAllViews() {
+        for (View v : children) v.parent = null;
+        children.clear();
+    }
+    protected void onMeasure(int w, int h) {
+        this.mode = MeasureSpec.getMode(h);
+        int limit = MeasureSpec.getSize(h);
+        int desired = 0;
+        for (View v : children) {
+            if (v.visibility != VISIBLE) continue;
+            desired = Math.max(desired, v.request());
+        }
+        height = mode == MeasureSpec.EXACTLY ? limit : Math.min(limit, desired + pt + pb);
+    }
+    @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
+        for (View v : children) {
+            if (v.visibility != VISIBLE) continue;
+            v.top = pt;
+            v.height = Math.max(0, height - pt - pb);
+            if (v instanceof ScrollView) ((ScrollView) v).settle();
+        }
+    }
+}
+class LinearLayout extends FrameLayout {
+    final boolean vertical;
+    LinearLayout(Context c, boolean isVertical) { super(c); vertical = isVertical; }
+    @Override int request() {
+        int size = 0;
+        for (View v : children) {
+            if (v.visibility != VISIBLE) continue;
+            int measured = v.request();
+            v.top = pt + (vertical ? size : 0);
+            size = vertical ? size + measured : Math.max(size, measured);
+        }
+        height = pt + size + pb;
+        return height;
+    }
+}
+class ScrollView extends FrameLayout {
+    private int y;
+    ScrollView(Context c) { super(c); }
+    void setOverScrollMode(int mode) { }
+    void setVerticalScrollBarEnabled(boolean b) { }
+    boolean shouldDelayChildPressedState() { return true; }
+    boolean canScrollVertically(int d) { return d < 0 ? y > 0 : y < maxScroll(); }
+    int maxScroll() {
+        return Math.max(0, getChildAt(0).getHeight() + pt + pb - getHeight());
+    }
+    int getScrollY() { return y; }
+    void scrollTo(int x, int want) { y = Math.max(0, Math.min(want, maxScroll())); }
+    void settle() { scrollTo(0, y); }
+    @Override int request() {
+        return this.height != 0 && getChildAt(0) instanceof TextView
+                ? height : getChildAt(0).request();
+    }
+}
+class TextView extends View {
+    TextView(Context c) { super(c); }
+    void setText(String value) { }
+    void setTextSize(int size) { }
+    void setTextColor(int color) { }
+    void setTextIsSelectable(boolean enabled) { }
+}
+class Button extends View {
+    boolean enabled = true;
+    Button(Context c) { super(c); }
+    void setEnabled(boolean value) { enabled = value; }
+}
+class R {
+    static class color { static int ink; }
+    static class string { static int voice_review_default, voice_review_reason; }
+}

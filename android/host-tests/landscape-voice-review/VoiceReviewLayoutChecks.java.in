@@ -1,0 +1,261 @@
+package org.wangshu.ime;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+public final class VoiceReviewLayoutChecks extends Context {
+    // Service methods not involved in layout are inert. An action running
+    // during measurement or reporting would be a test failure.
+    private final FrameLayout inputSurface = new FrameLayout(this);
+    private LandscapeKeyboardViewport landscapeViewport;
+    private ScrollView keyboard;
+    private final LinearLayout root = column();
+    private LinearLayout voiceReviewPanel;
+    private String voiceReview;
+    private final String voiceReviewReason = "synthetic";
+    private long voiceReviewRevision, voiceEditEpoch;
+    private int reviewSession;
+    private final Object reviewConnection = new Object();
+    private boolean current = true, reviewCanInsert;
+    private boolean composing;
+    private int titleDp, parent, usable, padding, spec;
+    private String id;
+
+    __DP__
+    __COMPACT__
+    __KEY__
+    private void create() { __CREATE__ }
+    private LinearLayout column() { return new LinearLayout(this, true); }
+    private LinearLayout row() { return new LinearLayout(this, false); }
+    private Button button(String name, Runnable action) { return new Button(this); }
+    __ADD__
+    private String getString(int id, String... fields) { return "synthetic"; }
+    private int getColor(int id) { return id; }
+    private void insertVoiceReview(long id) { throw new AssertionError("insert"); }
+    private void copyVoiceReview(long id) { throw new AssertionError("copy"); }
+    private void cancelVoice() { throw new AssertionError("cancel"); }
+    private boolean voiceResultCurrent(Object c, int s, long r, long e) {
+        return current && r == voiceReviewRevision && s == reviewSession && c == reviewConnection;
+    }
+    private void rebuild() {
+        landscapeViewport.setVoiceLayer(null);
+        root.removeAllViews();
+        // The service substitutes the candidate row for the toolbar and
+        // then shows a variable-height, single-line status or composition.
+        root.addView(new View(this, dp(composing ? keyHeight() : 48)));
+        root.addView(new View(this, dp(titleDp)));
+        __REVIEW__
+        for (int index = 0; index < 4; ++index)
+            root.addView(new View(this, dp(keyHeight())));
+    }
+    private void layout() {
+        landscapeViewport.onMeasure(0, spec);
+        landscapeViewport.onLayout(true, 0, 0, 800, landscapeViewport.getHeight());
+    }
+
+    static final Map<String, Integer> groups = new LinkedHashMap<>();
+    static final Map<String, Integer> misses = new LinkedHashMap<>();
+    static int cases, compactCases, physicallyShort, ordinary, inactive, missedActions,
+            partialReview, hiddenActions, fullReview, actionOnly, pressure, clear;
+    static void count(Map<String, Integer> field, String name) {
+        field.put(name, field.getOrDefault(name, 0) + 1);
+    }
+    private void check(boolean ok, String name) {
+        count(groups, name);
+        if (ok) return;
+        if (!misses.containsKey(name)) System.out.println("FIRST_FAIL " + name + " " + id);
+        count(misses, name);
+    }
+    private int visible(int start, int end) {
+        int scroll = keyboard.getScrollY();
+        return Math.max(0, Math.min(end, scroll + keyboard.getHeight()) - Math.max(start, scroll));
+    }
+    private int expected(int natural) {
+        int minimum = Math.min(dp(96), usable / 2);
+        int cap = compact() ? Math.min(usable - minimum, (int)(usable * 3L / 5)) : usable - minimum;
+        int permitted = parent > 0 ? Math.min(cap, Math.max(0, parent - padding)) : cap;
+        return Math.min(natural, permitted);
+    }
+    private boolean layoutAt(int position) {
+        return keyboard.getScrollY() == Math.min(position, keyboard.maxScroll());
+    }
+    private int rowSize() { return dp(keyHeight()); }
+    private int natural() {
+        return 2 * dp(3) + dp(composing ? keyHeight() : 48) + dp(titleDp) + 4 * rowSize();
+    }
+    private void lastRow() {
+        int prior = keyboard.getScrollY();
+        keyboard.scrollTo(0, root.getHeight());
+        View end = root.getChildAt(root.getChildCount() - 1);
+        check(end.height == rowSize() && (keyboard.getHeight() < rowSize() ||
+              visible(end.top, end.getBottom()) == rowSize()), "lastRowReachable");
+        keyboard.scrollTo(0, prior);
+    }
+    private void reveal(int prior, boolean tally) {
+        LinearLayout panel = voiceReviewPanel;
+        View actions = panel.getChildAt(1);
+        int y = keyboard.getScrollY(), height = keyboard.getHeight();
+        int panelTop = root.getTop() + panel.getTop();
+        int rowTop = panelTop + actions.getTop();
+        int rowEnd = panelTop + actions.getBottom();
+        int controls = visible(rowTop, rowEnd);
+        int review = visible(panelTop, rowEnd);
+        int desired = Math.min(panel.getHeight(), height);
+        int legalStart = Math.min(prior, keyboard.maxScroll());
+        boolean fits = panelTop >= legalStart && rowEnd <= legalStart + height;
+        check(visible(panelTop, rowEnd) <= height && rowEnd - rowTop == rowSize() &&
+              panel.getHeight() == dp(compact() ? 55 : 90) + rowSize() &&
+              ((FrameLayout) actions).getChildCount() == 3 &&
+              ((Button) ((FrameLayout) actions).getChildAt(0)).enabled == reviewCanInsert,
+              "unchangedControls");
+        if (!compact()) {
+            check(layoutAt(prior), "regularPortraitUnmoved");
+            if (tally) ++ordinary;
+            return;
+        }
+        if (tally) {
+            ++compactCases;
+            if (height < rowSize()) ++physicallyShort;
+            else if (height >= panel.height) ++fullReview;
+            else ++actionOnly;
+            if (fits) ++clear;
+            else ++pressure;
+            if (controls < Math.min(height, rowSize())) ++missedActions;
+            if (controls == 0 && height >= rowSize()) ++hiddenActions;
+            if (review < desired) ++partialReview;
+        }
+        if (fits) check(y == legalStart, "visibleUnmoved");
+        check(controls == Math.min(height, rowSize()), "prioritizeActionRow");
+        check(review == desired, "reviewBodyFits");
+        if (tally && id.equals("36/1.0/240/24/0/L/20/tool/voice/top"))
+            System.out.printf("EXAMPLE %s viewport=%d body=%d y=%d actions=%d..%d shown=%d review=%d%n",
+                    id, height, usable - height, y, rowTop, rowEnd, controls, review);
+    }
+    void sample(int sdk, float scale, int window, int nav, int parentDp, boolean landscape,
+                int title, boolean candidate, boolean holding, boolean scrolled) {
+        ++cases;
+        id = sdk + "/" + scale + "/" + window + "/" + nav + "/" + parentDp
+                + (landscape ? "/L/" : "/P/") + title + (candidate ? "/candidate/" : "/tool/")
+                + (holding ? "voice/" : "direct/") + (scrolled ? "bottom" : "top");
+        Build.VERSION.SDK_INT = sdk;
+        density = scale;
+        config.orientation = landscape ? 2 : 1;
+        config.screenHeightDp = sdk >= 35 ? window : window - 24 - nav;
+        heightPixels = dp(window);
+        parent = dp(parentDp);
+        spec = parent == 0 ? 0 : View.MeasureSpec.makeMeasureSpec(parent, View.MeasureSpec.AT_MOST);
+        titleDp = title;
+        composing = candidate;
+        reviewCanInsert = !candidate;
+        boolean shortScreen = landscape || config.screenHeightDp <= 400;
+        check(compact() == shortScreen && keyHeight() == (shortScreen ? 30 : 48), "layoutMode");
+        WindowInsets bars = new WindowInsets();
+        bars.top = dp(24);
+        bars.bottom = dp(nav);
+        padding = sdk >= 30 ? bars.bottom : 0;
+        usable = dp(config.screenHeightDp) - (sdk >= 35 ? bars.top + bars.bottom : 0);
+        create();
+        keyboard = (ScrollView) root.getParent();
+        landscapeViewport.onApplyWindowInsets(bars);
+        rebuild();
+        layout();
+        check(landscapeViewport.getPaddingBottom() == padding && keyboard.height == expected(natural()) &&
+              keyboard.shouldDelayChildPressedState() == (keyboard.height < natural()), "keyboardBudget");
+        if (scrolled) keyboard.scrollTo(0, root.height);
+        lastRow();
+        int original = keyboard.getScrollY();
+        if (holding) {
+            root.removeAllViews();
+            View voice = new View(this);
+            landscapeViewport.setVoiceLayer(voice);
+            layout();
+            int target = shortScreen ? Integer.MAX_VALUE : Math.max(dp(226), keyboard.height);
+            check(voice.height == expected(target) && voice.getParent() == landscapeViewport &&
+                  keyboard.visibility == View.GONE && landscapeViewport.mode == View.MeasureSpec.EXACTLY,
+                  "separateVoiceLayer");
+        }
+        voiceReview = "synthetic";
+        ++voiceReviewRevision;
+        rebuild();
+        layout();
+        int wanted = expected(natural() + dp(compact() ? 55 : 90) + rowSize());
+        check(keyboard.height == wanted && keyboard.visibility == View.VISIBLE &&
+              root.getHeight() == natural() + voiceReviewPanel.getHeight() &&
+              landscapeViewport.mode == View.MeasureSpec.AT_MOST &&
+              (parent == 0 || landscapeViewport.height <= parent) &&
+              usable - wanted >= Math.min(dp(96), usable / 2), "reviewBudget");
+        reveal(original, true);
+        int first = keyboard.getScrollY();
+        layout();
+        check(layoutAt(first), "stableLayout");
+        rebuild();
+        layout();
+        check(layoutAt(first), "sameReviewStable");
+        voiceReview = null;
+        rebuild();
+        layout();
+        check(layoutAt(original), "returnRestoresPosition");
+        lastRow();
+
+        // A later display is independent. Explicit scrolling to the last
+        // row must not be undone by rebuilds or by dismissal.
+        ++voiceReviewRevision;
+        voiceReview = "another";
+        rebuild();
+        layout();
+        reveal(original, false);
+        int preferred = keyboard.getScrollY() == 0 ? keyboard.maxScroll() : 0;
+        keyboard.scrollTo(0, preferred);
+        layout();
+        rebuild();
+        layout();
+        check(layoutAt(preferred), "userScrollWins");
+        voiceReviewPanel.setVisibility(View.GONE);
+        layout();
+        check(layoutAt(preferred), "hideAfterUserScroll");
+
+        // The pending child is retired before layout, as on a field
+        // change, or made invisible without removing its parent.
+        int stable = keyboard.getScrollY();
+        ++voiceReviewRevision;
+        rebuild();
+        current = false;
+        rebuild();
+        layout();
+        check(voiceReviewPanel == null && layoutAt(stable), "retiredReview");
+        current = true;
+        rebuild();
+        voiceReviewPanel.setVisibility(View.GONE);
+        layout();
+        check(layoutAt(stable), "hiddenReview");
+        ++inactive;
+        rebuild();
+        layout();
+        reveal(stable, false);
+    }
+
+    public static void main(String[] args) {
+        for (int sdk : new int[]{26, 29, 30, 34, 35, 36})
+        for (float density : new float[]{1, 2.625f, 3})
+        for (int h : new int[]{160, 200, 240, 320, 360, 400, 401, 560, 800})
+        for (int nav : new int[]{0, 24, 48})
+        for (int parent : new int[]{0, 64, 160})
+        for (boolean landscape : new boolean[]{true, false})
+        for (int title : new int[]{20, 32})
+        for (boolean candidate : new boolean[]{true, false})
+        for (boolean holding : new boolean[]{true, false})
+        for (boolean scrolled : new boolean[]{true, false})
+            new VoiceReviewLayoutChecks().sample(sdk, density, h, nav, parent, landscape, title,
+                    candidate, holding, scrolled);
+        for (Map.Entry<String, Integer> item : groups.entrySet())
+            System.out.printf("CHECK %s count=%d failed=%d%n", item.getKey(), item.getValue(),
+                    misses.getOrDefault(item.getKey(), 0));
+        System.out.printf("MATRIX cases=%d compact=%d portrait=%d short=%d roomForReview=%d " +
+                          "roomForAction=%d pressure=%d clear=%d controlsClipped=%d " +
+                          "controlsInvisible=%d reviewClipped=%d inactive=%d failedGroups=%d%n",
+                cases, compactCases, ordinary, physicallyShort, fullReview, actionOnly, pressure,
+                clear, missedActions, hiddenActions, partialReview, inactive, misses.size());
+        if (cases != 46656 || ordinary + compactCases != cases || inactive != cases || !misses.isEmpty())
+            System.exit(1);
+    }
+}

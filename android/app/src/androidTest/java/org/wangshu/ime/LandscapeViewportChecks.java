@@ -41,6 +41,7 @@ final class LandscapeViewportChecks {
             viewport.setKeyboard(rows);
             surface.addView(viewport, new FrameLayout.LayoutParams(-1, -2));
             int widthSpec = View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY);
+            checkVoiceReview(context, widthSpec, density);
             measure(surface, widthSpec, 0, View.MeasureSpec.UNSPECIFIED);
             require(surface.getMeasuredHeight() == expected, "IME surface obeys height cap");
             ScrollView scroll = (ScrollView) rows.getParent();
@@ -68,6 +69,55 @@ final class LandscapeViewportChecks {
                     "leaving voice restores the scrolling keys");
         });
         return "PASS short portrait and landscape caps, key scrolling, large-font voice actions, and return to keys\n";
+    }
+
+    private static void checkVoiceReview(Context context, int width, float density) {
+        LandscapeKeyboardViewport viewport = new LandscapeKeyboardViewport(context);
+        LinearLayout rows = new LinearLayout(context);
+        rows.setOrientation(LinearLayout.VERTICAL);
+        rows.addView(new View(context), new LinearLayout.LayoutParams(-1, Math.round(68 * density)));
+        LinearLayout panel = new LinearLayout(context);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.addView(new View(context), new LinearLayout.LayoutParams(-1, Math.round(55 * density)));
+        View actions = new View(context);
+        int row = Math.round(30 * density);
+        panel.addView(actions, new LinearLayout.LayoutParams(-1, row));
+        rows.addView(panel);
+        rows.addView(new View(context), new LinearLayout.LayoutParams(-1, 4 * row));
+        viewport.setKeyboard(rows);
+        ScrollView scroll = (ScrollView) rows.getParent();
+
+        int cap = Math.round(96 * density);
+        viewport.revealVoiceReview(panel, actions, 1);
+        measure(viewport, width, cap, View.MeasureSpec.AT_MOST);
+        require(scroll.getHeight() == cap && panel.getTop() >= scroll.getScrollY()
+                        && panel.getBottom() <= scroll.getScrollY() + cap,
+                "show the review and actions without expanding the keyboard");
+        measure(viewport, width, 2 * row, View.MeasureSpec.AT_MOST);
+        int top = panel.getTop() + actions.getTop() - scroll.getScrollY();
+        require(actions.getHeight() == row && top >= 0 && top + row <= scroll.getHeight(),
+                "a smaller parent still shows the full action row");
+        panel.setVisibility(View.GONE);
+        measure(viewport, width, cap, View.MeasureSpec.AT_MOST);
+        require(scroll.getScrollY() == 0, "dismissing an automatic reveal restores the keys");
+
+        panel.setVisibility(View.VISIBLE);
+        viewport.revealVoiceReview(panel, actions, 1);
+        measure(viewport, width, cap, View.MeasureSpec.AT_MOST);
+        require(scroll.getScrollY() > 0, "a reopened review can be revealed again");
+        scroll.scrollTo(0, rows.getHeight());
+        int manual = scroll.getScrollY();
+        rows.removeView(panel);
+        rows.addView(panel, 1);
+        viewport.revealVoiceReview(panel, actions, 1);
+        measure(viewport, width, cap, View.MeasureSpec.AT_MOST);
+        require(scroll.getScrollY() == manual, "rebuilding a draft respects manual scrolling");
+        rows.removeView(panel);
+        rows.addView(panel, 1);
+        viewport.revealVoiceReview(panel, actions, 2);
+        measure(viewport, width, cap, View.MeasureSpec.AT_MOST);
+        require(panel.getTop() >= scroll.getScrollY() && panel.getBottom() <= scroll.getScrollY() + cap,
+                "a replacement draft is independently revealed");
     }
 
     private static void checkShortVoice(View surface, VoiceHoldOverlay overlay, int width, float density) {

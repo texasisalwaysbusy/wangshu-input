@@ -1932,6 +1932,9 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             add(review,"复制结果",1.2f,()->copyVoiceReview(revision));
             add(review,"取消",.8f,()->{if(revision==voiceReviewRevision){cancelVoice();rebuild();}});
             voiceReviewPanel.addView(review);
+            if (landscapeViewport != null) {
+                landscapeViewport.revealVoiceReview(voiceReviewPanel, review, revision);
+            }
         }
         keys=column();root.addView(keys);
         if(phrasesOpen){phraseKeys();}else if(editing){editorKeys();}else if(!expandedCandidates||buffer.length()==0){if(math)mathKeys();else if(numbers)numberKeys();else letters();}refresh();
