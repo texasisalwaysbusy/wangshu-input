@@ -50,10 +50,15 @@
     // status and (when editing) the write lock after obtaining it. Release
     // the range before the caller makes its last local ownership check.
     template<class Refresh>
-    static bool batchScopeChecked(ITfContext* context, TfEditCookie cookie, Refresh refresh) {
+    static bool batchScopeChecked(ITfContext* context, TfEditCookie cookie, Refresh refresh,
+                                  ITfRange* span) {
         auto selected = wangshu::voice_position::singleSelection(context, cookie);
-        return selected && refresh() &&
-            inputScopeAllows(context, cookie, selected.get(), true, nullptr, true) == S_OK;
+        if (!selected || !refresh() ||
+            inputScopeAllows(context, cookie, selected.get(), true, nullptr, true) != S_OK) return false;
+        // An ordinary caret does not authorize a prefix or suffix crossing
+        // another input scope. Check the actual remaining range on every read.
+        return !span || (refresh() &&
+            inputScopeAllows(context, cookie, span, true, nullptr, true) == S_OK);
     }
 
     std::shared_ptr<BatchDelete> prepareBatchDelete(ITfContext* context) {
@@ -83,9 +88,9 @@
             VoiceGuard guard(context, true);
             // A status or focus query can change the input scope. Only local
             // ownership checks may follow the last scope check before GetText.
-            auto allowed = [&]{
+            auto allowed = [&](ITfRange* span = nullptr) {
                 return current() && guard.DoEditSession(cookie) == S_OK &&
-                    current() && batchScopeChecked(context, cookie, current) && owned();
+                    current() && batchScopeChecked(context, cookie, current, span) && owned();
             };
             if (!allowed() ||
                 FAILED(wangshu::voice_position::captureChecked(context, cookie, before, false, allowed)) ||
@@ -335,7 +340,7 @@
         for (unsigned call = 0; call < 64; ++call) {
             const auto limit = static_cast<ULONG>(observed.size() - offset);
             ULONG count = 0;
-            if (!allowed() ||
+            if (!rangeAllowed(allowed, full.get()) ||
                 full->GetText(cookie, 0, observed.data() + offset, limit, &count) != S_OK ||
                 count >= limit || expected.compare(offset, count, observed, offset, count) != 0)
                 return false;
@@ -435,19 +440,19 @@
                 batchTransaction = transactionRevision;
                 VoiceGuard guard(context, true);
                 auto writable = [&]{ return current() && ownsWrite(); };
-                auto allowed = [&]{
+                auto allowed = [&](ITfRange* span = nullptr) {
                     return ownsWrite() && current() && guard.DoEditSession(cookie) == S_OK &&
-                        writable() && batchScopeChecked(context, cookie, writable) && owned();
+                        writable() && batchScopeChecked(context, cookie, writable, span) && owned();
                 };
                 if (!allowed()) return E_ABORT;
                 auto caret = wangshu::grapheme_backspace::collapsedCaret(context, cookie);
                 if (!caret) return E_ABORT;
                 // Comparing the caret may re-enter the editor. Check the
                 // scope and lock after it, immediately before each text read.
-                auto anchored = [&]{
+                auto anchored = [&](ITfRange* span = nullptr) {
                     return ownsWrite() &&
                         wangshu::grapheme_backspace::sameCaret(context, cookie, caret.get()) &&
-                        allowed();
+                        allowed(span);
                 };
                 // The preview already fixes the exact text and offset. Sample
                 // the full range independently on each side of constructing
@@ -472,7 +477,7 @@
                     FAILED(wangshu::voice_position::readChecked(cookie, range.get(), prefix, false, anchored)) ||
                     prefix.size() != before.caret || before.text.compare(0, before.caret, prefix) != 0 ||
                     !expectedDocumentMatches(context, cookie, before.text, anchored) ||
-                    !allowed()) return E_ABORT;
+                    !allowed(range.get())) return E_ABORT;
 
                 // A same-length host edit can move all earlier live ranges
                 // and the caret together. Rebuild both absolute offsets only

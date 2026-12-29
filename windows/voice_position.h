@@ -3,6 +3,7 @@
 #include <string>
 #include <string_view>
 #include <memory>
+#include <type_traits>
 // Only in-memory, short-lived confirmation state. Never serialize or diagnose text.
 namespace wangshu::voice_position {
 constexpr size_t MaxUnits=32768;
@@ -24,6 +25,14 @@ inline HRESULT clone(ITfRange* from,Range& out){ITfRange* p=nullptr;HRESULT h=fr
 inline bool textValid(std::wstring_view text){
  for(size_t i=0;i<text.size();++i){unsigned c=text[i];if(!c||c==0xfffc)return false;if(c>=0xd800&&c<=0xdbff){if(++i==text.size()||text[i]<0xdc00||text[i]>0xdfff)return false;}else if(c>=0xdc00&&c<=0xdfff)return false;}return true;
 }
+// Callers guarding a host snapshot can inspect the span that will actually
+// be transferred. Pure range utilities may have only a local lifetime guard.
+template<class Allowed>
+inline bool rangeAllowed(Allowed& allowed, ITfRange* span) {
+    if constexpr (std::is_invocable_r_v<bool, Allowed&, ITfRange*>) return allowed(span);
+    else return allowed();
+}
+
 // TSF moving reads must prove progress and reach the exact known end. No IGNOREEND.
 template<class Allowed>
 inline HRESULT readChecked(TfEditCookie cookie,ITfRange* source,std::wstring& out,bool prefixMaySplitScalar,Allowed allowed){
@@ -34,7 +43,7 @@ inline HRESULT readChecked(TfEditCookie cookie,ITfRange* source,std::wstring& ou
   return textValid(text)?S_OK:E_FAIL;
  }if(relation>0)return E_FAIL;
   Range before;if(FAILED(clone(cursor.get(),before)))return E_FAIL;
-  if(!allowed())return E_ABORT;
+  if(!rangeAllowed(allowed,cursor.get()))return E_ABORT;
   WCHAR chunk[2048];ULONG n=0;HRESULT h=cursor->GetText(cookie,TF_TF_MOVESTART,chunk,2048,&n);if(FAILED(h))return h;
   if(!n||n>2048||out.size()+n>MaxUnits)return E_FAIL;
   LONG progress=0,overshoot=0;if(FAILED(cursor->CompareStart(cookie,before.get(),TF_ANCHOR_START,&progress))||progress<=0||FAILED(cursor->CompareStart(cookie,source,TF_ANCHOR_END,&overshoot))||overshoot>0)return E_FAIL;

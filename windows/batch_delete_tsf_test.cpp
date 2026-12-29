@@ -1955,7 +1955,73 @@ static int deliverySuite(bool pinned) {
     return failed ? 1 : 0;
 }
 
+// The caret may have an ordinary scope even if a wider range crosses a
+// protected field. Never transfer that range just to decide whether to edit.
+static int batchRangeScopeSuite() {
+    int failed = 0, total = 0;
+    for (const std::string phase : {"preview", "release", "undo"}) {
+        for (const std::string region : {"prefix", "tail", "second-chunk"}) {
+            if (phase == "undo" && region == "prefix") continue;
+            for (const std::string policy : {"ordinary", "private", "password", "pin",
+                                             "url", "mixed", "denied", "failed"}) {
+                Fixture f;
+                auto* host = f.context;
+                auto& doc = host->doc;
+                if (region == "second-chunk") doc.value.append(2300, L'x');
+                const auto original = doc.value;
+                const bool undo = phase == "undo", preview = phase == "preview";
+                if (!preview && !f.press()) return 3;
+                if (undo && (!f.release() || doc.value != original.substr(6))) return 4;
+                const auto before = doc.value;
+                const auto caret = doc.cursor;
+                const auto attempts = doc.textAttempts, selections = doc.selectionAttempts;
+                const LONG sensitive = region == "prefix" ? 1 :
+                    region == "tail" ? caret + 2 : static_cast<LONG>(before.size()) - 1;
+                int deniedReads = 0, queries = 0;
+                const bool blocked = policy != "ordinary";
+                auto overlaps = [&](LONG start, LONG end) {
+                    return start <= sensitive && sensitive < end;
+                };
+                doc.onRangeRead = [&](LONG start, LONG end) {
+                    if (blocked && overlaps(start, end)) ++deniedReads;
+                };
+                host->scopeForRange = [&](LONG start, LONG end, InputScope& scope) -> HRESULT {
+                    if (!overlaps(start, end)) return S_OK;
+                    ++queries;
+                    if (policy == "mixed") return S_FALSE;
+                    if (policy == "denied") return E_ACCESSDENIED;
+                    if (policy == "failed") return E_FAIL;
+                    if (policy == "password") scope = IS_PASSWORD;
+                    if (policy == "private") scope = IS_PRIVATE;
+                    if (policy == "pin") scope = IS_NUMERIC_PIN;
+                    if (policy == "url") scope = IS_URL;
+                    return S_OK;
+                };
+                bool started = true;
+                if (preview) started = f.press();
+                if (undo) f.press('Z');
+                else if (started) f.release();
+                const bool unchanged = before == doc.value && caret == doc.cursor &&
+                    doc.textAttempts == attempts && doc.selectionAttempts == selections;
+                const bool applied = doc.value == (undo ? original : original.substr(6)) &&
+                    doc.cursor == (undo ? 6 : 0) && doc.textAttempts == attempts + 1;
+                const bool ok = blocked ? !deniedReads && unchanged : applied;
+                std::cout << "RANGE_SCOPE " << phase << "/" << region << "/" << policy
+                          << " reads=" << deniedReads << " queries=" << queries
+                          << " writes=" << doc.textAttempts - attempts << " ok=" << ok << "\n";
+                ++total;
+                if (!ok) ++failed;
+                host->scopeForRange = {};
+                doc.onRangeRead = {};
+            }
+        }
+    }
+    std::cout << "RANGE_SCOPE_RESULT total=" << total << " failed=" << failed << "\n";
+    return failed ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "range-scope") return batchRangeScopeSuite();
     if (argc == 2 && std::string(argv[1]) == "delivery") return deliverySuite(false);
     if (argc == 2 && std::string(argv[1]) == "pinned") return deliverySuite(true);
     if (argc == 2 && std::string(argv[1]) == "paint") return batchPaintSuite();

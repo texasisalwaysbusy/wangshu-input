@@ -145,13 +145,24 @@ public:
 class ScopeProperty final:public ITfReadOnlyProperty,public ITfInputScope {
     LONG refs=1;InputScope scope;
 public:
-    explicit ScopeProperty(InputScope value):scope(value){}
+    using RangeScope = std::function<HRESULT(LONG,LONG,InputScope&)>;
+    explicit ScopeProperty(InputScope value, RangeScope rule = {}):scope(value), resolve(std::move(rule)){}
+    RangeScope resolve;
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** out) override{if(!out)return E_POINTER;*out=nullptr;if(id==IID_IUnknown||id==IID_ITfReadOnlyProperty)*out=static_cast<ITfReadOnlyProperty*>(this);else if(id==IID_ITfInputScope)*out=static_cast<ITfInputScope*>(this);else return E_NOINTERFACE;AddRef();return S_OK;}
     ULONG STDMETHODCALLTYPE AddRef() override{return ++refs;}
     ULONG STDMETHODCALLTYPE Release() override{ULONG n=--refs;if(!n)delete this;return n;}
     HRESULT STDMETHODCALLTYPE GetType(GUID* out) override{*out=GUID_PROP_INPUTSCOPE;return S_OK;}
     HRESULT STDMETHODCALLTYPE EnumRanges(TfEditCookie,IEnumTfRanges**,ITfRange*) override{return E_NOTIMPL;}
-    HRESULT STDMETHODCALLTYPE GetValue(TfEditCookie,ITfRange*,VARIANT* value) override{VariantInit(value);value->vt=VT_UNKNOWN;value->punkVal=static_cast<ITfInputScope*>(this);AddRef();return S_OK;}
+    HRESULT STDMETHODCALLTYPE GetValue(TfEditCookie,ITfRange* range,VARIANT* value) override{
+        VariantInit(value);
+        if (resolve) {
+            auto part = dynamic_cast<Range*>(range);
+            if (!part) return E_INVALIDARG;
+            const auto result = resolve(part->start, part->end, scope);
+            if (result != S_OK) return result;
+        }
+        value->vt=VT_UNKNOWN;value->punkVal=static_cast<ITfInputScope*>(this);AddRef();return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE GetContext(ITfContext**) override{return E_NOTIMPL;}
     HRESULT STDMETHODCALLTYPE GetInputScopes(InputScope** out,UINT* count) override{*out=static_cast<InputScope*>(CoTaskMemAlloc(sizeof(InputScope)));if(!*out)return E_OUTOFMEMORY;**out=scope;*count=1;return S_OK;}
     HRESULT STDMETHODCALLTYPE GetPhrase(BSTR**,UINT*) override{return E_NOTIMPL;}
@@ -294,10 +305,11 @@ public:
     }
     HRESULT STDMETHODCALLTYPE GetActiveView(ITfContextView** out) override{if(!layoutAvailable){*out=nullptr;return E_NOTIMPL;}*out=new ContextView(layout,clipped,layoutResult);return S_OK;}
     std::function<void()> onInputScope;
+    ScopeProperty::RangeScope scopeForRange;
     HRESULT STDMETHODCALLTYPE GetAppProperty(REFGUID id,ITfReadOnlyProperty** out) override {
         if(id!=GUID_PROP_INPUTSCOPE)return E_NOTIMPL;
         if(onInputScope)onInputScope();
-        *out=new ScopeProperty(scope);
+        *out=new ScopeProperty(scope,scopeForRange);
         return S_OK;
     }
     bool preserveSelectionRange=false, overrideSelectionStyle=false, queryCollapsed=false;
