@@ -62,17 +62,23 @@ gradle --offline --no-daemon -Pandroid.builder.sdkDownload=false -PwangshuDevXas
 
 The lab build has separate app data and does not replace the ordinary IME. No model is bundled. Keep the original packages and rollback evidence. Never assume an installation, microphone grant or successful recording from a build or host check.
 
-## Windows x64 主机 / Host
+## Windows x64 与 x86 主机 / Host
 
 在仓库根用已核验的本地 MinGW、Python 与隔离工作目录。下方变量仅表示本地已批准的输入或新的可执行文件输出。探针锁定 Sherpa-ONNX C API 1.13.4 及匹配的 ONNX Runtime 1.27.0 DLL。正式交付须另核[当前运行库](speech-dependencies.json)。不要将探针或实验库复制到输入法安装目录。
 
-Use a trusted toolchain and a fresh scratch output. The following shell variables stand for existing local inputs and a new probe executable. The first test checks the protocol and rejection paths without requiring a model. The replay example uses a generated second of silence.
+按目标位数分别编译，给两份探针使用不同的输出路径。每份可执行程序只认其编译目标对应的一对开发 DLL，加载前核 SHA-256，加载后核实际模块路径。位数取决于编译目标。64 位系统运行 32 位探针属于 x86 进程验证，无法代表纯 32 位设备。
+
+Use a trusted toolchain and a fresh scratch output. The following shell variables stand for existing local inputs and a new probe executable. The first test checks the protocol and rejection paths without requiring a model. The replay example uses a generated second of silence. Set `$ARCH` to `x64` or `x86` for the matching compiler, executable and DLL directory.
 
 ```sh
 g++ -std=c++17 -O2 -static -s -municode tools/speech_profile_probe.cpp -lbcrypt -lpsapi -o "$PROBE"
 python -I -B tests/voice_profile_probe_test.py "$PROBE"
-python -I -B tests/voice_profile_probe_test.py --replay "$PROBE" production android-stream silence-1s "$RUNTIME" "$ENCODER" "$DECODER" "$JOINER" "$TOKENS"
+python -I -B tests/voice_profile_probe_test.py --replay "$PROBE" production android-stream silence-1s "$RUNTIME" "$ENCODER" "$DECODER" "$JOINER" "$TOKENS" --expect-arch "$ARCH"
 ```
+
+新探针在 `LOAD3` 头末尾附带 `x64` 或 `x86`，解析后的字段为 `architecture`。`--expect-arch` 只核对回执，不选择运行库。旧 `LOAD` 和 `LOAD2` 回执没有位数字段，指定预期位数时会拒绝。应同时保留探针与两个 DLL 的 SHA-256 和 PE 目标架构记录。
+
+New `LOAD3` receipts carry the probe architecture. `--expect-arch` rejects mismatched or untagged receipts without changing the runtime. Retain executable and DLL identities separately.
 
 [回放入口](../tests/voice_profile_probe_test.py)的 `INPUTS` 定义六项输入及 PCM 帧数与哈希。`silence-1s` 在内存生成，禁止另给文件。其余五项为 `public-zh`、`public-en`、`public-mixed`、`synthetic-pulse`、`synthetic-tone`，须另给 `--wav "$APPROVED_WAV"`。测试不接受私人录音或任意新音源。
 

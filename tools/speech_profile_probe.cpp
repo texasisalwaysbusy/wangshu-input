@@ -1,4 +1,4 @@
-// Developer-only Windows x64 paired file replay. No microphone, TSF or network.
+// Developer-only Windows x64 and x86 paired file replay. No microphone, TSF or network.
 // Build from the source root with MinGW: g++ -std=c++17 -O2 -static -s -municode
 // tools/speech_profile_probe.cpp -lbcrypt -lpsapi -o speech_profile_probe.exe
 // Usage: speech_profile_probe <production|xasr-dev> FLOW RUNTIME_DIR
@@ -40,6 +40,22 @@ using Clock = std::chrono::steady_clock;
 using Path = std::filesystem::path;
 constexpr int rate = wangshu::voice::SampleRate;
 constexpr int block = rate / 10;
+
+// Pin a single CPU runtime pair per binary. Neither the CLI nor the host OS
+// selects the DLL architecture. These pins are for offline replay only.
+#if defined(__x86_64__) || defined(_M_X64)
+static_assert(sizeof(void*) == 8);
+constexpr char architecture[] = "x64";
+constexpr char sherpaHash[] = "614878147c05121aeb1514ec4fb3e48b89751591532eca9208235b9ab868306a";
+constexpr char ortHash[] = "daa77083a45bf525da0dde9e87f85d8eb146f58f9c9aa7124ca84545e1c0f148";
+#elif defined(__i386__) || defined(_M_IX86)
+static_assert(sizeof(void*) == 4);
+constexpr char architecture[] = "x86";
+constexpr char sherpaHash[] = "873a8654e27109afb551a111970fb0cc20e1df41ac27bd9e20862b3e42d1bf14";
+constexpr char ortHash[] = "97befda55eb61a09ed3d3ce4cac159041d8a715f878787c1811b0a8115d4b1d1";
+#else
+#error The speech replay probe has no verified runtime for this target.
+#endif
 
 struct Profile {
     const char* label;
@@ -154,8 +170,8 @@ struct Runtime {
     void load(const Path& dir) {
         const auto sherpa = dir / L"sherpa-onnx-c-api.dll";
         const auto ort = dir / L"onnxruntime.dll";
-        verify(sherpa, "614878147c05121aeb1514ec4fb3e48b89751591532eca9208235b9ab868306a");
-        verify(ort, "daa77083a45bf525da0dde9e87f85d8eb146f58f9c9aa7124ca84545e1c0f148");
+        verify(sherpa, sherpaHash);
+        verify(ort, ortHash);
         module = LoadLibraryExW(sherpa.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!module) throw std::runtime_error("cannot load local runtime");
         for (const auto& path : {sherpa, ort}) {
@@ -353,9 +369,10 @@ int wmain(int argc, wchar_t** argv) {
         std::unique_ptr<const SherpaOnnxOnlineRecognizer, decltype(api.DestroyOnlineRecognizer)>
             model(api.CreateOnlineRecognizer(&config), api.DestroyOnlineRecognizer);
         if (!model) throw std::runtime_error("recognizer unavailable");
-        std::cout << std::fixed << std::setprecision(3) << "LOAD2\t" << profile.label << '\t'
+        std::cout << std::fixed << std::setprecision(3) << "LOAD3\t" << profile.label << '\t'
                   << mode << '\t' << profile.type << '\t' << profile.tail << '\t'
-                  << api.GetVersionStr() << '\t' << ms(start) << '\t' << digest << '\n';
+                  << api.GetVersionStr() << '\t' << ms(start) << '\t' << digest
+                  << '\t' << architecture << '\n';
         std::vector<float> pcm(n);
         for (int j = 0; j < n; ++j) pcm[j] = samples[j] / 32768.f;
         replay(api, model.get(), profile, mode, pcm);

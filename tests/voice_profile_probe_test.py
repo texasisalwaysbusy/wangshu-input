@@ -6,6 +6,7 @@ For a single explicit developer replay call:
   python tests/voice_profile_probe_test.py --replay EXE production android-stream
       silence-1s DLL_DIR ENCODER DECODER JOINER TOKENS
 Replace silence-1s with an approved fixture and add --wav FILE when applicable.
+Supply --expect-arch x86 or --expect-arch x64 to require a matching tagged receipt.
 The binary rechecks the six PCM identities and all model/runtime hashes.
 Supply only trusted locally built tools and approved, non-personal test WAVs.
 No reference transcript, audio, model, app directory or deployment is bundled.
@@ -69,20 +70,28 @@ def one_fixture(label, wav=None):
     return framed([(wav, digest)])
 
 
-def receipt(data, profile, flow, frames, fixture=None):
+def receipt(data, profile, flow, frames, fixture=None, *, expect_arch=None):
     """Parse only after a successful exit. All timings are elapsed milliseconds."""
     expected = {'production': ('zipformer', '8000'), 'xasr-dev': ('zipformer2', '30720')}
     lines = data.decode('ascii').splitlines()
     if profile not in expected or flow not in FLOWS or not frames or len(lines) != len(frames) + 2:
         raise ValueError('incomplete receipt')
     head = lines[0].split('\t')
-    v2 = head[0] == 'LOAD2'
-    if v2:
+    tag = head[0]
+    single = tag in ('LOAD2', 'LOAD3')
+    architecture = None
+    if tag == 'LOAD3':
+        if len(head) != 9 or head[8] not in ('x86', 'x64'):
+            raise ValueError('invalid probe architecture')
+        architecture = head.pop()
+    if expect_arch is not None and architecture != expect_arch:
+        raise ValueError('probe architecture mismatch')
+    if single:
         if fixture not in INPUTS or len(head) != 8 or (frames, head[7]) != ([INPUTS[fixture][0]], INPUTS[fixture][1]):
             raise ValueError('fixture identity mismatch')
     elif flow not in ('raw', 'guarded') or fixture is not None:
         raise ValueError('legacy receipts lack application paths and input identity')
-    if len(head) != (8 if v2 else 7) or head[:6] != ['LOAD2' if v2 else 'LOAD', profile, flow, *expected[profile], '1.13.4']:
+    if len(head) != (8 if single else 7) or head[:6] != [tag if single else 'LOAD', profile, flow, *expected[profile], '1.13.4']:
         raise ValueError('unexpected loaded profile')
     marker, peak = lines[-1].split('\t')
     if marker != 'PEAK' or int(peak) <= 0 or not math.isfinite(float(head[6])) or float(head[6]) < 0:
@@ -90,7 +99,7 @@ def receipt(data, profile, flow, frames, fixture=None):
     rows = []
     for index, line in enumerate(lines[1:-1]):
         fields = line.split('\t')
-        if len(fields) != (21 if v2 else 16) or fields[0] != 'ROW':
+        if len(fields) != (21 if single else 16) or fields[0] != 'ROW':
             raise ValueError('bad row')
         ordinal, n, start, end, veto, restarts, hidden, edits, first = map(int, fields[1:10])
         first_ms, stop_ms, total_ms = map(float, fields[10:13])
@@ -106,7 +115,7 @@ def receipt(data, profile, flow, frames, fixture=None):
                          hiddenBlocks=hidden, changes=edits, firstFrame=first,
                          firstElapsedMs=first_ms, finishMs=stop_ms, elapsedMs=total_ms,
                          first=first_text, last=last, raw=raw))
-        if v2:
+        if single:
             before_pad, after_pad, after_finish, padding = map(int, fields[17:])
             if (min(before_pad, after_pad, after_finish) < 0 or padding != (0 if veto else int(head[4]))
                     or (flow.endswith('-file') and first != -1)
@@ -119,7 +128,9 @@ def receipt(data, profile, flow, frames, fixture=None):
                             afterFinishSteps=after_finish, submittedTail=padding)
     result = dict(profile=profile, flow=flow, modelType=head[3], tail=int(head[4]), fixture=fixture,
                   sherpa=head[5], modelLoadMs=float(head[6]), peakWorkingSetBytes=int(peak), rows=rows)
-    if v2:
+    if architecture is not None:
+        result['architecture'] = architecture
+    if single:
         # The fixture digest has already been checked against the binary's
         # receipt. Legacy multi-row receipts do not carry such an identity.
         row = rows[0]
@@ -178,9 +189,32 @@ class Protocol(unittest.TestCase):
         with self.assertRaises(ValueError):
             one_fixture('public-en')
 
+    def test_v3_requires_the_declared_probe_architecture(self):
+        digest = INPUTS['silence-1s'][1].encode()
+        prefix = b'LOAD3\tproduction\tguarded\tzipformer\t8000\t1.13.4\t200\t' + digest
+        rows = (b'\nROW\t0\t16000\t0\t16000\t0\t0\t0\t0\t-1\t-1\t13\t30\t\t\t\t\t0\t4\t0\t8000\n'
+                b'PEAK\t50000\n')
+
+        def parse(header, arch):
+            return receipt(header + rows, 'production', 'guarded', [16000], 'silence-1s',
+                           expect_arch=arch)
+
+        for arch, other in (('x86', 'x64'), ('x64', 'x86')):
+            head = prefix + b'\t' + arch.encode()
+            self.assertEqual(parse(head, arch)['architecture'], arch)
+            with self.assertRaises(ValueError):
+                parse(head, other)
+        for suffix in (b'', b'\t', b'\tarm64', b'\tx86\tx64'):
+            with self.assertRaises(ValueError):
+                parse(prefix + suffix, None)
+        legacy = prefix.replace(b'LOAD3', b'LOAD2')
+        self.assertNotIn('architecture', parse(legacy, None))
+        with self.assertRaises(ValueError):
+            parse(legacy, 'x64')
+
     def test_executable_rejects_unknown_profile_and_invalid_inputs(self):
         if not executable:
-            self.skipTest('no x64 probe supplied')
+            self.skipTest('no probe supplied')
         legal = one_fixture('silence-1s')
         wrong_file = Path(__file__).resolve()
         cases = [('auto', 'raw', legal, 'unknown profile'),
@@ -237,12 +271,14 @@ def replay_cli(argv):
     cli.add_argument('runtime', type=Path)
     cli.add_argument('models', type=Path, nargs=4, metavar='FILE')
     cli.add_argument('--wav', type=Path)
+    cli.add_argument('--expect-arch', choices=('x86', 'x64'))
     args = cli.parse_args(argv)
     packet = one_fixture(args.fixture, args.wav)
     paths = [p.resolve(strict=True) for p in (args.runtime, *args.models)]
     observed = subprocess.run([args.probe.resolve(strict=True), args.profile, args.flow, *paths],
                               input=packet, capture_output=True, timeout=120, check=True)
-    result = receipt(observed.stdout, args.profile, args.flow, [INPUTS[args.fixture][0]], args.fixture)
+    result = receipt(observed.stdout, args.profile, args.flow, [INPUTS[args.fixture][0]], args.fixture,
+                     expect_arch=args.expect_arch)
     print(json.dumps(result, ensure_ascii=True, allow_nan=False))
     return 1 if result['status'] == 'FAIL' else 0
 
