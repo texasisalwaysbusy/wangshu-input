@@ -155,6 +155,27 @@ int main(int argc,char**argv) {
     }
     auto mixed=e.lookup("ceshiye`test`shrf");
     check(!mixed.empty()&&mixed.front().text.find("test")!=std::string::npos,"explicit mixed literal segment remains exact");
+    // Only one segment is converted here. Keep the ordinary exact choices
+    // selectable even when an English literal appears before or after it.
+    const auto edition = collect(e, "`Android`ban");
+    check(edition.size() == 9 && rank(edition, "Android版") == 5 &&
+          rank(collect(e, "`USB`X'Ian"), "USB线") == 5 &&
+          rank(collect(e, "`A`ji` Plus`"), "A级 Plus") == 8,
+          "mixed exact choices beyond three keep case, separators and literal spaces");
+    check(collect(e, "`Android`ban", 1) == edition && collect(e, "`Android`ban", 4) == edition &&
+          collect(e, "`Android`ban", 50) == edition &&
+          rank(collect(e, "ban`SDK"), "版SDK") == 5,
+          "mixed exact paging and an open final literal retain later choices");
+    const auto shortMix = collect(e, "ban``");
+    const auto twoParts = collect(e, "`A`ban`B`shi");
+    check(shortMix.size() == 3 && twoParts.size() == 9 &&
+          rank(twoParts, "A版B是") == 0 && rank(collect(e, "ban`A`nihao"), "版A你好") == 0,
+          "empty delimiters and multiple conversion segments retain the original beam");
+    const std::string longest = "`" + std::string(123, 'Z') + "`ban";
+    check(longest.size() == 128 && collect(e, longest).size() == 9 &&
+          e.lookup(longest + "a").empty() && e.lookup("`USB`xian0").empty() &&
+          e.lookup("`USB`xi an").empty() && e.lookup("`USB\t`xian").empty(),
+          "mixed literal length, printable range and spelling grammar stay bounded");
     check(e.lookup("\\alpha").front().text=="α"&&e.lookup("\\X").front().text=="𝕏","symbol and non-BMP aliases unchanged");
     check(e.lookup("").empty()&&e.lookup("''").empty()&&e.lookup("ce shi").empty()&&e.lookup("ceshi1").empty()&&e.lookup("中").empty(),"invalid and empty input still rejected");
     check(e.lookup(std::string(129,'a')).empty()&&e.lookup("nihao",0).empty()&&e.lookup("nihao",51).empty()&&e.lookup("nihao",9,101).empty(),"public input/page bounds unchanged");
@@ -192,8 +213,16 @@ int main(int argc,char**argv) {
         for (const auto& word : {"甲", "甲乙", "甲丙"})
             extra << "shurf" << tail << "\t" << word << "\t-2147483648\n";
     extra << "shurufa\t𠀀入法\t2147483647\nshurufa\t😀入法\t2147483647\n";
+    // A suffix can reverse the lexical order of equal-score prefix words.
+    // A fourth exact match must not displace any of the first three.
+    for (const auto& value : {"a", "aa", "aaa", "aaaa", "aaaa"})
+        extra << "zzq\t" << value << "\t2147483647\n";
     extra.close();
     check(simple.load(fixture.string()), "sparse synthetic dictionary loads");
+    const auto tied = collect(simple, "zzq`z`", 2);
+    check(tied == std::vector<std::string>{"aaaz", "aaz", "az", "aaaaz"} &&
+          collect(simple, "zzq`z`", 9) == tied,
+          "mixed exact ties preserve the three original positions and remove duplicates");
     const auto sparse = collect(simple, "shurf");
     const std::vector<std::string> expectedSparse = {"甲", "甲丙", "甲乙", "𠀀入法", "输入法"};
     check(sparse == expectedSparse, "distinct literal tier preserves saturated order and admits only three Han scalars");

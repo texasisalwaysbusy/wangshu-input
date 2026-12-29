@@ -266,6 +266,32 @@ std::vector<Candidate> Engine::lookupImpl(const std::string& raw, size_t limit, 
             }
             trim(next,36);beam=std::move(next);if(beam.empty())return {};
         }
+        // With a single spelling there is no cross-product to constrain.
+        // Keep the legacy three in place, including any score ties broken
+        // by a literal suffix. Append only other exact dictionary entries.
+        if (allowCompletion && beam.size() == 3 && (page + 1) * limit > 3 && segments.size() > 1) {
+            auto spelling = std::find_if(segments.begin(), segments.end(),
+                [](const auto& segment) { return !segment.literal; });
+            if (spelling != segments.end() && std::all_of(spelling + 1, segments.end(),
+                    [](const auto& segment) { return segment.literal; })) {
+                // parse() already restricted this segment to ASCII letters and apostrophes.
+                std::string key;
+                for (unsigned char c : spelling->text)
+                    if (c != '\'') key += static_cast<char>(std::tolower(c));
+                const auto exact = words_.find(key);
+                if (exact != words_.end() && exact->second.size() > 3) {
+                    std::string left, right;
+                    for (auto it = segments.begin(); it != spelling; ++it) left += it->text;
+                    for (auto it = spelling + 1; it != segments.end(); ++it) right += it->text;
+                    const auto stop = std::min<size_t>(9, exact->second.size());
+                    for (size_t i = 3; i < stop; ++i) {
+                        const auto& word = exact->second[i];
+                        if (left.size() + word.text.size() + right.size() <= 512)
+                            beam.push_back({left + word.text + right, "中英分段 · 原文保留", word.score});
+                    }
+                }
+            }
+        }
         size_t begin=page*limit;if(begin>=beam.size())return {};size_t end=std::min(beam.size(),begin+limit);
         return {beam.begin()+static_cast<std::ptrdiff_t>(begin),beam.begin()+static_cast<std::ptrdiff_t>(end)};
     }
