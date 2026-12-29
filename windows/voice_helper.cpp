@@ -196,6 +196,35 @@ struct Microphone {
   std::array<WAVEHDR,4> headers{};
   std::array<std::array<short,1600>,4> data{};
  };
+ // Slots own PCM copies. They are never passed to WinMM and are not part
+ // of the driver allocation retained after an unconfirmed close.
+ struct Block {
+  std::array<short,1600> pcm{};
+  size_t count=0;
+ };
+ struct Backlog {
+  std::array<Block,64> slots{};
+  size_t head=0,used=0;
+  bool push(const short* samples,size_t count){
+   if(used==slots.size())return false;
+   auto& slot=slots[(head+used)%slots.size()];
+   slot.count=count;
+   std::copy_n(samples,count,slot.pcm.begin());
+   ++used;
+   return true;
+  }
+  bool pop(Block& block){
+   if(!used)return false;
+   block=slots[head];
+   head=(head+1)%slots.size();
+   --used;
+   return true;
+  }
+ };
+ std::unique_ptr<Backlog> backlog=std::make_unique<Backlog>();
+ const char* captureError=nullptr;
+ size_t next=0;
+ std::condition_variable available;
  HWAVEIN handle=nullptr;
  std::unique_ptr<Buffers> storage=std::make_unique<Buffers>();
  std::array<WAVEHDR,4>& headers=storage->headers;
@@ -227,11 +256,45 @@ struct Microphone {
   }
   return true;
  }
+ // Called with queueMutex held. Requeue a copied header immediately;
+ // neither model inference nor output pipe writes run on this worker.
+ void collect(std::chrono::steady_clock::time_point deadline){
+  for(size_t i=0;i<headers.size()&&!recordingEnded();++i){
+   if(std::chrono::steady_clock::now()>=deadline)break;
+   auto& h=headers[next];
+   if(!(h.dwFlags&WHDR_DONE))break;
+   const auto& pcm=data[next];
+   const size_t bytes=h.dwBytesRecorded;
+   if(bytes%sizeof(short)||bytes>pcm.size()*sizeof(short)){
+    captureError="invalid live microphone buffer length";
+    break;
+   }
+   if(bytes&&!backlog->push(pcm.data(),bytes/sizeof(short))){
+    captureError="microphone queue full; incomplete input discarded";
+    break;
+   }
+   // A simultaneous stop must not copy this packet a second time.
+   h.dwBytesRecorded=0;
+   next=(next+1)%headers.size();
+   if(recordingEnded()||std::chrono::steady_clock::now()>=deadline)break;
+   if(waveInAddBuffer(handle,&h,sizeof(h))!=MMSYSERR_NOERROR){
+    captureError="microphone requeue failed";
+    break;
+   }
+  }
+  if(captureError)finishRecording=true;
+  if(backlog->used||captureError)available.notify_one();
+ }
  // Do not leave input running behind a blocked decoder or output pipe.
  // Only WinMM queue operations and copies share this lock, never inference.
  void stopAt(std::chrono::steady_clock::time_point deadline){
-  while(!recordingEnded()&&std::chrono::steady_clock::now()<deadline)
-   std::this_thread::sleep_for(std::chrono::milliseconds(8));
+  while(!recordingEnded()&&std::chrono::steady_clock::now()<deadline){
+   {
+    std::lock_guard<std::mutex> lock(queueMutex);
+    collect(deadline);
+   }
+   if(!recordingEnded())std::this_thread::sleep_for(std::chrono::milliseconds(8));
+  }
   finishRecording=true;
   std::lock_guard<std::mutex> lock(queueMutex);
   const bool stopped=waveInStop(handle)==MMSYSERR_NOERROR;
@@ -246,6 +309,7 @@ struct Microphone {
    }
   }
   if(!closeInput())shutdownConfirmed=false;
+  available.notify_one();
  }
  void joinStop(){
   if(!stopWorker.joinable())return;
@@ -257,6 +321,7 @@ struct Microphone {
   joinStop();
   if(!closeInput()||!shutdownConfirmed)
    throw std::runtime_error("microphone stop or release not confirmed");
+  if(captureError)throw std::runtime_error(captureError);
  }
  bool start(std::chrono::milliseconds limit=std::chrono::seconds(30)){
   if(recordingEnded())return false;
@@ -289,50 +354,33 @@ struct Microphone {
  }
  bool record(Asr& asr,PreviewReporter& preview){
   bool hasAudio=false;
-  size_t next=0;ULONGLONG deadline=GetTickCount64()+30000;
-  while(!finishRecording&&!cancelled&&GetTickCount64()<deadline){
-   bool available=false;
-   // Consume in the order queued, including after the circular queue wraps.
-   for(size_t i=0;i<headers.size()&&!finishRecording&&!cancelled;++i){
-    const auto index=next;
-    std::array<float,1600> samples;
-    size_t count=0;
-    {
-     std::lock_guard<std::mutex> lock(queueMutex);
-     if(finishRecording||cancelled)break;
-     auto& h=headers[index];
-     if(!(h.dwFlags&WHDR_DONE))break;
-     available=true;
-     const auto& pcm=data[index];
-     const size_t bytes=h.dwBytesRecorded;
-     count=bytes/sizeof(short);
-     if(bytes%sizeof(short)||count>pcm.size()||count>samples.size())
-      throw std::runtime_error("invalid live microphone buffer length");
-     for(size_t j=0;j<count;++j)samples[j]=pcm[j]/32768.f;
-     // This copy is ours. The stop worker must not drain the same data.
-     h.dwBytesRecorded=0;
-     next=(next+1)%headers.size();
-    }
-    if(count&&!cancelled){
-     asr.acceptCapture(samples.data(),static_cast<int>(count));
-     hasAudio=true;
-    }
-    {
-     std::lock_guard<std::mutex> lock(queueMutex);
-     if(finishRecording||cancelled)break;
-     auto& h=headers[index];
-     if(waveInAddBuffer(handle,&h,sizeof(h))!=MMSYSERR_NOERROR)
-      throw std::runtime_error("microphone requeue failed");
-    }
-    preview.afterAudio(asr,static_cast<int>(count),16000);
+  const ULONGLONG deadline=GetTickCount64()+30000;
+  auto decode=[&](const short* pcm,size_t count,bool live){
+   if(cancelled||!count)return;
+   std::array<float,1600> samples;
+   if(count>samples.size())throw std::runtime_error("invalid microphone packet length");
+   for(size_t j=0;j<count;++j)samples[j]=pcm[j]/32768.f;
+   asr.acceptCapture(samples.data(),static_cast<int>(count));
+   hasAudio=true;
+   if(live)preview.afterAudio(asr,static_cast<int>(count),16000);
+  };
+  Block block;
+  while(!recordingEnded()&&GetTickCount64()<deadline){
+   {
+    std::unique_lock<std::mutex> lock(queueMutex);
+    available.wait_for(lock,std::chrono::milliseconds(16),[this]{
+     return recordingEnded()||backlog->used;
+    });
+    if(recordingEnded())break;
+    if(!backlog->pop(block))continue;
    }
-   if(!available)Sleep(10);
+   decode(block.pcm.data(),block.count,true);
   }
-  // Expire queued previews on a local timeout before any blocking driver calls.
-  // The final PCM drain still depends on cancellation alone.
   finishRecording=true;
-  // Join before reading the saved tail or publishing a final result.
+  // Join the producer and close the device before draining. The copied
+  // backlog precedes the driver's final short buffers in capture order.
   closeConfirmed();
+  while(!cancelled&&backlog->pop(block))decode(block.pcm.data(),block.count,false);
   for(size_t i=0;i<headers.size()&&!cancelled;++i){
    const size_t index=(next+i)%headers.size();
    const size_t bytes=tailBytes[index];
@@ -340,10 +388,7 @@ struct Microphone {
    const auto& pcm=data[index];
    if(bytes%sizeof(short)||bytes>pcm.size()*sizeof(short))
     throw std::runtime_error("invalid returned microphone buffer length");
-   std::vector<float> samples(bytes/sizeof(short));
-   for(size_t j=0;j<samples.size();++j)samples[j]=pcm[j]/32768.f;
-   asr.acceptCapture(samples.data(),static_cast<int>(samples.size()));
-   hasAudio=true;
+   decode(pcm.data(),bytes/sizeof(short),false);
   }
   return hasAudio;
  }
