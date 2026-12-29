@@ -4612,7 +4612,21 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 }
             }
             public void discardPreview(VoiceHoldController.Token token,VoiceHoldController.CancelReason reason){/* No host text was inserted while held, so no host deletion is authorized. */}
-            public void update(VoiceHoldController.State state){if(root==null)return;if(state.showVoiceLayer())showVoiceHold(state);else if(voiceOverlay!=null){voiceOverlay=null;rebuild();}}
+            public void update(VoiceHoldController.State state) {
+                // The controller publishes HOLDING before opening the recorder.
+                // End this gesture before an overlay or a busy-state redraw can
+                // retire the draft. Its original timer and short space taps stay intact.
+                if (state.phase == VoiceHoldController.Phase.HOLDING
+                        && heldVoice == null && cursorWatch.holding()) {
+                    voiceHold.cancel(state.token, VoiceHoldController.CancelReason.START_REJECTED);
+                    if (state.token.inputSession == inputSession && cursorWatch.holding())
+                        toast("请先核对或取消待输入文字，再开始语音");
+                    return;
+                }
+                if (root == null) return;
+                if (state.showVoiceLayer()) showVoiceHold(state);
+                else if (voiceOverlay != null) { voiceOverlay = null; rebuild(); }
+            }
             public void failed(VoiceHoldController.Token token,String message){if(token.inputSession==inputSession)toast(message);}
         },timing,ViewConfiguration.getLongPressTimeout(),ViewConfiguration.get(this).getScaledTouchSlop());
         loadVoiceHoldSettings();
@@ -5041,6 +5055,11 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             return;
         }
         if(toolbarVoice!=null){cancelVoice();return;}
+        // A queued toolbar action can outlive the toolbar. Never block Stop.
+        if (cursorWatch.holding()) {
+            toast("请先核对或取消待输入文字，再开始语音");
+            return;
+        }
 
         // As for hold-to-talk, retire repeats before the first host lookup.
         cursorWatch.repeats = null;
