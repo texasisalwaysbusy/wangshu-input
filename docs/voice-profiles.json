@@ -1,0 +1,135 @@
+{
+  "schema_version": 1,
+  "default": "production",
+  "scope": "Reviewed identities for local verification. A manifest is not permission to install, import or distribute.",
+  "restrictions": "X-ASR is for development testing only. Retain each exact NOTICE. A model or library license does not grant permission to redistribute other files, recordings or data.",
+  "decoder": {
+    "sample_rate": 16000,
+    "channels": 1,
+    "feature_dim": 80,
+    "dither": 0,
+    "block_samples_16k": 1600,
+    "provider": "cpu",
+    "num_threads": 2,
+    "decoding_method": "modified_beam_search",
+    "max_active_paths": 4,
+    "enable_endpoint": false
+  },
+  "runtimes": {
+    "product": {
+      "sherpa_onnx": "1.13.6",
+      "onnxruntime": "1.27.1",
+      "dependency_locks": {
+        "docs/speech-dependencies.json": "7b8a4219e5cf5544162a3ec2bea7f37d085ea84881cc3154e27a5880791573e4",
+        "docs/windows-speech-x86.json": "4acd36ad831e88429d8cbbfd530ae0b50e55fc23e6e445dc22bf2b3d698924ed"
+      },
+      "android_aar": "sherpa-onnx-asr-only-1.13.6.aar"
+    },
+    "windows_x64_probe": {
+      "sherpa_onnx": "1.13.4",
+      "onnxruntime": "1.27.0",
+      "files": {
+        "onnxruntime.dll": {
+          "bytes": 17363968,
+          "sha256": "daa77083a45bf525da0dde9e87f85d8eb146f58f9c9aa7124ca84545e1c0f148"
+        },
+        "sherpa-onnx-c-api.dll": {
+          "bytes": 4544512,
+          "sha256": "614878147c05121aeb1514ec4fb3e48b89751591532eca9208235b9ab868306a"
+        }
+      }
+    }
+  },
+  "profiles": {
+    "production": {
+      "version": "zipformer-zh-en-2023-02-20-v1",
+      "usage": "production",
+      "model_type": "zipformer",
+      "tail_samples_16k": 8000,
+      "source": {
+        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20.tar.bz2",
+        "bytes": 511274346,
+        "sha256": "27ffbd9ee24ad186d99acc2f6354d7992b27bcab490812510665fa8f9389c5f8",
+        "model_card": "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20",
+        "declared_license": "Apache-2.0"
+      },
+      "package": {
+        "name": "wangshu-voice-zh-en-v1.zip",
+        "bytes": 176343655,
+        "sha256": "72a9ce9934c65b737d9e54b19c51541735f2d34bcea78e92b3927a7f41c8a65c",
+        "notice": {
+          "name": "NOTICE.txt",
+          "bytes": 11664,
+          "sha256": "81e23ab63369129f3fa981c2d78b48109eabd69c8118ec4edc1d0bf6624ecf36"
+        }
+      },
+      "selected_files": {
+        "encoder.onnx": {
+          "source_member": "encoder-epoch-99-avg-1.int8.onnx",
+          "bytes": 181895032,
+          "sha256": "8fa764187a261844f859d7143ebaa563af5d10adfece4c18a8f414c88cba2a9b"
+        },
+        "decoder.onnx": {
+          "source_member": "decoder-epoch-99-avg-1.onnx",
+          "bytes": 13876452,
+          "sha256": "2e3b5ec371f8899ee6acd829fd753ba45772df57a91bdf37cde3136354e7db7d"
+        },
+        "joiner.onnx": {
+          "source_member": "joiner-epoch-99-avg-1.int8.onnx",
+          "bytes": 3228404,
+          "sha256": "1ed689c5ed19dbaa725d9d191bb4822b5f4855a39e1ffd28cbc1f340d25b2ee0"
+        },
+        "tokens.txt": {
+          "source_member": "tokens.txt",
+          "bytes": 56317,
+          "sha256": "a8e0e4ec53810e433789b54a5c0134a7eaa2ffca595a6334d54c00da858841d3"
+        }
+      }
+    },
+    "xasr-dev": {
+      "version": "dev-xasr-480ms-2026-06-05-v1",
+      "usage": "development-only",
+      "model_type": "zipformer2",
+      "tail_samples_16k": 30720,
+      "source": {
+        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2",
+        "bytes": 133895136,
+        "sha256": "fa5f63d618e5a01526e275a358bb7772e403f84808a4769fba52cffd8160bf74",
+        "model_card": "https://huggingface.co/GilgameshWind/X-ASR-zh-en/tree/689ff18c584d29910da37b6fe904db0c1489c9d1",
+        "declared_license": "Apache-2.0"
+      },
+      "package": {
+        "name": "wangshu-voice-dev-xasr-480ms-v1.zip",
+        "bytes": 169240342,
+        "sha256": "bca3ef4a175eaaf8991103acfc42d8fdbc3f89b63696809c90dedd5358335f38",
+        "notice": {
+          "name": "NOTICE.txt",
+          "bytes": 11877,
+          "sha256": "9db6fdedfe02872a1eaed1b1c37e98f29f2c88cec8537537cfb9b8490bf13325"
+        }
+      },
+      "selected_files": {
+        "encoder.onnx": {
+          "source_member": "encoder.int8.onnx",
+          "bytes": 155278641,
+          "sha256": "908596dcc137a73b95be908ca55e88caa1b3dbbe8027c171615f4b0609c5eb1e"
+        },
+        "decoder.onnx": {
+          "source_member": "decoder.onnx",
+          "bytes": 11309084,
+          "sha256": "a1cbc9eac2d5e3fb6617a218c67ad6daaa7f4e0fd225f08b2c22ab0413c8c257"
+        },
+        "joiner.onnx": {
+          "source_member": "joiner.int8.onnx",
+          "bytes": 2581422,
+          "sha256": "aedb7fa697b2ab43f20499826fff7c997eea7d67db77be97769aeeeb726e63b3"
+        },
+        "tokens.txt": {
+          "source_member": "tokens.txt",
+          "bytes": 58806,
+          "sha256": "b818a60878b9aae978cbb8ad594acbd403d76d1af2e31ef4197c84e2dbdba27c"
+        }
+      }
+    }
+  }
+}
