@@ -118,9 +118,11 @@ struct App {
     }
     void saveFavorite(){
         const auto* entry=selectedFavorite();
-        if(!entry||snapshot.fromBackup)return;
-        const bool pin=!snapshot.data.isFavorite(entry->text);
-        snapshot=store->modify(snapshot.revision,[&](wangshu::PersonalData& data){data.setFavorite(entry->text,pin);});
+        if (!entry || readError || loading || snapshot.fromBackup) return;
+        const bool pin = !snapshot.data.isFavorite(entry->text);
+        snapshot = store->modify(snapshot.revision, [&](wangshu::PersonalData& data) {
+            data.setFavorite(entry->text, pin);
+        }, snapshot.generation);
         reload();
     }
     std::uint64_t now() const {return wangshu::WindowsPersonalStore::learningNow();}
@@ -493,10 +495,11 @@ struct App {
         const int index=selected;
         const bool phrase=phrases();
         const auto revision=snapshot.revision;
+        const auto generation = snapshot.generation;
         const auto key=narrow(controlText(item(Key)));
         const auto text=narrow(controlText(item(Text)));
         if(SendMessageW(item(Tab),CB_GETCURSEL,0,0)!=(phrase?1:0)||editGeneration!=edit||
-           selected!=index||readError||loading||snapshot.revision!=revision)
+           selected!=index||readError||loading||snapshot.revision!=revision||snapshot.generation!=generation)
             throw std::runtime_error("Personal entry changed while reading the edit; select it again");
         snapshot=store->modify(revision,[&](wangshu::PersonalData& data){
             if(phrase){
@@ -508,7 +511,7 @@ struct App {
                 if(index<0)data.words.push_back(std::move(entry));
                 else data.words.at(static_cast<size_t>(index))=std::move(entry);
             }
-        });
+        }, generation);
         reload();
     }
     void remove(){
@@ -524,17 +527,18 @@ struct App {
         }
         const size_t index=static_cast<size_t>(selected);
         const auto revision=snapshot.revision;
+        const auto generation = snapshot.generation;
         const std::string& key=phrase?snapshot.data.phrases[index].shortcut:snapshot.data.words[index].pinyin;
         const std::string& text=phrase?snapshot.data.phrases[index].text:snapshot.data.words[index].text;
         const auto message=(key.empty()?L"":wide(key)+L" · ")+preview(text)+L"\n\n只删除这条个人数据，是否继续？";
         if(MessageBoxW(window,message.c_str(),phrase?L"删除常用语":L"删除个人词条",
                        MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES)return;
         if(SendMessageW(item(Tab),CB_GETCURSEL,0,0)!=(phrase?1:0)||viewGeneration!=view||readError||loading)return;
-        // modify checks this exact revision under the store lock before using the reviewed index.
+        // Check both the reviewed content and its source under the store lock.
         snapshot=store->modify(revision,[index,phrase](wangshu::PersonalData& data){
             if(phrase)data.phrases.erase(data.phrases.begin()+index);
             else data.words.erase(data.words.begin()+index);
-        });
+        }, generation);
         reload();
     }
     std::wstring choose(bool output,FileKind kind=FileKind::Personal){

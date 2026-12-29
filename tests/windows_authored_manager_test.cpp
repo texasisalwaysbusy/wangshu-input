@@ -16,6 +16,7 @@ std::map<HWND,std::wstring> labels;
 std::map<HWND,int> choices,checks;
 std::function<void()> onConfirm;
 std::function<void()> onRead;
+UINT dismissMenu(){return 0;}
 HWND widget(HWND,int id){return reinterpret_cast<HWND>(static_cast<INT_PTR>(id));}
 LRESULT send(HWND control,UINT message,WPARAM option,LPARAM value){
     if(control==widget(nullptr,101)&&message==CB_GETCURSEL)return tab;
@@ -54,6 +55,12 @@ int message(HWND,LPCWSTR,LPCWSTR,UINT){if(onConfirm)onConfirm();return answer;}
 #define SetFocus(...) nullptr
 #define ShowWindow(...) TRUE
 #define MoveWindow(...) TRUE
+// This fixture owns no real window or foreground focus. An accidental
+// clipboard request must stop before querying desktop state.
+#define GetForegroundWindow() (static_cast<HWND>(nullptr))
+#define RegisterClassExW(...) 0
+#define CreateWindowExW(...) (static_cast<HWND>(nullptr))
+#define TrackPopupMenu(...) fixture::dismissMenu()
 #include "personal_settings.cpp"
 
 namespace {
@@ -124,7 +131,168 @@ void clipboardSetting(const std::filesystem::path& directory,const std::string& 
 }
 
 
+// A second window may restore identical words while a control supplies
+// its text or while the user is confirming a deletion. The UI must retire
+// that intent, yet a new selection in the refreshed list must still work.
+static void entryGenerationCase(const std::filesystem::path& dir, int tab,
+                                const std::string& operation, const std::string& change) {
+    using wangshu::PersonalData;
+    using wangshu::WindowsPersonalStore;
+    if (!std::filesystem::create_directory(dir)) throw std::runtime_error("fixture already exists");
+    fixture::tab = tab;
+    fixture::cursor = fixture::failAt = -1;
+    fixture::answer = IDYES;
+    fixture::onConfirm = {};
+    fixture::onRead = {};
+    fixture::rows.clear();
+    fixture::labels.clear();
+    fixture::choices.clear();
+    fixture::checks.clear();
+    const auto file = (dir / L"entries.json").wstring();
+    App app;
+    app.store = std::make_unique<WindowsPersonalStore>(file);
+    WindowsPersonalStore writer(file);
+    const auto glyph = wangshu::emoji_catalog::Entries[0].text;
+    PersonalData initial;
+    initial.words = {{"wan", "first"}};
+    initial.phrases = {{"wa", "line A\nline B"}};
+    if (operation == "unpin") initial.setFavorite(glyph, true);
+    writer.modify(writer.readFresh().revision, [&](auto& data) { data = initial; });
+    auto open = [&] {
+        app.loadSafely();
+        if (app.readError || app.snapshot.generation.empty()) throw std::runtime_error("no displayed source");
+        if (operation == "add") app.newEntry();
+        else {
+            fixture::cursor = 0;
+            app.select();
+        }
+        if (operation == "edit" || operation == "add") {
+            fixture::labels[app.item(Key)] = L"qing";
+            fixture::labels[app.item(Text)] = L"edited";
+        }
+    };
+    open();
+    const auto source = app.snapshot.generation;
+    const auto backup = (dir / L"reviewed-v2.json").wstring();
+    WindowsPersonalStore::exportFullNew(backup, initial);
+    const auto bytes = WindowsPersonalStore::readExternal(backup);
+    const bool current = change == "fresh" || change == "noop" || change == "preview";
+    const bool replacement = change == "restore" || change == "rebuild" ||
+                             change == "roundtrip" || change == "different";
+    auto expected = initial;
+    bool reached = false;
+    auto interrupt = [&] {
+        if (change == "unbound") app.snapshot.generation.clear();
+        if (change == "noop") writer.modify(initial.serialize(), [](auto&) {});
+        if (change == "preview") (void)writer.previewExact(bytes);
+        if (change == "restore") writer.confirmExact(writer.previewExact(bytes));
+        if (change == "rebuild" || change == "roundtrip" || change == "different") {
+            if (change == "rebuild") expected = PersonalData{};
+            else expected.words.front().text = "other";
+            auto result = writer.modify(initial.serialize(), [&](auto& data) { data = expected; });
+            if (change != "different") {
+                expected = initial;
+                writer.modify(result.revision, [&](auto& data) { data = expected; });
+            }
+        }
+        const auto actual = writer.readFresh();
+        reached = !actual.fromBackup && !actual.generation.empty() && actual.revision == expected.serialize() &&
+                  (actual.generation != source) == replacement;
+    };
+    if (tab == 4 || change == "unbound") interrupt();
+    else if (operation == "remove") fixture::onConfirm = interrupt;
+    else fixture::onRead = interrupt;
+    auto invoke = [&] {
+        if (operation == "remove") app.remove();
+        else app.save();
+    };
+    bool rejected = false;
+    try { invoke(); } catch (const std::runtime_error&) { rejected = true; }
+    fixture::onConfirm = {};
+    fixture::onRead = {};
+    if (!reached || rejected == current) throw std::runtime_error("unexpected source decision");
+    if (!current) {
+        if (WindowsPersonalStore(file).readFresh().revision != expected.serialize())
+            throw std::runtime_error("retired action altered the restored entries");
+        open();
+        invoke();
+    }
+    if (tab == 4) expected.setFavorite(glyph, operation == "pin");
+    else if (tab == 1) {
+        if (operation == "remove") expected.phrases.clear();
+        else if (operation == "add") expected.phrases.push_back({"qing", "edited"});
+        else expected.phrases.front() = {"qing", "edited"};
+    } else {
+        if (operation == "remove") expected.words.clear();
+        else if (operation == "add") expected.words.push_back({"qing", "edited"});
+        else expected.words.front() = {"qing", "edited"};
+    }
+    const auto after = WindowsPersonalStore(file).readFresh();
+    if (after.fromBackup || after.revision != expected.serialize() || WindowsPersonalStore::readExternal(backup) != bytes)
+        throw std::runtime_error("fresh action or supplied backup did not survive reopen");
+}
+
+static void nestedGenerationCase(const std::filesystem::path& dir, bool alias) {
+    using wangshu::WindowsPersonalStore;
+    if (!std::filesystem::create_directory(dir)) throw std::runtime_error("fixture already exists");
+    const auto file = (dir / L"nested.json").wstring();
+    WindowsPersonalStore store(file), writer(file);
+    auto page = store.modify(store.readFresh().revision, [](auto& data) { data.words = {{"wan", "first"}}; });
+    const auto initial = page;
+    const auto backup = (dir / L"reviewed-v2.json").wstring();
+    WindowsPersonalStore::exportFullNew(backup, initial.data);
+    const auto plan = writer.previewExact(WindowsPersonalStore::readExternal(backup));
+    bool reached = false, rejected = false;
+    try {
+        store.modify(page.revision, [&](auto& data) {
+            writer.confirmExact(plan);
+            const auto live = writer.readFresh();
+            reached = !initial.generation.empty() && !live.generation.empty() &&
+                      live.generation != initial.generation && live.revision == initial.revision;
+            if (alias) page = live;
+            data.words.clear();
+        }, page.generation);
+    } catch (const std::runtime_error&) { rejected = true; }
+    if (!reached || !rejected || WindowsPersonalStore(file).readFresh().revision != initial.revision)
+        throw std::runtime_error("nested restoration was lost");
+}
+
+static int entryGenerationChecks(const std::filesystem::path& root) {
+    if (!std::filesystem::create_directory(root)) return 2;
+    int checks = 0, failed = 0;
+    auto run = [&](const std::string& name, auto exercise) {
+        ++checks;
+        try {
+            exercise(root / name);
+            std::cout << "PASS " << name << '\n';
+        } catch (const std::exception& error) {
+            ++failed;
+            std::cerr << "FAIL " << name << ": " << error.what() << '\n';
+        }
+        fixture::onRead = {};
+        fixture::onConfirm = {};
+    };
+    for (int tab : {0, 1, 4}) {
+        for (const std::string op : {"edit", "add", "remove", "pin", "unpin"}) {
+            if ((tab == 4) != (op == "pin" || op == "unpin")) continue;
+            for (const std::string change : {"fresh", "noop", "preview", "unbound", "different",
+                                             "restore", "rebuild", "roundtrip"}) {
+                run(std::to_string(tab) + "-" + op + "-" + change, [&](const auto& dir) {
+                    entryGenerationCase(dir, tab, op, change);
+                });
+            }
+        }
+    }
+    for (bool alias : {false, true}) {
+        run(alias ? "nested-reload" : "nested", [&](const auto& dir) { nestedGenerationCase(dir, alias); });
+    }
+    std::cout << "ENTRY_GENERATION cases=" << checks << " failed=" << failed << '\n';
+    return failed ? 1 : 0;
+}
+
 int wmain(int argc,wchar_t** argv){
+    if (argc == 3 && std::wstring(argv[1]) == L"--entry-generation")
+        return entryGenerationChecks(std::filesystem::absolute(argv[2]));
     if(argc!=2)return 2;
     const auto root=std::filesystem::absolute(argv[1]);
     if(!std::filesystem::create_directory(root))return 2;

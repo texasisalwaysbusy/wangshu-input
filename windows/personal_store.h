@@ -159,6 +159,9 @@ class WindowsPersonalStore {
     mutable std::optional<PredictionCache> predictionCache_;
     PersonalSnapshot readUncached()const;
     PersonalSnapshot readBound() const;
+    PersonalSnapshot modifyChecked(const std::string& expected,
+                                   const std::function<void(PersonalData&)>& action,
+                                   const std::string* generation);
     void verifyLearningSource(const LearningWriteGate& gate) const;
     static std::optional<PersonalFileState> inspectFile(const std::wstring& path);
     static BackupRecoveryPreview inspectRecovery(const std::wstring& path);
@@ -186,8 +189,10 @@ public:
     BackupRecoveryPreview previewLearningBackup(const std::string& expected) const;
     LearningSnapshot restoreLearningBackup(const BackupRecoveryPreview& preview);
     static unsigned long long learningNow();
-    // A displayed edit may never overwrite a concurrently changed file.
     PersonalSnapshot modify(const std::string& expected,const std::function<void(PersonalData&)>& action);
+    // Actions from a displayed page must also match its file generation.
+    PersonalSnapshot modify(const std::string& expected, const std::function<void(PersonalData&)>& action,
+                            std::string generation);
     PersonalSnapshot merge(const PersonalData& incoming);
     PersonalImportPreview previewImport(const PersonalData& incoming);
     PersonalRestorePreview previewExact(const std::string& selectedBytes);

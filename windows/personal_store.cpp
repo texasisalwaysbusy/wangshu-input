@@ -550,19 +550,39 @@ void WindowsPersonalStore::writeAtomic(const PersonalSnapshot& old,const Persona
     publishPersonal(file_, cacheGate_, haveCache_, old, input, nullptr,
                     old.fromBackup ? PersonalWrite::Restore : PersonalWrite::Edit);
 }
-PersonalSnapshot WindowsPersonalStore::modify(const std::string& expected,const std::function<void(PersonalData&)>& action){
+PersonalSnapshot WindowsPersonalStore::modify(const std::string& expected,
+                                              const std::function<void(PersonalData&)>& action) {
+    return modifyChecked(expected, action, nullptr);
+}
+
+PersonalSnapshot WindowsPersonalStore::modify(const std::string& expected,
+                                              const std::function<void(PersonalData&)>& action,
+                                              std::string generation) {
+    // Keep our own copy even if a nested operation refreshes the original page.
+    return modifyChecked(expected, action, &generation);
+}
+
+PersonalSnapshot WindowsPersonalStore::modifyChecked(const std::string& expected,
+                                                     const std::function<void(PersonalData&)>& action,
+                                                     const std::string* generation) {
     WriteLock guard(file_);
-    auto current=readUncached();
-    if(current.fromBackup)throw std::runtime_error("请先确认恢复有效备份，再编辑个人数据");
-    if(current.revision!=expected)throw std::runtime_error("Data changed in another window; refresh before editing");
-    auto next=current.data;
+    auto inspect = [&] {
+        auto snapshot = generation ? readBound() : readUncached();
+        if (generation && (generation->empty() || snapshot.generation != *generation))
+            throw std::runtime_error("词库来源已变化或无法核对，请刷新后重新编辑");
+        return snapshot;
+    };
+    auto current = inspect();
+    if (current.fromBackup) throw std::runtime_error("请先确认恢复有效备份，再编辑个人数据");
+    if (current.revision != expected) throw std::runtime_error("Data changed in another window; refresh before editing");
+    auto next = current.data;
     action(next);
-    // A named mutex also admits recursive acquisition by this thread.
-    // Do not overwrite an edit committed from inside the callback.
-    const auto live=readUncached();
-    if(live.fromBackup||live.revision!=current.revision)
+    // The named mutex admits recursion. A nested restore can publish the
+    // same canonical bytes under a new identity before this edit returns.
+    const auto live = inspect();
+    if (live.fromBackup || live.revision != current.revision)
         throw std::runtime_error("个人数据已变化，请刷新后重新编辑");
-    writeAtomic(current,next);
+    writeAtomic(current, next);
     return read();
 }
 PersonalSnapshot WindowsPersonalStore::merge(const PersonalData& source){
