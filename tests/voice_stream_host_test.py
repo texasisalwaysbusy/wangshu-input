@@ -186,7 +186,7 @@ public final class VoiceStartChecks implements Host, OfflineVoice.Listener {
             (delay, action) -> { alarm = action; return () -> {}; }, 200, 5);
     private Token token;
     private OfflineVoice.Task task;
-    private int results, failed, proposed, opened, warnings;
+    private int results, failed, proposed, opened, warnings, deliveredStates;
     private String message = "", value;
 
     private VoiceStartChecks(String name) {
@@ -219,7 +219,10 @@ public final class VoiceStartChecks implements Host, OfflineVoice.Listener {
     @Override public void discardPreview(Token t, CancelReason reason) {}
     @Override public void update(State state) {}
     @Override public void failed(Token t, String detail) { failed++; message = detail; }
-    @Override public void state(String text) {}
+    @Override public void state(String text) {
+        deliveredStates++;
+        if (mode.equals("live-focus")) hold.engineState(token, text);
+    }
     @Override public void partial(String text) {}
     @Override public void captureWarning() { warnings++; }
     @Override public void result(String text) {
@@ -244,6 +247,33 @@ public final class VoiceStartChecks implements Host, OfflineVoice.Listener {
     }
 
     private void exercise() throws Exception {
+        if (mode.equals("live-focus")) {
+            OnlineRecognizer.duringDecode = this::stall;
+            try {
+                down();
+                require(entered.await(4, TimeUnit.SECONDS), "live decoder entered");
+                Handler.drain();
+                require(hold.state().status.contains("聆听"), "listening before focus change");
+                int shown = deliveredStates;
+                hold.up(token, 0, 90, 10, 400);
+                long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                while ((!source.closed || Handler.queue.isEmpty()) && System.nanoTime() < until) Thread.sleep(2);
+                require(source.closed && source.stopped && !Handler.queue.isEmpty(), "finalizing status queued");
+                hold.clearInputSession();
+                hold.bindInputSession(2);
+                Handler.drain();
+                require(deliveredStates == shown, "no stale status on the next field");
+            } finally {
+                resume.countDown();
+            }
+            require(task.awaitStopped(4500), "retired voice worker ended");
+            Handler.drain();
+            require(!hold.busy() && warnings == 0 && results == 0 && proposed == 0 && failed == 0,
+                    "new session receives no retired draft or action");
+            require(source.closes == 1 && source.stops == 1, "focus release once");
+            System.out.println("PASS live-focus retired status and proposal");
+            return;
+        }
         boolean queued = mode.equals("queued-right") || mode.equals("expired");
         boolean live = mode.equals("silence") || mode.equals("spoken");
         OfflineVoice.Task first = null;
@@ -529,7 +559,7 @@ public class VoiceStreamChecks {
   Handler.drain();
   require(next.starts==0&&next.reads==0&&next.closes==0,"Expired request never opens a microphone");
  }
- enum LiveEnd { FINISH, CANCEL, DEADLINE, STOP_ERROR }
+ enum LiveEnd { FINISH, CANCEL, DEADLINE, STOP_ERROR, REVERSED_STATUS, RETIRED_STATUS }
  static void endInsideLiveDecode(Context context,LiveEnd request)throws Exception {
   CountDownLatch decoding=new CountDownLatch(1),resume=new CountDownLatch(1),closedSignal=new CountDownLatch(1);
   Source source=new Source(){
@@ -552,18 +582,39 @@ public class VoiceStreamChecks {
    try{require(resume.await(8,TimeUnit.SECONDS),"Test did not resume live decoder");}
    catch(InterruptedException e){throw new AssertionError(e);}
   };
-  boolean released,stopConfirmed;
+  boolean released,stopConfirmed,processing,pending;
+  boolean delayed=request==LiveEnd.REVERSED_STATUS||request==LiveEnd.RETIRED_STATUS;
+  boolean normal=request==LiveEnd.FINISH||request==LiveEnd.DEADLINE||request==LiveEnd.REVERSED_STATUS;
   int warnings,callbacks;
   try{
    task.start();
    require(decoding.await(2,TimeUnit.SECONDS)&&!source.closed,"Expected active capture inside decoder");
+   java.util.List<Runnable> late=new java.util.ArrayList<>();
+   if(delayed){
+    for(Runnable action;(action=Handler.queue.poll())!=null;)late.add(action);
+    require(!late.isEmpty(),"Expected pending recording status");
+   }else{
+    Handler.drain();
+    require(events.states.stream().anyMatch(s->s.contains("聆听")),"Listening state shown during recording");
+   }
    if(request==LiveEnd.CANCEL)task.cancel();
    else if(request!=LiveEnd.DEADLINE)task.finish();
    released=closedSignal.await(3,TimeUnit.SECONDS);
    stopConfirmed=source.stopped;
    // An independent recorder cleanup must disarm the two-second watchdog.
    if(released&&request==LiveEnd.FINISH)Thread.sleep(2250);
+   // The recorder may have signalled close just before the input thread
+   // queues its status. The decoding thread is still held by the latch.
+   if(normal||request==LiveEnd.RETIRED_STATUS){
+    long until=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(600);
+    while(Handler.queue.isEmpty()&&System.nanoTime()<until)Thread.sleep(2);
+   }
+   pending=!Handler.queue.isEmpty();
+   if(request==LiveEnd.RETIRED_STATUS)task.cancel();
    Handler.drain();
+   // Simulate previously queued status messages delivered out of order.
+   for(Runnable old:late)old.run();
+   processing=!events.states.isEmpty()&&"本地识别中…".equals(events.states.get(events.states.size()-1));
    warnings=events.warnings;
    callbacks=events.partials+events.results+events.failures;
   }finally{
@@ -573,14 +624,18 @@ public class VoiceStreamChecks {
    Handler.drain();
   }
   System.out.println("LIVE-END "+request+" released="+released+" stopped="+stopConfirmed+" warnings="+warnings+
-      " callbacksBeforeResume="+callbacks+" final="+events.results+" failures="+events.failures);
+      " callbacksBeforeResume="+callbacks+" final="+events.results+" failures="+events.failures+
+      " queued="+pending+" processingBeforeResume="+processing);
   require(released&&warnings==0&&callbacks==0,"Recorder must close while decoder is blocked without early callbacks");
   require(stopConfirmed==(request!=LiveEnd.STOP_ERROR),"Stop and release are distinct observations");
   require(source.stops==1&&source.closes==1&&events.warnings==0&&events.partials==0,
       "Stop, release and suppress the preview exactly once");
-  int ok=(request==LiveEnd.FINISH||request==LiveEnd.DEADLINE)?1:0;
+  int ok=normal?1:0;
   require(events.results==ok&&events.failures==(request==LiveEnd.STOP_ERROR?1:0),
       "Only a confirmed stop can deliver the result after decoding");
+  require(processing==normal,"Status after capture cleanup must match decoder activity");
+  if(delayed)require(pending&&events.states.size()==ok,"Discard obsolete or cancelled recording statuses");
+  require(events.states.stream().filter("本地识别中…"::equals).count()==ok,"Processing status at most once");
  }
  static void lastReadAfterStop(Context context)throws Exception {
   CountDownLatch readingSignal=new CountDownLatch(1),stoppedSignal=new CountDownLatch(1),resume=new CountDownLatch(1);
@@ -688,6 +743,100 @@ public class VoiceStreamChecks {
        "Finish must include all supplied PCM and one silence tail");
   }
  }
+ static void awaitUi(CountDownLatch latch){
+  try{require(latch.await(6,TimeUnit.SECONDS),"Synthetic UI did not resume");}
+  catch(InterruptedException e){throw new AssertionError(e);}
+ }
+ static void stalledPreview(Context context,boolean failRead)throws Exception {
+  CountDownLatch listenerEntered=new CountDownLatch(1),resume=new CountDownLatch(1),closedSignal=new CountDownLatch(1);
+  CountDownLatch readError=new CountDownLatch(1);
+  Source source=new Source(){
+   @Override public int read(short[] samples){
+    if(reads++==0){
+     for(int i=0;i<samples.length;i++)samples[i]=(short)((i*2131)%15581-7700);
+     return samples.length;
+    }
+    if(failRead){awaitUi(listenerEntered);readError.countDown();return -6;}
+    SystemClock.sleep(2);return 0;
+   }
+   @Override public void close(){super.close();closedSignal.countDown();}
+  };
+  Events events=new Events(){
+   @Override public void partial(String text){
+    super.partial(text);
+    listenerEntered.countDown();
+    awaitUi(resume);
+   }
+  };
+  events.source=source;
+  OfflineVoice.Task task=new OfflineVoice.Task(context,events,()->source);
+  java.util.concurrent.atomic.AtomicReference<Throwable> error=new java.util.concurrent.atomic.AtomicReference<>();
+  Thread ui=new Thread(()->{
+   try{
+    while(listenerEntered.getCount()>0&&resume.getCount()>0){Handler.drain();Thread.sleep(2);}
+   }catch(Throwable t){error.set(t);}
+  });
+  Thread cancel=new Thread(task::cancel);
+  boolean released;
+  try{
+   task.start();ui.start();
+   require(listenerEntered.await(3,TimeUnit.SECONDS),"Synthetic UI entered a partial callback");
+   if(failRead)require(readError.await(2,TimeUnit.SECONDS),"Synthetic capture read failed");
+   else cancel.start();
+   released=closedSignal.await(800,TimeUnit.MILLISECONDS);
+  }finally{
+   resume.countDown();
+   ui.join(3000);cancel.join(3000);
+   require(task.awaitStopped(3000),"Stalled preview capture ended");
+   Handler.drain();
+  }
+  System.out.println("STALL-PREVIEW readError="+failRead+" releasedBeforeResume="+released);
+  require(!ui.isAlive()&&!cancel.isAlive()&&error.get()==null,"Synthetic UI completed");
+  require(events.partials==1&&events.results==0&&events.warnings==0&&events.failures==(failRead?1:0),
+      "No extra partial or final result");
+  require(released&&source.stops==1&&source.closes==1,"Recorder cleanup must not wait on UI rendering");
+ }
+ static void offerDuringDelivery(boolean close)throws Exception {
+  java.util.Queue<Runnable> ui=new java.util.concurrent.ConcurrentLinkedQueue<>();
+  CountDownLatch started=new CountDownLatch(1),resume=new CountDownLatch(1),offered=new CountDownLatch(1);
+  CountDownLatch closing=new CountDownLatch(1),closed=new CountDownLatch(1);
+  java.util.List<String> words=new java.util.ArrayList<>();
+  VoicePreviewDelivery delivery=new VoicePreviewDelivery(ui::add,text->{
+   words.add(text);
+   started.countDown();
+   awaitUi(resume);
+  });
+  delivery.offer("first");
+  Thread showing=new Thread(ui.remove());
+  Thread producer=new Thread(()->{
+   for(int i=1;i<=1000;++i)delivery.offer("next "+i);
+   offered.countDown();
+  });
+  Thread closer=new Thread(()->{closing.countDown();delivery.close();closed.countDown();});
+  boolean updated,early=false;
+  try{
+   showing.start();
+   require(started.await(3,TimeUnit.SECONDS),"First callback entered");
+   producer.start();
+   updated=offered.await(800,TimeUnit.MILLISECONDS);
+   if(close){
+    closer.start();
+    require(closing.await(2,TimeUnit.SECONDS),"Close requested");
+    early=closed.await(100,TimeUnit.MILLISECONDS);
+   }
+  }finally{
+   resume.countDown();
+   showing.join(3000);producer.join(3000);closer.join(3000);
+  }
+  require(!showing.isAlive()&&!producer.isAlive()&&!closer.isAlive(),"All preview callers retired");
+  require(ui.size()<=1,"At most one later delivery");
+  while(!ui.isEmpty())ui.remove().run();
+  delivery.close();delivery.offer("retired");
+  System.out.println("STALL-OFFER close="+close+" producerFree="+updated+" closeReturnedEarly="+early);
+  require(!early&&updated&&ui.isEmpty(),"Producer must remain free while close awaits in-flight delivery");
+  require(words.equals(close?java.util.List.of("first"):java.util.List.of("first","next 1000")),
+      "Latest preview only, never after close");
+ }
  static void liveStopCases(Context context){
   int failures=0;
   for(LiveEnd request:LiveEnd.values()){
@@ -700,6 +849,10 @@ public class VoiceStreamChecks {
   failures+=checkCleanup("read failure invalidates queued input",()->captureBacklog(context,"read-error",4));
   failures+=checkCleanup("dead recorder at stop rejects result",()->captureBacklog(context,"stop-read-error",4));
   failures+=checkCleanup("bounded queue refuses incomplete prefix",()->captureBacklog(context,"overflow",66));
+  failures+=checkCleanup("release on read error during preview",()->stalledPreview(context,true));
+  failures+=checkCleanup("cancel during preview",()->stalledPreview(context,false));
+  failures+=checkCleanup("producer while preview blocked",()->offerDuringDelivery(false));
+  failures+=checkCleanup("close barrier for running preview",()->offerDuringDelivery(true));
   require(failures==0,"Live decoder stop failures: "+failures);
  }
  static void slowPostReleaseDecode(Context context)throws Exception {
@@ -1260,7 +1413,7 @@ checks += [('VoiceStartChecks', [profile, case])
            for profile in ('P', 'X')
            for case in ('cold-right', 'cold-center', 'cold-keep', 'cold-toolbar', 'stream-right',
                         'queued-right', 'starting-right', 'cold-left', 'cold-focus', 'cold-late',
-                        'cold-oom', 'stream-close', 'expired', 'silence', 'spoken', 'starting-error')]
+                        'cold-oom', 'stream-close', 'expired', 'silence', 'spoken', 'starting-error', 'live-focus')]
 targeted = [('VoiceStreamChecks', ['live-stop'])]
 checks = targeted if args.live_stop_only else targeted + checks
 failed = []

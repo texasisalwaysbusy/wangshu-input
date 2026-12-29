@@ -241,8 +241,8 @@ final class OfflineVoice {
         void cancel(){
             if(cancelled)return;
             cancelled=true;
-            finish();
             pendingAudio.discard();
+            finish();
             // Cancellation may arrive after stop failed but before close returns.
             if(captureFailure!=null)ui.post(this::warnCancelledCapture);
         }
@@ -409,15 +409,15 @@ final class OfflineVoice {
                 try{
                     readCapture(audio,decoder);
                 }finally{
-                    // A queued recording prompt must expire before we stop and release.
-                    currentStatus=null;
+                    // Keep the producer's finalizing status while draining queued
+                    // audio. A failed start may never have spawned a producer.
+                    if(!finish)currentStatus=null;
                     preview.close();
                     releaseCapture();
                 }
                 if(cancelled||captureFailure()!=null||decoder.blocked)return "";
                 int end=NativeBridge.endTone(decoder.guard);
                 if(end-decoder.start<1600)return "";
-                state("本地识别中…",false);
                 return decoder.finish(end);
             }
         }
@@ -566,9 +566,15 @@ final class OfflineVoice {
                 }finally{
                     finish=true;
                     currentStatus=null;
-                    preview.close();
-                    releaseCapture();
+                    // A callback already rendering may delay preview.close().
+                    // Stop and release first, including on a failed audio read.
+                    try{releaseCapture();}
+                    finally{preview.close();}
                 }
+                // A live decode can still be busy after the recording deadline.
+                // Announce the transition only after a clean read loop, stop
+                // and close. The task invalidates queued states on retirement.
+                if(!cancelled&&captureFailure==null)state("本地识别中…",false);
             }catch(RuntimeException|Error failure){
                 error=failure;
             }finally{

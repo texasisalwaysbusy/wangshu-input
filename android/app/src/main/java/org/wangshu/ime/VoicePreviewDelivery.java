@@ -10,6 +10,7 @@ final class VoicePreviewDelivery {
     private String pending;
     private boolean scheduled;
     private boolean closed;
+    private Thread delivering;
 
     VoicePreviewDelivery(Scheduler scheduler, Listener listener) {
         this.scheduler = scheduler;
@@ -26,16 +27,42 @@ final class VoicePreviewDelivery {
         scheduler.post(this::deliver);
     }
 
-    private synchronized void deliver() {
-        scheduled = false;
-        if (closed) return;
-        String text = pending;
-        pending = null;
-        listener.partial(text);
+    private void deliver() {
+        String text;
+        synchronized (this) {
+            if (closed) return;
+            text = pending;
+            pending = null;
+            // Keep scheduled set. New hypotheses coalesce while the UI is busy.
+            delivering = Thread.currentThread();
+        }
+        try {
+            listener.partial(text);
+        } finally {
+            boolean again;
+            synchronized (this) {
+                delivering = null;
+                again = !closed && pending != null;
+                scheduled = again;
+                notifyAll();
+            }
+            if (again) scheduler.post(this::deliver);
+        }
     }
 
     synchronized void close() {
         closed = true;
         pending = null;
+        // Preserve the old close boundary without holding a lock across UI
+        // work. A callback may also cancel its own recording reentrantly.
+        boolean interrupted = false;
+        while (delivering != null && delivering != Thread.currentThread()) {
+            try {
+                wait();
+            } catch (InterruptedException ignored) {
+                interrupted = true;
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt();
     }
 }
