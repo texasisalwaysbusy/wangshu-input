@@ -39,7 +39,15 @@ The package checker binds the exact rebuilt archives, including their distinct n
 
 ## Android 研发构建 / Isolated Android lab build
 
-从 `android/` 执行，使用项目现有离线 Gradle、SDK、NDK、签名配置与已核验的 ASR-only AAR。只在有独立构建空间时运行。示例仅构建和检查，不安装应用或导入模型。
+推荐从仓库根使用同一构建入口。先核对已有离线 Gradle、SDK、NDK、签名配置与 ASR-only AAR。需要独立构建空间。下列命令只构建或检查，均不安装应用或导入模型。
+
+```text
+python -I -B tools/build_android.py --flavor full --dev-xasr --preflight
+python -I -B tools/build_android.py --flavor full --dev-xasr assembleFullDebug assembleFullDebugAndroidTest lintFullDebug testFullDebugUnitTest
+python -I -B tests/android_build_profiles_test.py
+```
+
+`--dev-xasr` 仅对完整版开放。预检回执中的 `expected_application_id` 只是预期包名，最终身份以产物核验为准。直接调用 Gradle 时，从 `android/` 执行等价的组装与 lint 命令。
 
 ```sh
 gradle --offline --no-daemon -Pandroid.builder.sdkDownload=false -PwangshuDevXasr=1 :app:assembleFullDebug :app:assembleFullDebugAndroidTest :app:lintFullDebug

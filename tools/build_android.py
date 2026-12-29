@@ -57,12 +57,19 @@ def inspect(flavor='full'):
     return {'flavor':flavor,'ready':all(item['ok'] for item in checks),'checks':checks,'dependency_resolution':'offline only','runtime_acceptance':'NOT_RUN','voice_model':'external optional package, not included in APK','offline_cache':'preflight does not certify dependency cache; Gradle offline build may report missing artifacts'},java,gradle,sdk
 
 def main():
-    parser=argparse.ArgumentParser(description=__doc__)
+    parser=argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--flavor',choices=('full','typingPreview'),default='full')
+    parser.add_argument('--dev-xasr', action='store_true',
+                        help='Select the isolated fullDebug X-ASR lab, without model assets')
     parser.add_argument('--preflight',action='store_true')
     parser.add_argument('--receipt',type=Path)
     parser.add_argument('tasks',nargs='*')
-    args=parser.parse_args();report,java,gradle,sdk=inspect(args.flavor)
+    args = parser.parse_args()
+    if args.dev_xasr and args.flavor != 'full':
+        parser.error('The X-ASR lab only supports the full flavor')
+    report, java, gradle, sdk = inspect(args.flavor)
+    suffix = '.xasrlab' if args.dev_xasr else '.typingpreview' if args.flavor == 'typingPreview' else ''
+    report.update(expected_application_id='org.wangshu.ime' + suffix, dev_xasr=args.dev_xasr)
     if args.receipt:
         args.receipt.parent.mkdir(parents=True,exist_ok=True)
         if args.receipt.exists():parser.error('Receipt already exists; choose a new file to preserve earlier results')
@@ -81,6 +88,9 @@ def main():
     # Reuse the operator-selected existing cache; never silently select an empty one.
     if not env.get('GRADLE_USER_HOME'):
         env['GRADLE_USER_HOME']=str(Path.home()/'.gradle')
-    return subprocess.run([gradle,'--offline','--no-daemon','--console=plain','-Pandroid.builder.sdkDownload=false',*tasks],cwd=ROOT/'android',env=env).returncode
+    profile = ['-PwangshuDevXasr=1'] if args.dev_xasr else []
+    return subprocess.run([gradle, '--offline', '--no-daemon', '--console=plain',
+                           '-Pandroid.builder.sdkDownload=false', *profile, *tasks],
+                          cwd=ROOT/'android', env=env).returncode
 
 if __name__=='__main__':raise SystemExit(main())
