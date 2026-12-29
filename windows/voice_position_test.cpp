@@ -2103,6 +2103,16 @@ static int transactionChecks() {
 }
 
 int main(int argc,char** argv){
+ // Exercise formatter persistence and the undo contract without the helper
+ // process, pointer suites, clipboard, or a real TSF context.
+ if (argc == 3 && (std::string(argv[2]) == "format" || std::string(argv[2]) == "undo")) {
+     if (std::string(argv[2]) == "format") formatSuite(std::filesystem::path(argv[1]));
+     else voiceUndoSuite();
+     std::cout << "VOICE_" << argv[2] << " passed=" << passed << " failed=" << failed
+               << " objects=" << objectCount << std::endl;
+     return !passed || failed || objectCount ? 1 : 0;
+ }
+
  if(argc==3&&std::string(argv[2])=="transaction")return transactionChecks();
  if(argc==3&&std::string(argv[2])=="sample") {
      const int sample = speechUndoSamplingChecks();
