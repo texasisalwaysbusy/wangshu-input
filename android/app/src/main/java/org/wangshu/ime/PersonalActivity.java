@@ -30,14 +30,14 @@ public final class PersonalActivity extends Activity {
     private EntryDraft pausedEntryDraft;
 
     private static final class EntryDraft {
-        final String type;
+        final PersonalStore.EntrySource source;
         final int index;
         final JSONObject item;
         final String key;
         final String text;
 
-        EntryDraft(String type, int index, JSONObject item, String key, String text) {
-            this.type = type;
+        EntryDraft(PersonalStore.EntrySource source, int index, JSONObject item, String key, String text) {
+            this.source = source;
             this.index = index;
             this.item = item;
             this.key = key;
@@ -81,10 +81,10 @@ public final class PersonalActivity extends Activity {
     }
     private void show(){
         boolean favoritesTab=tab.equals("favorites");
-        final JSONArray entries;
+        final PersonalStore.EntryRows rows;
         final PersonalStore.FavoriteSnapshot favorites;
         try{
-            entries=favoritesTab?null:store.snapshot().getJSONArray(tab);
+            rows = favoritesTab ? null : store.editorRows(tab);
             favorites=favoritesTab?store.favoriteSnapshot():null;
         }
         catch(IOException|JSONException unreadable){showRecovery();return;}
@@ -101,10 +101,14 @@ public final class PersonalActivity extends Activity {
         if(favoritesTab)showFavorites(favorites);
         else{
         LinearLayout entryPanel = panel;
-        button(panel,tab.equals("words")?"添加词条":"添加常用语",()->{if(panel==entryPanel)edit(-1,null);});
+        PersonalStore.EntrySource source = rows.source;
+        JSONArray entries = rows.items;
+        button(panel, tab.equals("words") ? "添加词条" : "添加常用语", () -> {
+            if (panel == entryPanel) edit(source, -1, null);
+        });
         LinearLayout list=new LinearLayout(this);list.setOrientation(LinearLayout.VERTICAL);panel.addView(list);
         try{panel.addView(label(entries.length()+" 条",12));if(entries.length()==0)list.addView(label(tab.equals("words")?"为专业术语添加全拼，之后可直接从候选栏选择。":"保存多行文字；点击键盘工具栏“剪贴板”，切换到“常用语”即可调用。",15));
-            for(int i=0;i<entries.length();i++){final int index=i;JSONObject item=entries.getJSONObject(i);String text=item.getString("text"),prefix=tab.equals("words")?item.getString("pinyin"):item.optString("shortcut","");Button b=new Button(this);b.setAllCaps(false);b.setText(prefix.isEmpty()?text:getString(R.string.personal_entry_label,prefix,text));b.setMaxLines(3);b.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);b.setPadding(dp(12),dp(10),dp(12),dp(10));b.setMinHeight(dp(56));b.setContentDescription("编辑个人条目 "+(i+1));KeyboardSkin.key(this,b,false);b.setOnClickListener(v->{if(panel==entryPanel)edit(index,item);});list.addView(b,new LinearLayout.LayoutParams(-1,-2));}
+            for(int i=0;i<entries.length();i++){final int index=i;JSONObject item=entries.getJSONObject(i);String text=item.getString("text"),prefix=tab.equals("words")?item.getString("pinyin"):item.optString("shortcut","");Button b=new Button(this);b.setAllCaps(false);b.setText(prefix.isEmpty()?text:getString(R.string.personal_entry_label,prefix,text));b.setMaxLines(3);b.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);b.setPadding(dp(12),dp(10),dp(12),dp(10));b.setMinHeight(dp(56));b.setContentDescription("编辑个人条目 "+(i+1));KeyboardSkin.key(this,b,false);b.setOnClickListener(v->{if(panel==entryPanel)edit(source,index,item);});list.addView(b,new LinearLayout.LayoutParams(-1,-2));}
         }catch(Exception e){error(e instanceof PersonalStore.UnconfirmedSaveException?e.getMessage():"读取失败，文件保留");}
         }
         button(panel,"从 JSON / TSV 文件合并导入",()->{if(!busy){
@@ -462,20 +466,25 @@ public final class PersonalActivity extends Activity {
             }
         });
     }
-    private void edit(int index, JSONObject item) {
+    private void edit(PersonalStore.EntrySource source, int index, JSONObject item) {
         if (!foreground || isFinishing() || isDestroyed()) return;
         if (busy) {
             Toast.makeText(this, "文件操作进行中，请稍候", Toast.LENGTH_SHORT).show();
             return;
         }
-        String key = item == null ? "" : item.optString(tab.equals("words") ? "pinyin" : "shortcut", "");
+        if (!source.current(store) || !tab.equals(source.type)) {
+            status("个人数据已更新，请在新列表中重新选择。");
+            show();
+            return;
+        }
+        String key = item == null ? "" : item.optString(source.type.equals("words") ? "pinyin" : "shortcut", "");
         String text = item == null ? "" : item.optString("text", "");
-        openEntryEditor(new EntryDraft(tab, index, item, key, text));
+        openEntryEditor(new EntryDraft(source, index, item, key, text));
     }
 
     private void openEntryEditor(EntryDraft draft) {
         closeEntryEditor();
-        boolean words = draft.type.equals("words");
+        boolean words = draft.source.type.equals("words");
         LinearLayout fields = new LinearLayout(this);
         fields.setOrientation(LinearLayout.VERTICAL);
         fields.setPadding(dp(20), dp(8), dp(20), dp(8));
@@ -504,9 +513,19 @@ public final class PersonalActivity extends Activity {
         EntryEditor editor = new EntryEditor(draft, dialog, key, value);
         activeEntryEditor = editor;
         dialog.setOnDismissListener(ignored -> {
-            if (activeEntryEditor == editor) closeEntryEditor();
+            if (activeEntryEditor != editor) return;
+            closeEntryEditor();
+            if (foreground && !busy && !isFinishing() && !isDestroyed() && !draft.source.current(store))
+                show();
         });
         dialog.setOnShowListener(ignored -> {
+            if (!draft.source.current(store)) {
+                // The paused draft remains available to copy, never to overwrite a replacement.
+                editor.value.setError("个人数据已更新。请保留需要的草稿，再关闭并重新选择。");
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
+                if (draft.index >= 0) dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setEnabled(false);
+                return;
+            }
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> saveEntry(editor));
             if (draft.index >= 0) {
                 dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
@@ -539,9 +558,9 @@ public final class PersonalActivity extends Activity {
         EntryDraft draft = editor.draft;
         String key = editor.key.getText().toString();
         String value = editor.value.getText().toString();
+        if (!canWriteEntry(editor) || activeEntryDelete != null) return;
         try {
-            if (draft.type.equals("words")) store.putWord(draft.index, draft.item, key, value);
-            else store.putPhrase(draft.index, draft.item, value, key);
+            store.saveEntry(draft.source, draft.index, draft.item, key, value);
         } catch (IOException failure) {
             editor.value.setError(failure.getMessage());
             return;
@@ -562,8 +581,9 @@ public final class PersonalActivity extends Activity {
                 AlertDialog current = activeEntryDelete;
                 if (current == null || current != dialog || !current.isShowing() || !canWriteEntry(editor)) return;
                 closeEntryDelete();
+                if (!canWriteEntry(editor) || activeEntryDelete != null) return;
                 try {
-                    store.remove(draft.type, draft.index, draft.item);
+                    store.deleteEntry(draft.source, draft.index, draft.item);
                 } catch (IOException failure) {
                     error(failure instanceof PersonalStore.UnconfirmedSaveException
                         || failure instanceof PersonalStore.StaleDataException
@@ -592,7 +612,7 @@ public final class PersonalActivity extends Activity {
         EntryEditor editor = activeEntryEditor;
         if (editor != null && editor.dialog.isShowing()) {
             EntryDraft draft = editor.draft;
-            pausedEntryDraft = new EntryDraft(draft.type, draft.index, draft.item,
+            pausedEntryDraft = new EntryDraft(draft.source, draft.index, draft.item,
                 editor.key.getText().toString(), editor.value.getText().toString());
         }
         closeEntryEditor();

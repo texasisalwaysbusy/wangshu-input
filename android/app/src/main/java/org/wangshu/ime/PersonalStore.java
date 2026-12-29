@@ -16,6 +16,13 @@ final class PersonalStore {
     // The final editor callback must not acquire the store lock or inspect files.
     // Drop this receipt before publication, including a write whose outcome is uncertain.
     private volatile PhraseSource activePhrases;
+    private volatile Object entryGeneration;
+
+    private void invalidateViews() {
+        activePhrases = null;
+        entryGeneration = null;
+    }
+
     private final AtomicFile file;
     private final File path,pendingMarker,staged;
     static final class UnconfirmedSaveException extends IOException {UnconfirmedSaveException(){super("保存结果未确认，个人数据已暂停修改；请保留文件并检查");}UnconfirmedSaveException(Throwable cause){super("保存结果未确认，个人数据已暂停修改；请保留文件并检查",cause);}}
@@ -32,7 +39,7 @@ final class PersonalStore {
     }
     private boolean blocked(){
         boolean unavailable = recovering || pendingMarker.exists() || hasStage();
-        if (unavailable) activePhrases = null;
+        if (unavailable) invalidateViews();
         return unavailable;
     }
     private void ensureReadable()throws IOException {if(blocked())throw new UnconfirmedSaveException();}
@@ -63,7 +70,7 @@ final class PersonalStore {
                 if (revision != expected) throw new StaleDataException();
             }
             if(recovering)throw new UnconfirmedSaveException();
-            activePhrases = null;
+            invalidateViews();
             recovering=true;
         }
         try{
@@ -437,7 +444,7 @@ final class PersonalStore {
             if (Arrays.equals(payload, bytes(data)) && cleanSaveTarget()
                     && Arrays.equals(payload, PersonalRecoveryFiles.readForExport(path))
                     && cleanSaveTarget()) return;
-            activePhrases = null;
+            invalidateViews();
             // The durable marker fails closed if the write stops before confirmation.
             if(!pendingMarker.createNewFile())throw new UnconfirmedSaveException();reserved=true;
             try(FileOutputStream marker=new FileOutputStream(pendingMarker)){marker.write(1);marker.getFD().sync();}
@@ -465,6 +472,53 @@ final class PersonalStore {
         ensureReadable();
         if(revision!=expectedRevision)throw new StaleDataException();
         putWord(-1,pinyin,word);
+    }
+
+    // A row can disappear and return byte-for-byte, even at the same index.
+    // Bind editor actions to the listing, without retaining its other rows.
+    final class EntrySource {
+        final String type;
+        private final Object generation;
+        private final boolean shared = instance == PersonalStore.this;
+
+        private EntrySource(String type, Object generation) {
+            this.type = type;
+            this.generation = generation;
+        }
+
+        boolean current(PersonalStore owner) {
+            return owner == PersonalStore.this && (!shared || instance == owner)
+                && generation == entryGeneration;
+        }
+    }
+
+    static final class EntryRows {
+        final JSONArray items;
+        final EntrySource source;
+
+        private EntryRows(JSONArray items, EntrySource source) {
+            this.items = items;
+            this.source = source;
+        }
+    }
+
+    synchronized EntryRows editorRows(String type) throws IOException, JSONException {
+        if (!"words".equals(type) && !"phrases".equals(type)) throw new StaleDataException();
+        JSONArray items = snapshot().getJSONArray(type);
+        if (entryGeneration == null) entryGeneration = new Object();
+        return new EntryRows(items, new EntrySource(type, entryGeneration));
+    }
+
+    synchronized void saveEntry(EntrySource source, int index, JSONObject expected,
+                                String key, String value) throws IOException {
+        if (source == null || !source.current(this)) throw new StaleDataException();
+        if ("words".equals(source.type)) putWord(index, expected, key, value);
+        else putPhrase(index, expected, value, key);
+    }
+
+    synchronized void deleteEntry(EntrySource source, int index, JSONObject expected) throws IOException {
+        if (source == null || !source.current(this)) throw new StaleDataException();
+        remove(source.type, index, expected);
     }
 
     // Keep the reviewed row check and the write under the same store lock.
