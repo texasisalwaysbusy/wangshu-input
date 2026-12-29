@@ -497,9 +497,11 @@
                     !startsAt(selection.get(), caret.get(), TF_ANCHOR_START) ||
                     !startsAt(selection.get(), range.get(), TF_ANCHOR_END)) return E_ABORT;
                 if (!owned() || checkingBatch.lock() != operation) return E_ABORT;
-                if (operation->confirmSeparately && (!popup || !IsWindowVisible(popup) || !batchShortcut()))
-                    return E_ABORT;
-                if (!owned()) return E_ABORT;
+                if (operation->confirmSeparately && (!popup || !IsWindowVisible(popup))) return E_ABORT;
+                // The host can pump the key queue while it supplies a range.
+                // Check the modifier snapshot again for release, confirmation
+                // and undo even if the corresponding key-up was not forwarded.
+                if (!batchShortcut() || !owned()) return E_ABORT;
                 // After this transition, Escape must not interrupt placement
                 // of text that the host has already changed.
                 writingBatch = std::move(checkingBatch);
