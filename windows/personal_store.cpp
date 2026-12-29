@@ -450,23 +450,49 @@ PersonalSnapshot WindowsPersonalStore::readUncached()const{
     PersonalData empty;
     return {empty, empty.serialize(), false};
 }
+// Bind a displayed manual source to a particular file generation as well
+// as the canonical entries. Avoid handing the whole dictionary to a worker.
+static std::string sourceId(const PersonalSnapshot& snapshot, const std::string& stamp) {
+    if (stamp.empty()) return {};
+    try {
+        return digestBytes(stamp + (snapshot.fromBackup ? "B" : "P") +
+                           digestBytes(snapshot.revision));
+    } catch (...) {
+        // A candidate can still be read. This source cannot authorize learning.
+        return {};
+    }
+}
+
+PersonalSnapshot WindowsPersonalStore::readBound() const {
+    const auto before = personalStamp(file_, true);
+    auto fresh = readUncached();
+    if (!before.empty() && before == personalStamp(file_, true)) {
+        fresh.generation = sourceId(fresh, before);
+    }
+    return fresh;
+}
+
 PersonalSnapshot WindowsPersonalStore::read() {
     std::lock_guard<std::mutex> guard(cacheGate_);
-    const bool watchProof = watchProof_;
-    const auto stamp = personalStamp(file_, watchProof);
+    const auto stamp = personalStamp(file_, true);
     if (haveCache_ && !stamp.empty() && stamp == stamp_) return cache_;
     haveCache_ = false;
     auto fresh = readUncached();
-    watchProof_ = fresh.fromBackup || hasSpecialWord(fresh.data);
     // Don't associate an older snapshot with a newer file generation.
-    if (watchProof == watchProof_ && !stamp.empty() && stamp == personalStamp(file_, watchProof_)) {
+    if (!stamp.empty() && stamp == personalStamp(file_, true)) {
+        fresh.generation = sourceId(fresh, stamp);
         cache_ = fresh;
         stamp_ = stamp;
         haveCache_ = true;
     }
     return fresh;
 }
-PersonalSnapshot WindowsPersonalStore::readFresh(){auto fresh=readUncached();std::lock_guard<std::mutex> guard(cacheGate_);haveCache_=false;return fresh;}
+PersonalSnapshot WindowsPersonalStore::readFresh() {
+    auto fresh = readBound();
+    std::lock_guard<std::mutex> guard(cacheGate_);
+    haveCache_ = false;
+    return fresh;
+}
 namespace {
 std::string fullPersonalBackup(const PersonalData& data);
 enum class PersonalWrite { Edit, MergeImport, Restore };
@@ -1097,6 +1123,12 @@ void WindowsPersonalStore::prepareLearningRollback(const std::string& expected){
     if(readBytes(path)!=legacyBytes)
         throw std::runtime_error("旧版排序写入未确认；请刷新核对");
 }
+void WindowsPersonalStore::verifyLearningSource(const LearningWriteGate& gate) const {
+    const auto manual = readBound();
+    if (manual.fromBackup || manual.generation != gate.sourceId)
+        throw LearningSourceChanged("Candidate source changed");
+}
+
 void WindowsPersonalStore::writeLearningAtomic(const LearningSnapshot& old,const LearningData& data,const LearningWriteGate* gate){
     if(gate&&gate->current&&!gate->current())throw LearningDiscarded("Learning preparation cancelled");
     const bool forceVersion8=old.usesRollback||(old.version8&&metadata(learningRollbackPath()).exists);
@@ -1112,6 +1144,9 @@ void WindowsPersonalStore::writeLearningAtomic(const LearningSnapshot& old,const
     // Revision includes the file identity, so even a same-content forget is a fence.
     if(!old.fromBackup&&readLearningUncached().revision!=old.revision)
         throw LearningDiscarded("Personal ranking changed during save; refresh before editing");
+    // The named lock admits this same thread recursively. A gate callback
+    // that changed the dictionary must not publish its stale selection.
+    if (gate && !gate->sourceId.empty()) verifyLearningSource(*gate);
     backup.publishChecked(temporary, path, [&] {
         if (readBytes(path) != bytes)
             throw std::runtime_error("Learning save outcome not confirmed; refresh without retrying");
@@ -1127,6 +1162,14 @@ LearningSnapshot WindowsPersonalStore::updateLearning(const std::string& expecte
     auto current=readLearningUncached();
     if(current.revision!=expected)throw LearningDiscarded("Personal ranking changed; refresh before editing");
     if(current.fromBackup)throw LearningDiscarded("Personal ranking uses backup; explicitly restore before editing");
+    // The personal manager and the ranking writer have separate locks.
+    // A queued automatic selection never waits for the personal manager.
+    // Keep the source stable through publication, or retire only its weight.
+    std::optional<WriteLock> sourceLock;
+    if (gate && !gate->sourceId.empty()) {
+        sourceLock.emplace(file_, 0);
+        verifyLearningSource(*gate);
+    }
     auto next=current.data;
     action(next);
     if(!publishUnchanged&&next.serialize()==current.data.serialize()){

@@ -201,6 +201,9 @@ struct CandidateProof {
     wangshu::context_math::Kind calculationKind=wangshu::context_math::Kind::Value;
     bool association=false,builtin=false,personal=false,readable=false,ranking=false,rankingReadable=false,autoLearn=false,fuzzy=false,fuzzyShortcut=false;ITfContext* context=nullptr;unsigned long long epoch=0,voiceGeneration=0,calculationGeneration=0;
     std::uint64_t clipboardGeneration=0,popupGesture=0;
+    std::uint16_t learnableRows = 0;
+    bool personalBackup = false;
+    std::string personalGeneration;
 };
 // A separately reference-counted snapshot may outlive its service in a host.
 // detach() invalidates callbacks and releases editor references before deactivation.
@@ -611,7 +614,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     void clipboardKeyDown(const std::shared_ptr<ClipboardPanel>& panel,WPARAM key);
     ITfUIElementMgr* uiManager=nullptr;CandidateElement* uiCandidates=nullptr;DWORD uiId=TF_INVALID_COOKIE;bool hostShowsOwnUI=true,notifyingUI=false;
     std::unique_ptr<wangshu::WindowsPersonalStore> personalStore;
-    std::shared_ptr<wangshu::ConfirmedLearningQueue> learningQueue;unsigned long long seenLearningFailure=0,seenLearningCancelled=0;
+    std::shared_ptr<wangshu::ConfirmedLearningQueue> learningQueue;unsigned long long seenLearningFailure=0,seenLearningCancelled=0,seenSourceChange=0;
     CandidateProof displayed;ITfContext* candidateContext=nullptr;unsigned long long focusEpoch=0,candidateBatch=0;
     std::shared_ptr<SelectedPreedit> selectedPreedit;
     struct PreeditOwner {
@@ -633,14 +636,42 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     std::string buffer;size_t page=0;std::vector<wangshu::Candidate> candidates;std::wstring status;
     ISpRecognizer* recognizer=nullptr;ISpRecoContext* recoContext=nullptr;ISpRecoGrammar* grammar=nullptr;ITfContext* voiceTarget=nullptr;
     const wangshu::Engine& dictionary()const{static const wangshu::Engine empty;return sharedEngine?*sharedEngine:empty;}
+    static constexpr size_t PinyinPageSize = 9;
     static constexpr size_t QuickFuzzyPage=static_cast<size_t>(-1);
     std::vector<wangshu::Candidate> pinyinPage(const std::string& input,size_t requested,
             const wangshu::PersonalData& personal,const wangshu::LearningData& learning,CandidateProof* proof){
-        constexpr size_t PageSize=9,MaxScanPages=16;
+        constexpr size_t PageSize = PinyinPageSize, MaxScanPages = 16;
         const auto now=wangshu::WindowsPersonalStore::learningNow();
         auto exact=[&](size_t index){return learning.lookup(dictionary(),personal,input,index,now);};
         const bool quick=requested==QuickFuzzyPage;
         auto current=quick?std::vector<wangshu::Candidate>{}:exact(requested);
+        if (proof && proof->autoLearn && !current.empty()) {
+            // Bind each exact row while it is built. A displayed label may
+            // change independently of a word's eligibility for learning.
+            try {
+                const auto key = wangshu::PersonalData::key(input);
+                const auto rankKey = wangshu::LearningData::candidateKey(input);
+                for (size_t i = 0; i < current.size() && i < PageSize; ++i) {
+                    const auto& text = current[i].text;
+                    const bool shortcut = std::any_of(personal.phrases.begin(), personal.phrases.end(),
+                        [&](const auto& p) { return p.shortcut == key && p.text == text; });
+                    if (shortcut) {
+                        const bool word = std::any_of(personal.words.begin(), personal.words.end(),
+                            [&](const auto& w) { return w.pinyin == key && w.text == text; });
+                        const bool ranked = std::any_of(learning.entries.begin(), learning.entries.end(),
+                            [&](const auto& e) {
+                                return e.key == rankKey && e.text == text &&
+                                       (e.pinned || wangshu::LearningData::effective(e, now));
+                            });
+                        if (!word && !ranked) continue;
+                    }
+                    proof->learnableRows |= static_cast<std::uint16_t>(1u << i);
+                }
+            } catch (...) {
+                proof->autoLearn = false;
+                proof->learnableRows = 0;
+            }
+        }
         const bool fuzzyEnabled=chinese&&!math&&learning.fuzzyMask!=0;
         if(proof)proof->fuzzyShortcut=fuzzyEnabled;
         if(!fuzzyEnabled||(!quick&&(!current.empty()||requested>MaxScanPages)))return current;
@@ -707,17 +738,43 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         }
         if(proof)proof->personal=true;
         wangshu::PersonalSnapshot snapshot;
-        try{if(!personalStore)personalStore=std::make_unique<wangshu::WindowsPersonalStore>();snapshot=personalStore->read();if(proof){proof->readable=true;proof->personalRevision=snapshot.revision;}if(snapshot.fromBackup&&status.empty())status=L"个人词库正在使用有效备份；请在本地管理程序确认恢复";}
-        catch(...){if(status.empty())status=L"个人词库暂不可读，文件保留；内置候选仍可用";if(candidatePage==QuickFuzzyPage)return {};return dictionary().lookup(input,9,candidatePage);}
-        if(proof)proof->ranking=true;
-        try{auto weights=personalStore->readLearningFresh();if(proof){proof->rankingReadable=true;proof->learningRevision=weights.revision;proof->autoLearn=weights.data.enabled&&!noLearn&&!weights.fromBackup;}if(weights.fromBackup){
-            // A previous generation may still contain a deliberately forgotten word.
-            // Keep the snapshot and revision intact on disk for explicit recovery.
-            weights.data.entries.clear();
-            if(status.empty())status=L"个人排序待确认恢复；暂不使用备份排序或自动学习";
+        try {
+            if (!personalStore) personalStore = std::make_unique<wangshu::WindowsPersonalStore>();
+            snapshot = personalStore->read();
+            if (proof) {
+                proof->readable = true;
+                proof->personalRevision = snapshot.revision;
+                proof->personalGeneration = snapshot.generation;
+                proof->personalBackup = snapshot.fromBackup;
+            }
+            if (snapshot.fromBackup && status.empty())
+                status = L"个人词库正在使用有效备份，请在本地管理程序确认恢复";
+        } catch (...) {
+            if (status.empty()) status = L"个人词库暂不可读，文件保留，内置候选仍可用";
+            if (candidatePage == QuickFuzzyPage) return {};
+            return dictionary().lookup(input, PinyinPageSize, candidatePage);
         }
-        return pinyinPage(input,candidatePage,snapshot.data,weights.data,proof);}
-        catch(...){if(status.empty())status=L"个人排序不可读，未重置；原词库仍可用";if(candidatePage==QuickFuzzyPage)return {};return snapshot.data.lookup(dictionary(),input,candidatePage);}
+        if (proof) proof->ranking = true;
+        try {
+            auto weights = personalStore->readLearningFresh();
+            if (proof) {
+                proof->rankingReadable = true;
+                proof->learningRevision = weights.revision;
+                proof->autoLearn = weights.data.enabled && !noLearn && !weights.fromBackup &&
+                    !snapshot.fromBackup && !snapshot.generation.empty();
+            }
+            if (weights.fromBackup) {
+                // An old ranking may still contain a deliberately forgotten word.
+                weights.data.entries.clear();
+                if (status.empty()) status = L"个人排序待确认恢复，暂不使用备份排序或自动学习";
+            }
+            return pinyinPage(input, candidatePage, snapshot.data, weights.data, proof);
+        } catch (...) {
+            if (proof) proof->autoLearn = false;
+            if (status.empty()) status = L"个人排序不可读，未重置，原词库仍可用";
+            if (candidatePage == QuickFuzzyPage) return {};
+            return snapshot.data.lookup(dictionary(), input, candidatePage);
+        }
     }
     unsigned candidateModes()const{return activationFlags^(chinese?0x10000000u:0)^(math?0x20000000u:0)^(noLearn?0x40000000u:0)^(privateInput?0x08000000u:0);}
     void captureCandidates(){
@@ -785,12 +842,33 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 disabled(context, strictStatus ? StatusCheck::RequireSuccess : StatusCheck::Usual))return false;
         ITfContext* current=focused();bool scope=current?current==context:composingContext==context||voiceTarget==context;drop(current);if(!scope)return false;
         if (proof.builtin || proof.association) return predictionSourceCurrent(proof);
-        if(proof.personal){try{if(!personalStore)personalStore=std::make_unique<wangshu::WindowsPersonalStore>();auto now=personalStore->readFresh();if(proof.input==wangshu::symbol_panel::Favorites&&now.fromBackup)return false;if(!proof.readable||now.revision!=proof.personalRevision)return false;}catch(...){if(proof.readable)return false;}}
-        if(proof.ranking){try{
-            if(!personalStore)return false;
-            auto now=personalStore->readLearningFresh();
-            if(!proof.rankingReadable||now.revision!=proof.learningRevision)return false;
-        }catch(...){if(proof.rankingReadable)return false;}}
+        return personalSourcesCurrent(proof);
+    }
+    // Never call into the editor from the final source check. A missing
+    // optional store must not invalidate an unchanged built-in fallback.
+    bool personalSourcesCurrent(const CandidateProof& proof) {
+        if (proof.personal) {
+            if (privateInput || (proof.modes != candidateModes())) return false;
+            try {
+                if (!personalStore) personalStore = std::make_unique<wangshu::WindowsPersonalStore>();
+                const auto now = personalStore->readFresh();
+                if (!proof.readable || now.revision != proof.personalRevision ||
+                        now.fromBackup != proof.personalBackup ||
+                        (!proof.personalGeneration.empty() && now.generation != proof.personalGeneration))
+                    return false;
+            } catch (...) {
+                if (proof.readable) return false;
+            }
+        }
+        if (proof.ranking) {
+            try {
+                if (!personalStore) return false;
+                auto now = personalStore->readLearningFresh();
+                if (!proof.rankingReadable || now.revision != proof.learningRevision) return false;
+            } catch (...) {
+                if (proof.rankingReadable) return false;
+            }
+        }
         return true;
     }
     bool sameCompositionRange(ITfContext* context,TfEditCookie cookie,ITfRange* range,const std::wstring& expected,size_t maximum=128){
@@ -919,8 +997,14 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             update();
             return true;
         }
-        if(expected.autoLearn&&candidate.annotation!="常用语")try{wangshu::LearningData::candidateKey(expected.input);wangshu::LearningData::candidateText(candidate.text);expected.learningWord=candidate.text;}catch(...){expected.autoLearn=false;}
-        else expected.autoLearn=false;
+        expected.autoLearn = expected.autoLearn && index < PinyinPageSize && (expected.learnableRows & (1u << index));
+        if (expected.autoLearn) {
+            try {
+                wangshu::LearningData::candidateKey(expected.input);
+                wangshu::LearningData::candidateText(candidate.text);
+                expected.learningWord = candidate.text;
+            } catch (...) { expected.autoLearn = false; }
+        }
         return commit(context,candidate.text+suffix,async,&expected);
     }
     void updateInputPrivacy(bool value){
@@ -945,6 +1029,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         try{
             auto currentClaim = [&] {
                 return proof.autoLearn && !proof.learningWord.empty() && !noLearn &&
+                    !proof.personalBackup && proof.personalGeneration.size() == 32 &&
                     !privateInput && personalStore && manager && loaded && !editNotificationDepth &&
                     expectedRevision == revision && proof.epoch == focusEpoch &&
                     expectedScope == learningScopeEpoch && proof.modes == candidateModes() &&
@@ -960,7 +1045,9 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             if (!same || !currentClaim()) return;
             if(!learningQueue)learningQueue=std::make_shared<wangshu::ConfirmedLearningQueue>(
                 retainLearningCallback,releaseLearningCallback);
-            bool accepted=learningQueue->enqueue({personalStore->path(),proof.input,proof.learningWord,proof.learningRevision});
+            bool accepted = learningQueue->enqueue({personalStore->path(), proof.input,
+                proof.learningWord, proof.learningRevision, wangshu::LearningJobAction::Record,
+                proof.personalGeneration});
             if(!accepted)learningWriteFailed=true;else if(popup)learningTimerActive=SetTimer(popup,LearningTimer,100,nullptr)!=0;
         }catch(...){learningWriteFailed=true;}
     }
@@ -975,9 +1062,13 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     void pollLearningStatus(){
         if(!learningQueue)return;auto result=learningQueue->stats();auto bad=result.failed+result.overflow+result.conflicts;
         if(bad>seenLearningFailure){seenLearningFailure=bad;status=L"个人排序未保存，部分操作冲突或失败，请刷新后重试";}
+        else if (result.sourceChanged > seenSourceChange) {
+            status = L"词库已变化，已输入的文字保留，本次未记词频";
+        }
         else if(result.cancelled>seenLearningCancelled){status=L"输入环境已变化，未认领的个人排序操作已取消";}
         else if(!result.pending&&!result.callbacks&&status==L"个人排序正在后台保存…")status=L"个人排序处理完成，请刷新候选确认";
         seenLearningCancelled=result.cancelled;
+        seenSourceChange=result.sourceChanged;
         if(!result.pending&&!result.callbacks){if(popup)KillTimer(popup,LearningTimer);learningTimerActive=false;if(status==L"文字已输入；词频正在后台保存")status.clear();}
     }
     HRESULT applyLearningAction(const CandidateProof& proof, LearningCommand action, const std::string& word) {
@@ -3269,7 +3360,7 @@ public:
         batchConfirmClaim.reset();
         pendingBatchReleases=0;
         for(auto& key:pendingKeys)key.reset();
-        clearUppercase();uppercaseClaim.reset();clearVoiceUndo();voiceUndoClaim.reset();voiceUndoKeyDown=false;clearClipboard();clipboardStore.reset();if(learningQueue){learningQueue->close();learningQueue.reset();}seenLearningFailure=seenLearningCancelled=0;backspaceClaim.reset();expiredBackspaceClaim=false;releasedBackspace=false;++revision;pendingRevision=0;caretValid=false;clearCalculation();destroyPredictionWindow();stopVoice();voiceRecovery.clear();bool removeKeys=keysAdvised;keysAdvised=false;if(manager){ITfKeystrokeMgr* keys=nullptr;if(removeKeys&&SUCCEEDED(manager->QueryInterface(IID_ITfKeystrokeMgr,reinterpret_cast<void**>(&keys)))){keys->UnadviseKeyEventSink(client);keys->Release();}if(sinkCookie!=TF_INVALID_COOKIE){ITfSource* source=nullptr;if(SUCCEEDED(manager->QueryInterface(IID_ITfSource,reinterpret_cast<void**>(&source)))){source->UnadviseSink(sinkCookie);source->Release();}}}sinkCookie=TF_INVALID_COOKIE;endCandidateUI();drop(uiManager);activationFlags=0;drop(composition);drop(composingContext);compositionText.clear();drop(manager);client=0;if(popup){DestroyWindow(popup);popup=nullptr;}if(font){DeleteObject(font);font=nullptr;}buffer.clear();personalStore.reset();sharedEngine.reset();noLearn=false;learningWriteFailed=false;learningTimerActive=false;privateInput=false;loaded=false;return S_OK;
+        clearUppercase();uppercaseClaim.reset();clearVoiceUndo();voiceUndoClaim.reset();voiceUndoKeyDown=false;clearClipboard();clipboardStore.reset();if(learningQueue){learningQueue->close();learningQueue.reset();}seenLearningFailure=seenLearningCancelled=seenSourceChange=0;backspaceClaim.reset();expiredBackspaceClaim=false;releasedBackspace=false;++revision;pendingRevision=0;caretValid=false;clearCalculation();destroyPredictionWindow();stopVoice();voiceRecovery.clear();bool removeKeys=keysAdvised;keysAdvised=false;if(manager){ITfKeystrokeMgr* keys=nullptr;if(removeKeys&&SUCCEEDED(manager->QueryInterface(IID_ITfKeystrokeMgr,reinterpret_cast<void**>(&keys)))){keys->UnadviseKeyEventSink(client);keys->Release();}if(sinkCookie!=TF_INVALID_COOKIE){ITfSource* source=nullptr;if(SUCCEEDED(manager->QueryInterface(IID_ITfSource,reinterpret_cast<void**>(&source)))){source->UnadviseSink(sinkCookie);source->Release();}}}sinkCookie=TF_INVALID_COOKIE;endCandidateUI();drop(uiManager);activationFlags=0;drop(composition);drop(composingContext);compositionText.clear();drop(manager);client=0;if(popup){DestroyWindow(popup);popup=nullptr;}if(font){DeleteObject(font);font=nullptr;}buffer.clear();personalStore.reset();sharedEngine.reset();noLearn=false;learningWriteFailed=false;learningTimerActive=false;privateInput=false;loaded=false;return S_OK;
     }
     HRESULT edit(ITfContext* c,TfEditCookie cookie,const std::wstring& text,bool finish,bool* confirmed=nullptr,
                  const unsigned long long* expectedVoice=nullptr,const UppercaseKey* uppercase=nullptr,
@@ -3446,6 +3537,10 @@ public:
             // accepting SetText. This review must never dispatch a second write.
             voiceWriteStarted=true;
         }
+        // Range, selection and scope callbacks may edit the dictionary since
+        // validCandidate(). A changed source retires this click before dispatch.
+        if (action && action->personal &&
+                (!sameEdit() || !personalSourcesCurrent(*action) || !sameEdit())) return E_ABORT;
         // Once dispatched, finish checking the write even if a new click arrives.
         if(action)action->popupGesture=0;
         // A synchronous commit can nest inside a deletion or its undo. It can

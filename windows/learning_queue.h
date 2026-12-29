@@ -10,10 +10,16 @@ namespace wangshu {
 // Contains a confirmed selected term, never an editor/context/COM reference or
 // raw surrounding text. Revisions bind the ranking file instance and bytes.
 enum class LearningJobAction { Record, Pin, Unpin, Forget };
-struct ConfirmedLearningJob {std::wstring path;std::string key,word,expected;LearningJobAction action=LearningJobAction::Record;};
+struct ConfirmedLearningJob {
+    std::wstring path;
+    std::string key, word, expected;
+    LearningJobAction action = LearningJobAction::Record;
+    // Only a 32-byte fingerprint of the source, never its entries.
+    std::string sourceId{};
+};
 struct LearningQueueStats {
     unsigned pending=0,callbacks=0;
-    unsigned long long saved=0,cancelled=0,conflicts=0,overflow=0,failed=0,superseded=0;
+    unsigned long long saved=0,cancelled=0,conflicts=0,overflow=0,failed=0,superseded=0,sourceChanged=0;
 };
 // Shared by real queue and deterministic commit/cancel interleaving tests.
 class LearningCommitFence {
@@ -35,7 +41,7 @@ class ConfirmedLearningQueue {
         // automatic jobs without cancelling earlier explicit edits.
         LearningCommitFence automaticFence,manualFence;
         std::atomic<unsigned> pending{0},callbacks{0};
-        std::atomic<unsigned long long> saved{0},cancelled{0},conflicts{0},overflow{0},failed{0},superseded{0};
+        std::atomic<unsigned long long> saved{0},cancelled{0},conflicts{0},overflow{0},failed{0},superseded{0},sourceChanged{0};
         void (*retain)()=nullptr;void (*release)()=nullptr;
     };
     struct Payload {std::shared_ptr<State> state;HMODULE module=nullptr;};
@@ -60,7 +66,8 @@ class ConfirmedLearningQueue {
                 WindowsPersonalStore store(job.path);
                 LearningWriteGate gate{
                     [&]{return fence.current(item.token);},
-                    [&]{claimed=fence.claim(item.token);return claimed;}
+                    [&]{claimed=fence.claim(item.token);return claimed;},
+                    job.sourceId
                 };
                 if(job.action==LearningJobAction::Forget)store.forgetLearning(job.expected,job.key,job.word,&gate);
                 else store.modifyLearning(job.expected,[&](LearningData& next){
@@ -74,6 +81,8 @@ class ConfirmedLearningQueue {
                     }
                 },&gate);
                 state->saved.fetch_add(1);
+            } catch (const LearningSourceChanged&) {
+                state->sourceChanged.fetch_add(1);
             }catch(const LearningDiscarded&){
                 if(!claimed&&!fence.current(item.token))countDiscarded(*state,item);
                 else state->conflicts.fetch_add(1);
@@ -100,6 +109,7 @@ public:
     ~ConfirmedLearningQueue(){close();}
     ConfirmedLearningQueue(const ConfirmedLearningQueue&)=delete;ConfirmedLearningQueue& operator=(const ConfirmedLearningQueue&)=delete;
     bool enqueue(ConfirmedLearningJob job){
+        if (!job.sourceId.empty() && (job.sourceId.size() != 32 || !automatic(job))) return false;
         if(job.path.empty()||job.path.size()>32768||job.expected.size()>LearningSnapshot::MaxRevisionBytes||job.key.size()>128||job.word.size()>256)return false;
         LearningData::candidateKey(job.key);LearningData::candidateText(job.word);
         auto state=state_;bool schedule=false;
@@ -152,6 +162,6 @@ private:
         return manualClaim||automaticClaim;
     }
 public:
-    LearningQueueStats stats()const{auto s=state_;return {s->pending.load(std::memory_order_acquire),s->callbacks.load(std::memory_order_acquire),s->saved.load(),s->cancelled.load(),s->conflicts.load(),s->overflow.load(),s->failed.load(),s->superseded.load()};}
+    LearningQueueStats stats()const{auto s=state_;return {s->pending.load(std::memory_order_acquire),s->callbacks.load(std::memory_order_acquire),s->saved.load(),s->cancelled.load(),s->conflicts.load(),s->overflow.load(),s->failed.load(),s->superseded.load(),s->sourceChanged.load()};}
 };
 }

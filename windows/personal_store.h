@@ -20,6 +20,8 @@ struct PersonalSnapshot {
     std::string revision; // Exact canonical bytes, not a collision-prone revision hash.
     bool fromBackup=false;
     bool legacyFallback=false;
+    // Volatile display binding. Never serialized to either user store.
+    std::string generation{};
 };
 struct PersonalFileState {
     std::string content;
@@ -95,9 +97,13 @@ struct LearningData {
     std::vector<Candidate> lookup(const Engine& base,const PersonalData& manual,const std::string& key,size_t page,unsigned long long now)const;
 };
 struct LearningDiscarded:std::runtime_error {using std::runtime_error::runtime_error;};
+struct LearningSourceChanged : LearningDiscarded {
+    using LearningDiscarded::LearningDiscarded;
+};
 struct LearningWriteGate {
     std::function<bool()> current; // Preparing may be cancelled without waiting for disk.
     std::function<bool()> claim;   // Linearization point: already-claimed commit may finish.
+    std::string sourceId{};         // Nonempty only for a bound automatic selection.
 };
 struct LearningSnapshot {
     // Revision includes the opened file's identity and exact bytes. A replacement
@@ -142,7 +148,6 @@ class WindowsPersonalStore {
     std::string stamp_;
     PersonalSnapshot cache_;
     bool haveCache_=false;
-    bool watchProof_=false;
     struct PredictionCache {
         std::string fingerprint;
         PredictionSwitches flags;
@@ -153,6 +158,8 @@ class WindowsPersonalStore {
     mutable std::mutex predictionGate_;
     mutable std::optional<PredictionCache> predictionCache_;
     PersonalSnapshot readUncached()const;
+    PersonalSnapshot readBound() const;
+    void verifyLearningSource(const LearningWriteGate& gate) const;
     static std::optional<PersonalFileState> inspectFile(const std::wstring& path);
     static BackupRecoveryPreview inspectRecovery(const std::wstring& path);
     static void checkRecovery(const std::wstring& path,const BackupRecoveryPreview& preview);

@@ -101,6 +101,31 @@ reply is a separate failure class. Retain late and absent notification results
 from `windows/batch_delete_tsf_test.cpp` alongside the ordinary regressions.
 They remain a release blocker when an old action can still modify text.
 
+### Additional isolated edit and data probes
+
+For each probe, follow the same build and dictionary setup as the status
+regression above, with a fresh destination per architecture. Inspect imports
+before executing. Use a new, private test profile for each independent run.
+
+| Translation unit in tests/ | Exercise |
+| --- | --- |
+| windows_status_epoch_test.cpp | Status invalidation across queued work and nested editor calls |
+| windows_candidate_commit_test.cpp | Candidate write, selection outcome, reentrant changes and automatic learning |
+| windows_candidate_source_test.cpp | Displayed word versus shortcut, backup, file replacement and delayed learning |
+| windows_prediction_dispatch_test.cpp | Delayed results, settings revisions, delivery fallback and key-path timing |
+| windows_batch_key_state_test.cpp | Modifier release and invalidation during a batch action |
+
+The source probe requires the working directory, `WANGSHU_CANDIDATE_FIXTURE`,
+`HOME`, `USERPROFILE`, `LOCALAPPDATA`, `APPDATA`, `TEMP` and `TMP` to refer to
+one new empty directory. Run `--seed`, then run `--reopen` in a separate
+process there. Check the exit codes, all scenario rows and the five publication
+checks in each run. Preserve both outputs and the synthetic stores on failure.
+Do not point these tests at an existing profile. A dictionary changed after a
+confirmed edit cancels the weight update only. Replacing a file with the same
+entries also invalidates the old selection. A no-op save that left the file
+unchanged can keep its identity. A guest editor that changes text silently
+inside its own write still needs separate safety testing.
+
 ## Binary development package
 
 ```text
