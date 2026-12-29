@@ -146,6 +146,21 @@ static HRESULT inputScopeAllows(ITfContext* context,TfEditCookie cookie,ITfRange
     CoTaskMemFree(scopes);if(privateScope)*privateScope=privateValue;
     return secret||(personalized&&privateValue)||(prediction&&nonProse)?E_ACCESSDENIED:S_OK;
 }
+// A public caret can share a document with protected or ambiguous runs.
+// Validate each range about to transfer text, even after a partial read.
+static HRESULT contextScope(ITfContext* context, TfEditCookie cookie, bool prediction,
+                            ITfRange* span, bool requireExplicit = false) {
+    auto selection = wangshu::voice_position::singleSelection(context, cookie);
+    if (!selection) return E_FAIL;
+    auto check = [&](ITfRange* range) {
+        return inputScopeAllows(context, cookie, range, true, nullptr, prediction, requireExplicit);
+    };
+    const auto status = check(selection.get());
+    selection.reset();
+    if (status != S_OK || !span) return status;
+    return check(span);
+}
+
 class VoiceGuard final:public ITfEditSession {
     LONG refs=1;ITfContext* context;bool prediction;
 public:
@@ -154,10 +169,11 @@ public:
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** out) override{if(!out)return E_POINTER;*out=nullptr;if(id!=IID_IUnknown&&id!=IID_ITfEditSession)return E_NOINTERFACE;*out=static_cast<ITfEditSession*>(this);AddRef();return S_OK;}
     ULONG STDMETHODCALLTYPE AddRef() override{return InterlockedIncrement(&refs);}
     ULONG STDMETHODCALLTYPE Release() override{ULONG n=InterlockedDecrement(&refs);if(!n)delete this;return n;}
-    HRESULT STDMETHODCALLTYPE DoEditSession(TfEditCookie cookie) override{
-        auto selection=wangshu::voice_position::singleSelection(context,cookie);
-        if(!selection)return E_FAIL;
-        return inputScopeAllows(context,cookie,selection.get(),true,nullptr,prediction);
+    HRESULT check(TfEditCookie cookie, ITfRange* span) const {
+        return contextScope(context, cookie, prediction, span);
+    }
+    HRESULT STDMETHODCALLTYPE DoEditSession(TfEditCookie cookie) override {
+        return check(cookie, nullptr);
     }
 };
 // The edit cookie is usable only inside the synchronous callback. Disarm a
@@ -601,7 +617,8 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     bool clipboardState(ITfContext* context,std::uint64_t epoch) const;
     bool clipboardContext(ITfContext* context,std::uint64_t epoch);
     bool clipboardCurrent(const std::shared_ptr<ClipboardPanel>& panel,std::uint64_t generation);
-    HRESULT clipboardScope(ITfContext* context,TfEditCookie cookie,bool requireExplicit=false);
+    HRESULT clipboardScope(ITfContext* context, TfEditCookie cookie, bool requireExplicit=false,
+                           ITfRange* span=nullptr);
     bool verifyClipboard(const std::shared_ptr<ClipboardPanel>& panel,std::uint64_t generation);
     void startClipboard(ITfContext* context);
     void clearClipboard() noexcept;
@@ -2155,8 +2172,8 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             return here && owned() && !disabled(c, StatusCheck::RequireSuccess) && owned();
         };
         VoiceGuard privacy(c, proof.builtin);
-        auto allowed = [&] {
-            return writable() && privacy.DoEditSession(cookie) == S_OK && writable();
+        auto allowed = [&](ITfRange* span = nullptr) {
+            return writable() && privacy.check(cookie, span) == S_OK && writable();
         };
         auto matches = [&] {
             wangshu::voice_position::Snapshot snapshot;
@@ -2268,9 +2285,9 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 if(!current()||FAILED(guard.DoEditSession(cookie))||!current())return E_ABORT;
                 // Status and focus queries may change the input scope themselves.
                 // Check the scope after those callbacks, before each text read.
-                auto allowed=[&] {
+                auto allowed=[&](ITfRange* span = nullptr) {
                     return current() && SUCCEEDED(guard.DoEditSession(cookie)) &&
-                        current() && SUCCEEDED(guard.DoEditSession(cookie)) &&
+                        current() && SUCCEEDED(guard.check(cookie, span)) &&
                         !editNotificationDepth && backspaceEditRevision==edit && ownsBackspace(stamp,epoch);
                 };
                 auto caret=wangshu::grapheme_backspace::collapsedCaret(context,cookie);
@@ -2308,9 +2325,9 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 wangshu::voice_position::Snapshot before;
                 // Lock and status queries can change the field. End each chunk's
                 // checks with its scope and local ownership, including on readback.
-                auto allowed=[&] {
+                auto allowed=[&](ITfRange* span = nullptr) {
                     return locked() && current() && SUCCEEDED(guard.DoEditSession(cookie)) &&
-                        current() && locked() && SUCCEEDED(guard.DoEditSession(cookie)) && ownsDeletion(claim);
+                        current() && locked() && SUCCEEDED(guard.check(cookie, span)) && ownsDeletion(claim);
                 };
                 if(FAILED(wangshu::voice_position::captureChecked(context,cookie,before,false,allowed))||!(before==plan.before)||
                     !current()||FAILED(guard.DoEditSession(cookie))||!current()||
@@ -2327,7 +2344,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 if(!wangshu::grapheme_backspace::matchesBoundary(cookie,range.get(),plan,allowed))return E_ABORT;
                 auto target=wangshu::grapheme_backspace::plannedRange(context,cookie,plan.begin,before.caret);
                 LONG relation=1;
-                if(!target||!allowed()||
+                if(!target||!allowed(range.get())||
                     !wangshu::grapheme_backspace::sameDocumentExtent(context,cookie,before.text.size())||
                     !wangshu::grapheme_backspace::stillAtOffsets(context,cookie,target.get(),plan.begin,before.caret)||
                     !wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get())||
@@ -2343,8 +2360,8 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 // SetText may leave the caret at either anchor. Bind the one actually
                 // observed; a scope or focus query can synchronously move the selection.
                 ITfRange* observed=range.get();
-                auto anchored=[&] {
-                    return allowed() && wangshu::grapheme_backspace::sameCaret(context,cookie,observed) &&
+                auto anchored=[&](ITfRange* span = nullptr) {
+                    return allowed(span) && wangshu::grapheme_backspace::sameCaret(context,cookie,observed) &&
                         ownsDeletion(claim);
                 };
                 if(!wangshu::grapheme_backspace::sameCaret(context,cookie,observed)){
@@ -2417,10 +2434,11 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     }
     HRESULT uppercasePosition(ITfContext* context,TfEditCookie cookie,wangshu::voice_position::Snapshot& value){
         VoiceGuard scope(context,true);
-        auto allowed=scope.DoEditSession(cookie);
-        if(FAILED(allowed))return allowed;
-        auto snapshot=wangshu::voice_position::capture(context,cookie,value);
-        return FAILED(snapshot)?snapshot:scope.DoEditSession(cookie);
+        const auto initial = scope.DoEditSession(cookie);
+        if (FAILED(initial)) return initial;
+        auto readable = [&](ITfRange* span) { return scope.check(cookie, span) == S_OK; };
+        auto snapshot = wangshu::voice_position::captureChecked(context, cookie, value, false, readable);
+        return FAILED(snapshot) ? snapshot : scope.DoEditSession(cookie);
     }
     bool canArmUppercase(ITfContext* context){
         return runSynchronousEdit(context,TF_ES_READ,[&](TfEditCookie cookie)->HRESULT{
@@ -2548,13 +2566,13 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         auto edit=wangshu::clipboard_edit::insert(*bound,inserted);
         if(!edit)return false;
         VoiceGuard guard(context);
-        auto allowed=[&]{
+        auto allowed=[&](ITfRange* span = nullptr) {
             if(!current()||!holdsWriteLock(context)||!current()||
                disabled(context,StatusCheck::RequireSuccess)||!current())return false;
             auto* target=focused();
             const bool here=target==context;
             drop(target);
-            return here&&current()&&guard.DoEditSession(cookie)==S_OK&&current();
+            return here&&current()&&guard.check(cookie, span)==S_OK&&current();
         };
         return wangshu::clipboard_edit::finishPlacement(context,cookie,written,edit->after,allowed,current);
     }
@@ -2572,10 +2590,10 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                                     !voicePositionEdited&&epoch==focusEpoch&&stamp==revision&&generation==voiceGeneration&&
                                     context==voiceTarget&&bound==voicePosition;};
             VoiceGuard guard(context);
-            auto readable=[&]{
+            auto readable=[&](ITfRange* span = nullptr) {
                 if(!current()||!holdsWriteLock(context)||!current()||
                    disabled(context,StatusCheck::RequireSuccess)||!current())return false;
-                const auto allowed=guard.DoEditSession(cookie);
+                const auto allowed=guard.check(cookie, span);
                 if(!current())return false;
                 if(allowed==E_ACCESSDENIED){
                     updateInputPrivacy(true);
@@ -2658,17 +2676,17 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                     return owned()&&holdsWriteLock(context)&&owned();
                 };
                 // Host callbacks can change scope, ownership or writability between chunks.
-                auto allowed=[&]{
+                auto allowed=[&](ITfRange* span = nullptr) {
                     return locked()&&current()&&guard.DoEditSession(cookie)==S_OK&&
-                        locked()&&current()&&guard.DoEditSession(cookie)==S_OK&&owned();
+                        locked()&&current()&&guard.check(cookie, span)==S_OK&&owned();
                 };
                 if(!allowed())return E_ABORT;
                 auto caret=wangshu::grapheme_backspace::collapsedCaret(context,cookie);
                 if(!caret)return E_ABORT;
                 // Check permission after comparing the selection. Never let
                 // a callback during that comparison authorize the next read.
-                auto beforeWrite=[&]{
-                    return locked()&&wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get())&&allowed();
+                auto beforeWrite=[&](ITfRange* span = nullptr) {
+                    return locked()&&wangshu::grapheme_backspace::sameCaret(context,cookie,caret.get())&&allowed(span);
                 };
                 auto unchangedInterior=[&]{
                     return !undo->interior||
@@ -2723,7 +2741,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 if (!length || length > wangshu::voice_position::MaxUnits) return E_ABORT;
                 std::wstring removed(length + 1, L'\0');
                 ULONG count = 0;
-                if (!beforeWrite() ||
+                if (!beforeWrite(range.get()) ||
                     range->GetText(cookie, 0, removed.data(), static_cast<ULONG>(removed.size()), &count) != S_OK ||
                     !count || count > length || before.text.compare(begin, count, removed, 0, count) != 0 ||
                     !beforeWrite()) return E_ABORT;
@@ -2766,7 +2784,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 // Query the insertion only before validating the text. An
                 // isolated lock query after the scope check can invalidate
                 // permission again without an accompanying notification.
-                if (!allowed()) return E_ABORT;
+                if (!allowed(range.get())) return E_ABORT;
                 auto finalSelection = wangshu::voice_position::singleSelection(context, cookie);
                 if (!finalSelection || !owned()) return E_ABORT;
                 auto endsAt = [&](ITfRange* point, ITfRange* reference, TfAnchor anchor) {
@@ -2848,22 +2866,26 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             return here && owned() && !disabled(context, StatusCheck::RequireSuccess) && owned();
         };
         if (!current()) return E_ABORT;
-        auto permission = [&](TfEditCookie cookie) -> HRESULT {
+        auto permission = [&](TfEditCookie cookie, ITfRange* span = nullptr) -> HRESULT {
             if (!owned()) return E_ABORT;
             auto selection = wangshu::voice_position::singleSelection(context, cookie);
             if (!selection || !current()) return E_ABORT;
             const HRESULT scope = inputScopeAllows(context, cookie, selection.get(), true, nullptr, builtin);
             selection.reset();
             if (scope == E_ACCESSDENIED) return scope;
-            return scope == S_OK && current() ? S_OK : E_ABORT;
+            if (scope != S_OK || !current()) return E_ABORT;
+            if (!span) return S_OK;
+            const auto access = inputScopeAllows(context, cookie, span, true, nullptr, builtin);
+            if (access == E_ACCESSDENIED) return access;
+            return access == S_OK && owned() ? S_OK : E_ABORT;
         };
         // A provider may retain even a synchronous request. The wrapper
         // disarms it before these references go out of scope.
         bool collected = false;
         const HRESULT read = runSynchronousEdit(context, TF_ES_READ, [&](TfEditCookie cookie) -> HRESULT {
             HRESULT status = S_OK;
-            auto readable = [&] {
-                status = permission(cookie);
+            auto readable = [&](ITfRange* span = nullptr) {
+                status = permission(cookie, span);
                 return status == S_OK;
             };
             if (!readable()) return status;
@@ -2931,10 +2953,10 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         if(!same||!current())return E_ABORT;
         VoiceGuard guard(c);
         HRESULT scope=S_OK;
-        auto readable=[&]{
+        auto readable=[&](ITfRange* span = nullptr) {
             if(!current()||!holdsWriteLock(c)||!current()||
                disabled(c,StatusCheck::RequireSuccess)||!current()){scope=E_ABORT;return false;}
-            const auto allowed=guard.DoEditSession(cookie);
+            const auto allowed=guard.check(cookie, span);
             scope=current()?allowed:E_ABORT;
             return SUCCEEDED(scope);
         };

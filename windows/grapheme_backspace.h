@@ -34,7 +34,7 @@ inline bool complexNeighbor(TfEditCookie cookie,ITfRange* caret,Allowed allowed)
         FAILED(around->ShiftEnd(cookie,2,&right,nullptr))||right<0||right>2) return false;
     WCHAR text[5]{};
     ULONG read=0;
-    if (!allowed()||FAILED(around->GetText(cookie,0,text,5,&read))||read!=static_cast<ULONG>(right-left)) return false;
+    if (!voice_position::rangeAllowed(allowed, around.get())||FAILED(around->GetText(cookie,0,text,5,&read))||read!=static_cast<ULONG>(right-left)) return false;
     return std::any_of(text,text+read,[](wchar_t unit){
         if (unit<128) return unit==L'\r'||unit==L'\n';
         if (unit>=0xd800&&unit<=0xdfff) return true;

@@ -422,6 +422,31 @@ public:
     HRESULT STDMETHODCALLTYPE UnadviseKeyEventSink(TfClientId) override{drop(keys);return S_OK;}
 };
 struct TextServiceTestAccess {
+#ifdef WANGSHU_ISOLATED_TSF_HOST
+    static bool capturePrediction(TextService* service, ITfContext* context) {
+        return bool(service->candidatePosition(context, true));
+    }
+    static bool captureCapital(TextService* service, ITfContext* context) {
+        return service->runSynchronousEdit(context, TF_ES_READ, [&](TfEditCookie cookie) -> HRESULT {
+            wangshu::voice_position::Snapshot position;
+            return service->uppercasePosition(context, cookie, position);
+        }) == S_OK;
+    }
+    static bool editorOpen(TextService* service) { return bool(service->editorPanel); }
+    static bool verifyClipboardPosition(TextService* service, Context* context) {
+        // Verify only the editor binding. Never open the desktop clipboard.
+        auto panel = std::make_shared<TextService::ClipboardPanel>();
+        context->AddRef();
+        panel->owner = std::shared_ptr<ITfContext>(context, [](ITfContext* c){ c->Release(); });
+        panel->epoch = service->focusEpoch;
+        panel->observedEdit = service->hostEditRevision;
+        panel->expected = {context->doc.value, static_cast<size_t>(context->doc.cursor)};
+        service->clipboardPanel = panel;
+        const bool accepted = service->verifyClipboard(panel, panel->generation);
+        service->clipboardPanel.reset();
+        return accepted;
+    }
+#endif
     static void usePersonalStore(TextService* service,const std::wstring& path){
         service->personalStore=std::make_unique<wangshu::WindowsPersonalStore>(path);
     }

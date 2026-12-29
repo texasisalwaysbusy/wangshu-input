@@ -84,8 +84,8 @@
             const auto result = runSynchronousEdit(context, panel ? TF_ES_READWRITE : TF_ES_READ,
                 [&](TfEditCookie cookie) -> HRESULT {
                     VoiceGuard guard(context, true);
-                    auto allowed = [&] {
-                        return current() && guard.DoEditSession(cookie) == S_OK && owned();
+                    auto allowed = [&](ITfRange* span = nullptr) {
+                        return current() && guard.check(cookie, span) == S_OK && owned();
                     };
                     if (!allowed()) return E_ABORT;
                     auto before = capture(context, cookie, allowed);

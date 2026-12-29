@@ -46,10 +46,9 @@ bool TextService::clipboardCurrent(const std::shared_ptr<ClipboardPanel>& panel,
     return ownsPanel()&&clipboardContext(panel->owner.get(),panel->epoch)&&ownsPanel();
 }
 
-HRESULT TextService::clipboardScope(ITfContext* context,TfEditCookie cookie,bool requireExplicit) {
-    auto range=wangshu::voice_position::singleSelection(context,cookie);
-    if (!range) return E_ABORT;
-    return inputScopeAllows(context,cookie,range.get(),true,nullptr,true,requireExplicit);
+HRESULT TextService::clipboardScope(ITfContext* context, TfEditCookie cookie, bool requireExplicit,
+                                    ITfRange* span) {
+    return contextScope(context, cookie, true, span, requireExplicit);
 }
 
 bool TextService::verifyClipboard(const std::shared_ptr<ClipboardPanel>& panel,std::uint64_t generation) {
@@ -57,8 +56,8 @@ bool TextService::verifyClipboard(const std::shared_ptr<ClipboardPanel>& panel,s
     if (!current()) return false;
     auto* context=panel->owner.get();
     const auto result=runSynchronousEdit(context,TF_ES_READ,[&](TfEditCookie cookie) {
-        auto allowed=[&]{
-            return current()&&clipboardScope(context,cookie)==S_OK&&current()&&clipboardScope(context,cookie)==S_OK&&
+        auto allowed=[&](ITfRange* span = nullptr) {
+            return current()&&clipboardScope(context,cookie)==S_OK&&current()&&clipboardScope(context, cookie, false, span)==S_OK&&
                 clipboardState(context,panel->epoch)&&clipboardPanel==panel&&panel->generation==generation&&
                 panel->observedEdit==hostEditRevision;
         };
@@ -85,9 +84,9 @@ void TextService::startClipboard(ITfContext* context) {
     panel->epoch=epoch;
     panel->observedEdit=observedEdit;
     if (runSynchronousEdit(context,TF_ES_READ,[&](TfEditCookie cookie) {
-            auto allowed=[&]{
+            auto allowed=[&](ITfRange* span = nullptr) {
                 return current()&&clipboardScope(context,cookie)==S_OK&&current()&&
-                    clipboardScope(context,cookie)==S_OK&&owned();
+                    clipboardScope(context, cookie, false, span)==S_OK&&owned();
             };
             if (!allowed()||
                 FAILED(wangshu::voice_position::captureChecked(context,cookie,panel->expected,false,allowed))||!allowed()||
@@ -198,10 +197,10 @@ bool TextService::applyClipboard(const std::shared_ptr<ClipboardPanel>& panel,st
     const auto result=runSynchronousEdit(context,TF_ES_READWRITE,[&](TfEditCookie cookie) {
         // Host status, lock and scope queries can re-enter one another. A
         // private transition must not be followed by another text read.
-        auto authorized=[&]{
-            return owned()&&current()&&holdsWriteLock(context)&&owned()&&clipboardScope(context,cookie)==S_OK&&owned();
+        auto authorized=[&](ITfRange* span = nullptr) {
+            return owned()&&current()&&holdsWriteLock(context)&&owned()&&clipboardScope(context, cookie, false, span)==S_OK&&owned();
         };
-        auto allowed=[&]{return authorized()&&authorized();};
+        auto allowed = [&](ITfRange* span = nullptr) { return authorized() && authorized(span); };
         if (!allowed()) return E_ABORT;
         const auto caret=wangshu::grapheme_backspace::collapsedCaret(context,cookie);
         wangshu::voice_position::Snapshot before;
@@ -217,7 +216,7 @@ bool TextService::applyClipboard(const std::shared_ptr<ClipboardPanel>& panel,st
         // Two live ranges cloned from the same caret may drift together. Rebuild
         // the intended offsets from the document start before mutating anything.
         const auto target=wangshu::grapheme_backspace::plannedRange(context,cookie,edit.begin,edit.end);
-        if (!target||!wangshu::grapheme_backspace::confirmTarget(context,cookie,caret.get(),before,allowed)||
+        if (!target||!allowed(range.get())||!wangshu::grapheme_backspace::confirmTarget(context,cookie,caret.get(),before,allowed)||
             !wangshu::grapheme_backspace::sameBounds(cookie,range.get(),target.get())||!owned()) return E_ABORT;
         // Re-entry may have removed or replaced the chosen item. Pinning or
         // reordering an unchanged item is harmless.

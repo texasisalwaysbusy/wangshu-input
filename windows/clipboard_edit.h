@@ -126,8 +126,8 @@ inline bool finishPlacement(ITfContext* context,TfEditCookie cookie,ITfRange* or
     if(!allowed())return false;
     auto observed=grapheme_backspace::collapsedCaret(context,cookie);
     if(!observed)return false;
-    auto stable=[&]{
-        return allowed()&&grapheme_backspace::sameCaret(context,cookie,observed.get())&&owned();
+    auto stable=[&](ITfRange* span = nullptr) {
+        return voice_position::rangeAllowed(allowed, span)&&grapheme_backspace::sameCaret(context,cookie,observed.get())&&owned();
     };
     auto target=grapheme_backspace::plannedRange(context,cookie,expected.caret,expected.caret);
     if(!target)return false;
