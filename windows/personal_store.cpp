@@ -102,14 +102,17 @@ bool hasSpecialWord(const PersonalData& data) {
 }
 
 template<class Feed>
-std::string sha256(Feed feed) {
+std::string sha256(Feed feed, HCRYPTPROV borrowed = 0) {
     struct Digest {
-        HCRYPTPROV provider=0;
-        HCRYPTHASH hash=0;
-        ~Digest(){if(hash)CryptDestroyHash(hash);if(provider)CryptReleaseContext(provider,0);}
+        HCRYPTPROV owned = 0;
+        HCRYPTHASH hash = 0;
+        ~Digest() {
+            if (hash) CryptDestroyHash(hash);
+            if (owned) CryptReleaseContext(owned, 0);
+        }
     } digest;
-    if(!CryptAcquireContextW(&digest.provider,nullptr,nullptr,PROV_RSA_AES,CRYPT_VERIFYCONTEXT)||
-            !CryptCreateHash(digest.provider,CALG_SHA_256,0,0,&digest.hash))
+    if ((!borrowed && !CryptAcquireContextW(&digest.owned, nullptr, nullptr, PROV_RSA_AES, CRYPT_VERIFYCONTEXT)) ||
+            !CryptCreateHash(borrowed ? borrowed : digest.owned, CALG_SHA_256, 0, 0, &digest.hash))
         throw std::runtime_error("无法核对故障文件指纹");
     feed(digest.hash);
     BYTE result[32];
@@ -119,13 +122,13 @@ std::string sha256(Feed feed) {
     return std::string(reinterpret_cast<const char*>(result),length);
 }
 
-std::string digestBytes(const std::string& bytes) {
+std::string digestBytes(const std::string& bytes, HCRYPTPROV borrowed = 0) {
     return sha256([&](HCRYPTHASH hash) {
         if (bytes.size() > 1024 * 1024 + 128 ||
                 !CryptHashData(hash, reinterpret_cast<const BYTE*>(bytes.data()),
                                static_cast<DWORD>(bytes.size()), 0))
             throw std::runtime_error("无法核对词库内容");
-    });
+    }, borrowed);
 }
 
 std::string hashImportFile(const std::wstring& path){
@@ -946,11 +949,8 @@ std::vector<Candidate> LearningData::lookup(const Engine& base,const PersonalDat
     for(size_t p=0;p<=page&&values.size()<needed;++p){auto chunk=manual.lookup(base,input,p);for(auto& value:chunk)if(seen.insert(value.text).second)values.push_back(std::move(value));if(chunk.size()<9)break;}
     size_t from=page*9;if(from>=values.size())return {};return {values.begin()+static_cast<std::ptrdiff_t>(from),values.begin()+static_cast<std::ptrdiff_t>(std::min(values.size(),needed))};
 }
-static LearningSnapshot readLearningFile(const std::wstring& path,bool fromBackup){
-    BY_HANDLE_FILE_INFORMATION identity{};
-    const auto bytes=readBytes(path,&identity);
-    bool version8=false;
-    auto data=LearningData::parse(bytes,&version8);
+static std::string learningRevision(const BY_HANDLE_FILE_INFORMATION& identity,
+                                    const std::string& bytes, bool fromBackup) {
     std::string revision=fromBackup?"backup:":"primary:";
     for(DWORD part:{identity.dwVolumeSerialNumber,identity.nFileIndexHigh,identity.nFileIndexLow,
                     identity.ftCreationTime.dwHighDateTime,identity.ftCreationTime.dwLowDateTime,
@@ -959,7 +959,14 @@ static LearningSnapshot readLearningFile(const std::wstring& path,bool fromBacku
         revision+=':';
     }
     revision+=bytes;
-    return {std::move(data),std::move(revision),fromBackup,version8};
+    return revision;
+}
+static LearningSnapshot readLearningFile(const std::wstring& path,bool fromBackup){
+    BY_HANDLE_FILE_INFORMATION identity{};
+    const auto bytes=readBytes(path,&identity);
+    bool version8=false;
+    auto data=LearningData::parse(bytes,&version8);
+    return {std::move(data), learningRevision(identity, bytes, fromBackup), fromBackup, version8};
 }
 static LearningSnapshot readLearningGeneration(const std::wstring& path){
     const bool main=metadata(path).exists,backup=metadata(path+L".bak").exists;
@@ -996,6 +1003,72 @@ LearningSnapshot WindowsPersonalStore::readLearningUncached()const{
     return current;
 }
 LearningSnapshot WindowsPersonalStore::readLearningFresh()const{return readLearningUncached();}
+
+// Keep only a provider for unkeyed verification. File contents and hash
+// objects do not survive a call. Other store operations own their contexts.
+struct WindowsPersonalStore::PredictionVerifier {
+    HCRYPTPROV handle = 0;
+    PredictionVerifier() {
+        if (!CryptAcquireContextW(&handle, nullptr, nullptr, PROV_RSA_AES, CRYPT_VERIFYCONTEXT))
+            throw std::runtime_error("无法初始化设置校验");
+    }
+    PredictionVerifier(const PredictionVerifier&) = delete;
+    PredictionVerifier& operator=(const PredictionVerifier&) = delete;
+    ~PredictionVerifier() { CryptReleaseContext(handle, 0); }
+};
+
+PredictionSettings WindowsPersonalStore::readPredictionSettings() const {
+    auto switches = [](const LearningData& data) -> PredictionSwitches {
+        return {data.builtinPredictions, data.numericPredictions, data.cursorPredictions, data.phraseAssociations};
+    };
+    const auto path = learningPath();
+    // Preserve the original policy for a missing primary and unreadable backup
+    // metadata. Never opt into reading text from a backup or a previous hit.
+    if (!metadata(path).exists) return {};
+    (void)metadata(path + L".bak");
+    BY_HANDLE_FILE_INFORMATION identity{};
+    const auto bytes = readBytes(path, &identity);
+    if (bytes.empty() || bytes.size() > LearningData::MaxBytes) return {};
+    auto revision = learningRevision(identity, bytes, false);
+
+    // Reopen and fingerprint the entire current revision on *every* call.
+    // Retain four switches and a digest, never raw learning entries in this cache.
+    // Publication and commit still compare the full file identity and bytes.
+    std::string tag;
+    std::optional<PredictionCache> hit;
+    {
+        std::lock_guard<std::mutex> guard(predictionGate_);
+        if (!predictionVerifier_) predictionVerifier_ = std::make_shared<PredictionVerifier>();
+        try {
+            tag = digestBytes(revision, predictionVerifier_->handle);
+        } catch (...) {
+            predictionVerifier_.reset();
+            predictionCache_.reset();
+            throw;
+        }
+        if (predictionCache_ && predictionCache_->fingerprint == tag) hit = predictionCache_;
+    }
+    bool version8 = false;
+    PredictionSwitches flags;
+    if (hit) {
+        version8 = hit->version8;
+        flags = hit->flags;
+    } else {
+        flags = switches(LearningData::parse(bytes, &version8));
+    }
+    // A v1–7 generation can acquire or lose a separate recovery file even
+    // while the primary stays byte-identical. Use the original two-file lock.
+    if (!version8 && metadata(learningRollbackPath()).exists) {
+        auto full = readLearningUncached();
+        if (full.fromBackup) return {};
+        return {switches(full.data), std::move(full.revision)};
+    }
+    if (!hit) {
+        std::lock_guard<std::mutex> guard(predictionGate_);
+        predictionCache_ = PredictionCache{std::move(tag), flags, version8};
+    }
+    return {flags, std::move(revision)};
+}
 void WindowsPersonalStore::prepareLearningRollback(const std::string& expected){
     const auto path=learningPath();
     WriteLock guard(path);

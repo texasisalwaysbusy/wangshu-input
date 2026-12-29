@@ -6,6 +6,7 @@
 #include <string>
 #include <functional>
 #include <mutex>
+#include <memory>
 #include <optional>
 #include "voice_format.h"
 #include "fuzzy_pinyin.h"
@@ -109,6 +110,20 @@ struct LearningSnapshot {
     bool usesRollback=false;
 };
 
+// A projection for prediction checks. It is deliberately not a ranking
+// snapshot and cannot be used to update learning data.
+struct PredictionSwitches {
+    bool builtin = false;
+    bool numeric = false;
+    bool cursor = false;
+    bool phrases = false;
+    bool enabled(bool numericPanel) const { return numericPanel ? numeric : builtin; }
+};
+struct PredictionSettings {
+    PredictionSwitches flags;
+    std::string revision;
+};
+
 struct PortableSettings {
     voice_format::Mode speechFormat=voice_format::Mode::Raw;
     bool builtinPredictions=false;
@@ -128,6 +143,15 @@ class WindowsPersonalStore {
     PersonalSnapshot cache_;
     bool haveCache_=false;
     bool watchProof_=false;
+    struct PredictionCache {
+        std::string fingerprint;
+        PredictionSwitches flags;
+        bool version8;
+    };
+    struct PredictionVerifier;
+    mutable std::shared_ptr<PredictionVerifier> predictionVerifier_;
+    mutable std::mutex predictionGate_;
+    mutable std::optional<PredictionCache> predictionCache_;
     PersonalSnapshot readUncached()const;
     static std::optional<PersonalFileState> inspectFile(const std::wstring& path);
     static BackupRecoveryPreview inspectRecovery(const std::wstring& path);
@@ -147,6 +171,7 @@ public:
     PersonalSnapshot readFresh();
     std::wstring learningPath()const{return file_+L".learning-v1.json";}
     LearningSnapshot readLearningFresh()const;
+    PredictionSettings readPredictionSettings() const;
     void prepareLearningRollback(const std::string& expected);
     LearningSnapshot modifyLearning(const std::string& expected,const std::function<void(LearningData&)>& action,const LearningWriteGate* gate=nullptr);
     LearningSnapshot forgetLearning(const std::string& expected,const std::string& key,const std::string& word,

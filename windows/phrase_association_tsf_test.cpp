@@ -54,7 +54,7 @@ struct WindowsPersonalTestAccess {
  static bool pending(TextService* s){return static_cast<bool>(s->predictionRequest);}
  static void tick(TextService* s){
      if(!pending(s))return;
-     s->predictionRequest->due=0;
+     s->predictionRequest->due = {};
      SendMessageW(s->predictionWindow,WM_TIMER,PredictionTimer,0);
  }
  static void expire(TextService* s){s->predictionRequest->expires=0;tick(s);}
