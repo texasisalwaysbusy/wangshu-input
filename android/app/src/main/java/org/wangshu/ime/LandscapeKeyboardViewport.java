@@ -5,6 +5,7 @@ import android.content.res.Configuration;
 import android.graphics.Insets;
 import android.os.Build;
 import android.view.View;
+import android.view.ViewTreeObserver;
 import android.view.WindowInsets;
 import android.widget.FrameLayout;
 import android.widget.ScrollView;
@@ -20,6 +21,8 @@ final class LandscapeKeyboardViewport extends FrameLayout {
     private View voiceLayer;
     private int voiceContentHeight;
     private ReviewPosition review;
+    private ViewTreeObserver visibilityTree;
+    private final ViewTreeObserver.OnGlobalLayoutListener retryVisibility = this::retryReview;
 
     LandscapeKeyboardViewport(Context context) {
         super(context);
@@ -55,64 +58,108 @@ final class LandscapeKeyboardViewport extends FrameLayout {
     // only the scroll position and weak handles to the current layout.
     private static final class ReviewPosition {
         final long revision;
-        WeakReference<View> panel;
-        WeakReference<View> actions;
+        final WeakReference<View> panel;
+        final WeakReference<View> actions;
         int returnY = -1;
-        int placedY = -1;
+        int placedY;
         boolean userScrolled;
 
-        ReviewPosition(long revision) {
+        ReviewPosition(View panel, View actions, long revision, int y, ReviewPosition previous) {
+            this.panel = new WeakReference<>(panel);
+            this.actions = new WeakReference<>(actions);
             this.revision = revision;
+            placedY = y;
+            if (previous != null) {
+                boolean moved = previous.userScrolled || previous.placedY != y;
+                if (!moved) returnY = previous.returnY;
+                userScrolled = moved && revision == previous.revision;
+            }
         }
     }
 
     void revealVoiceReview(View panel, View actions, long revision) {
         if (!usesCompactLayout(getResources().getConfiguration())) return;
-        if (review == null || review.revision != revision) {
-            ReviewPosition next = new ReviewPosition(revision);
-            if (review != null && !review.userScrolled && keyboard.getScrollY() == review.placedY)
-                next.returnY = review.returnY;
-            review = next;
+        waitForVisibility(false);
+        review = new ReviewPosition(panel, actions, revision, keyboard.getScrollY(), review);
+        requestLayout();
+    }
+
+    // An invisible child can become visible without another layout. Only
+    // watch while waiting, and unhook from the same tree on replacement.
+    private void waitForVisibility(boolean wait) {
+        if (wait && visibilityTree == null) {
+            visibilityTree = getViewTreeObserver();
+            visibilityTree.addOnGlobalLayoutListener(retryVisibility);
+        } else if (!wait && visibilityTree != null) {
+            if (visibilityTree.isAlive()) visibilityTree.removeOnGlobalLayoutListener(retryVisibility);
+            visibilityTree = null;
         }
-        review.panel = new WeakReference<>(panel);
-        review.actions = new WeakReference<>(actions);
+    }
+
+    private void retryReview() {
+        if (visibilityTree != null && review != null) positionReview(review, keyboard.getScrollY());
+    }
+
+    @Override protected void onVisibilityChanged(View changedView, int visibility) {
+        super.onVisibilityChanged(changedView, visibility);
+        if (visibility == VISIBLE) retryReview();
+    }
+
+    @Override protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        if (visibility == VISIBLE) retryReview();
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        waitForVisibility(false);
+        super.onDetachedFromWindow();
     }
 
     @Override protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+        ReviewPosition request = review;
         int previousY = keyboard.getScrollY();
         super.onLayout(changed, left, top, right, bottom);
-        if (review == null) return;
+        if (request != null && request == review) positionReview(request, previousY);
+    }
+
+    private void positionReview(ReviewPosition request, int previousY) {
         if (!usesCompactLayout(getResources().getConfiguration())) {
+            waitForVisibility(false);
             review = null;
             return;
         }
-
-        // ScrollView can clamp the offset during layout. Only a move before
-        // that point should keep a later rebuild from revealing this draft.
-        if (review.placedY >= 0 && previousY != review.placedY) review.userScrolled = true;
         View rows = keyboard.getChildAt(0);
-        View panel = review.panel.get();
-        View actions = review.actions.get();
+        View panel = request.panel.get();
+        View actions = request.actions.get();
+        int height = keyboard.getHeight() - keyboard.getPaddingTop() - keyboard.getPaddingBottom();
+        int y = keyboard.getScrollY();
+        // The only expected scroll during layout is a clamp to the new
+        // extent of the single, margin-free child. Respect any other move.
+        int limit = rows == null ? 0 : Math.max(0, rows.getHeight() - height);
+        if (previousY != request.placedY || y != Math.min(previousY, limit)) request.userScrolled = true;
         if (voiceLayer != null || rows == null || panel == null || actions == null
                 || panel.getParent() != rows || actions.getParent() != panel
-                || panel.getVisibility() != VISIBLE || actions.getVisibility() != VISIBLE) {
-            if (!review.userScrolled && review.returnY >= 0) keyboard.scrollTo(0, review.returnY);
+                || panel.getVisibility() == GONE || actions.getVisibility() == GONE) {
+            waitForVisibility(false);
             review = null;
+            if (!request.userScrolled && request.returnY >= 0) keyboard.scrollTo(0, request.returnY);
             return;
         }
 
-        int height = keyboard.getHeight() - keyboard.getPaddingTop() - keyboard.getPaddingBottom();
-        if (review.userScrolled || height <= 0 || actions.getHeight() <= 0) return;
-        int y = keyboard.getScrollY();
-        if (review.returnY < 0) review.returnY = y;
+        request.placedY = y;
+        boolean hidden = isAttachedToWindow() && (getWindowVisibility() != VISIBLE || !actions.isShown());
+        waitForVisibility(hidden && !request.userScrolled);
+        if (hidden || request.userScrolled || height <= 0 || actions.getHeight() <= 0) return;
+        if (request.returnY < 0) request.returnY = y;
         int start = rows.getTop() + panel.getTop() - keyboard.getPaddingTop();
         int end = start + actions.getBottom();
         // Prefer the controls, then as much transcript as fits. If the
         // whole panel fits, move just enough to bring both edges in view.
         int target = Math.max(end - height, Math.min(y, start));
         if (height < actions.getHeight()) target = end - (height + actions.getHeight()) / 2;
+        // Scrolling can synchronously retire or replace the active review.
+        request.placedY = target;
         if (target != y) keyboard.scrollTo(0, target);
-        review.placedY = keyboard.getScrollY();
     }
 
     static boolean usesCompactLayout(Configuration configuration) {

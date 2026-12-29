@@ -21,6 +21,14 @@ parent is shorter than the row, only the available part can be shown. Check
 the bottom keys, regular portrait, same-draft rebuilds, dismissal, stale or
 hidden panels, manually changed scroll and a reopened draft separately.
 
+An additional 84 checks inject a limited set of visibility transitions,
+manual movements and one-shot reentrant callbacks during layout. Another
+52 scenarios restore visibility via notifications without a second layout
+and check that no synthetic global listener is retained. These injected
+callbacks test defensive behavior. They do not establish that the service
+has such listeners or that an Android host delivers these events in this
+order.
+
 The JVM checks do not measure Android fonts, dispatch touches, exercise focus
 or observe an actual application's text area. `LandscapeViewportChecks` also
 covers the review with native Android views when separately run on an

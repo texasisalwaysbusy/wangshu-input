@@ -234,6 +234,278 @@ public final class VoiceReviewLayoutChecks extends Context {
         reveal(stable, false);
     }
 
+    // All positions are synthetic. "Injected" cases install a one-shot
+    // listener to stress timing. No such listener is required in the IME.
+    private enum Race {
+        RETIRED_BEFORE_LAYOUT, ZERO_THEN_ROOM, HIDDEN_THEN_REBUILT,
+        MANUAL_THEN_REBUILT, REPLACEMENT_AUTO_RETURN, REPLACEMENT_MANUAL_RETURN,
+        OVERLAY_REPLACES_DRAFT, GONE_RETIRED, ORDINARY_PORTRAIT,
+        INVISIBLE_SURFACE, INVISIBLE_VIEWPORT, INVISIBLE_SCROLL, INVISIBLE_ROWS,
+        INVISIBLE_PANEL, INVISIBLE_ACTIONS, HIDDEN_WINDOW,
+        MANUAL_BEFORE_PLACEMENT, MANUAL_DURING_LAYOUT,
+        REBUILD_DURING_LAYOUT, REPLACE_DURING_RETURN, RETIRE_DURING_REVEAL
+    }
+
+    private void startRace(float scale, boolean candidate) {
+        Build.VERSION.SDK_INT = 36;
+        density = scale;
+        config.orientation = 2;
+        config.screenHeightDp = 240;
+        heightPixels = dp(240);
+        composing = candidate;
+        reviewCanInsert = !candidate;
+        titleDp = 20;
+        create();
+        keyboard = (ScrollView) root.getParent();
+        WindowInsets bars = new WindowInsets();
+        bars.top = bars.bottom = dp(24);
+        landscapeViewport.onApplyWindowInsets(bars);
+        rebuild();
+        layout();
+        if (keyboard.getScrollY() != 0 || keyboard.maxScroll() <= 0)
+            throw new AssertionError("invalid initial geometry");
+    }
+
+    private void openDraft() {
+        voiceReview = "synthetic";
+        voiceReviewRevision++;
+        rebuild();
+    }
+    private void closeDraft() {
+        voiceReview = null;
+        rebuild();
+    }
+    private boolean entireDraft() {
+        if (voiceReviewPanel == null || voiceReviewPanel.getParent() != root
+                || voiceReviewPanel.getVisibility() != View.VISIBLE) return false;
+        int start = root.getTop() + voiceReviewPanel.getTop();
+        int size = voiceReviewPanel.getHeight();
+        return size == dp(55) + rowSize() && visible(start, start + size) == size;
+    }
+
+    private boolean exercise(Race race) {
+        if (race == Race.ORDINARY_PORTRAIT) {
+            config.orientation = 1;
+            config.screenHeightDp = 800;
+            spec = View.MeasureSpec.makeMeasureSpec(dp(120), View.MeasureSpec.AT_MOST);
+        }
+        openDraft();
+        switch (race) {
+            case RETIRED_BEFORE_LAYOUT:
+                current = false;
+                rebuild();
+                layout();
+                return voiceReviewPanel == null && keyboard.getScrollY() == 0;
+            case ZERO_THEN_ROOM:
+                spec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.AT_MOST);
+                layout();
+                if (keyboard.getHeight() != 0 || keyboard.getScrollY() != 0) return false;
+                spec = 0;
+                layout();
+                return entireDraft();
+            case HIDDEN_THEN_REBUILT:
+                layout();
+                keyboard.scrollTo(0, 0);
+                voiceReviewPanel.setVisibility(View.GONE);
+                layout();
+                rebuild();
+                layout();
+                return entireDraft();
+            case MANUAL_THEN_REBUILT:
+                layout();
+                keyboard.scrollTo(0, 0);
+                rebuild();
+                layout();
+                return keyboard.getScrollY() == 0;
+            case REPLACEMENT_AUTO_RETURN:
+                layout();
+                openDraft();
+                layout();
+                if (!entireDraft()) return false;
+                closeDraft();
+                layout();
+                return keyboard.getScrollY() == 0;
+            case REPLACEMENT_MANUAL_RETURN:
+                layout();
+                keyboard.scrollTo(0, keyboard.maxScroll());
+                openDraft();
+                layout();
+                if (!entireDraft()) return false;
+                closeDraft();
+                layout();
+                return keyboard.getScrollY() == keyboard.maxScroll();
+            case OVERLAY_REPLACES_DRAFT:
+                layout();
+                root.removeAllViews();
+                landscapeViewport.setVoiceLayer(new View(this));
+                layout();
+                if (keyboard.getVisibility() != View.GONE) return false;
+                openDraft();
+                layout();
+                return entireDraft();
+            case GONE_RETIRED:
+                voiceReviewPanel.setVisibility(View.GONE);
+                layout();
+                voiceReviewPanel.setVisibility(View.VISIBLE);
+                layout();
+                return keyboard.getScrollY() == 0;
+            case ORDINARY_PORTRAIT:
+                layout();
+                return keyboard.getScrollY() == 0;
+            case INVISIBLE_SURFACE:
+            case INVISIBLE_VIEWPORT:
+            case INVISIBLE_SCROLL:
+            case INVISIBLE_ROWS:
+            case INVISIBLE_PANEL:
+            case INVISIBLE_ACTIONS:
+            case HIDDEN_WINDOW:
+                View temporarilyHidden = race == Race.INVISIBLE_SURFACE ? inputSurface
+                        : race == Race.INVISIBLE_VIEWPORT ? landscapeViewport
+                        : race == Race.INVISIBLE_SCROLL ? keyboard
+                        : race == Race.INVISIBLE_ROWS ? root
+                        : race == Race.INVISIBLE_PANEL ? voiceReviewPanel
+                        : race == Race.INVISIBLE_ACTIONS ? voiceReviewPanel.getChildAt(1) : null;
+                if (temporarilyHidden != null) temporarilyHidden.setVisibility(View.INVISIBLE);
+                else windowVisibility = View.GONE;
+                layout();
+                int hiddenPosition = keyboard.getScrollY();
+                if (temporarilyHidden != null) temporarilyHidden.setVisibility(View.VISIBLE);
+                else windowVisibility = View.VISIBLE;
+                layout();
+                return hiddenPosition == 0 && entireDraft();
+            case MANUAL_BEFORE_PLACEMENT:
+                int wanted = keyboard.maxScroll();
+                keyboard.scrollTo(0, wanted);
+                layout();
+                return keyboard.getScrollY() == wanted;
+            case MANUAL_DURING_LAYOUT:
+                keyboard.afterSettle = () -> keyboard.scrollTo(0, keyboard.maxScroll());
+                layout();
+                return keyboard.afterSettle == null && keyboard.getScrollY() == keyboard.maxScroll();
+            case REBUILD_DURING_LAYOUT:
+                keyboard.afterSettle = this::openDraft;
+                layout();
+                layout();
+                return voiceReviewRevision == 2 && entireDraft();
+            case REPLACE_DURING_RETURN:
+                layout();
+                closeDraft();
+                keyboard.onMoved = this::openDraft;
+                layout();
+                layout();
+                return voiceReviewRevision == 2 && entireDraft();
+            case RETIRE_DURING_REVEAL:
+                keyboard.onMoved = () -> {
+                    closeDraft();
+                    layout();
+                };
+                layout();
+                layout();
+                return keyboard.onMoved == null && voiceReviewPanel == null && keyboard.getScrollY() == 0;
+            default: throw new AssertionError(race);
+        }
+    }
+
+    private static boolean runRaceChecks() {
+        int failed = 0, count = 0;
+        for (Race race : Race.values()) {
+            int bad = 0;
+            for (float density : new float[]{1, 2.625f})
+            for (boolean candidate : new boolean[]{true, false}) {
+                ++count;
+                VoiceReviewLayoutChecks checks = new VoiceReviewLayoutChecks();
+                checks.startRace(density, candidate);
+                try {
+                    if (!checks.exercise(race)) ++bad;
+                } catch (RuntimeException error) {
+                    if (bad == 0) System.out.println("THREW " + race + " " +
+                            error.getClass().getSimpleName() + " at " + error.getStackTrace()[0]);
+                    ++bad;
+                }
+            }
+            failed += bad;
+            System.out.println("RACE " + race + " count=4 failed=" + bad);
+        }
+        System.out.println("EVENTS cases=" + count + " failed=" + failed);
+        return count == 84 && failed == 0;
+    }
+
+    // Recover visibility through callbacks only, without another layout.
+    private enum Wake {
+        SURFACE, VIEWPORT, SCROLL, ROWS, PANEL, ACTIONS, WINDOW, TWO_LAYERS,
+        USER_SCROLL, CANCEL, DETACH, SUPERSEDE, ORDINARY_PORTRAIT
+    }
+
+    private boolean wake(Wake signal) {
+        openDraft();
+        View hidden = switch (signal) {
+            case SURFACE, TWO_LAYERS -> inputSurface;
+            case VIEWPORT -> landscapeViewport;
+            case SCROLL -> keyboard;
+            case ROWS -> root;
+            case ACTIONS -> voiceReviewPanel.getChildAt(1);
+            case WINDOW -> null;
+            default -> voiceReviewPanel;
+        };
+        if (hidden != null) hidden.setVisibility(View.INVISIBLE);
+        if (signal == Wake.WINDOW || signal == Wake.TWO_LAYERS) windowVisibility = View.GONE;
+        layout();
+        layout();
+        if (observer.count() > 1) return false;
+        int initial = keyboard.getScrollY();
+        if (signal == Wake.DETACH) {
+            landscapeViewport.onDetachedFromWindow();
+            attached = false;
+            observer.dispatchOnGlobalLayout();
+            return initial == 0 && keyboard.getScrollY() == 0;
+        }
+        if (signal == Wake.CANCEL || signal == Wake.SUPERSEDE) {
+            if (signal == Wake.CANCEL) voiceReviewPanel.setVisibility(View.GONE);
+            else closeDraft();
+            observer.dispatchOnGlobalLayout();
+            return initial == 0 && keyboard.getScrollY() == 0;
+        }
+        if (signal == Wake.WINDOW || signal == Wake.TWO_LAYERS) {
+            windowVisibility = View.VISIBLE;
+            landscapeViewport.onWindowVisibilityChanged(View.VISIBLE);
+            if (signal == Wake.TWO_LAYERS && keyboard.getScrollY() != 0) return false;
+        }
+        if (signal == Wake.USER_SCROLL) keyboard.scrollTo(0, keyboard.maxScroll());
+        if (signal == Wake.ORDINARY_PORTRAIT) {
+            config.orientation = 1;
+            config.screenHeightDp = 800;
+        }
+        if (hidden != null) {
+            hidden.setVisibility(View.VISIBLE);
+            if (hidden == inputSurface || hidden == landscapeViewport)
+                landscapeViewport.onVisibilityChanged(hidden, View.VISIBLE);
+            else observer.dispatchOnGlobalLayout();
+        }
+        if (initial != 0) return false;
+        if (signal == Wake.USER_SCROLL) return keyboard.getScrollY() == keyboard.maxScroll();
+        if (signal == Wake.ORDINARY_PORTRAIT) return keyboard.getScrollY() == 0;
+        return entireDraft();
+    }
+
+    private static boolean runWakeChecks() {
+        int count = 0, failed = 0, leaked = 0;
+        for (Wake signal : Wake.values()) {
+            int bad = 0;
+            for (float density : new float[]{1, 2.625f})
+            for (boolean candidate : new boolean[]{true, false}) {
+                ++count;
+                VoiceReviewLayoutChecks checks = new VoiceReviewLayoutChecks();
+                checks.startRace(density, candidate);
+                if (!checks.wake(signal)) ++bad;
+                if (checks.observer.count() != 0) ++leaked;
+            }
+            failed += bad;
+            System.out.println("WAKE " + signal + " count=4 failed=" + bad);
+        }
+        System.out.println("CALLBACKS cases=" + count + " failed=" + failed + " observersLeft=" + leaked);
+        return count == 52 && failed == 0 && leaked == 0;
+    }
+
     public static void main(String[] args) {
         for (int sdk : new int[]{26, 29, 30, 34, 35, 36})
         for (float density : new float[]{1, 2.625f, 3})
@@ -255,7 +527,10 @@ public final class VoiceReviewLayoutChecks extends Context {
                           "controlsInvisible=%d reviewClipped=%d inactive=%d failedGroups=%d%n",
                 cases, compactCases, ordinary, physicallyShort, fullReview, actionOnly, pressure,
                 clear, missedActions, hiddenActions, partialReview, inactive, misses.size());
-        if (cases != 46656 || ordinary + compactCases != cases || inactive != cases || !misses.isEmpty())
+        boolean timing = runRaceChecks();
+        boolean signals = runWakeChecks();
+        if (cases != 46656 || ordinary + compactCases != cases || inactive != cases
+                || !misses.isEmpty() || !timing || !signals)
             System.exit(1);
     }
 }
