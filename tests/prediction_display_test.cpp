@@ -149,6 +149,56 @@ int main(int argc,char** argv){
                 "adjacent smart apostrophe remains an interior caret");
         std::cout << "Apostrophe parity mismatches " << apostropheMismatches << '\n';
         require(apostropheMismatches == 0, "smart and straight apostrophe parity and duplicate suppression");
+        // Interior English gaps never replace either side or publish an
+        // alternate spelling while the original word still fits.
+        auto gap = [&](const std::string& left, const std::string& right, const std::string& missing) {
+            require(engine.predict(left, right, true).empty(), "old English API remains unchanged");
+            const auto values = engine.predictForDisplay(left, right, true);
+            require(values.size() == 1 && values[0].text == missing &&
+                    values[0].annotation == "语料补全" && values[0].score > 0,
+                    "only the missing letters belong in the insertion");
+            require(engine.predictForDisplay(left + missing, right, true).empty(),
+                    "filled gap has no second insertion");
+            require(engine.predictForDisplay(left, right, true, true).empty(),
+                    "numeric panel does not repair English words");
+        };
+        gap("sil", "nce", "e");
+        gap("In sil", "nce.", "e");
+        gap("Diff", "ent ideas", "er");
+        gap("OPER", "ONS", "ATI");
+        for (const auto& pair : std::vector<std::pair<std::string, std::string>>{
+                {"sil", "ence"}, {"inf", "ation"}, {"sIl", "nce"}, {"SIL", "nce"},
+                {"sil", "nCe"}, {"https://site/sil", "nce"}, {"mail@sil", "nce"},
+                {"sil", "nce.org"}, {"sil", "nce@host"}, {"sil", "nce_x"},
+                {"sil", "nce's"}, {"co-sil", "nce"}, {"sil", "nce-thing"},
+                {"id42 sil", "nce"}, {"sil", "nce68"}, {"sil", "nce" + std::string(254, ' ')},
+                {"sil", std::string("nce\xff", 4)}, {std::string("\xffsil", 4), "nce"}})
+            require(engine.predictForDisplay(pair.first, pair.second, true).empty(),
+                    "intact, ambiguous, mixed case, unsafe or malformed context rejected");
+        for (const auto& input : {"In a ", "i think i ", "So if yo", "So if YO"}) {
+            const auto old = engine.predict(input, "", true, 4);
+            const auto all = engine.predict(input, "", true, 8);
+            const auto now = engine.predictForDisplay(input, "", true);
+            require(old.size() == 4 && now.size() == 8 &&
+                    std::equal(old.begin(), old.end(), now.begin(), equal),
+                    "English expansion keeps the original four positions and scores");
+            std::set<std::string> seen;
+            for (const auto& candidate : now) {
+                require(seen.insert(candidate.text).second, "a wider list contains no duplicate insertions");
+                require(std::any_of(all.begin(), all.end(), [&](const auto& row) {
+                        return equal(candidate, row);
+                    }) || std::any_of(old.begin(), old.end(), [&](const auto& row) {
+                        return equal(candidate, row);
+                    }), "all results come from the same production query");
+            }
+            for (const auto& right : {" more", ". next", ", later"})
+                require(same(engine.predict(input, right, true, 4),
+                             engine.predictForDisplay(input, right, true)),
+                        "wider list cannot bypass right-context filtering");
+            require(same(engine.predict(input, "", true, 4, true),
+                         engine.predictForDisplay(input, "", true, true)),
+                    "numeric English suggestions are not expanded");
+        }
         const auto oneLetter = engine.predictForDisplay("a lot o", "", true);
         require(!oneLetter.empty() && oneLetter.front().text == "f",
                 "two-word context supplies an append-only English completion");

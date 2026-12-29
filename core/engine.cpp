@@ -811,11 +811,100 @@ static std::vector<Candidate> enrichChineseExamples(
     return baseline;
 }
 
+namespace english_display {
+namespace lp = local_prediction;
+namespace cp = context_prediction;
+
+// A caret between letters usually means that the word is already there.
+// Unknown surface forms can be ordinary compounds or regular inflections.
+static bool intact(std::u16string_view word) {
+    if (cp::englishWordId(word)) return true;
+    for (size_t i = 3; i + 3 <= word.size(); ++i)
+        if (cp::englishWordId(word.substr(0, i)) && cp::englishWordId(word.substr(i)))
+            return true;
+    for (std::u16string_view tail : {u"s", u"es", u"ed", u"ing", u"er", u"est", u"ly",
+                                     u"ness", u"less", u"ful", u"ment", u"able"}) {
+        if (word.size() < tail.size() + 3 || word.substr(word.size() - tail.size()) != tail)
+            continue;
+        const auto stem = word.substr(0, word.size() - tail.size());
+        if (cp::englishWordId(stem) || cp::englishWordId(std::u16string(stem) + u'e')) return true;
+        const auto shorter = stem.substr(0, stem.size() - 1);
+        if (stem.back() == u'i' && cp::englishWordId(std::u16string(shorter) + u'y')) return true;
+        if (stem.back() == shorter.back() && cp::englishWordId(shorter)) return true;
+    }
+    return false;
+}
+
+static void fillGap(std::u16string_view line, std::u16string_view right,
+                    std::vector<Candidate>& output) {
+    if (!output.empty() || !lp::safeLine(right)) return;
+    size_t start = line.size(), end = 0;
+    while (start && lp::letter(line[start - 1])) --start;
+    while (end < right.size() && lp::letter(right[end])) ++end;
+    const auto left = line.substr(start);
+    if (left.size() < 3 || end < 2 || left.size() + end < 6 || left.size() + end >= 24 ||
+            (start && !lp::separator(line[start - 1])) ||
+            (end < right.size() && !lp::separator(right[end]) && !lp::sentencePeriod(right, end))) return;
+    const auto surface = std::u16string(left) + std::u16string(right.substr(0, end));
+    const bool upper = cp::allCaps(surface);
+    const auto key = cp::englishKey(surface);
+    if ((!upper && surface.compare(1, std::u16string::npos, key, 1) != 0) || intact(key)) return;
+    const auto prefix = std::u16string_view(key).substr(0, left.size());
+    const auto suffix = std::u16string_view(key).substr(left.size());
+    auto item = std::lower_bound(std::begin(cp::englishWords), std::end(cp::englishWords), prefix,
+        [](const cp::Word& entry, std::u16string_view needle) { return cp::text(entry.text) < needle; });
+    std::u16string missing;
+    int count = 0;
+    for (size_t scanned = 0; item != std::end(cp::englishWords); ++item) {
+        const auto word = cp::text(item->text);
+        if (!cp::startsWith(word, prefix)) break;
+        if (++scanned > 1024) return;
+        if (word.size() <= key.size() || word.size() > key.size() + 3 ||
+                word.substr(word.size() - end) != suffix) continue;
+        const auto part = word.substr(left.size(), word.size() - key.size());
+        if (!std::all_of(part.begin(), part.end(), lp::letter)) continue;
+        if (!missing.empty()) return;  // Two dictionary words fit the same gap.
+        missing = part;
+        count = item->count;
+    }
+    if (missing.empty()) return;
+    if (upper) for (auto& c : missing) c -= 32;
+    output.push_back({utf8(missing), "语料补全", count});
+}
+
+static void supplement(const Engine& engine, const std::string& before, const std::string& after,
+                       std::vector<Candidate>& output) {
+    if (output.size() == 4 && (after.empty() || after == "." || after == " ") &&
+            (output.front().annotation == "语料下一词" || output.front().annotation == "语料补全")) {
+        // A wider query can change the blend of context and lexical matches.
+        // Preserve the four original choices, their exact ranks and scores.
+        for (auto& extra : engine.predict(before, after, true, 8)) {
+            if (output.size() == 8) break;
+            if (std::none_of(output.begin(), output.end(), [&](const Candidate& row) {
+                    return row.text == extra.text;
+                })) output.push_back(std::move(extra));
+        }
+        return;
+    }
+    if (!output.empty() || before.empty() || before.size() > 131072 ||
+            after.empty() || after.size() > 1024) return;
+    const auto left = utf16(before), right = utf16(after);
+    if (right.empty() || right.size() > 256 || !lp::letter(right.front()) ||
+            utf8(left) != before || utf8(right) != after) return;
+    const auto line = lp::eligibleLine(left, {}, 4);
+    if (!line.empty()) fillGap(line, right, output);
+}
+}  // namespace english_display
+
 std::vector<Candidate> Engine::predictForDisplay(const std::string& before,const std::string& after,
                                                 bool english,bool numericPanel) const{
     constexpr size_t laneLimit=4;
     auto baseline=predict(before,after,english,laneLimit,numericPanel);
-    if (english || numericPanel) return baseline;
+    if (numericPanel) return baseline;
+    if (english) {
+        english_display::supplement(*this, before, after, baseline);
+        return baseline;
+    }
     if (baseline.empty()) {
         // Only the two bounded Chinese caret cases may supply a gap. A
         // previous refusal in any other route remains a refusal.
