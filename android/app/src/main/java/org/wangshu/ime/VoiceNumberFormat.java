@@ -239,7 +239,30 @@ final class VoiceNumberFormat {
             if (text.startsWith("很", end) || text.startsWith("非常", end) || text.startsWith("挺", end)
                     || text.startsWith("比较", end) || text.startsWith("值得", end)) return true;
         }
-        return false;
+        return topicOne(text, left, start);
+    }
+
+    // Bare 一 can introduce a topic without specifying a quantity. Require
+    // both the introducing verb and the noun, and keep explicit counts numeric.
+    private static final Pattern IDIOM = Pattern.compile(
+            "个(?:劲儿|劲地|不留神|不小心|不当心|顶俩)");
+    private static final Pattern TOPIC = Pattern.compile(
+            "(?:个[ \\t]{0,4}(?:问题|疑问|建议|意见|想法|主意|办法|道理|变化|习惯|看法|思路|念头|愿望|话题|感受|角度|故事|梦)|件[ \\t]{0,4}(?:事情|[大小好坏怪难喜幸趣乐憾急新真]?事))(?=$|[ \\t，。！？!?；;：:,.…“”‘’）呀啊吗呢吧哦么没得想要跟需来去看让能可会真就很挺])");
+    private static final Pattern INTRODUCER = Pattern.compile(
+            "(?:有|问[你您我他她]?|提[出到]?|请教|想[到起出]?|发现|听说|[遇碰]到|产生|换|商量|讨论|说|讲|聊|分享|明白|悟出|做|告诉[你您我他她]?|当成|是|带来|抱着)了?$");
+    private static final Pattern QUOTA = Pattern.compile(
+            "(?:[每各只仅限共剩缺差均总]|[合累统]计|数量|最多|最少|至少|至多|(?:^|[^能])不能|不超|需要|允许|正好|刚好|恰好|[0-9一二三四五六七八九十两][人组次个件项])[\u4e00-\u9fff \\t]{0,10}$");
+    private static final Pattern COUNT_FOLLOWS = Pattern.compile(
+            "[ \\t]{0,2}(?:就(?:够|行|可以)|即可|[以之][内上下]|为限|还是|或者|[和及与或、]?[0-9一二三四五六七八九十两][个件])");
+
+    private static boolean topicOne(String text, int left, int start) {
+        if (IDIOM.matcher(text).region(start + 1, text.length()).lookingAt()) return true;
+        Matcher noun = TOPIC.matcher(text).region(start + 1, text.length());
+        if (!noun.lookingAt()) return false;
+        int from = Math.max(0, left - 12);
+        return INTRODUCER.matcher(text).region(from, left).find()
+                && !QUOTA.matcher(text).region(from, left).find()
+                && !COUNT_FOLLOWS.matcher(text).region(noun.end(), text.length()).lookingAt();
     }
 
     private static int classifierLink(String text, int at) {

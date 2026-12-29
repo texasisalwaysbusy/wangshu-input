@@ -179,6 +179,29 @@ inline size_t classifierLink(std::wstring_view text, size_t at) {
     return at < text.size() && std::wstring_view(L"接比又").find(text[at]) != std::wstring_view::npos ? 1 : 0;
 }
 
+// Match the bounded topic and count cues from Android VoiceNumberFormat.
+inline bool topicOne(std::wstring_view text, size_t left, size_t start) {
+    static const std::wregex idiom(
+        L"个(?:劲儿|劲地|不留神|不小心|不当心|顶俩)");
+    static const std::wregex topic(
+        L"(?:个[ \\t]{0,4}(?:问题|疑问|建议|意见|想法|主意|办法|道理|变化|习惯|看法|思路|念头|愿望|话题|感受|角度|故事|梦)|件[ \\t]{0,4}(?:事情|[大小好坏怪难喜幸趣乐憾急新真]?事))(?=$|[ \\t，。！？!?；;：:,.…“”‘’）呀啊吗呢吧哦么没得想要跟需来去看让能可会真就很挺])");
+    static const std::wregex introducer(
+        L"(?:有|问[你您我他她]?|提[出到]?|请教|想[到起出]?|发现|听说|[遇碰]到|产生|换|商量|讨论|说|讲|聊|分享|明白|悟出|做|告诉[你您我他她]?|当成|是|带来|抱着)了?$");
+    static const std::wregex quota(
+        L"(?:[每各只仅限共剩缺差均总]|[合累统]计|数量|最多|最少|至少|至多|(?:^|[^能])不能|不超|需要|允许|正好|刚好|恰好|[0-9一二三四五六七八九十两][人组次个件项])[\u4e00-\u9fff \\t]{0,10}$");
+    static const std::wregex count_follows(
+        L"[ \\t]{0,2}(?:就(?:够|行|可以)|即可|[以之][内上下]|为限|还是|或者|[和及与或、]?[0-9一二三四五六七八九十两][个件])");
+    const auto at = text.begin() + start + 1;
+    constexpr auto here = std::regex_constants::match_continuous;
+    if (std::regex_search(at, text.end(), idiom, here)) return true;
+    std::match_results<std::wstring_view::const_iterator> noun;
+    if (!std::regex_search(at, text.end(), noun, topic, here)) return false;
+    const auto from = text.begin() + (left > 12 ? left - 12 : 0);
+    return std::regex_search(from, text.begin() + left, introducer)
+            && !std::regex_search(from, text.begin() + left, quota)
+            && !std::regex_search(noun[0].second, text.end(), count_follows, here);
+}
+
 // Keep lexical 一 in classifier phrases. A direction alone can also be
 // the end of a verb or location (剩下, 桌上), followed by a real count.
 inline bool lexicalOne(std::wstring_view text, size_t start) {
@@ -260,7 +283,7 @@ inline bool lexicalOne(std::wstring_view text, size_t start) {
         if (text.substr(end, 1) == L"很" || hint == L"非常" || text.substr(end, 1) == L"挺"
                 || hint == L"比较" || hint == L"值得") return true;
     }
-    return false;
+    return topicOne(text, left, start);
 }
 
 inline std::wstring numbers(const std::wstring& text) {

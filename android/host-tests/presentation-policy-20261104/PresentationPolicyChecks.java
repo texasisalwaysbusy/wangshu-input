@@ -149,6 +149,22 @@ public final class PresentationPolicyChecks {
         eq(VoiceNumberFormat.apply("这里能住十一个人。"),"这里能住11个人。","description or quantity 14");
         eq(VoiceNumberFormat.apply("剩下一个人份的材料。"),"剩下1个人份的材料。","description or quantity 15");
         eq(VoiceNumberFormat.apply("当日只收一件。"),"当日只收1件。","description or quantity 16");
+        eq(VoiceNumberFormat.apply("另有一个疑问，出发前能解决吗？"),"另有一个疑问，出发前能解决吗？","topic or count 1");
+        eq(VoiceNumberFormat.apply("我发现了一个变化。"),"我发现了一个变化。","topic or count 2");
+        eq(VoiceNumberFormat.apply("能不能换一个角度看？"),"能不能换一个角度看？","topic or count 3");
+        eq(VoiceNumberFormat.apply("她想到一个办法，但还需要一个人。"),"她想到一个办法，但还需要1个人。","topic or count 4");
+        eq(VoiceNumberFormat.apply("能不能商量一件事？"),"能不能商量一件事？","topic or count 5");
+        eq(VoiceNumberFormat.apply("他一个劲儿地摆手。"),"他一个劲儿地摆手。","topic or count 6");
+        eq(VoiceNumberFormat.apply("她一个不小心弄洒了水。"),"她一个不小心弄洒了水。","topic or count 7");
+        eq(VoiceNumberFormat.apply("我有\t一个 问题啊。"),"我有\t一个 问题啊。","topic or count 8");
+        eq(VoiceNumberFormat.apply("我有一个建议，限领一件外套。"),"我有一个建议，限领1件外套。","topic or count 9");
+        eq(VoiceNumberFormat.apply("他们总计提出了一个问题和两条建议。"),"他们总计提出了1个问题和两条建议。","topic or count 10");
+        eq(VoiceNumberFormat.apply("提一个问题就够了。"),"提1个问题就够了。","topic or count 11");
+        eq(VoiceNumberFormat.apply("我有一个问题清单。"),"我有1个问题清单。","topic or count 12");
+        eq(VoiceNumberFormat.apply("我打算问十一个问题。"),"我打算问11个问题。","topic or count 13");
+        eq(VoiceNumberFormat.apply("你有一个问题还是两个问题？"),"你有1个问题还是2个问题？","topic or count 14");
+        eq(VoiceNumberFormat.apply("能不能只问一个问题？"),"能不能只问1个问题？","topic or count 15");
+        eq(VoiceNumberFormat.apply("不能多问一个问题。"),"不能多问1个问题。","topic or count 16");
         String ambiguous="一点点，下午三点五分，一百二个，一万二个，二〇二三年二月二十九日，编号为零九号，型号A三米，001个";
         eq(VoiceNumberFormat.apply(ambiguous),ambiguous,"preserve time, shorthand, invalid dates and ambiguous identifiers");
         eq(VoiceNumberFormat.apply("他说等一等。已经看过了吗？"),"他说等一等。已经看过了吗？",
