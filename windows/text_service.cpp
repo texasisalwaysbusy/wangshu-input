@@ -316,6 +316,9 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         // leaves both ends, all visible text and the caret unchanged.
         wangshu::voice_position::Range interior;
         size_t interiorOffset=0;
+        // A loading or read-only interval can replace text while leaving
+        // the same document, visible bytes and final selection in place.
+        unsigned long long statusAtInsert=0;
         bool awaitingOwnEnd=false;
         bool requestConfirmed=false;
     };
@@ -1231,6 +1234,10 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             if (service->batchDelete &&
                 !service->batchSnapshotCurrent(*service->batchDelete))
                 service->clearBatchDelete();
+            // The posted message can outlive its receipt. Drop only a stale
+            // one, outside the status callback that invalidated it.
+            if (service->voiceUndo && service->voiceUndo->statusAtInsert != service->batchStatusRevision)
+                service->clearVoiceUndo();
             service->update();
             return 0;
         }
@@ -2611,7 +2618,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             wangshu::clipboard_edit::Edit reverse{bound->caret,actual.caret,L"",*bound};
             voiceUndo=std::make_unique<VoiceUndo>(VoiceUndo{
                 std::move(owner),std::move(actual),std::move(reverse),expires,
-                std::move(interior),offset});
+                std::move(interior),offset,batchStatusRevision});
             ++voiceUndoGeneration;
         }catch(...){}
         return confirmed;
@@ -2620,7 +2627,8 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         try{
             auto undo=std::move(voiceUndo);
             clearVoiceUndo();
-            if(!undo||context!=undo->owner.get()||GetTickCount64()>undo->expires)return;
+            if (!undo || context != undo->owner.get() || GetTickCount64() >= undo->expires ||
+                undo->statusAtInsert != batchStatusRevision) return;
             const auto stamp=revision, epoch=focusEpoch, edit=hostEditRevision;
             const auto notifications=backspaceEditRevision;
             const auto generation=voiceGeneration, ticket=voiceUndoGeneration;
@@ -4332,7 +4340,7 @@ public:
         // Invalidate outstanding key claims even when the host switches
         // back to writable before dispatch. A new physical key can retry.
         ++backspaceEditRevision;
-        if (batchDelete && popup) PostMessageW(popup, HostEditMessage, 0, 0);
+        if ((batchDelete || voiceUndo) && popup) PostMessageW(popup, HostEditMessage, 0, 0);
         return S_OK;
     }
 

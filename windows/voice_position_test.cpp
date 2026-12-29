@@ -968,6 +968,10 @@ struct WindowsPersonalTestAccess {
         service->startClipboard(context);
     }
     static HWND popup(TextService* service) { return service->popup; }
+    static void refreshHostEdit(TextService* service) {
+        expect(service->popup != nullptr);
+        TextService::WindowProc(service->popup, HostEditMessage, 0, 0);
+    }
     static void mouse(HWND window, UINT message, int y=56) {
         TextService::WindowProc(window,message,0,MAKELPARAM(20,y));
     }
@@ -2102,7 +2106,122 @@ static int transactionChecks() {
     return failures || objectCount ? 1 : 0;
 }
 
+// A status pulse is visible even when the final text, caret and status match.
+// The old shortcut must not erase a silent same-position replacement.
+static int speechStatusChecks() {
+    int total = 0, errors = 0;
+    for (const std::string trigger : {"enter", "click", "deferred"}) {
+        for (const std::string phase : {"ready", "claimed", "inquired-again", "grant"}) {
+            for (const std::string event : {"normal", "foreign", "read-only", "loading", "unchanged"}) {
+                ++total;
+                bool ok = false;
+                std::cout << "UNDO_STATUS trigger=" << trigger << " phase=" << phase << " event=" << event;
+                try {
+                    Fixture f;
+                    auto* c = f.c;
+                    c->supportsEditSink = c->supportsStatus = true;
+                    f.s->OnSetFocus(TRUE);
+                    expect(c->statusSink && c->editSink);
+                    auto& doc = c->doc;
+                    f.stage();
+                    if (trigger == "enter") expect(f.enter());
+                    else {
+                        c->deferred = trigger == "deferred";
+                        expect(TextServiceTestAccess::click(f.s, c, "speech"));
+                        if (c->deferred) {
+                            c->deferred = false;
+                            expect(c->queued.size() == 1);
+                            c->writeClient = 203;
+                            const auto results = c->flush();
+                            c->writeClient.reset();
+                            expect(results.size() == 1 && results.front() == S_OK);
+                        }
+                    }
+                    expect(doc.value == L"beforespeechafter" && doc.cursor == 12 &&
+                           doc.textWrites == 1 && TextServiceTestAccess::canUndoSpeech(f.s));
+                    const bool allow = event == "normal" || event == "foreign";
+                    bool fired = false;
+                    auto pulse = [&] {
+                        fired = true;
+                        if (event == "normal") return;
+                        auto* target = event == "foreign" ? new Context : nullptr;
+                        c->documentStatus.dwDynamicFlags = event == "loading" ? TS_SD_LOADING : TS_SD_READONLY;
+                        c->signalStatus(target);
+                        if (!allow && event != "unchanged") {
+                            doc.value.erase(6, 6);
+                            doc.value.insert(6, L"speech");
+                        }
+                        c->documentStatus.dwDynamicFlags = 0;
+                        c->signalStatus(target);
+                        if (target) target->Release();
+                    };
+                    if (phase == "ready") pulse();
+                    const bool claimed = claimUndo(f, 131);
+                    if (phase == "claimed" || phase == "inquired-again") pulse();
+                    const bool repeated = phase != "inquired-again" || claimUndo(f, 131);
+                    if (phase == "grant") c->beforeWriteSession = pulse;
+                    const bool taken = claimed && dispatchUndo(f, c, 131);
+                    c->beforeWriteSession = {};
+                    const bool intact = doc.value == (allow ? L"beforeafter" : L"beforespeechafter") &&
+                        doc.cursor == (allow ? 6 : 12) && doc.selectionEnd < 0 &&
+                        doc.textAttempts == 1 + allow && doc.textWrites == doc.textAttempts;
+                    const bool expired = !TextServiceTestAccess::canUndoSpeech(f.s);
+                    BOOL eaten = FALSE;
+                    f.s->OnKeyUp(c, 'Z', 131, &eaten);
+                    const auto saved = doc.value;
+                    const auto position = doc.cursor;
+                    const bool retry = TextServiceTestAccess::stageVoice(f.s, c, "retry") && f.enter() &&
+                        claimUndo(f, 132) && dispatchUndo(f, c, 132) &&
+                        doc.value == saved && doc.cursor == position;
+                    ok = fired && repeated && (claimed || (!allow && phase == "ready")) &&
+                        taken == claimed && intact && expired && retry &&
+                        c->statusDeliveries == (event == "normal" ? 0 : 2);
+                    std::cout << " claimed=" << claimed << " taken=" << taken << " intact=" << intact
+                              << " retired=" << expired << " fresh=" << retry;
+                } catch (const std::exception& error) {
+                    std::cout << " fixture=" << error.what();
+                }
+                if (!ok) ++errors;
+                std::cout << " ok=" << ok << std::endl;
+            }
+        }
+    }
+    for (const std::string when : {"before-key", "after-claim", "after-replace"}) {
+        ++total;
+        bool ok = false;
+        try {
+            Fixture f;
+            f.c->supportsEditSink = f.c->supportsStatus = true;
+            f.s->OnSetFocus(TRUE);
+            f.stage();
+            expect(f.enter() && TextServiceTestAccess::canUndoSpeech(f.s));
+            if (when == "after-claim") expect(claimUndo(f, 133));
+            f.c->documentStatus.dwDynamicFlags = TS_SD_READONLY;
+            f.c->signalStatus();
+            f.c->documentStatus.dwDynamicFlags = 0;
+            f.c->signalStatus();
+            if (when == "after-replace") {
+                expect(TextServiceTestAccess::stageVoice(f.s, f.c, "fresh") && f.enter());
+                expect(TextServiceTestAccess::canUndoSpeech(f.s));
+            }
+            WindowsPersonalTestAccess::refreshHostEdit(f.s);
+            if (when == "before-key") expect(!claimUndo(f, 133));
+            if (when == "after-claim") expect(dispatchUndo(f, f.c, 133));
+            if (when == "after-replace") expect(claimUndo(f, 134) && dispatchUndo(f, f.c, 134));
+            const auto& doc = f.c->doc;
+            ok = !TextServiceTestAccess::canUndoSpeech(f.s) && doc.value == L"beforespeechafter" &&
+                doc.cursor == 12 && doc.selectionEnd < 0 && doc.textWrites == (when == "after-replace" ? 3 : 1);
+        } catch (const std::exception&) {}
+        std::cout << "UNDO_REFRESH when=" << when << " ok=" << ok << std::endl;
+        if (!ok) ++errors;
+    }
+    std::cout << "UNDO_STATUS_TOTAL cases=" << total << " failures=" << errors
+              << " objects=" << objectCount << std::endl;
+    return errors || total != 63 || objectCount ? 1 : 0;
+}
+
 int main(int argc,char** argv){
+ if (argc == 3 && std::string(argv[2]) == "undo-status") return speechStatusChecks();
  // Exercise formatter persistence and the undo contract without the helper
  // process, pointer suites, clipboard, or a real TSF context.
  if (argc == 3 && (std::string(argv[2]) == "format" || std::string(argv[2]) == "undo")) {
