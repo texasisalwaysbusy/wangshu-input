@@ -97,6 +97,16 @@ public final class MobilePresentationChecks {
     boolean privateInput(){return privateField;}
     int inputSession;long emojiViewGeneration;Object inputOwner=new Object();Runnable onConnection,onCancel,onHold;
     final PreeditSelection preeditSelection = new PreeditSelection();
+    // This fixture exercises the production boundKeyAction branch. The
+    // actual position reads, release and expiry run in ChromeChecks.
+    final class CursorWatch {
+        int draftSession=-1, disposals;
+        String draft="";
+        boolean holding(){return draftSession==inputSession&&!draft.isEmpty();}
+        void hold(String value){draftSession=inputSession;draft=value;}
+        void discardDraft(){draft="";draftSession=-1;disposals++;}
+    }
+    final CursorWatch cursorWatch=new CursorWatch();
     int cancelCount,holdCount;
     Object getCurrentInputConnection(){
         Object value=inputOwner;
@@ -136,6 +146,30 @@ public final class MobilePresentationChecks {
     boolean shown=true;
     boolean isInputViewShown(){return shown;}
     void setToolIcon(ImageButton b,ToolbarIcon.Kind icon){b.icon=icon;}
+    private static void draftBindingChecks() {
+        for(String event:new String[]{"owner","metadata","duringCleanup","newSurface","newSession","live"}){
+            MobilePresentationChecks f=new MobilePresentationChecks();
+            int[] attempts={0};
+            f.cursorWatch.hold("q");
+            Button key=f.button("confirm",()->attempts[0]++);
+            switch(event){
+                case "owner" -> f.inputOwner=new Object();
+                case "metadata" -> f.editor.fieldId++;
+                case "duringCleanup" -> f.onHold=()->f.inputOwner=new Object();
+                case "newSurface" -> {f.emojiViewGeneration++;f.cursorWatch.hold("r");}
+                case "newSession" -> {f.inputSession++;f.cursorWatch.hold("r");}
+            }
+            key.press();
+            boolean current=event.equals("live");
+            boolean renewed=event.startsWith("new");
+            boolean discarded=!current&&!renewed;
+            check(attempts[0]==(current?1:0),"draft key action attempts "+event);
+            check(f.cursorWatch.disposals==(discarded?1:0),"draft invalidated exactly once "+event);
+            check(f.cursorWatch.holding()!=discarded&&
+                    f.cursorWatch.draft.equals(renewed?"r":current?"q":""),"only own draft retired "+event);
+        }
+    }
+
     private static void staleKeys() {
         for(int path=0;path<3;path++) for(int condition=0;condition<14;condition++){
             final int c=condition;
@@ -320,6 +354,7 @@ public final class MobilePresentationChecks {
     }
     public static void main(String[] args){
         staleKeys();
+        test("field change retires own draft without triggering the old button",MobilePresentationChecks::draftBindingChecks);
         test("candidate strip: literal text, real space binding, indices and accessibility",()->candidateChecks(false));
         test("expanded grid: literal text, real space binding, indices and paging",()->candidateChecks(true));
         test("explicit alternatives, return and stale view guards",MobilePresentationChecks::alternativeControls);

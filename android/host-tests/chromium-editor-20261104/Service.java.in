@@ -44,6 +44,18 @@ final class WangshuIme extends BaseService {
  String voiceReview;int reviewSession=-1;InputConnection reviewConnection;
  int positionSession=-1;
  private final CursorWatch cursorWatch = new CursorWatch();
+ long heldTicket(){return cursorWatch.draftTicket;}
+ String heldKey(){return cursorWatch.holding()?cursorWatch.draft:"";}
+ boolean insertHeld(long ticket){return cursorWatch.submit(ticket,this::insertEditorText);}
+ void cancelHeld(){cursorWatch.discardDraft();}
+ Runnable boundDraft(){
+  long ticket=heldTicket();
+  return boundKeyAction(()->{
+   if(ticket!=heldTicket()||pendingCommitInFlight||inputEntryInFlight||candidateChoiceInFlight)return;
+   pendingCommitInFlight=true;
+   try{insertHeld(ticket);}finally{pendingCommitInFlight=false;}
+  });
+ }
  int hiddenPositionSession = -1;
  String typingConnectionId;
  String getPackageName(){return "org.wangshu.ime";}

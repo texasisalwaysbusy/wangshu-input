@@ -2574,6 +2574,81 @@ public final class ChromeChecks {
    }
   }
  }
+    static boolean requirePosition;
+    static int opaqueCases;
+
+    // Count attempted edits even when the host rejects them. All other
+    // connection methods and the delivery sequence below stay the same.
+    static final class DeliveryEditor extends PanelEditor {
+        int editorActions, keys, receipts, windows;
+        @Override public boolean performEditorAction(int action) {editorActions++;return false;}
+        @Override public boolean sendKeyEvent(android.view.KeyEvent event) {keys++;return false;}
+        @Override public ExtractedText getExtractedText(ExtractedTextRequest request,int flags) {
+            ExtractedText x=super.getExtractedText(request,flags);
+            if(x!=null)receipts++;
+            return x;
+        }
+        @Override public SurroundingText getSurroundingText(int a,int b,int flags) {
+            windows++;
+            return super.getSurroundingText(a,b,flags);
+        }
+        int attempts() {
+            return commits+positions+deletes+pointDeletes+finishes+compositions+editorActions+keys;
+        }
+        boolean untouched() {
+            return attempts()==0 && text.equals("abcdefZ") && start==6 && end==6;
+        }
+    }
+
+    // The legacy fixture supplies neither an opening endpoint nor a readback.
+    // Preserve its direct-write expectation by default. The explicit policy
+    // mode instead checks the complete no-write boundary and draft retirement.
+    static boolean opaqueFixture(boolean hidden,String signal) {
+        return android.os.Build.VERSION.SDK_INT==26 && hidden
+                && (signal.equals("none") || signal.equals("next"));
+    }
+
+    static boolean traceOpaque(String kind,String signal,String value,DeliveryEditor e,WangshuIme ime) {
+        ++opaqueCases;
+        int calls=e.attempts();
+        boolean currentText=e.text.equals("abcdefZ");
+        boolean held=ime.heldKey().equals("x");
+        boolean pinyin=ime.buffer.toString().equals("ni");
+        String retired="NOT_RUN";
+        boolean passed;
+        if (requirePosition) {
+            String expectedDraft=kind.equals("direct")?"x":"";
+            String expectedPreedit=kind.equals("candidate")||kind.equals("raw")?"ni":"";
+            boolean preserved=e.untouched() && e.extractions>0 && e.receipts==0 && e.windows==0
+                    && ime.heldKey().equals(expectedDraft) && ime.buffer.toString().equals(expectedPreedit);
+            long ticket=ime.heldTicket();
+            if(kind.equals("direct") && signal.equals("none"))ime.cancelHeld();
+            ime.onWindowHidden();
+            ime.keyHandler.tick();
+            boolean replayed=ime.insertHeld(ticket);
+            boolean cleared=ime.heldKey().isEmpty() && ime.buffer.length()==0 && !replayed && e.untouched();
+            retired=cleared?"PASS":"FAIL";
+            passed=preserved && cleared;
+        } else {
+            passed=e.commits==1 && e.text.equals("abcdef"+value+"Z");
+        }
+        System.out.println("OBS_BOUND mode="+(requirePosition?"require-position":"legacy")
+                +" api=26 kind="+kind+" signal="+signal
+                +" expected="+(requirePosition?"no-write-retire":"one-write")
+                +" attempts="+calls+" afterAttempts="+e.attempts()+" commits="+e.commits
+                +" selections="+e.positions+" deletes="+e.deletes+" pointDeletes="+e.pointDeletes
+                +" compositions="+e.compositions+" finishes="+e.finishes+" actions="+e.editorActions
+                +" keys="+e.keys+" receipts="+e.receipts+" windows="+e.windows
+                +" textUnchanged="+currentText+" draftHeld="+held+" preeditHeld="+pinyin
+                +" retired="+retired+" result="+(passed?"PASS":"FAIL"));
+        return passed;
+    }
+
+    static boolean onlyPreeditNotice(String kind,boolean hidden,String signal) {
+        return android.os.Build.VERSION.SDK_INT==26 && hidden && signal.equals("duplicate")
+                && (kind.equals("candidate") || kind.equals("raw"));
+    }
+
     static void compositionDeliveryChecks() {
         int savedApi = android.os.Build.VERSION.SDK_INT;
         try {
@@ -2583,8 +2658,12 @@ public final class ChromeChecks {
                     for (boolean hidden : new boolean[]{false, true}) {
                         for (String signal : new String[]{"none", "span", "reversed", "left", "right", "anchor",
                                 "unknown", "cleared", "next", "duplicate"}) {
+                            String label=requirePosition && opaqueFixture(hidden,signal)
+                                    ? "require-position no-write-retire "
+                                    : requirePosition && onlyPreeditNotice(kind,hidden,signal)
+                                    ? "require-position notice-only " : "compositionDelivery ";
                             check(compositionDelivery(kind, hidden, signal),
-                                    "compositionDelivery " + api + "/" + kind + "/" + hidden + "/" + signal);
+                                    label + api + "/" + kind + "/" + hidden + "/" + signal);
                         }
                     }
                 }
@@ -2609,7 +2688,7 @@ public final class ChromeChecks {
     }
 
     static boolean compositionDelivery(String kind, boolean hidden, String signal) {
-        PanelEditor e = new PanelEditor();
+        DeliveryEditor e = new DeliveryEditor();
         e.omit = hidden;
         WangshuIme ime = new WangshuIme(e);
         boolean next = signal.equals("next");
@@ -2648,6 +2727,21 @@ public final class ChromeChecks {
             }
         }
         input.run();
+        if (opaqueFixture(hidden,signal)) {
+            boolean result=traceOpaque(kind,signal,value,e,ime);
+            if (requirePosition) return result;
+        }
+        if (requirePosition && onlyPreeditNotice(kind,hidden,signal)) {
+            // The one stationary callback was delivered before confirmation.
+            // There is still no synchronous location for a candidate or raw write.
+            boolean pending=e.untouched()&&e.extractions>0&&e.receipts==0&&e.windows==0
+                    &&ime.buffer.toString().equals("ni")&&ime.heldKey().isEmpty();
+            ime.onWindowHidden();
+            boolean retired=ime.buffer.length()==0&&ime.heldKey().isEmpty()&&e.untouched();
+            System.out.println("OBS_PREEDIT kind="+kind+" signal="+signal+" attempts="+e.attempts()
+                    +" receipts="+e.receipts+" windows="+e.windows+" pending="+pending+" retired="+retired);
+            return pending&&retired;
+        }
         boolean withheld = hidden && (kind.equals("candidate") || kind.equals("raw"))
                 && signal.equals("cleared");
         if (ordinary && !withheld) {
@@ -3278,6 +3372,756 @@ public final class ChromeChecks {
     ime.type("z");
     check(stopped&&e.commits==3&&e.text.equals("abyzfxZ"),"discard superseded insertion path after stationary notice");
  }
+ // Feed the real service an opaque host and then allow only numeric
+ // selection receipts. An editor ignoring hints may return a long sequence.
+ // Neither composing nor candidate lookup should duplicate that content.
+ static final class PositionFallbackChecks {
+    static final class Field extends PanelEditor {
+        int reads, windows;
+        boolean available = true, primary;
+        Runnable beforeWindow, beforeReply;
+        String malformed = "";
+
+        public boolean requestCursorUpdates(int mode, int filter) { return false; }
+
+        public SurroundingText getSurroundingText(int a,int b,int flags) {
+            if (a!=0 || b!=0 || flags!=0) throw new AssertionError("unexpected window");
+            ++windows;
+            if (beforeWindow!=null) {
+                Runnable action=beforeWindow;
+                beforeWindow=null;
+                action.run();
+            }
+            return primary ? super.getSurroundingText(0,0,0) : null;
+        }
+
+        public ExtractedText getExtractedText(ExtractedTextRequest request,int flags) {
+            if (request.hintMaxChars!=2) return null; // no whole-document snapshot
+            if (request.hintMaxLines!=1 || flags!=0) throw new AssertionError("unexpected position request");
+            ++reads;
+            ExtractedText x=new ExtractedText();
+            x.text=new CharSequence() {
+                public int length(){return 2048;}
+                public char charAt(int offset){throw new AssertionError("text read");}
+                public CharSequence subSequence(int start,int end){throw new AssertionError("text copied");}
+                public String toString(){throw new AssertionError("text retained");}
+            };
+            x.startOffset=1;
+            x.partialStartOffset=-1;
+            x.selectionStart=start-1;
+            x.selectionEnd=end-1;
+            switch(malformed) {
+                case "partial" -> x.partialStartOffset=0;
+                case "offset" -> x.startOffset=-1;
+                case "overflow" -> x.startOffset=Integer.MAX_VALUE;
+                case "negative" -> x.selectionStart=-1;
+                case "outside" -> x.selectionEnd=2049;
+                case "absent" -> x.text=null;
+                case "error" -> throw new UnsupportedOperationException();
+            }
+            if(beforeReply!=null) {
+                Runnable action=beforeReply;
+                beforeReply=null;
+                action.run();
+            }
+            return available?x:null;
+        }
+    }
+
+    static void open(WangshuIme ime) {
+        ime.onStartInput(ime.testInfo,false);
+        ime.onStartInputView(ime.testInfo,false);
+        for (Runnable r : new java.util.ArrayList<>(ime.keyHandler.posts)) {
+            ime.keyHandler.posts.remove(r);
+            r.run();
+        }
+    }
+
+    static void paired(int sdk,String kind,int a,int b,boolean moved) {
+        Field e=new Field();
+        e.start=a;
+        e.end=b;
+        WangshuIme ime=new WangshuIme(e);
+        if (kind.equals("enter") || kind.equals("hardEnter"))
+            ime.testInfo.inputType|=android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE;
+        open(ime);
+        if (kind.equals("candidate") || kind.equals("raw")) ime.type("ni");
+        Runnable send=sendAction(ime,kind);
+        if (moved) ime.connectionHook=()->e.start=e.end=1;
+        send.run();
+        String expected=moved?"abcdefZ":(a==b?"abcdef":"ab")+guardedText(kind)+(a==b?"Z":"fZ");
+        check(e.commits==(moved?0:1) && e.text.equals(expected) && e.reads==2 && e.deletes==0
+                && ime.heldKey().isEmpty(),
+                "position receipt "+sdk+"/"+kind+"/"+a+"/"+b+"/"+moved+" commits="+e.commits+" reads="+e.reads);
+    }
+
+    static void limited(String event) {
+        Field e=new Field();
+        WangshuIme ime=new WangshuIme(e);
+        switch(event) {
+            case "private" -> ime.testInfo.imeOptions=EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+            case "password" -> ime.testInfo.inputType=129;
+            case "mask" -> e.beforeWindow=()->ime.testInfo.imeOptions=EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+            case "switch" -> e.beforeWindow=()->ime.connection=new Field();
+            case "hidden" -> e.beforeWindow=ime::onWindowHidden;
+            case "compose" -> e.beforeWindow=()->ime.onUpdateSelection(6,6,6,6,2,5);
+            case "primary" -> e.primary=true;
+        }
+        open(ime);
+        check(e.reads==0 && ime.heldKey().isEmpty(),"position privacy "+event);
+    }
+
+    static void failClosed(String event) {
+        Field e=new Field();
+        WangshuIme ime=new WangshuIme(e);
+        open(ime);
+        Field other=new Field();
+        switch(event) {
+            case "private" -> e.beforeReply=()->ime.testInfo.imeOptions=EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+            case "switch" -> e.beforeReply=()->ime.connection=other;
+            case "hidden" -> e.beforeReply=ime::onWindowHidden;
+            case "compose" -> e.beforeReply=()->ime.onUpdateSelection(6,6,6,6,2,5);
+            case "move" -> e.beforeReply=()->ime.onUpdateSelection(6,6,2,5,-1,-1);
+            case "nested" -> e.beforeReply=()->ime.type("b");
+            default -> e.malformed=event;
+        }
+        ime.english=true;
+        ime.type("x");
+        boolean nested=event.equals("nested");
+        check(e.reads==2 && e.commits==(nested?1:0) && e.text.equals(nested?"abcdefxZ":"abcdefZ")
+                && other.commits==0 && e.deletes==0,"position reentry "+event);
+    }
+
+    static void staleAction(String event) {
+        Field e=new Field(), other=new Field();
+        e.available=false;
+        WangshuIme ime=new WangshuIme(e);
+        open(ime);
+        ime.english=true;
+        ime.type("a");
+        Runnable old=ime.boundDraft();
+        e.available=true;
+        switch(event) {
+            case "connection" -> {
+                ime.connection=other;
+                old.run();
+                ime.connection=e;
+            }
+            case "field" -> {
+                ime.testInfo.fieldId++;
+                old.run();
+                ime.testInfo.fieldId--;
+            }
+            case "type" -> {
+                ime.testInfo.inputType=129;
+                old.run();
+                ime.testInfo.inputType=1;
+            }
+            case "notice" -> {
+                ime.connection=other;
+                ime.onUpdateSelection(6,6,6,6,-1,-1);
+                ime.connection=e;
+            }
+            case "composition" -> {
+                ime.onUpdateSelection(6,6,6,6,1,5);
+                ime.onUpdateSelection(6,6,6,6,-1,-1);
+            }
+            case "generation" -> ime.type("b");
+            case "renew" -> {
+                Runnable elapsed=ime.keyHandler.pending.get(0);
+                ime.type("b");
+                ime.confirmSpace();
+                ime.typePunctuation(',');
+                elapsed.run();
+            }
+            case "reentry" -> e.beforeReply=()->ime.onStartInput(ime.testInfo,true);
+            case "afterPress" -> e.beforeReply=()->ime.onUpdateSelection(6,6,6,6,-1,-1);
+            case "knownCaret" -> { e.start=e.end=3; ime.onUpdateSelection(6,6,3,3,-1,-1); }
+        }
+        old.run();
+        boolean sent=event.equals("knownCaret");
+        boolean renewal=event.equals("generation") || event.equals("renew");
+        boolean interrupted=event.equals("afterPress");
+        String renewedText=event.equals("renew")?"ab ,":"ab";
+        boolean retained=(renewal?renewedText:interrupted?"a":"").equals(ime.heldKey());
+        boolean safe=e.commits==(sent?1:0) && e.text.equals(sent?"abcadefZ":"abcdefZ")
+                && e.deletes==0 && other.commits==0 && other.deletes==0;
+        if(renewal || interrupted)ime.boundDraft().run();
+        int writes=sent || renewal || interrupted ?1:0;
+        check(safe && retained && e.commits==writes && other.commits==0
+                && ime.heldKey().isEmpty() && (!renewal || e.text.equals("abcdef"+renewedText+"Z")),
+                "draft bound action "+event+" retained="+retained+" safe="+safe+" writes="+e.commits);
+    }
+
+    static void blindStart(int sdk,String kind,boolean moved,boolean restarted) {
+        Field e=new Field();
+        e.available=false;
+        WangshuIme ime=new WangshuIme(e);
+        if(restarted){
+            ime.onUpdateSelection(6,6,6,6,1,4);
+            ime.onFinishInput();
+            ime.onStartInput(new EditorInfo(),false);
+        }
+        if(kind.equals("candidate") || kind.equals("raw")) ime.type("ni");
+        Runnable press=sendAction(ime,kind);
+        if(moved) ime.connectionHook=()->{e.start=2;e.end=5;};
+        press.run();
+        String kept=switch(kind){
+            case "text","hard","key","number" -> guardedText(kind);
+            default -> "";
+        };
+        check(e.commits==0 && e.deletes==0 && e.text.equals("abcdefZ") && ime.heldKey().equals(kept),
+                "opaque startup "+sdk+"/"+kind+"/"+moved+"/"+restarted
+                +" commits="+e.commits+" held="+ime.heldKey().length());
+    }
+
+    static void held(String event) {
+        Field e=new Field(), other=new Field();
+        e.available=false;
+        WangshuIme ime=new WangshuIme(e);
+        open(ime);
+        ime.english=true;
+        ime.type("x");
+        long stale=ime.heldTicket();
+        ime.type("y");
+        long ticket=ime.heldTicket();
+        boolean staged=e.commits==0 && "xy".equals(ime.heldKey()) && e.reads==1
+                && !ime.insertHeld(stale) && ticket!=stale;
+        e.available=true;
+        switch(event) {
+            case "blind" -> e.available=false;
+            case "range" -> e.end=2;
+            case "caretdrift" -> e.beforeReply=()->e.start=e.end=3;
+            case "switch" -> e.beforeReply=()->ime.connection=other;
+            case "swapBack" -> {
+                ime.connection=other;
+                ime.onViewClicked(false);
+                ime.connection=e;
+            }
+            case "lost" -> e.beforeReply=()->e.beforeReply=()->e.available=false;
+            case "hide" -> ime.onWindowHidden();
+            case "orientation" -> {
+                ime.onFinishInputView(false);
+                ime.onStartInputView(ime.testInfo,true);
+            }
+            case "viewRestart" -> ime.onStartInputView(ime.testInfo,true);
+            case "sameWindow" -> {
+                ime.testInfo.fieldId++;
+                ime.onViewClicked(false);
+                ime.testInfo.fieldId--;
+            }
+            case "rebind" -> {
+                ime.connection=other;
+                ime.onStartInputView(ime.testInfo,false);
+                ime.connection=e;
+            }
+            case "focus" -> ime.onViewClicked(true);
+            case "cancel" -> ime.cancelHeld();
+            case "expiry" -> ime.keyHandler.tick();
+            case "delete" -> ime.captureKey(3).run();
+            case "limit" -> ime.type("12345678901234567890123456");
+            case "private" -> ime.testInfo.imeOptions=EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+            case "secret" -> e.beforeReply=()->ime.testInfo.inputType=129;
+            case "primary" -> e.primary=true;
+            case "sourceChanged" -> {
+                e.primary=true;
+                e.beforeWindow=()->e.beforeWindow=()->e.primary=false;
+            }
+            case "declined" -> e.rejectCommit=true;
+            case "nested" -> e.beforeReply=()->{
+                if(ime.insertHeld(ticket))throw new AssertionError("nested dispatch");
+            };
+            case "inflight" -> e.commitHook=()->{
+                if(ime.insertHeld(ticket)) throw new AssertionError("duplicate");
+            };
+        }
+        boolean dispatched=ime.insertHeld(ticket);
+        boolean good=event.equals("send") || event.equals("primary")
+                || event.equals("nested") || event.equals("inflight");
+        boolean pending=event.equals("blind") || event.equals("caretdrift") || event.equals("range")
+                || event.equals("lost") || event.equals("sourceChanged");
+        String remain=pending?"xy":event.equals("limit")?"xy1234567890123456789012":"";
+        boolean once=!good || !ime.insertHeld(ticket);
+        check(staged && once && dispatched==good && e.commits==(good || event.equals("declined") ? 1:0)
+                && e.text.equals(good?"abcdefxyZ":"abcdefZ") && other.commits==0 && e.deletes==0
+                && remain.equals(ime.heldKey()) && (!event.equals("send") || e.reads==3),
+                "held direct "+event+" staged="+staged+" sent="+dispatched+" calls="+e.commits
+                +" reads="+e.reads+" pending="+ime.heldKey().length());
+    }
+
+    // A valid opening can be withdrawn just before the first confirmation.
+    // Exercise another real gesture, including a separately released Enter.
+    static void retryAfterLoss(int api,boolean primary,String kind,String event) {
+        Field a=new Field();
+        a.primary=primary;
+        a.available=!primary;
+        WangshuIme h=new WangshuIme(a);
+        if(kind.equals("enter")||kind.equals("hardEnter"))
+            h.testInfo.inputType|=android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE;
+        open(h);
+        boolean preedit=kind.equals("candidate")||kind.equals("raw");
+        if(preedit)h.type("ni");
+        Runnable first=sendAction(h,kind);
+        a.primary=a.available=false;
+        first.run();
+        boolean clean=a.commits==0&&a.deletes==0&&a.text.equals("abcdefZ");
+        if(kind.equals("hardEnter")) {
+            // The key fixture sends DOWN only. Release the sequence through
+            // the same tracker as onKeyUp before simulating another DOWN.
+            clean &= h.hardwareEnterSequences.release(1,android.view.KeyEvent.KEYCODE_ENTER,0);
+        }
+        boolean readable=!event.startsWith("lost");
+        a.primary=readable && (event.equals("alternate")?api>=31&&!primary:primary);
+        a.available=readable&&!a.primary;
+        if(event.equals("reported")){
+            a.start=a.end=2;
+            h.onUpdateSelection(6,6,2,2,-1,-1);
+        }
+        if(preedit&&h.buffer.length()==0)h.type("ni");
+        Runnable next=event.equals("lostSameControl")?first:sendAction(h,kind);
+        int before=a.reads+a.windows;
+        h.connectionHook=()->{
+            switch(event){
+                case "lostRange","range","lostSameControl" -> {a.start=2;a.end=5;}
+                case "reverse" -> {a.start=5;a.end=2;}
+                case "caret" -> a.start=a.end=2;
+                case "notice" -> {a.start=2;a.end=5;h.onUpdateSelection(6,6,2,5,-1,-1);}
+            }
+        };
+        next.run();
+        boolean send=event.equals("same")||event.equals("reported")||event.equals("alternate");
+        String text=guardedText(kind);
+        String target=!send?"abcdefZ":event.equals("reported")?"ab"+text+"cdefZ":"abcdef"+text+"Z";
+        check(clean&&a.commits==(send?1:0)&&a.deletes==0&&a.text.equals(target)
+                &&(!send||a.reads+a.windows>=before+2),
+                "withdrawal "+api+"/"+(primary?"window":"extract")+"/"+kind+"/"+event
+                +" clean="+clean+" probes="+(a.reads+a.windows-before)+" attempts="+a.commits);
+    }
+
+    static void retryBoundary(String event) {
+        Field a=new Field(),other=new Field();
+        WangshuIme h=new WangshuIme(a);
+        open(h);
+        h.english=true;
+        a.available=false;
+        h.type("x");
+        boolean clean=a.commits==0&&a.deletes==0&&a.text.equals("abcdefZ");
+        a.available=true;
+        Runnable retry=h.captureKey(0);
+        int w=a.windows,r=a.reads;
+        boolean before=event.startsWith("before");
+        switch(event){
+            case "beforeOwner" -> h.connection=other;
+            case "beforeField" -> ++h.testInfo.fieldId;
+            case "beforePrivate" -> h.testInfo.imeOptions|=EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+            case "beforePassword" -> h.testInfo.inputType=129;
+            case "beforeHidden" -> h.visible=false;
+            case "windowPrivate" -> a.beforeWindow=()->h.testInfo.imeOptions|=EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+            case "windowOwner" -> a.beforeWindow=()->h.connection=other;
+            case "readPrivate" -> a.beforeReply=()->h.testInfo.imeOptions|=EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+            case "readOwner" -> a.beforeReply=()->h.connection=other;
+            case "readHidden" -> a.beforeReply=h::onWindowHidden;
+            case "readMove" -> a.beforeReply=()->{a.start=2;a.end=5;};
+            case "readComposition" -> a.beforeReply=()->h.onUpdateSelection(6,6,6,6,3,5);
+            case "readReentry" -> a.beforeReply=()->h.type("q");
+            case "readAbsent" -> a.beforeReply=()->a.available=false;
+            case "secondOwner" -> a.beforeReply=()->a.beforeReply=()->h.connection=other;
+            case "secondField" -> a.beforeReply=()->a.beforeReply=()->++h.testInfo.fieldId;
+            case "secondNotice" -> a.beforeReply=()->a.beforeReply=()->h.onUpdateSelection(6,6,2,5,-1,-1);
+            case "secondRenew" -> a.beforeReply=()->a.beforeReply=()->h.onStartInput(h.testInfo,true);
+            case "malformed" -> a.malformed="overflow";
+            case "refusal" -> a.rejectCommit=true;
+            case "uncertain" -> a.throwCommit=true;
+            default -> throw new AssertionError(event);
+        }
+        try { retry.run(); } catch(RuntimeException e) { if(!event.equals("uncertain"))throw e; }
+        int calls=a.commits;
+        boolean accepted=event.equals("readReentry")||event.equals("uncertain");
+        boolean attempted=accepted||event.equals("refusal");
+        int windows=a.windows-w,reads=a.reads-r;
+        boolean ok=clean&&calls==(attempted?1:0)&&a.deletes==0&&other.deletes==0
+                &&other.commits==0&&a.text.equals(accepted?"abcdefaZ":"abcdefZ");
+        if(before)ok &= windows==0&&reads==0;
+        if(event.startsWith("window"))ok &= windows==1&&reads==0;
+        if(event.equals("readPrivate")||event.equals("readOwner"))ok &= windows==1&&reads==1;
+        if(event.startsWith("second"))ok &= windows==1&&reads==2;
+        if(attempted||before||event.endsWith("Owner")||event.endsWith("Private"))ok &= h.heldKey().isEmpty();
+        if(before) {
+            h.connection=a;
+            h.visible=true;
+            if(event.equals("beforeField"))--h.testInfo.fieldId;
+            h.testInfo.imeOptions=0;
+            if(event.equals("beforePassword")) {
+                h.testInfo.inputType=android.text.InputType.TYPE_CLASS_TEXT;
+                open(h);
+            }
+            h.english=true;
+            h.captureKey(0).run();
+            ok &= a.commits==1&&a.text.equals("abcdefaZ")&&other.commits==0;
+        }
+        check(ok,"withdrawal-boundary "+event+" probes="+windows+","+reads+" calls="+calls
+                +" final="+a.commits+" other="+other.commits+" held="+h.heldKey().length());
+    }
+
+    static void retryCases(){
+        for(int api:new int[]{26,36})for(boolean primary:new boolean[]{false,true}) {
+            if(api<31&&primary)continue;
+            android.os.Build.VERSION.SDK_INT=api;
+            for(String kind:guardedKinds) {
+                for(String event:new String[]{"lost","lostRange","range","reverse","caret","same","reported","notice"})
+                    retryAfterLoss(api,primary,kind,event);
+                if(api>=31)retryAfterLoss(api,primary,kind,"alternate");
+                if(kind.equals("key"))retryAfterLoss(api,primary,kind,"lostSameControl");
+            }
+        }
+        for(String event:new String[]{"beforeOwner","beforeField","beforePrivate","beforePassword","beforeHidden",
+                "windowPrivate","windowOwner","readPrivate","readOwner","readHidden","readMove","readComposition",
+                "readReentry","readAbsent","secondOwner","secondField","secondNotice","secondRenew","malformed",
+                "refusal","uncertain"}) retryBoundary(event);
+    }
+
+    // Distinguish a normal uninterrupted field, a revoked receipt and an
+    // explicitly reviewed draft. No store or user editor participates.
+    static void afterFirst(int api,boolean primary,String mode,String event){
+        Field a=new Field();
+        boolean draft=mode.equals("draft");
+        boolean retry=mode.equals("recovered")||mode.equals("recoveredDraft")||mode.equals("stream");
+        a.primary=!draft&&primary;
+        a.available=!draft&&!primary;
+        WangshuIme h=new WangshuIme(a);
+        open(h);
+        h.english=true;
+        if(retry){
+            a.primary=a.available=false;
+            h.type("x");
+        }
+        boolean staged=true;
+        if(draft||mode.equals("recoveredDraft")){
+            h.type("x");
+            staged=h.heldKey().equals("x")&&a.commits==0;
+        }
+        a.primary=primary;
+        a.available=!primary;
+        if(mode.equals("stream")){
+            a.commitHook=()->{
+                if(!event.equals("same")){
+                    a.start=2;a.end=5;
+                    if(event.equals("blind"))a.primary=a.available=false;
+                }
+            };
+            h.type("xyz");
+            boolean still=event.equals("same");
+            boolean ok=a.commits==(still?3:1)&&a.deletes==0&&a.text.equals(still?"abcdefxyzZ":"abcdefxZ");
+            check(ok,"follow "+api+"/"+(primary?"window":"extract")+"/"+mode+"/"+event
+                    +" calls="+a.commits+" held="+h.heldKey().length());
+            return;
+        }
+        if(draft||mode.equals("recoveredDraft"))h.boundDraft().run();
+        else h.type("x");
+        boolean clean=staged&&a.commits==1&&a.text.equals("abcdefxZ")&&h.heldKey().isEmpty();
+        if(event.equals("priorTap")){
+            a.start=a.end=3;
+            h.onUpdateSelection(7,7,3,3,-1,-1);
+        }
+        if(event.equals("priorRange")){
+            a.start=2;a.end=5;
+            h.onUpdateSelection(7,7,2,5,-1,-1);
+        }
+        if(event.equals("echoBlind"))h.onUpdateSelection(6,6,7,7,-1,-1);
+        Runnable next=h.captureKey(0);
+        int before=a.windows+a.reads;
+        boolean[] fired={false};
+        h.connectionHook=()->{
+            fired[0]=true;
+            if(event.equals("same")||event.startsWith("prior"))return;
+            if(event.equals("drift")||event.equals("noticeTap"))a.start=a.end=3;
+            else {a.start=2;a.end=5;}
+            if(event.equals("blind")||event.equals("echoBlind"))a.primary=a.available=false;
+            if(event.equals("noticeTap")||event.equals("noticeRange"))
+                h.onUpdateSelection(7,7,a.start,a.end,-1,-1);
+        };
+        next.run();
+        boolean ordinary=mode.equals("ordinary");
+        boolean send=event.equals("same")||event.equals("priorTap")||(ordinary&&event.equals("priorRange"));
+        String target=!send?"abcdefxZ":event.equals("priorTap")?"abcadefxZ":
+                event.equals("priorRange")?"abafxZ":"abcdefxaZ";
+        boolean safe=clean&&fired[0]&&a.commits==(send?2:1)&&a.deletes==0&&a.text.equals(target);
+        check(safe,"follow "+api+"/"+(primary?"window":"extract")+"/"+mode+"/"+event
+                +" clean="+clean+" hook="+fired[0]+" probes="+(a.reads+a.windows-before)
+                +" calls="+a.commits+" replaced="+a.text.equals("abafxZ")+" held="+h.heldKey().length());
+    }
+    static void afterFirstCases(){
+        for(int api:new int[]{26,36})for(boolean primary:new boolean[]{false,true}){
+            if(api<31&&primary)continue;
+            android.os.Build.VERSION.SDK_INT=api;
+            for(String mode:new String[]{"ordinary","recovered","draft","recoveredDraft"})
+                for(String event:new String[]{"same","priorTap","priorRange","noticeTap","noticeRange",
+                        "drift","range","blind","echoBlind"})afterFirst(api,primary,mode,event);
+            for(String event:new String[]{"same","range","blind"})afterFirst(api,primary,"stream",event);
+        }
+    }
+
+    // The raw spelling is one multi-character write. A second independent
+    // press has its own receipt even when the host never emits an update.
+    static void twoActions(int api,boolean primary,String kind) {
+        Field a=new Field();
+        a.primary=primary;
+        a.available=!primary;
+        WangshuIme h=new WangshuIme(a);
+        open(h);
+        if(!kind.equals("text"))h.type("ni");
+        int w=a.windows,r=a.reads;
+        sendAction(h,kind).run();
+        String first="abcdef"+guardedText(kind);
+        boolean initial=a.commits==1&&a.text.equals(first+"Z")&&a.deletes==0
+                &&a.windows-w==(primary?1:0)&&a.reads-r==(primary?0:1);
+        sendAction(h,"text").run();
+        check(initial&&a.commits==2&&a.text.equals(first+"xZ")&&a.deletes==0
+                &&a.windows-w==(primary?2:0)&&a.reads-r==(primary?0:2),
+                "two-actions "+api+"/"+(primary?"window":"extract")+"/"+kind
+                +" opening="+w+","+r+" total="+a.windows+","+a.reads+" attempts="+a.commits);
+    }
+
+    // One punctuation press may dispatch an accepted candidate and a suffix.
+    // Simulate an editor change between those two writes, without a notice.
+    static void queuedSuffix(int api,boolean primary,String event) {
+        Field a=new Field(),b=new Field();
+        a.primary=primary;
+        a.available=!primary;
+        WangshuIme h=new WangshuIme(a);
+        open(h);
+        h.type("ni");
+        int w=a.windows,r=a.reads;
+        boolean[] fired={false};
+        a.commitHook=()->{
+            fired[0]=true;
+            switch(event) {
+                case "owner" -> h.connection=b;
+                case "range","blind" -> {
+                    a.start=2;
+                    a.end=5;
+                    if(event.equals("blind"))a.primary=a.available=false;
+                }
+                case "caret" -> a.start=a.end=2;
+            }
+        };
+        h.typePunctuation(',');
+        boolean complete=event.equals("same");
+        check(fired[0]&&a.commits==(complete?2:1)&&a.deletes==0
+                &&a.text.equals(complete?"abcdef你，Z":"abcdef你Z")&&b.commits==0&&b.deletes==0
+                &&b.text.equals("abcdefZ")&&h.heldKey().isEmpty()
+                &&(!complete||(a.windows-w==(primary?2:0)&&a.reads-r==(primary?0:2))),
+                "one-action-suffix "+api+"/"+(primary?"window":"extract")+"/"+event
+                +" probes="+(a.windows-w)+","+(a.reads-r)+" attempts="+a.commits+" other="+b.commits);
+    }
+
+    static void queueCases() {
+        for(int api:new int[]{26,31,32,33,36})for(boolean primary:new boolean[]{false,true}) {
+            if(primary?api<31:api!=26&&api!=36)continue;
+            android.os.Build.VERSION.SDK_INT=api;
+            for(String kind:new String[]{"text","candidate","raw"})twoActions(api,primary,kind);
+            for(String event:new String[]{"same","owner","range","blind","caret"})
+                queuedSuffix(api,primary,event);
+        }
+    }
+
+    static void initiallyOpaque(int api,String kind,String event) {
+        Field a=new Field();
+        a.available=false;
+        WangshuIme h=new WangshuIme(a);
+        if(kind.equals("enter")||kind.equals("hardEnter"))
+            h.testInfo.inputType|=android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE;
+        open(h);
+        h.onUpdateSelection(6,6,6,6,-1,-1);
+        if(!event.equals("oneReceipt"))h.onUpdateSelection(6,6,6,6,-1,-1);
+        boolean raw=kind.equals("candidate")||kind.equals("raw");
+        if(raw)h.type("ni");
+        Runnable action=sendAction(h,kind);
+        a.available=event.startsWith("restored")||event.equals("oneReceipt");
+        int w=a.windows,r=a.reads;
+        boolean[] fired={false};
+        h.connectionHook=()->{
+            fired[0]=true;
+            if(event.endsWith("Range")){
+                a.start=2;a.end=5;
+                if(event.equals("reportedRange"))h.onUpdateSelection(6,6,2,5,-1,-1);
+            }
+            if(event.endsWith("Reverse")){a.start=5;a.end=2;}
+            if(event.endsWith("Drift"))a.start=a.end=3;
+        };
+        action.run();
+        int first=a.commits,probes=a.windows-w+a.reads-r;
+        String text=guardedText(kind);
+        boolean direct=kind.equals("text")||kind.equals("key")||kind.equals("number")||kind.equals("hard");
+        boolean send=event.equals("restoredStill")||event.equals("oneReceipt");
+        boolean ok=fired[0]&&a.commits==(send?1:0)&&a.text.equals(send?"abcdef"+text+"Z":"abcdefZ")
+                &&a.deletes==0&&(!send||probes>=2);
+        boolean kept=!direct||h.heldKey().equals(text);
+        if(event.equals("lostStill") && first==0){
+            // Independent human confirmation after the two position reads
+            // become available. Never replay an action on its own.
+            ok &= kept&&(!raw||h.buffer.toString().equals("ni"));
+            a.available=true;
+            if(direct)h.boundDraft().run();
+            else {
+                if(kind.equals("hardEnter"))
+                    ok &= h.hardwareEnterSequences.release(1,android.view.KeyEvent.KEYCODE_ENTER,0);
+                sendAction(h,kind).run();
+            }
+            ok &= a.commits==1&&a.deletes==0&&a.text.equals("abcdef"+text+"Z")&&h.heldKey().isEmpty();
+        }
+        check(ok,"opaque-first "+api+"/"+kind+"/"+event+" attempts="+first+" final="+a.commits
+                +" probes="+probes+" held="+(direct&&kept)+" fired="+fired[0]
+                +" replaced="+a.text.equals("ab"+text+"fZ"));
+    }
+    static void initiallyOpaqueCases(){
+        for(int api:new int[]{26,36}){
+            android.os.Build.VERSION.SDK_INT=api;
+            for(String kind:guardedKinds)
+                for(String event:new String[]{"lostStill","lostRange","lostDrift","reportedRange",
+                        "restoredStill","restoredRange","restoredReverse","restoredDrift","oneReceipt"})
+                    initiallyOpaque(api,kind,event);
+        }
+    }
+
+    static final class OpeningProbe extends PanelEditor {
+        int requests,windows;
+        boolean enabled,unavailable;
+        Runnable afterFirst;
+        OpeningProbe(){omit=true;}
+        @Override public boolean requestCursorUpdates(int mode,int filter) {
+            ++requests;
+            return enabled;
+        }
+        @Override public android.view.inputmethod.SurroundingText getSurroundingText(int a,int b,int flags) {
+            if(a!=0||b!=0||flags!=0)throw new AssertionError("nonzero context");
+            ++windows;
+            if(unavailable)return null;
+            android.view.inputmethod.SurroundingText answer=super.getSurroundingText(a,b,flags);
+            if(afterFirst!=null) {
+                Runnable r=afterFirst;
+                afterFirst=null;
+                r.run();
+            }
+            return answer;
+        }
+    }
+
+    static void anchoredRange(boolean reverse,String kind,String event) {
+        OpeningProbe a=new OpeningProbe(),other=new OpeningProbe();
+        WangshuIme h=new WangshuIme(a);
+        EditorInfo info=h.testInfo;
+        info.initialSelStart=info.initialSelEnd=0;
+        h.onStartInput(info,false);
+        a.enabled=true;
+        a.requests=0;
+        int left=reverse?5:2,right=reverse?2:5;
+        a.start=left;a.end=right;
+        reopen(h,"hide",info);
+        if(a.requests!=1)throw new AssertionError("anchor subscription");
+        if(!event.equals("noAnchor"))h.preeditSelection.writeAnchor(left,right);
+        if(kind.equals("candidate")||kind.equals("raw"))h.type("ni");
+        Runnable press=sendAction(h,kind);
+        int reads=a.windows;
+        h.connectionHook=()->{
+            h.onUpdateSelection(left,right,left,right,-1,-1);
+            switch(event){
+                case "wrongRange" -> {a.start=1;a.end=4;}
+                case "swapped" -> {a.start=right;a.end=left;}
+                case "missing" -> a.unavailable=true;
+                case "between" -> a.afterFirst=()->{a.start=1;a.end=4;};
+                case "switch" -> a.afterFirst=()->h.connection=other;
+                case "private" -> a.afterFirst=()->h.testInfo.imeOptions=EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+            }
+        };
+        press.run();
+        boolean accept=event.equals("stationary");
+        int probes=a.windows-reads;
+        check(a.commits==(accept?1:0)&&a.deletes==0&&other.commits==0&&other.deletes==0
+                &&a.text.equals(accept?"ab"+guardedText(kind)+"fZ":"abcdefZ")
+                &&(!accept||probes==2)&&(!event.equals("switch")&&!event.equals("private")||probes==1),
+                "reopened-proof "+reverse+"/"+kind+"/"+event+" reads="+probes+" attempts="+a.commits);
+    }
+
+    static void openingProofCases(){
+        android.os.Build.VERSION.SDK_INT=36;
+        for(boolean reverse:new boolean[]{false,true})
+            for(String kind:guardedKinds)
+                for(String event:new String[]{"stationary","wrongRange","swapped","missing","between","switch","private","noAnchor"})
+                    anchoredRange(reverse,kind,event);
+    }
+
+    static void recoveryChecks(){
+        int saved=android.os.Build.VERSION.SDK_INT;
+        try{
+            int before=checks;
+            retryCases();
+            afterFirstCases();
+            queueCases();
+            initiallyOpaqueCases();
+            openingProofCases();
+            if(checks-before!=849)throw new AssertionError("recovery coverage changed");
+        }finally{android.os.Build.VERSION.SDK_INT=saved;}
+    }
+
+    static void run() {
+        int saved=android.os.Build.VERSION.SDK_INT;
+        try {
+            for(int sdk:new int[]{26,31,36}) {
+                android.os.Build.VERSION.SDK_INT=sdk;
+                for(String kind:guardedKinds) for(boolean moved:new boolean[]{false,true}) {
+                    paired(sdk,kind,6,6,moved);
+                    paired(sdk,kind,2,5,moved);
+                    paired(sdk,kind,5,2,moved);
+                }
+            }
+            for(int sdk:new int[]{26,36}) {
+                android.os.Build.VERSION.SDK_INT=sdk;
+                for(String kind:guardedKinds) for(boolean moved:new boolean[]{false,true})
+                    for(boolean restart:new boolean[]{false,true}) blindStart(sdk,kind,moved,restart);
+            }
+            for (String event:new String[]{"connection","field","type","notice","composition","generation",
+                    "renew","reentry","afterPress","knownCaret"}) staleAction(event);
+            for (String event:new String[]{"private","password","mask","switch","hidden","compose","primary"})
+                limited(event);
+            for (String event:new String[]{"partial","offset","overflow","negative","outside","absent",
+                    "error","private","switch","hidden","compose","move","nested"})
+                failClosed(event);
+            for (String event:new String[]{"send","blind","range","caretdrift","switch","swapBack","lost",
+                    "hide","orientation","viewRestart","sameWindow","rebind","focus","cancel","expiry","delete","limit","private","secret","primary",
+                    "sourceChanged","declined","nested","inflight"})
+                held(event);
+
+            Field e=new Field();
+            WangshuIme ime=new WangshuIme(e);
+            open(ime);
+            ime.english=true;
+            ime.type("abcde");
+            if (requirePosition) {
+                // The fixture emits five distinct key presses. In this host
+                // only extraction is supported. Count the failed window,
+                // the opening receipt and one short receipt per write.
+                check(e.windows==1 && e.reads==6 && e.commits==5 && e.deletes==0
+                        && e.text.equals("abcdefabcdeZ"),"require-position five presses windows="+e.windows
+                        +" narrow="+e.reads+" attempts="+e.commits);
+            } else {
+                check(e.reads==2 && e.commits==5 && e.text.equals("abcdefabcdeZ"),"position no repeated polling");
+            }
+
+            e=new Field();
+            e.available=false;
+            ime=new WangshuIme(e);
+            open(ime);
+            ime.type("ni");
+            ime.confirmCandidate();
+            check(e.commits==0 && "ni".equals(ime.buffer.toString()) && ime.heldKey().isEmpty(),
+                    "position blind preserves local pinyin");
+        } finally {
+            android.os.Build.VERSION.SDK_INT=saved;
+        }
+    }
+ }
+
  static final class PreeditSnapshotChecks {
      static void set(PanelEditor field, int a, int b) {
          field.start = a;
@@ -3434,6 +4278,9 @@ public final class ChromeChecks {
  }
 
  public static void main(String[] args){
+  requirePosition=args.length==1 && args[0].equals("--require-position");
+  if(args.length!=0&&!requirePosition)throw new IllegalArgumentException("expected optional --require-position");
+  opaqueCases=0;
   reopenedPositionChecks();
   delayedChecks();
   localSuffixChecks();
@@ -3617,6 +4464,9 @@ public final class ChromeChecks {
         "editor without initial snapshot retains ordinary confirmation");
   PreeditSnapshotChecks.run();
   EarlierInsertionChecks.run();
+  PositionFallbackChecks.run();
+  if(requirePosition)PositionFallbackChecks.recoveryChecks();
+  if(opaqueCases!=14)throw new AssertionError("opaque editor cases: "+opaqueCases);
   System.out.println("TOTAL "+checks+" checks; failures="+failures+"; Android and Chrome NOT_RUN");if(failures>0)System.exit(1);
  }
 }

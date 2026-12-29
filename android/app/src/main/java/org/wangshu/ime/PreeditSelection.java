@@ -20,10 +20,21 @@ final class PreeditSelection {
     // a complete document. Never use these as a deletion or undo origin.
     private int windowStart = -1, windowEnd = -1;
 
-    void rememberWindow(int a, int b) {
-        if (!needsOpeningPosition() || a < 0 || b < 0) return;
-        openingStart = windowStart = a;
-        openingEnd = windowEnd = b;
+    boolean canSampleOpening() {
+        return start == -1 && end == -1 && pending.isEmpty() && !publishing;
+    }
+
+    void rememberWindow(int a, int b, boolean beforePreedit) {
+        if (!canSampleOpening() || a < 0 || b < 0) return;
+        windowStart = a;
+        windowEnd = b;
+        // A window observed after preedit starts is not an earlier
+        // acknowledgement. A first report during confirmation still
+        // retires the action; a fresh gesture may check these offsets.
+        if (beforePreedit) {
+            openingStart = a;
+            openingEnd = b;
+        }
         awaitingOpening = false;
     }
 
@@ -79,7 +90,7 @@ final class PreeditSelection {
     private int openingStart = -1, openingEnd = -1;
 
     boolean needsOpeningPosition() {
-        return start == -1 && end == -1 && openingStart < 0 && pending.isEmpty() && !publishing;
+        return openingStart < 0 && canSampleOpening();
     }
 
     void requestOpeningPosition() { awaitingOpening = needsOpeningPosition(); }
@@ -158,6 +169,14 @@ final class PreeditSelection {
     private long externalRevision;
     long externalRevision() { return externalRevision; }
 
+    // Preserve only whether this stationary notice matched the ordered
+    // opening anchor. The caller must still verify the live endpoints.
+    private long corroboratedNotice = -1;
+
+    boolean corroboratedOpeningSince(long previous) {
+        return latestNotice > previous && latestNotice == corroboratedNotice;
+    }
+
     private long latestNotice;
     private long lastConflict;
     private int reportedCaret = -1;
@@ -172,6 +191,8 @@ final class PreeditSelection {
         if (reportedCaret != start || reportedEnd != end) lastSelectionConflict = latestNotice;
         if (reportedCaret != start) lastConflict = latestNotice;
         ++latestNotice;
+        corroboratedNotice = !changed && start == openingStart && end == openingEnd
+                && repeatedPosition(start, end) ? latestNotice : -1;
         reportedCaret = start;
         reportedEnd = end;
         if (changed || start < 0 || end < 0) lastSelectionConflict = latestNotice;
@@ -271,6 +292,7 @@ final class PreeditSelection {
     }
 
     void reset(int start, int end) {
+        corroboratedNotice = -1;
         windowStart = windowEnd = -1;
         firstVisible = false;
         disputed = -1;

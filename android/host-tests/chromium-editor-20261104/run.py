@@ -2,7 +2,10 @@
 """Actual editing classes + extracted service lifecycle, synthetic Android only."""
 import ast, hashlib, json, subprocess, sys
 from pathlib import Path
-root,out=map(lambda x:Path(x).resolve(),sys.argv[1:]);out.mkdir(parents=True,exist_ok=False)
+if len(sys.argv) not in (3,4) or sys.argv[3:] not in ([],['--require-position']):
+    raise SystemExit('usage: run.py PROJECT NEW_OUTPUT_DIRECTORY [--require-position]')
+mode_args=sys.argv[3:]
+root,out=map(lambda x:Path(x).resolve(),sys.argv[1:3]);out.mkdir(parents=True,exist_ok=False)
 here=Path(__file__).resolve().parent;src=root/'android/app/src/main/java/org/wangshu/ime'
 helper=(here.parent/'mixed-integration-20261103/run_render_checks.py').read_text();ns={};exec(helper[helper.index('def take('):helper.index('fragments=')],ns);take=ns['take']
 service=(src/'WangshuIme.java').read_text()
@@ -114,7 +117,21 @@ for name,text in stubs.items():
 files += [src/name for name in ['EditorActions.java','BeforeCaretEditor.java','BackspaceGesture.java','MixedComposition.java','SplitSelection.java','EmojiSelection.java','PendingTextCommit.java','EnterPolicy.java','EnterSequenceTracker.java','FuzzyPinyin.java','PreeditSelection.java','VoiceCommitUndo.java']]
 files += [here/'ChromeChecks.java']
 receipt={'panel_sha256':hashlib.sha256(panel_source.encode()).hexdigest(),'scope':'Production classes and verbatim extracted service methods, simulated callbacks and snapshots. Java regex \\X replaces Android ICU. Android APK/UI/Binder/Chrome/device NOT_RUN. Device failure is not independently reproduced.','source_sha256':{str(p.relative_to(src)):hashlib.sha256(p.read_bytes()).hexdigest() for p in files if p.is_relative_to(src)},'service_sha256':hashlib.sha256(service.encode()).hexdigest(),'emoji_sha256':hashlib.sha256(emoji.encode()).hexdigest(),'listener_sha256':hashlib.sha256(listener.encode()).hexdigest(),'method_sha256':{k:hashlib.sha256(v.encode()).hexdigest() for k,v in fragments.items()},'test_sha256':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in here.iterdir() if p.is_file()},'commands':[],'success':False}
-for label,cmd in [('compile',['java','-m','jdk.compiler/com.sun.tools.javac.Main','-encoding','UTF-8','-d',out/'classes',*files]),('run',['java','-cp',out/'classes','org.wangshu.ime.ChromeChecks'])]:
+receipt['positionMode']='require-position' if mode_args else 'legacy'
+receipt['positionCases']=[]
+for label,cmd in [('compile',['java','-m','jdk.compiler/com.sun.tools.javac.Main','-encoding','UTF-8','-d',out/'classes',*files]),('run',['java','-cp',out/'classes','org.wangshu.ime.ChromeChecks',*mode_args])]:
  result=subprocess.run(list(map(str,cmd)),capture_output=True,text=True);(out/(label+'.txt')).write_text(result.stdout+result.stderr);print(result.stdout+result.stderr,end='');receipt['commands'].append({'label':label,'command':list(map(str,cmd)),'returncode':result.returncode})
+ if label=='run':
+  for row in result.stdout.splitlines():
+   if not row.startswith('OBS_BOUND '):continue
+   fields=dict(chunk.split('=',1) for chunk in row.split()[1:])
+   receipt['positionCases'].append({key:(int(val) if val.isdecimal() else
+       val=='true' if val in ('true','false') else val) for key,val in fields.items()})
  if result.returncode:break
-receipt['success']=len(receipt['commands'])==2 and all(x['returncode']==0 for x in receipt['commands']);(out/'RESULT.json').write_text(json.dumps(receipt,indent=2)+'\n');sys.exit(0 if receipt['success'] else 1)
+expected={(kind,signal) for kind in ('direct','candidate','raw','symbol','emoji','favorite','enter')
+          for signal in ('none','next')}
+cases=receipt['positionCases']
+receipt['positionCasesComplete']=(len(cases)==len(expected) and
+    {(item['kind'],item['signal']) for item in cases}==expected and
+    all(item['mode']==receipt['positionMode'] and item['api']==26 for item in cases))
+receipt['success']=receipt['positionCasesComplete'] and all(x['result']=='PASS' for x in cases) and len(receipt['commands'])==2 and all(x['returncode']==0 for x in receipt['commands']);(out/'RESULT.json').write_text(json.dumps(receipt,indent=2)+'\n');sys.exit(0 if receipt['success'] else 1)

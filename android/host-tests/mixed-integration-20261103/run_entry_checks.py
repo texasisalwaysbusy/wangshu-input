@@ -27,9 +27,19 @@ code='''package org.wangshu.ime;
 public class MixedImeEntryChecks {
  static class EditorInfo {int actionId,fieldId,inputType,imeOptions;String fieldName,packageName;}
  interface InputConnection {boolean commitText(String value,int caret);}
- boolean inputEntryInFlight,pendingCommitInFlight,candidateChoiceInFlight,password,english,numbers,math,shownDictionaryReady=true;StringBuilder buffer=new StringBuilder();int page,inputSession,shownSession,shownModes,updates,chooses,directs,refreshes;long shownGeneration;String shownInput="";TextWrite inputEntry;String committed="";Runnable onConnection=()->{};InputConnection owner=(v,c)->{committed+=v;return true;};
+ // Model the direct-entry sink only. Production space/key below choose
+ // the route. ChromeChecks covers the real staging and commit boundaries.
+ final class CursorWatch {
+  int session=-1;
+  String draft="";
+  boolean holding(){return session==inputSession&&!draft.isEmpty();}
+  void hold(String text){draft=text;session=inputSession;}
+ }
+ final CursorWatch cursorWatch=new CursorWatch();
+ int editorAttempts;
+ boolean inputEntryInFlight,pendingCommitInFlight,candidateChoiceInFlight,password,english,numbers,math,shownDictionaryReady=true;StringBuilder buffer=new StringBuilder();int page,inputSession,shownSession,shownModes,updates,chooses,directs,refreshes;long shownGeneration;String shownInput="";TextWrite inputEntry;String committed="";Runnable onConnection=()->{};InputConnection owner=(v,c)->{editorAttempts++;committed+=v;return true;};
  InputConnection preeditOwner;final PreeditSelection preeditSelection=new PreeditSelection();
- InputConnection getCurrentInputConnection(){onConnection.run();return owner;}int candidateModes(){return 0;}boolean prepareTextWrite(TextWrite s,boolean undo){return textWriteCurrent(s,s.raw);}boolean finishEntry(TextWrite s){return s.raw.isEmpty();}void commitEntry(TextWrite s,String value){directs++;owner.commitText(value,1);}boolean candidatesReady(){return true;}void updateEntryComposition(TextWrite s){if(!textWriteCurrent(s,s.raw))throw new AssertionError("stale update");updates++;}boolean chooseEntry(TextWrite s){chooses++;buffer.setLength(0);return true;}void textWriteWarning(PendingTextCommit.Result result){throw new AssertionError(result);}void toast(String value){}void refreshAfterCandidate(boolean b){refreshes++;}void refresh(){refreshes++;}boolean commit(String value){return owner.commitText(value,1);}boolean choose(int index){chooses++;buffer.setLength(0);return true;}
+ InputConnection getCurrentInputConnection(){onConnection.run();return owner;}int candidateModes(){return 0;}boolean prepareTextWrite(TextWrite s,boolean undo){return textWriteCurrent(s,s.raw);}boolean finishEntry(TextWrite s){return s.raw.isEmpty();}void commitEntry(TextWrite s,String value){directs++;if(cursorWatch.holding()){cursorWatch.draft+=value;return;}owner.commitText(value,1);}boolean candidatesReady(){return true;}void updateEntryComposition(TextWrite s){if(!textWriteCurrent(s,s.raw))throw new AssertionError("stale update");updates++;}boolean chooseEntry(TextWrite s){chooses++;buffer.setLength(0);return true;}void textWriteWarning(PendingTextCommit.Result result){throw new AssertionError(result);}void toast(String value){}void refreshAfterCandidate(boolean b){refreshes++;}void refresh(){refreshes++;}boolean commit(String value){return owner.commitText(value,1);}boolean choose(int index){chooses++;buffer.setLength(0);return true;}
  static final class DataFiles {static boolean ready=true;}static final class NativeBridge {static String punctuation(char c,boolean chinese){return chinese&&c==','?"，":String.valueOf(c);}}
  PendingTextCommit.Result writeBound(TextWrite s,String value,boolean clear){if(!textWriteCurrent(s,s.raw))return PendingTextCommit.Result.STALE;owner.commitText(value,1);if(clear)buffer.setLength(0);return PendingTextCommit.Result.ACCEPTED;}
 '''+"\n".join(parts.values()).replace('TextWrite(WangshuIme host)','TextWrite(MixedImeEntryChecks host)')+'''
@@ -43,6 +53,15 @@ public class MixedImeEntryChecks {
  h=new MixedImeEntryChecks();h.buffer.append("\\\\alpha");h.key("`");check(!MixedComposition.present(h.buffer.toString()),"symbol command cannot start literal subgrammar");
  h=new MixedImeEntryChecks();h.buffer.append("`"+"x".repeat(127));h.key("y");check(h.buffer.length()==128&&h.updates==0,"composition bound blocks extra literal byte");
  h=new MixedImeEntryChecks();final MixedImeEntryChecks f=h;h.onConnection=()->{f.inputSession++;};h.key("`");check(h.buffer.length()==0&&h.updates==0,"reentrant editor/session change prevents appending segment metadata");
+ for(boolean numeric:new boolean[]{false,true}){
+  h=new MixedImeEntryChecks();h.numbers=numeric;h.english=!numeric;
+  h.cursorWatch.hold(numeric?"8":"x");h.space();
+  check(h.directs==1&&h.chooses==0&&h.editorAttempts==0&&h.committed.isEmpty()
+      &&h.cursorWatch.draft.equals(numeric?"8 ":"x "),"held direct space stays with local keys numeric="+numeric);
+  h.inputSession++;h.space();
+  check(!h.cursorWatch.holding()&&h.directs==1&&h.editorAttempts==1&&h.committed.equals(" "),
+      "fresh field sends one ordinary space without stale direct text numeric="+numeric);
+ }
  System.out.println("TOTAL "+checks+" PASS; extracted production entry methods, fake editor only");}
 }
 '''

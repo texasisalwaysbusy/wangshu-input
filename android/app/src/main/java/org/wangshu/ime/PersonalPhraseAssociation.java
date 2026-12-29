@@ -83,6 +83,25 @@ final class PersonalPhraseAssociation implements AutoCloseable {
         Enhancement(Display base,boolean savedEnabled){this.base=base;this.savedEnabled=savedEnabled;}
     }
     private Enhancement pendingEnhancement;
+
+    // A tap or horizontal drag claims this rendered row. Do not replace
+    // its views on pointer-up or while a posted click is waiting. A new
+    // editor request gets a new generation and can be enhanced as usual.
+    // Only a number crosses threads. No snapshot or editor is retained.
+    private volatile long engagedGeneration = -1;
+
+    void beginInteraction(Display display) {
+        main();
+        if (!closed && display != null && display == visible && display.generation == generation) {
+            engagedGeneration = display.generation;
+        }
+    }
+
+    private boolean enhancementStopped(Enhancement job) {
+        return job.base.generation == engagedGeneration || workerCancelled(job.base.generation)
+                || SystemClock.elapsedRealtime() >= job.deadline;
+    }
+
     private volatile long generation;private volatile boolean closed;private Runnable debounce,timeout;private Future<?> running;private Display visible;private Undo undo;private boolean editing;
     // Main thread only. A conflicting callback during insert/readback must not
     // be forgotten if a later read happens to find the original caret again.
@@ -244,11 +263,12 @@ final class PersonalPhraseAssociation implements AutoCloseable {
 
     private boolean enhancementCurrent(Enhancement job) {
         Display base=job.base;
-        return visible==base&&current(base.generation,base.session,base.owner,base.language)&&
+        return visible == base && engagedGeneration != base.generation &&
+                current(base.generation,base.session,base.owner,base.language)&&
                 host.localEnabled()&&host.enhancementEnabled()&&host.savedEnabled()==job.savedEnabled&&
                 (!job.savedEnabled||host.revision()==base.revision)&&!host.numericPanel()&&
                 (!base.fromMovement||host.cursorEnabled())&&visible==base&&
-                current(base.generation,base.session,base.owner,base.language);
+                current(base.generation,base.session,base.owner,base.language) && engagedGeneration != base.generation;
     }
 
     private void requestEnhancement(Display base,boolean savedEnabled) {
@@ -271,15 +291,14 @@ final class PersonalPhraseAssociation implements AutoCloseable {
         handler.postDelayed(job.expire,ENHANCEMENT_BUDGET_MS);
         job.future=enhancementWorker.submit(()->{
             try {
-                if(workerCancelled(base.generation)||SystemClock.elapsedRealtime()>=job.deadline)return;
+                if (enhancementStopped(job)) return;
                 SplitSelection.Snapshot snapshot=base.snapshot;
                 List<Choice> enhanced=host.enhanceLocalSuggestions(
                         snapshot.text.substring(0,snapshot.start),snapshot.text.substring(snapshot.end),
                         Collections.unmodifiableList(local),job.cancellation);
-                if(enhanced==null||enhanced.isEmpty()||workerCancelled(base.generation)||
-                        SystemClock.elapsedRealtime()>=job.deadline)return;
+                if (enhanced == null || enhanced.isEmpty() || enhancementStopped(job)) return;
                 SplitSelection.Snapshot fresh=host.read(base.owner);
-                if(workerCancelled(base.generation)||!WangshuIme.sameVoiceSnapshot(snapshot,fresh))return;
+                if (enhancementStopped(job) || !WangshuIme.sameVoiceSnapshot(snapshot,fresh)) return;
                 List<Choice> values=new ArrayList<>();
                 for(Choice value:base.choices)if(!value.builtin)values.add(value);
                 Set<String> seen=new HashSet<>();
@@ -321,7 +340,7 @@ final class PersonalPhraseAssociation implements AutoCloseable {
         Display next=new Display(base.generation,base.revision,base.session,base.owner,base.snapshot,
                 base.language,values,base.numericPanel,base.fromMovement,true);
         // Eligibility checks can cross the budget after the main callback starts.
-        if (SystemClock.elapsedRealtime() >= job.deadline) return;
+        if (engagedGeneration == base.generation || SystemClock.elapsedRealtime() >= job.deadline) return;
         visible=next;
         host.show(next);
     }
