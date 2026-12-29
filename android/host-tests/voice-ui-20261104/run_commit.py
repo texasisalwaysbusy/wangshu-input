@@ -42,7 +42,7 @@ bodies = [namespace["take"](text, signature) for signature in signatures]
 if "private static final class ToolbarOpening" in text:
     bodies.append(namespace["take"](text, "private static final class ToolbarOpening"))
     bodies.append("private ToolbarOpening toolbarOpening;")
-# The harness uses only simple Han/ASCII boundaries; Android ICU runs in the APK.
+# Support older extracted methods. Current methods use the JVM grapheme adapter.
 bodies = [body.replace("android.icu.text.BreakIterator", "java.text.BreakIterator") for body in bodies]
 insert = "insertVoiceReview(generation);" if "insertVoiceReview(long " in text else "insertVoiceReview();"
 output.mkdir()
@@ -55,7 +55,7 @@ existing_stubs = extractor.parent.parent / "editor-boundary-20261103/run.py"
 tree = ast.parse(existing_stubs.read_text(encoding="utf-8"))
 table = ast.literal_eval(next(node.value for node in tree.body if isinstance(node, ast.Assign)
                               and any(isinstance(t, ast.Name) and t.id == "stubs" for t in node.targets)))
-stubs = []
+stubs = [java_root / "GraphemeMap.java", existing_stubs.parent / "GraphemeSource.java"]
 for name in ("android/view/inputmethod/ExtractedText.java",
              "android/view/inputmethod/ExtractedTextRequest.java", "android/text/Spanned.java"):
     path = output / name
@@ -82,6 +82,6 @@ inputs = [source, template, Path(__file__), extractor, existing_stubs, editor_ac
           java_root / "VoiceCommitUndo.java", java_root / "PreeditSelection.java"]
 (output / "RESULT.json").write_text(json.dumps({
     "steps": steps, "source_sha256": {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in inputs},
-    "scope": "Production voice commit methods with synthetic editors. No Android framework, device or microphone.",
+    "scope": "Production voice commit methods, synthetic editors, idle typing watch and Java regex boundaries. No Android framework, device or microphone.",
 }, indent=2), encoding="utf-8")
 raise SystemExit(steps[-1]["exit_code"])

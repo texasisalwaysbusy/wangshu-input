@@ -4,7 +4,25 @@ from pathlib import Path
 import argparse, hashlib, json, subprocess, sys
 p=argparse.ArgumentParser(description=__doc__);p.add_argument('project',type=Path);p.add_argument('output',type=Path);p.add_argument('--editor-source',type=Path)
 p.add_argument('--require-live-range',action='store_true')
+p.add_argument('--unicode-vectors', type=Path)
+p.add_argument('--jni-library', type=Path, help='Trusted host build of grapheme_jni.cpp')
+p.add_argument('--jni-sha256')
 args=p.parse_args()
+native_options = [args.unicode_vectors, args.jni_library, args.jni_sha256]
+if any(native_options) and not all(native_options):
+    p.error('Supply the vectors, the host JNI library and its SHA-256 together')
+java_options = ['-XX:-UsePerfData']
+if args.jni_library:
+    library = args.jni_library.resolve(strict=True)
+    expected = {'win32': 'wangshuime.dll', 'darwin': 'libwangshuime.dylib'}.get(
+        sys.platform, 'libwangshuime.so')
+    if library.name != expected or hashlib.sha256(library.read_bytes()).hexdigest() != args.jni_sha256:
+        p.error('Unexpected JNI library name or content')
+    vectors = args.unicode_vectors.resolve(strict=True)
+    if hashlib.sha256(vectors.read_bytes()).hexdigest() != (
+            'e2d134d2c52919bace503ebb6a551c1855fe1a1faec18478c78fff254a1793ec'):
+        p.error('Expected Unicode 17.0.0 GraphemeBreakTest.txt')
+    java_options += ['-Xcheck:jni', '-Djava.library.path=' + str(library.parent)]
 root=args.project.resolve();out=args.output.resolve();out.mkdir(parents=True,exist_ok=False)
 here=Path(__file__).resolve().parent;src=root/'android/app/src/main/java/org/wangshu/ime'
 ime_source=(src/'WangshuIme.java').read_text();accessor='int editorSession(){return inputSession;}'
@@ -75,13 +93,32 @@ for name,value in stubs.items():
 files += [editor_copy,*[src/name for name in ('BeforeCaretEditor.java','EmojiSelection.java',
                                             'EmojiCatalog.java','EmojiPinyin.java','EmojiSearchQuery.java')]]
 files += [here/'EditorBoundaryChecks.java',here/'BeforeCaretBoundaryChecks.java',here/'SymbolBoundaryChecks.java']
-receipt={'scope':'Production classes with synthetic InputConnection, service/session, Looper and Java regex \\X boundary adapter. NOT Android ICU/editor, APK, phone or Windows acceptance. No user data.','Android':'NOT_RUN','editor_source':str(editor_source),'editor_source_sha256':hashlib.sha256(editor_source.read_bytes()).hexdigest(),'ime_source_sha256':hashlib.sha256((src/'WangshuIme.java').read_bytes()).hexdigest(),'extracted_accessor':accessor,'boundary_adapter':'Java regex \\X; not Android ICU','sources':{str(x):hashlib.sha256(x.read_bytes()).hexdigest() for x in files},'commands':[],'success':False}
+files.append(src/'GraphemeMap.java')
+if args.jni_library:
+    files += [src/'GraphemeSource.java', here/'UnicodeEditingChecks.java', here/'UnicodeBridgeChecks.java']
+else:
+    files.append(here/'GraphemeSource.java')
+receipt={'scope':'Production classes with synthetic InputConnection, service/session, Looper and Java regex \\X boundary adapter. NOT Android/editor, APK, phone or Windows acceptance. No user data.','Android':'NOT_RUN','editor_source':str(editor_source),'editor_source_sha256':hashlib.sha256(editor_source.read_bytes()).hexdigest(),'ime_source_sha256':hashlib.sha256((src/'WangshuIme.java').read_bytes()).hexdigest(),'extracted_accessor':accessor,'boundary_adapter':'Java regex \\X; no native Unicode test','sources':{str(x):hashlib.sha256(x.read_bytes()).hexdigest() for x in files},'commands':[],'success':False}
+if args.jni_library:
+    receipt.update(scope='Shared Unicode core via host JNI and synthetic editor. Android NOT_RUN.',
+                   boundary_adapter='grapheme_jni.cpp', jni_sha256=args.jni_sha256,
+                   vectors_sha256=hashlib.sha256(vectors.read_bytes()).hexdigest())
 def run(name,cmd):
  r=subprocess.run([str(x) for x in cmd],capture_output=True,text=True,encoding='utf-8',errors='replace');(out/(name+'.txt')).write_text(r.stdout+r.stderr,encoding='utf-8');print(r.stdout+r.stderr,end='');receipt['commands'].append({'name':name,'command':list(map(str,cmd)),'returncode':r.returncode});return r.returncode==0
 try:
  if run('compile',['java','-m','jdk.compiler/com.sun.tools.javac.Main','-encoding','UTF-8','-source','17','-target','17','-d',out/'classes',*files]):
   receipt['liveRange']=args.require_live_range
-  passed=[run(name,['java','-cp',out/'classes','org.wangshu.ime.'+name,
-                    *(['--require-live-range'] if args.require_live_range and name=='EditorBoundaryChecks' else [])]) for name in ('EditorBoundaryChecks','BeforeCaretBoundaryChecks','SymbolBoundaryChecks')];receipt['success']=all(passed)
+  passed=[run(name,['java',*java_options,'-cp',out/'classes','org.wangshu.ime.'+name,
+                    *(['--require-live-range'] if args.require_live_range and name=='EditorBoundaryChecks' else [])]) for name in ('EditorBoundaryChecks','BeforeCaretBoundaryChecks','SymbolBoundaryChecks')]
+  if args.jni_library:
+      passed.append(run('UnicodeEditingChecks', ['java', *java_options, '-cp', out/'classes',
+                    'org.wangshu.ime.UnicodeEditingChecks', vectors]))
+      bridge = 'org.wangshu.ime.UnicodeBridgeChecks'
+      passed.append(run('UnicodeBridgeLoaded', ['java', *java_options, '-cp', out/'classes', bridge]))
+      empty = out/'no-library'
+      empty.mkdir()
+      passed.append(run('UnicodeBridgeMissing', ['java', '-XX:-UsePerfData',
+                    '-Djava.library.path=' + str(empty), '-cp', out/'classes', bridge, 'missing']))
+  receipt['success']=all(passed)
 finally:(out/'RESULT.json').write_text(json.dumps(receipt,indent=2)+'\n',encoding='utf-8')
 sys.exit(0 if receipt['success'] else 1)

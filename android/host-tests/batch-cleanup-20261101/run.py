@@ -49,7 +49,8 @@ platform = Path(__file__).parent.parent / 'editor-boundary-20261103' / 'run.py'
 tree = ast.parse(platform.read_text(encoding='utf-8'))
 stubs = ast.literal_eval(next(n.value for n in tree.body if isinstance(n, ast.Assign)
                          and any(isinstance(t, ast.Name) and t.id == 'stubs' for t in n.targets)))
-boundaries = []
+graphemes = [src / 'GraphemeMap.java', platform.parent / 'GraphemeSource.java']
+boundaries = [str(item) for item in graphemes]
 for key in ('android/os/Build.java', 'android/view/inputmethod/SurroundingText.java'):
     stub = out / Path(key).name
     stub.write_text(stubs[key], encoding='utf-8')
@@ -67,8 +68,8 @@ public interface Spanned extends CharSequence {
 ''', encoding='utf-8')
 classes = out / 'classes'
 classes.mkdir(exist_ok=True)
-sources = [platform, src / 'SplitSelection.java', ime, editor_actions, Path(__file__), Path(__file__).with_name('BatchCleanupChecks.java.in')]
-receipt = {'scope': 'Extracted production adapter and actual SplitSelection, synthetic host only; Android NOT_RUN',
+sources = [platform, *graphemes, src / 'SplitSelection.java', ime, editor_actions, Path(__file__), Path(__file__).with_name('BatchCleanupChecks.java.in')]
+receipt = {'scope': 'Extracted production adapter with Java regex boundaries and actual SplitSelection, synthetic host only; Android NOT_RUN',
            'sha256': {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in sources}}
 (out / 'source-receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
 compile_cmd = ['java', '-XX:-UsePerfData', 'com.sun.tools.javac.Main', '-proc:none', '-d', str(classes), str(src / 'SplitSelection.java'), str(java), str(span), *boundaries]

@@ -1,12 +1,10 @@
 package org.wangshu.ime;
 
-import android.icu.text.BreakIterator;
 import android.os.Looper;
 import android.text.Spanned;
 import android.view.inputmethod.ExtractedText;
 import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputConnection;
-import java.util.Locale;
 import java.util.function.BooleanSupplier;
 
 /**
@@ -170,7 +168,7 @@ public final class BeforeCaretEditor {
             }
             String text=value.text.toString();int start=value.selectionStart,end=value.selectionEnd;
             if(text.length()>MAX_UTF16||start<0||end<0||start>text.length()||end>text.length()||!validUtf16(text))return null;
-            BreakIterator boundary=BreakIterator.getCharacterInstance(Locale.ROOT);boundary.setText(text);
+            GraphemeMap boundary = new GraphemeMap(text);
             if(!boundary.isBoundary(start)||!boundary.isBoundary(end)||!active(owner,epoch))return null;
             return new Snapshot(text,start,end);
         }catch(RuntimeException unavailable){return null;}

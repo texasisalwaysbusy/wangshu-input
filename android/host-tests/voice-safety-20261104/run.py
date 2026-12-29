@@ -69,7 +69,7 @@ template=template.replace('/* UTF16 */',parts['static boolean validUtf16('])
 template=template.replace('/* PRODUCTION */','\n'.join(parts[sig] for sig in signatures))
 template=template.replace('/* SKIN */',take(skin,'static void tool(').replace('Context c','VoiceContext c'))
 java=out/'WangshuIme.java'; java.write_text(template,encoding='utf-8')
-stub=out/'android/icu/text/BreakIterator.java';stub.parent.mkdir(parents=True);stub.write_text(r'''package android.icu.text;import java.util.*;import java.util.regex.*;public final class BreakIterator {private final ArrayList<Integer> points=new ArrayList<>();public static BreakIterator getCharacterInstance(Locale l){return new BreakIterator();}public void setText(String s){points.clear();points.add(0);Matcher m=Pattern.compile("\\X").matcher(s);while(m.find())points.add(m.end());}public boolean isBoundary(int p){return points.contains(p);}}''')
+boundary=here.parent/'editor-boundary-20261103/GraphemeSource.java'
 color=out/'android/graphics/Color.java';color.parent.mkdir(parents=True);color.write_text('package android.graphics;public final class Color {public static final int TRANSPARENT=0;}')
 editor_runner=here.parent/'editor-boundary-20261103/run.py'
 scope=ast.parse(editor_runner.read_text(encoding='utf-8'))
@@ -78,13 +78,13 @@ table=ast.literal_eval(next(node.value for node in scope.body if isinstance(node
 span=out/'android/text/Spanned.java'
 span.parent.mkdir(parents=True)
 span.write_text(table['android/text/Spanned.java'],encoding='utf-8')
-sources=[java,stub,color,span,src/'PreeditSelection.java',src/'VoiceHoldController.java',src/'SplitSelection.java',src/'VoiceCommitUndo.java']
+sources=[java,boundary,src/'GraphemeMap.java',color,span,src/'PreeditSelection.java',src/'VoiceHoldController.java',src/'SplitSelection.java',src/'VoiceCommitUndo.java']
 sources.append(src/'EnterSequenceTracker.java')  # CursorWatch owns a separate physical Delete sequence.
 # A shared complete-snapshot helper, when present, is compiled unmodified.
 for name in ['ExtractedTextSnapshot.java','EditorSnapshot.java','FullTextSnapshot.java']:
  if (src/name).exists():sources.append(src/name)
 inputs=[src/'WangshuIme.java',src/'KeyboardSkin.java',actions,editor_runner,here/'run.py',here/'VoiceSafetyChecks.java.in',*sources]
-receipt={'scope':'Extracted production voice adapter, snapshot/commit/cancel/toolbar methods, actual VoiceHoldController and KeyboardSkin.tool body; synthetic InputConnection/recognizer/drawables. No Android, Chrome, microphone, native renderer, device or real data. Java regex \\X models boundaries, not Android ICU.','source_sha256':{str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs},'fragments_sha256':{n:hashlib.sha256(v.encode()).hexdigest() for n,v in parts.items()},'success':False,'commands':[]}
+receipt={'scope':'Extracted production voice adapter, snapshot/commit/cancel/toolbar methods, actual VoiceHoldController and KeyboardSkin.tool body; synthetic InputConnection/recognizer/drawables. No Android, Chrome, microphone, native renderer, device or real data. Java regex \\X models boundaries, no native Unicode test.','source_sha256':{str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs},'fragments_sha256':{n:hashlib.sha256(v.encode()).hexdigest() for n,v in parts.items()},'success':False,'commands':[]}
 entry='org.wangshu.ime.WangshuIme'+('$CaptureLifecycle' if lifecycle else '$VoiceVisit' if visit else '$VoiceDraft' if draft else '$VoiceDraftRelease' if release else '')
 receipt['entry']=entry
 for name,cmd in [('compile',['java','-XX:-UsePerfData','-m','jdk.compiler/com.sun.tools.javac.Main','-encoding','UTF-8','-d',str(out/'classes'),*map(str,sources)]),('run',['java','-XX:-UsePerfData','-cp',str(out/'classes'),entry])]:

@@ -95,6 +95,15 @@ public final class BeforeCaretEditorChecks {
         r=f.adapter.undo();check(r.state==BeforeCaretEditor.State.APPLIED&&f.text().equals("abcXYZ")&&f.view.getSelectionStart()==3&&!r.undoAvailable,"one exact undo restores original prefix and caret");
         check(f.adapter.undo().state==BeforeCaretEditor.State.REJECTED&&f.text().equals("abcXYZ"),"second undo is unavailable and does not edit");
 
+        String conjunct = "\u0915\u094d\u0937";
+        f = new Fixture(context, "A" + conjunct + "B", 3, Fault.NONE);
+        check(f.adapter.deleteBeforeCaret().state == BeforeCaretEditor.State.REJECTED && f.noWrites(),
+                "reject an interior Indic conjunct offset before editing");
+        f = new Fixture(context, "A" + conjunct + "B", 4, Fault.NONE);
+        check(f.adapter.deleteBeforeCaret().state == BeforeCaretEditor.State.APPLIED && f.text().equals("B"),
+                "complete conjunct can be removed with the prefix");
+        check(f.adapter.undo().state == BeforeCaretEditor.State.APPLIED && f.text().equals("A" + conjunct + "B"),
+                "undo restores the exact UTF-16 conjunct");
         String prefix="数学👩🏽‍💻e\u0301🇨🇦",suffix="后文🙂";
         f=new Fixture(context,prefix+suffix,prefix.length(),Fault.NONE);r=f.adapter.deleteBeforeCaret();
         check(r.state==BeforeCaretEditor.State.APPLIED&&f.text().equals(suffix),"ZWJ skin tone combining accent and flag prefix removed at whole grapheme boundary");

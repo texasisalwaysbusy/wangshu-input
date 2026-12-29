@@ -1,7 +1,6 @@
 package org.wangshu.ime;
 
 import android.content.*;
-import android.icu.text.BreakIterator;
 import android.view.*;
 import android.widget.*;
 import org.json.*;
@@ -225,7 +224,8 @@ final class PersonalPanel {
     }
     private void startSplit(EntryRef source,long generation,Object owner){
         if(!current(generation,owner)||!source.available())return;
-        ArrayList<String> nextTokens=tokenize(source.text);
+        ArrayList<String> nextTokens = tokenize(source.text);
+        if (nextTokens.isEmpty()) return;
         SplitSelection next = new SplitSelection(new SplitSelection.Editor() {
             public boolean current() { return host.splitCurrent(owner); }
             public SplitSelection.Snapshot read() { return host.snapshotSplit(owner); }
@@ -240,7 +240,29 @@ final class PersonalPanel {
         if(!current(generation,owner)||!source.available()||generation!=viewGeneration)return;
         splitSource=source;tokens=nextTokens;tokenPage=0;split=next;splitEditorOwner=owner;host.redraw();
     }
-    static ArrayList<String> tokenize(String value){ArrayList<String> out=new ArrayList<>();BreakIterator iterator=BreakIterator.getCharacterInstance(Locale.ROOT);iterator.setText(value);StringBuilder latin=new StringBuilder();int previous=iterator.first();for(int next=iterator.next();next!=BreakIterator.DONE;previous=next,next=iterator.next()){String piece=value.substring(previous,next);boolean word=piece.length()==1&&(piece.charAt(0)<128)&&(Character.isLetterOrDigit(piece.charAt(0))||piece.charAt(0)=='_');if(word)latin.append(piece);else{if(latin.length()>0){out.add(latin.toString());latin.setLength(0);}out.add(piece);}}if(latin.length()>0)out.add(latin.toString());return out;}
+    static ArrayList<String> tokenize(String value) {
+        ArrayList<String> tokens = new ArrayList<>();
+        GraphemeMap boundaries = new GraphemeMap(value);
+        if (!boundaries.available()) return tokens;
+        StringBuilder latin = new StringBuilder();
+        for (int previous = 0; previous < value.length();) {
+            int next = boundaries.following(previous);
+            String piece = value.substring(previous, next);
+            char first = piece.charAt(0);
+            if (piece.length() == 1 && first < 128 && (Character.isLetterOrDigit(first) || first == '_')) {
+                latin.append(piece);
+            } else {
+                if (latin.length() > 0) {
+                    tokens.add(latin.toString());
+                    latin.setLength(0);
+                }
+                tokens.add(piece);
+            }
+            previous = next;
+        }
+        if (latin.length() > 0) tokens.add(latin.toString());
+        return tokens;
+    }
     private void saveSplitPhrase(SplitSelection active, Object owner, long generation) {
         if (!current(generation, owner) || split != active) return;
         EntryRef source = splitSource;

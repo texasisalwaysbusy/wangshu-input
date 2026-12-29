@@ -206,6 +206,9 @@ final class ClipboardStoreChecks {
         check(split.toggle(4,"same")&&split.toggle(5,"same")&&split.toggle(4,"same")&&host.text.equals("same|甲丙sameoriginal"),"identical source strings tracked by distinct insertion IDs without global replacement");
         String before=host.text;host.text="external "+host.text;check(!split.toggle(0,"甲")&&host.text.equals("external "+before),"external host text change invalidates undo and preserves all content");
         Host moved=new Host();SplitSelection movedSession=new SplitSelection(moved);moved.start=moved.end=0;check(!movedSession.toggle(0,"x")&&moved.text.equals("same|original"),"external cursor movement refuses stale split insertion");
+        String conjunct = "\u0915\u094d\u0937";
+        check(PersonalPanel.tokenize("ID_9" + conjunct + "e\u0301").equals(
+                Arrays.asList("ID_9", conjunct, "e\u0301")), "split preserves conjunct and accented clusters");
         check(PersonalPanel.tokenize("甲DFS，👩‍🔬乙").equals(new ArrayList<>(Arrays.asList("甲","DFS","，","👩‍🔬","乙"))),"split tokenization keeps English word and modified emoji intact");
         return "PASS "+count+" isolated clipboard/split model checks\n"+log+"Synthetic values only; actual OS clipboard listener and native panel still require separate integration\n";
     }

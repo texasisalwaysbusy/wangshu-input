@@ -16,8 +16,8 @@ check observes the actual selected background construction, not merely a
 mocked call counter. Generated classes and source SHA-256 receipts are retained.
 
 Views, drawables, InputConnection, speech capture, and lifecycle callbacks are
-synthetic. Java regex `\X` supplies fixture grapheme boundaries, not Android
-ICU. These are method-level tests, not Chrome, native rendering, audio, Android
+synthetic. Java regex `\X` supplies fixture grapheme boundaries. These
+method-level tests exclude native segmentation, Chrome, rendering, audio, Android
 build/lint, or actual-device acceptance. Every text is a fixed synthetic fixture.
 No production telemetry, input logs, or stored diagnostics are introduced.
 

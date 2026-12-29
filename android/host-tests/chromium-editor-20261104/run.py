@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Actual editing classes + extracted service lifecycle, synthetic Android only."""
-import ast, hashlib, json, subprocess, sys
+import ast, hashlib, json, re, subprocess, sys
 from pathlib import Path
 # Each independent entry has a fixed denominator and distinct receipt.
 groups={
@@ -62,7 +62,9 @@ sigs += [key for key in ['private final class KeyTarget','private Runnable bound
 button=take(service,'private Button button(')
 start=button.index('b.setOnClickListener(')
 if 'Runnable click = boundKeyAction(action);' in button:start=button.index('Runnable click = boundKeyAction(action);')
-listener=button[start:button.index('if(text.equals("空格"))',start)].strip()
+space_guards=list(re.finditer(r'if\s*\(\s*text\.equals\("空格"\)\s*\)',button[start:]))
+if len(space_guards)!=1:raise RuntimeError('Expected exactly one space-button guard')
+listener=button[start:start+space_guards[0].start()].strip()
 assert listener.endswith(');')
 sigs += [key for key in ['private static boolean passwordType(', 'private void protectInputType(', 'private int refreshInputProtection('] if key in service]
 sigs += ['@Override public boolean onKeyDown(', '@Override public boolean onKeyUp(', 'private static boolean isHardwareEnter(']
@@ -164,8 +166,10 @@ files=[src/'VoiceEditChannel.java',src/'VoiceHoldTouchSurface.java',src/'VoiceHo
 for name,text in stubs.items():
  p=out/'stubs'/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(text);files.append(p)
 files += [src/name for name in ['EditorActions.java','BeforeCaretEditor.java','BackspaceGesture.java','MixedComposition.java','SplitSelection.java','EmojiSelection.java','PendingTextCommit.java','EnterPolicy.java','EnterSequenceTracker.java','FuzzyPinyin.java','PreeditSelection.java','VoiceCommitUndo.java']]
-files += [here/'ChromeChecks.java']
-receipt={'panel_sha256':hashlib.sha256(panel_source.encode()).hexdigest(),'scope':'Production classes and verbatim extracted service methods, simulated callbacks and snapshots. Java regex \\X replaces Android ICU. Android APK/UI/Binder/Chrome/device NOT_RUN. Device failure is not independently reproduced.','source_sha256':{str(p.relative_to(src)):hashlib.sha256(p.read_bytes()).hexdigest() for p in files if p.is_relative_to(src)},'service_sha256':hashlib.sha256(service.encode()).hexdigest(),'emoji_sha256':hashlib.sha256(emoji.encode()).hexdigest(),'listener_sha256':hashlib.sha256(listener.encode()).hexdigest(),'method_sha256':{k:hashlib.sha256(v.encode()).hexdigest() for k,v in fragments.items()},'test_sha256':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in here.iterdir() if p.is_file()},'commands':[],'success':False}
+boundary_source=here.parent/'editor-boundary-20261103/GraphemeSource.java'
+files += [here/'ChromeChecks.java',src/'GraphemeMap.java',boundary_source]
+receipt={'panel_sha256':hashlib.sha256(panel_source.encode()).hexdigest(),'scope':'Production classes and verbatim extracted service methods, simulated callbacks and snapshots. Java regex \\X models the native Unicode boundary index. Android APK/UI/Binder/Chrome/device NOT_RUN. Device failure is not independently reproduced.','source_sha256':{str(p.relative_to(src)):hashlib.sha256(p.read_bytes()).hexdigest() for p in files if p.is_relative_to(src)},'service_sha256':hashlib.sha256(service.encode()).hexdigest(),'emoji_sha256':hashlib.sha256(emoji.encode()).hexdigest(),'listener_sha256':hashlib.sha256(listener.encode()).hexdigest(),'method_sha256':{k:hashlib.sha256(v.encode()).hexdigest() for k,v in fragments.items()},'test_sha256':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in here.iterdir() if p.is_file()},'commands':[],'success':False}
+receipt['boundary_source_sha256']=hashlib.sha256(boundary_source.read_bytes()).hexdigest()
 receipt['positionMode']=groups[selected][0]+'-only' if selected else 'require-position' if mode_args else 'legacy'
 receipt['touchStubSourceSha256']=hashlib.sha256(touch_source).hexdigest()
 receipt['editableDraft']='--require-editable-draft' in mode_args

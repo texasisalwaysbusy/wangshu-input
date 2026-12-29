@@ -1,11 +1,9 @@
 package org.wangshu.ime;
 
-import android.icu.text.BreakIterator;
 import android.text.Spanned;
 import android.os.Looper;
 import android.view.KeyEvent;
 import android.view.inputmethod.*;
-import java.util.Locale;
 import java.util.function.BooleanSupplier;
 
 /** Bounded ephemeral navigation. Each action is bound to one connection/session; no retries. */
@@ -474,7 +472,7 @@ final class EditorActions {
         Owner owner=begin();if(owner==null)return false;
         try{
             ExtractedText value=snapshot(owner);if(value==null)return false;
-            BreakIterator boundary=characterBoundaries(value);
+            GraphemeMap boundary=characterBoundaries(value);
             if(selecting){
                 int end=value.selectionEnd;
                 if(!boundary.isBoundary(end)||!setSelection(owner,value,mark,end,end))return false;
@@ -485,12 +483,10 @@ final class EditorActions {
             selecting=true;return true;
         }catch(RuntimeException uncertain){return false;}finally{busy=false;}
     }
-    private static BreakIterator characterBoundaries(ExtractedText value){
-        BreakIterator boundary=BreakIterator.getCharacterInstance(Locale.ROOT);
-        boundary.setText(value.text.toString());
-        return boundary;
+    private static GraphemeMap characterBoundaries(ExtractedText value) {
+        return new GraphemeMap(value.text.toString());
     }
-    private static boolean atSelectionBoundaries(ExtractedText value,BreakIterator boundary){
+    private static boolean atSelectionBoundaries(ExtractedText value, GraphemeMap boundary) {
         return boundary.isBoundary(value.selectionStart)&&boundary.isBoundary(value.selectionEnd);
     }
     boolean move(int direction,boolean edge){
@@ -499,8 +495,8 @@ final class EditorActions {
         try{
             ExtractedText value=snapshot(owner);if(value==null)return false;
             // A touch or an application edit may replace either endpoint before its notification arrives.
-            BreakIterator boundary=selecting||!edge
-                    ?characterBoundaries(value):null;
+            GraphemeMap boundary = selecting || !edge ? characterBoundaries(value) : null;
+            if (boundary != null && !boundary.available()) return false;
             if(selecting&&!atSelectionBoundaries(value,boundary))return false;
             int current=value.selectionEnd,next;
             if(edge)next=direction<0?0:value.text.length();
@@ -508,7 +504,7 @@ final class EditorActions {
                 next=direction<0?Math.min(value.selectionStart,value.selectionEnd):Math.max(value.selectionStart,value.selectionEnd);
                 if(!boundary.isBoundary(next))return false;
             }
-            else{next=direction<0?boundary.preceding(current):boundary.following(current);if(next==BreakIterator.DONE)next=current;}
+            else{next=direction<0?boundary.preceding(current):boundary.following(current);if(next==GraphemeMap.DONE)next=current;}
             int from=selecting?value.selectionStart:next;
             return setSelection(owner,value,mark,from,next);
         }catch(RuntimeException uncertain){return false;}finally{busy=false;}
@@ -778,10 +774,10 @@ final class EditorActions {
                 return new Deletion(DeleteFailure.CHANGED);
             }
             if (press != null && press.before != null) owner = owner.atSelection(selectionRevision);
-            BreakIterator boundary=BreakIterator.getCharacterInstance(Locale.ROOT);boundary.setText(text);
+            GraphemeMap boundary = new GraphemeMap(text);
             if(!boundary.isBoundary(start)||!boundary.isBoundary(end))return new Deletion(DeleteFailure.GRAPHEME);
             int next=start!=end?end:forward?boundary.following(end):boundary.preceding(start);
-            if(next==BreakIterator.DONE)return current(owner)?new Deletion(null, -1, false, -1, () -> false):new Deletion(DeleteFailure.OWNER);
+            if(next==GraphemeMap.DONE)return current(owner)?new Deletion(null, -1, false, -1, () -> false):new Deletion(DeleteFailure.OWNER);
             if(!current(owner))return new Deletion(DeleteFailure.OWNER);
             // Composing markers need not survive cross-process styled-text copies.
             // Acknowledge ending composition, then require unchanged text/selection;
@@ -835,7 +831,7 @@ final class EditorActions {
             BooleanSupplier receipt = local == null
                     ? watchEdit(owner.field, previous, value.selectionStart, value.selectionEnd, from)
                     : () -> true;
-            // ICU chooses a whole cluster in UTF-16. Only the transport
+            // The shared core chooses a whole cluster in UTF-16. Only the transport
             // count is in code points. Never retry a rejected edit in units.
             boolean accepted;
             if (local != null) {

@@ -46,6 +46,30 @@ public final class VoiceCommitChecks extends SelectionHost {
     private final PreeditSelection preeditSelection = new PreeditSelection();
     private SplitSelection.Snapshot preeditSnapshot;
     private EntryField preeditField;
+
+    // This fixture has no held typing draft, repeat or pending prefix. Leave
+    // actual selection, field and voice verification in the extracted code.
+    // The voice-safety fixture exercises the production CursorWatch itself.
+    private final IdleTyping cursorWatch = new IdleTyping();
+    private final class IdleTyping {
+        final Object repeats = null;
+
+        boolean holding() { return false; }
+        void observePrefixSelection(int start, int end, boolean moved, boolean composing) {
+            requireIdle();
+        }
+        void reportedOpening(int session, boolean moved, boolean corroborated, long notice) {
+            requireIdle();
+        }
+        boolean preeditNotice(EntryField origin) { throw new AssertionError("unexpected preedit"); }
+        void discardDraft() { throw new AssertionError("unexpected typing draft"); }
+        void observeField(EditorInfo live) { throw new AssertionError("unexpected held key"); }
+        private void requireIdle() {
+            if (preeditField != null || preeditSnapshot != null) {
+                throw new AssertionError("typing fixture must be idle");
+            }
+        }
+    }
     private long shownGeneration;
     private void discardPreedit() { throw new AssertionError("Unexpected preedit discard"); }
     private int pendingVoiceCaret = -1;

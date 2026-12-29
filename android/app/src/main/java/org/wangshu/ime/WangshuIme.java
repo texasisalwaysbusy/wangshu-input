@@ -2760,14 +2760,13 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         if (!EditorActions.validUtf16(edited) || caretAfter < 0 || caretAfter > edited.length())
             return false;
         int committedCaret = start + value.length();
-        android.icu.text.BreakIterator boundary =
-                android.icu.text.BreakIterator.getCharacterInstance(Locale.ROOT);
-        boundary.setText(edited);
+        GraphemeMap boundary = new GraphemeMap(edited);
         if (caretAfter < committedCaret || !boundary.isBoundary(committedCaret)
                 || !boundary.isBoundary(caretAfter)) return false;
         boolean joined = false;
         if (removing) {
-            boundary.setText(before.text);
+            boundary = new GraphemeMap(before.text);
+            if (!boundary.available()) return false;
             joined = !boundary.isBoundary(start) || !boundary.isBoundary(end);
         }
         InputConnection connection = ((SplitOwner)candidate).connection;
@@ -4762,8 +4761,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             String text = value.toString();
             if (text.length() > maxUnits || start < 0 || end < 0 || start > text.length() ||
                     end > text.length() || !EditorActions.validUtf16(text)) return null;
-            android.icu.text.BreakIterator boundary=android.icu.text.BreakIterator.getCharacterInstance(Locale.ROOT);
-            boundary.setText(text);
+            GraphemeMap boundary = new GraphemeMap(text);
             if(!boundary.isBoundary(start)||!boundary.isBoundary(end))return null;
             if(unsafeBoundary.length!=0)unsafeBoundary[0]=false;
             return new SplitSelection.Snapshot(text,start,end);
@@ -4905,9 +4903,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             // character joins existing text. Check both seams before any edit.
             String proposed = expected.text.substring(0, expected.start) + text
                     + expected.text.substring(expected.start);
-            android.icu.text.BreakIterator seams =
-                    android.icu.text.BreakIterator.getCharacterInstance(Locale.ROOT);
-            seams.setText(proposed);
+            GraphemeMap seams = new GraphemeMap(proposed);
             if (!seams.isBoundary(expected.start) || !seams.isBoundary(expected.start + text.length())) {
                 showVoiceReview(text,"插入会与相邻字符合并，请移动光标后再试",editor,session,true);
                 return;
@@ -4997,8 +4993,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             SplitSelection.Snapshot after=accepted?voiceSnapshot(editor):null;
             if(!voiceResultCurrent(editor,session,revision,epoch))return;
             if(!voiceCommitVisible(expected,text,after)){showVoiceReview(text,"插入请求已发出，结果暂无法核实；请核对原文，可复制本次结果",editor,session,false);return;}
-            android.icu.text.BreakIterator boundary=android.icu.text.BreakIterator.getCharacterInstance(Locale.ROOT);
-            boundary.setText(after.text);
+            GraphemeMap boundary = new GraphemeMap(after.text);
             if(pendingVoiceCaret >= 0 && postWriteSelection==emojiSelectionRevision&&!hostReportsComposing()
                     &&!text.isEmpty()&&boundary.isBoundary(expected.start)){
                 VoiceCommitUndo undo = new VoiceCommitUndo(expected, after, editor, session, receipt);

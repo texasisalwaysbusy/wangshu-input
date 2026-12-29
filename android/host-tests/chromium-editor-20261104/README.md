@@ -4,15 +4,21 @@ Run with existing tools only:
 
     python3 android/host-tests/chromium-editor-20261104/run.py PROJECT NEW_OUTPUT_DIRECTORY
 
+Use the current contract with `--require-position --require-editable-draft --require-opaque-delete`
+in that order. Use `--require-delete-signals` in a separate output for the
+focused stale deletion suite. The historical no-flag, position-only and draft
+ownership checks retain their original expectations, including known conflicts
+when independent editor positions are unavailable.
+
 This compiles the actual EditorActions, BeforeCaretEditor, BackspaceGesture,
 PendingTextCommit, SplitSelection, MixedComposition, FuzzyPinyin and EnterPolicy
 classes. It extracts the selected production WangshuIme method bodies unchanged,
 including key/space/Enter/punctuation, captured TextWrite and CandidateClick
 bindings, commits, selection updates, and start/finish/hide lifecycle methods.
 The service/UI/dictionary result and InputConnection are explicit synthetic
-boundaries. A Java regex `\X` adapter replaces Android ICU. Receipts hash all
+boundaries. A Java regex `\X` adapter substitutes for the shared Unicode index. Receipts hash all
 source methods and tests. The Android framework, Binder, Chrome, APK, real device,
-microphone, screen layout and native ICU are NOT_RUN.
+microphone, screen layout and native segmentation are NOT_RUN.
 
 The Chromium-shaped full snapshot uses partialStartOffset=-1 and a nonnegative
 partialEndOffset, with the latter equal to the text length. Android documents the
