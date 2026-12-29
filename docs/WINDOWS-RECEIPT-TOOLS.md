@@ -126,6 +126,35 @@ entries also invalidates the old selection. A no-op save that left the file
 unchanged can keep its identity. A guest editor that changes text silently
 inside its own write still needs separate safety testing.
 
+### Cross-platform settings round trip
+
+Run the JVM codec and native probes only on synthetic files in a new, private
+working directory. Compile `tests/jvm/PortableSettingsExchange.java` with the
+production `SettingsBackup` and `MathSidebar` classes and the settings host
+stubs. Build `tests/windows_portable_settings_exchange.cpp` for x64 and x86
+with the same store objects and libraries as the personal store test. Use
+separate synthetic profiles and temporary roots. Keep executables outside
+the fixture directory. The desktop probe does not load the service or manager.
+
+For each route, use the same empty working directory across these five
+processes. Start a fresh directory for the reverse route.
+
+1. JVM `org.wangshu.ime.PortableSettingsExchange --seed` creates synthetic
+   Android snapshots and v2 portable exports for all 24 setting combinations.
+2. First Windows architecture `--merge` changes real files in the fixture,
+   rejects a stale preview and exports v1 and v2.
+3. JVM `--merge` decodes both versions, checks receiver-specific preferences,
+   writes a full Android snapshot and exports the common subset.
+4. Second Windows architecture `--reopen` reloads the first architecture's
+   ranking files. It verifies that pins, learning, fuzzy options and the
+   Windows phrase switch survive the exchange.
+5. JVM `--reopen` validates the stored bytes again. Check 24 rows and exit
+   zero per process. Repeat with the architectures swapped.
+
+These probes cover the real codecs and Windows file store. Android
+SharedPreferences, document providers, platform restarts and actual host
+acceptance require separate checks.
+
 ## Binary development package
 
 ```text
