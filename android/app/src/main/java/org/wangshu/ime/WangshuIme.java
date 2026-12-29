@@ -1891,7 +1891,11 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         Button b=(text.equals("↵")||text.equals("⌫")||text.equals("⌄")||text.equals("⌃"))?new GlyphKey(this):new Button(this);b.setText(text);b.setAllCaps(false);b.setTextSize(compact()?14:16);b.setMaxLines(1);b.setHorizontallyScrolling(false);b.setAutoSizeTextTypeUniformWithConfiguration(10,compact()?14:16,1,android.util.TypedValue.COMPLEX_UNIT_SP);b.setTextColor(getColor(R.color.ink));b.setMinWidth(0);b.setMinimumWidth(0);b.setPadding(0,0,0,0);if(functionLabel(text))KeyboardSkin.function(this,b,false);else KeyboardSkin.key(this,b,false);
         Runnable click = boundKeyAction(action);
         b.setOnClickListener(v -> click.run());
-        if(text.equals("空格")){b.setContentDescription(BuildConfig.BASIC_TYPING_PREVIEW?"空格；基础输入预览不含语音":"空格；按住本地语音，松手结束");if(inputSurface!=null)inputSurface.spaceKey(b);}
+        if (text.equals("空格")) {
+            b.setContentDescription(password ? "空格" : BuildConfig.BASIC_TYPING_PREVIEW
+                    ? "空格；基础输入预览不含语音" : "空格；按住本地语音，松手结束");
+            if (inputSurface != null) inputSurface.spaceKey(b);
+        }
         return b;
     }
     // Candidate strings are data, never glyph/function/space-key commands.
@@ -4665,6 +4669,10 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 // The controller publishes HOLDING before opening the recorder.
                 // End this gesture before an overlay or a busy-state redraw can
                 // retire the draft. Its original timer and short space taps stay intact.
+                if (state.phase == VoiceHoldController.Phase.HOLDING && heldVoice == null && password) {
+                    voiceHold.cancel(state.token, VoiceHoldController.CancelReason.START_REJECTED);
+                    return;
+                }
                 if (state.phase == VoiceHoldController.Phase.HOLDING
                         && heldVoice == null && cursorWatch.holding()) {
                     voiceHold.cancel(state.token, VoiceHoldController.CancelReason.START_REJECTED);

@@ -337,7 +337,8 @@ public final class WangshuIme extends VoiceContext {
         duringRebuild = null;
         if (callback != null) callback.run();
     }
-    private void showVoiceHold(VoiceHoldController.State s){voiceOverlay=new View();}
+    private int voiceLayers;
+    private void showVoiceHold(VoiceHoldController.State s){voiceLayers++;voiceOverlay=new View();}
     private void refresh(){refreshCompositionStatus();}
     static final class BeforeCaretEditor {void invalidate() {} boolean observeSelection(int a,int b,boolean span){return false;}static class UndoTicket {} UndoTicket ticket; UndoTicket undoTicket(){return ticket;}}
     private BeforeCaretEditor beforeCaret;
@@ -3930,8 +3931,45 @@ public final class WangshuIme extends VoiceContext {
         }
     }
 
+    static void spacePrivacyChecks() {
+        for (String mode : new String[]{"tap", "hold", "changed", "cancel", "normal"}) {
+            WangshuIme h = subject();
+            Editor field = (Editor)h.connection;
+            h.password = !mode.equals("normal") && !mode.equals("changed");
+            int prior = OfflineVoice.created.size(), reads = field.reads;
+            VoiceHoldController.Token token = h.voiceHold.down(1,150,180,0);
+            Runnable pending = h.keyHandler.queued;
+            if (mode.equals("changed")) h.password = true;
+            if (mode.equals("tap")) h.voiceHold.up(token,1,150,180,50);
+            if (mode.equals("cancel"))
+                h.voiceHold.cancel(token,VoiceHoldController.CancelReason.USER_ABORT);
+            if (pending != null) pending.run();
+            boolean valid = token != null && pending != null;
+            if (mode.equals("normal")) {
+                valid &= h.heldVoice != null && h.heldVoice.task.starts == 1 && h.voiceLayers > 0
+                    && OfflineVoice.created.size() == prior + 1 && h.spaceTaps == 0;
+                h.voiceHold.cancel(token,VoiceHoldController.CancelReason.USER_ABORT);
+            } else {
+                valid &= field.reads == reads && h.heldVoice == null && h.voiceLayers == 0
+                    && OfflineVoice.created.size() == prior && h.voiceOverlay == null;
+            }
+            // A delayed timer or duplicate UP must not spend an old space.
+            h.voiceHold.up(token,1,150,180,800);
+            valid &= !h.voiceHold.busy() && h.spaceTaps == (mode.equals("tap") ? 1 : 0);
+            check(valid, "space-privacy " + mode);
+        }
+    }
+
     public static void main(String[] args){
-        if (args.length == 0) preeditAnchorChecks();
+        if (args.length == 1 && args[0].equals("--space-privacy")) {
+            spacePrivacyChecks();
+            if (failed != 0) System.exit(1);
+            return;
+        }
+        if (args.length == 0) {
+            spacePrivacyChecks();
+            preeditAnchorChecks();
+        }
         if (args.length == 1 && args[0].equals("--payload")) {
             voiceRangeChecks(true);
             if (failed != 0) System.exit(1);
