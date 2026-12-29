@@ -3595,6 +3595,106 @@ public final class WangshuIme extends VoiceContext {
             }
         }
     }
+    // A transient editor may be visible during just the first getter.
+    // Start with or without a synthetic physical press. The platform
+    // key routing itself is exercised in ChromeChecks.PreeditFirst.
+    public static final class VoiceVisit {
+        static void one(int api,boolean pressed,String event,String change,String path) {
+            WangshuIme h=subject();
+            Editor a=(Editor)h.connection,b=new Editor();
+            EditorInfo original=h.info;
+            if(pressed) {
+                h.cursorWatch.textKeys.reserve(7,101);
+                h.cursorWatch.holdTextKey(7,36,101,a,original,new EntryField(original),null);
+            }
+            boolean ready=pressed==(h.cursorWatch.repeats!=null);
+            boolean review=path.equals("review"),toolbar=path.equals("toolbar")||review;
+            boolean undo=path.equals("undo"),line=path.equals("line"),same=change.equals("same");
+            String result=line?"voice\n":"voice";
+            OfflineVoice.Task task;
+            VoiceCommitUndo saved=null;
+            if(toolbar){
+                h.startVoice();
+                task=h.offlineTask;
+                ready &= task!=null;
+                if(review&&task!=null)task.listener.result("voice");
+                if(review)ready &= "voice".equals(h.voiceReview)&&h.reviewCanInsert;
+            }else{
+                if(undo)a.ime=h;
+                VoiceHoldController.Token t=hold(h,line?VoiceHoldController.RightAction.NEWLINE
+                        :VoiceHoldController.RightAction.KEEP_TEXT);
+                task=h.heldVoice==null?null:h.heldVoice.task;
+                ready &= task!=null;
+                if(task!=null){
+                    task.listener.partial("draft");
+                    h.voiceHold.up(t,1,220,20,700);
+                    if(undo)task.listener.result("voice");
+                }
+                if(undo){
+                    saved=h.voiceUndo;
+                    ready &= saved!=null&&a.writes==1&&a.text.equals("old|voice");
+                }
+            }
+            long revision=h.voiceReviewRevision;
+            int[] exposed={0};
+            if(change.equals("owner")){
+                h.connection=b;
+                h.onConnection=()->{exposed[0]++;h.connection=a;};
+            }else{
+                if(!same){
+                    h.info=new EditorInfo();
+                    if(change.equals("password"))h.info.inputType=129;
+                    else h.info.fieldId++;
+                }
+                h.afterInfo=()->{exposed[0]++;h.info=original;};
+            }
+            int before=a.reads+b.reads;
+            switch(event){
+                case "click" -> h.onViewClicked(false);
+                case "notice" -> h.onUpdateSelection(a.start,a.end,a.start,a.end,-1,-1);
+                case "anchor" -> h.onUpdateCursorAnchorInfo(new CursorAnchorInfo(a.start,a.end,-1));
+                default -> throw new AssertionError(event);
+            }
+            int reads=a.reads+b.reads-before;
+            ready &= exposed[0]==1&&h.connection==a&&h.info==original;
+            h.onConnection=h.afterInfo=null;
+            h.info=original;h.connection=a;
+            boolean active=undo?h.voiceUndo!=null:review?h.voiceReview!=null
+                    :toolbar?h.offlineTask!=null:h.heldVoice!=null;
+            if(undo){
+                if(saved!=null)h.undoVoiceInsertion(saved,h.inputSession,a);
+            }else if(review)h.insertVoiceReview(revision);
+            else if(task!=null){
+                task.listener.result("voice");
+                task.listener.result("late");
+            }
+            boolean expected=toolbar&&!review&&same;
+            boolean state=expected?"voice".equals(h.voiceReview):h.voiceReview==null;
+            int writes=undo||(!toolbar||review)&&same?1:0;
+            int deletes=undo&&same?1:0;
+            String target="old|"+(undo?!same?result:"":writes==1?result:"");
+            boolean ok=ready&&reads==0&&active==same&&state&&a.writes==writes&&a.deletes==deletes
+                    &&a.text.equals(target)&&b.reads+b.finishes+b.writes+b.deletes==0
+                    &&h.heldVoice==null&&h.offlineTask==null&&!h.voiceHold.busy();
+            check(ok,"voice-visit "+api+"/"+pressed+"/"+event+"/"+change+"/"+path
+                    +" ready="+ready+" active="+active+" reads="+reads+" writes="+a.writes+"/"+writes
+                    +" deletes="+a.deletes+"/"+deletes+" review="+state);
+        }
+        public static void main(String[] args){
+            if(args.length!=0)throw new IllegalArgumentException("no arguments");
+            for(int api:new int[]{26,36}){
+                Build.VERSION.SDK_INT=api;
+                for(boolean pressed:new boolean[]{false,true})
+                    for(String event:new String[]{"notice","click","anchor"})
+                        for(String change:new String[]{"same","field","password","owner"})
+                            for(String path:new String[]{"right","line","toolbar","review","undo"})
+                                one(api,pressed,event,change,path);
+            }
+            System.out.println("VOICE VISIT pass="+passed+" fail="+failed+"; synthetic only, microphone NOT_RUN");
+            if(passed+failed!=240||failed!=0)throw new AssertionError("voice visit");
+        }
+    }
+
     public static final class CaptureLifecycle {
         private static final String WARNING="录音停止或资源释放未确认，请核对麦克风指示";
         static void one(int api,boolean toolbar,String event) {

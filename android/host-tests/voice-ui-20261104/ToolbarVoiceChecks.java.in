@@ -11,6 +11,8 @@ public final class ToolbarVoiceChecks {
     }
     private EditorInfo info = new EditorInfo();
     private EntryField voiceField = new EntryField(info);
+    private static final class RepeatingKeys { Object repeats = new Object(); }
+    private final RepeatingKeys cursorWatch = new RepeatingKeys();
     private InputConnection voiceCommitOwner;
     private String voiceConnectionId;
     private static final class EditorActions { /* UTF16 */ }

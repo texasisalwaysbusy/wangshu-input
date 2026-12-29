@@ -3,8 +3,9 @@
 from pathlib import Path
 import ast,hashlib,json,subprocess,sys
 lifecycle=sys.argv[3:]==['--require-capture-lifecycle']
-if len(sys.argv)!=3 and not lifecycle:
-    raise SystemExit('usage: run.py PROJECT NEW_OUTPUT_DIRECTORY [--require-capture-lifecycle]')
+visit=sys.argv[3:]==['--require-voice-visit']
+if len(sys.argv)!=3 and not (lifecycle or visit):
+    raise SystemExit('usage: run.py PROJECT NEW_OUTPUT_DIRECTORY [--require-capture-lifecycle | --require-voice-visit]')
 project,out=map(lambda x:Path(x).resolve(),sys.argv[1:3]); out.mkdir(parents=True,exist_ok=False)
 here=Path(__file__).resolve().parent; src=project/'android/app/src/main/java/org/wangshu/ime'
 s=(src/'WangshuIme.java').read_text(encoding='utf-8'); skin=(src/'KeyboardSkin.java').read_text(encoding='utf-8')
@@ -81,7 +82,7 @@ for name in ['ExtractedTextSnapshot.java','EditorSnapshot.java','FullTextSnapsho
  if (src/name).exists():sources.append(src/name)
 inputs=[src/'WangshuIme.java',src/'KeyboardSkin.java',actions,editor_runner,here/'run.py',here/'VoiceSafetyChecks.java.in',*sources]
 receipt={'scope':'Extracted production voice adapter, snapshot/commit/cancel/toolbar methods, actual VoiceHoldController and KeyboardSkin.tool body; synthetic InputConnection/recognizer/drawables. No Android, Chrome, microphone, native renderer, device or real data. Java regex \\X models boundaries, not Android ICU.','source_sha256':{str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs},'fragments_sha256':{n:hashlib.sha256(v.encode()).hexdigest() for n,v in parts.items()},'success':False,'commands':[]}
-entry='org.wangshu.ime.WangshuIme'+('$CaptureLifecycle' if lifecycle else '')
+entry='org.wangshu.ime.WangshuIme'+('$CaptureLifecycle' if lifecycle else '$VoiceVisit' if visit else '')
 receipt['entry']=entry
 for name,cmd in [('compile',['java','-XX:-UsePerfData','-m','jdk.compiler/com.sun.tools.javac.Main','-encoding','UTF-8','-d',str(out/'classes'),*map(str,sources)]),('run',['java','-XX:-UsePerfData','-cp',str(out/'classes'),entry])]:
  r=subprocess.run(cmd,capture_output=True,text=True,encoding='utf-8');(out/(name+'.txt')).write_text(r.stdout+r.stderr,encoding='utf-8');print(r.stdout+r.stderr,end='');receipt['commands'].append({'name':name,'returncode':r.returncode})
@@ -91,4 +92,8 @@ if lifecycle:
     rows=[line for line in r.stdout.splitlines() if line.startswith(('PASS capture-lifecycle ','FAIL capture-lifecycle '))]
     receipt['lifecycle']=rows
     receipt['success'] &= len(rows)==56 and len({row.split()[2] for row in rows})==56 and all(row.startswith('PASS ') for row in rows)
+if visit:
+    rows=[line for line in r.stdout.splitlines() if line.startswith(('PASS voice-visit ','FAIL voice-visit '))]
+    receipt['visit']=rows
+    receipt['success'] &= len(rows)==240 and len({row.split()[2] for row in rows})==240 and all(row.startswith('PASS ') for row in rows)
 (out/'RESULT.json').write_text(json.dumps(receipt,indent=2)+'\n');sys.exit(0 if receipt['success'] else 1)

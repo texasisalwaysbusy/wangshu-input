@@ -4529,6 +4529,9 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 if(BuildConfig.BASIC_TYPING_PREVIEW){toast(PreviewFeatures.VOICE_UNAVAILABLE);return false;}
                 if(!canStartHold(token)||!VoiceModels.available(WangshuIme.this)||
                         checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)return false;
+                // Voice takes the next field observation. An older physical
+                // press still owns its UP, but must not repeat into this action.
+                cursorWatch.repeats = null;
                 long epoch=voiceEditEpoch;
                 long notice = preeditSelection.noticeRevision();
                 long anchors = preeditSelection.voiceAnchorRevision();
@@ -5039,6 +5042,8 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         }
         if(toolbarVoice!=null){cancelVoice();return;}
 
+        // As for hold-to-talk, retire repeats before the first host lookup.
+        cursorWatch.repeats = null;
         ToolbarOpening opening = new ToolbarOpening();
         toolbarOpening = opening;
         ToolbarVoice capture;
