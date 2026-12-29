@@ -3021,7 +3021,173 @@ static int candidateAccessChecks() {
     return failures ? 1 : 0;
 }
 
+// Exercise the production saved-phrase path using the same synthetic document,
+// per-test store and explicit-click contract as the default suite.
+static int savedPhraseChecks() {
+    using wangshu::phrase_association::suggest;
+    const std::vector<std::wstring> phrases{
+        L"hello wonderful world", L"won't forget", L"don't worry", L"你好世界",
+        L"hello whole team", L"明天上午开会", L"上午好", L"再见", L"你好呀"
+    };
+    auto probe = [&](const char* label, std::wstring before, std::wstring after,
+                     std::wstring expected = {}) {
+        test(label, [&] {
+            auto result = suggest(before + after, before.size(), phrases);
+            expect(expected.empty() ? !result : result && *result == expected);
+        });
+    };
+    probe("suffix in a sentence", L"I said he", L"", L"llo");
+    probe("word start after punctuation", L"Now,HE", L"", L"LLO");
+    probe("word start on a new line", L"https://x.y\nhe", L"", L"llo");
+    probe("apostrophe belongs to word", L"I won'", L"", L"t");
+    probe("word including apostrophe", L"do", L"", L"n't");
+    probe("next word after contraction", L"We don't ", L"!", L"worry");
+    probe("prefer the longest matching prefix", L"Well hello wo", L"", L"nderful");
+    probe("case folded next word", L"HELLO ", L"", L"WONDERFUL");
+    probe("Chinese saved suffix after text", L"他说你好", L"", L"世界");
+    probe("Chinese prefer longer match", L"明天上午", L"", L"开会");
+    probe("Chinese separated suffix", L"你好", L"，请进", L"世界");
+    probe("same length retains saved order", L"你好", L"", L"世界");
+    probe("middle of sentence after clear boundary", L"Please he", L" there", L"llo");
+    probe("no one Han trigger", L"你", L"");
+    probe("no one letter trigger", L"h", L"");
+    probe("no crossing line", L"hello\n", L"");
+    probe("complete word awaits explicit space", L"hello", L"");
+    probe("no mid-token rewrite", L"he", L"lp");
+    probe("no URL token", L"https://he", L"");
+    probe("no mail", L"office@he", L"");
+    probe("no programming context", L"call(x, he", L" ");
+    probe("no dot in active token", L"file.he", L"");
+    probe("no terminal filename extension", L"he", L".txt");
+    probe("no split English word", L"the", L"");
+    probe("no split Chinese word in the middle", L"他说你好", L"，请进");
+    probe("no split after apostrophe", L"d'he", L"");
+    probe("no split after combining mark", L"a\u0301he", L"");
+    probe("right already has word", L"he", L", HELLO!");
+    probe("right already has suffix", L"你好", L" … 世界");
+    probe("right already has full phrase", L"你好", L"。你好世界");
+    probe("right still has combining mark", L"he", L"\u0301");
+    probe("unknown right boundary", L"he", L"\u200d");
+    probe("overlong document", std::wstring(1023, L' ') + L"he", L"");
+    test("reject overlong output and malformed saved words", [&] {
+        expect(!suggest(L"he", 2, {std::wstring(L"he") + std::wstring(33, L'a'),
+                                     L"he''ll", L"he  he", L"he\nhello", L"he\tllo"}));
+    });
+    test("reject bad caret and oversize store", [&] {
+        expect(!suggest(L"he", 3, {L"hello"}));
+        expect(!suggest(L"he", 2, std::vector<std::wstring>(2001, L"hello")));
+    });
+    test("supplementary Han needs two characters, not two code units", [] {
+        const std::wstring one = L"\U00020000", two = one + L"好";
+        const std::vector<std::wstring> saved{two + L"世界"};
+        expect(!suggest(one, one.size(), saved));
+        expect(suggest(two, two.size(), saved) == L"世界");
+        expect(!suggest(one + L"好", 1, saved));
+    });
+    test("no repeating the last part of a finished phrase", [] {
+        expect(!suggest(L"你好你好", 4, {L"你好你好"}));
+    });
+    test("blocked long match cannot fall back to a short one", [] {
+        for (const std::vector<std::wstring> values : {
+                std::vector<std::wstring>{L"world", L"hello wonderful"},
+                std::vector<std::wstring>{L"hello wonderful", L"world"}}) {
+            expect(!suggest(L"hello wo wonderful", 8, values));
+        }
+    });
+    auto middle = [](Fixture& f) {
+        f.enabled();
+        f.text(L"Please he there");
+        f.c->doc.cursor = 9;
+        f.release();
+        expect(f.first() == L"llo" && f.c->doc.textWrites == 0);
+    };
+    test("TSF appends at caret without touching the rest", [&] {
+        Fixture f;
+        middle(f);
+        expect(SUCCEEDED(f.choose()) && f.c->doc.value == L"Please hello there" &&
+               f.c->doc.cursor == 12 && f.c->doc.textWrites == 1);
+    });
+    test("TSF Chinese preserves right side", [] {
+        Fixture f;
+        f.enabled();
+        f.text(L"你好，请进");
+        f.c->doc.cursor = 2;
+        f.release();
+        expect(f.first() == L"世界" && SUCCEEDED(f.choose()) &&
+               f.c->doc.value == L"你好世界，请进" && f.c->doc.cursor == 4 &&
+               f.c->doc.textWrites == 1);
+    });
+    test("TSF stale right side rejects deferred choice", [&] {
+        Fixture f;
+        middle(f);
+        f.c->deferred = true;
+        expect(SUCCEEDED(f.choose()));
+        f.c->doc.value = L"Please he now";
+        f.c->flush();
+        expect(f.c->doc.textWrites == 0 && f.c->doc.value == L"Please he now");
+    });
+    test("TSF changed personal revision rejects deferred choice", [&] {
+        Fixture f;
+        middle(f);
+        f.c->deferred = true;
+        expect(SUCCEEDED(f.choose()));
+        auto current = f.store->readFresh();
+        f.store->modify(current.revision, [](wangshu::PersonalData& data) {
+            data.phrases[1].text = "help";
+        });
+        f.c->flush();
+        expect(f.c->doc.textWrites == 0 && f.c->doc.value == L"Please he there");
+    });
+    test("TSF cursor predictions off cannot publish on movement", [] {
+        Fixture f;
+        f.enabled();
+        f.cursorPredictions(false);
+        f.c->doc.noRead = true;
+        f.release();
+        expect(!f.m->element && f.c->doc.textWrites == 0);
+    });
+    test("TSF numeric off skips personal prediction", [] {
+        Fixture f;
+        f.enabled();
+        f.numeric(false);
+        WindowsPersonalTestAccess::math(f.s);
+        f.release();
+        expect(!f.m->element && f.c->doc.textWrites == 0);
+    });
+    test("TSF numeric on may suggest a saved phrase", [] {
+        Fixture f;
+        f.enabled();
+        f.numeric();
+        WindowsPersonalTestAccess::math(f.s);
+        f.release();
+        expect(f.first() == L"llo" && SUCCEEDED(f.choose()) && f.c->doc.value == L"hello");
+    });
+    test("TSF changing numeric preference invalidates phrase", [] {
+        Fixture f;
+        f.enabled();
+        f.numeric();
+        WindowsPersonalTestAccess::math(f.s);
+        f.release();
+        expect(f.first() == L"llo");
+        f.numeric(false);
+        expect(FAILED(f.choose()) && f.c->doc.textWrites == 0);
+    });
+    test("TSF turning off predictions keeps exact calculation", [] {
+        Fixture f;
+        f.enabled();
+        f.numeric(false);
+        WindowsPersonalTestAccess::math(f.s);
+        f.text(L"1+2=");
+        f.release();
+        expect(f.first() == L"3" && f.c->doc.textWrites == 0);
+    });
+    test("saved-phrase fixtures released", [] { expect(objectCount == 0); });
+    std::cout << "SAVED " << passed << " passed " << failed << " failed" << std::endl;
+    return failed ? 1 : 0;
+}
+
 int main(int argc,char** argv){
+ if(argc==2&&std::string(argv[1])=="--saved-phrases")return savedPhraseChecks();
  if(argc==2&&std::string(argv[1])=="--candidate-access")return candidateAccessChecks();
  if(argc==2&&std::string(argv[1])=="--selection-queue")return selectedQueueSuite();
  if(argc==2&&std::string(argv[1])=="--selection-read")return selectionReadSuite();

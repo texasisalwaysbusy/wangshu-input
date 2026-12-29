@@ -750,13 +750,16 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     }
     // Read both live sources again after host callbacks. Neither a recovered
     // file nor an unchanged timestamp establishes permission to use a phrase.
+    bool phrasesEnabled(const wangshu::PredictionSwitches& flags) const {
+        return flags.phrases && (!math || flags.numeric);
+    }
     bool phraseSourceCurrent(const std::string& personal, const std::string& learning) const {
         if (!personalStore || noLearn || privateInput || personal.empty() || learning.empty()) return false;
         try {
             const auto phrases = personalStore->readFresh();
             if (phrases.fromBackup || phrases.revision != personal) return false;
             const auto settings = personalStore->readPredictionSettings();
-            return settings.flags.phrases && settings.revision == learning;
+            return phrasesEnabled(settings.flags) && settings.revision == learning;
         } catch (...) { return false; }
     }
     // This final check performs no editor calls. A host is allowed to run
@@ -1961,7 +1964,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             if(!personalStore)personalStore=std::make_unique<wangshu::WindowsPersonalStore>();
             auto settings = personalStore->readPredictionSettings();
             if (!cursorMovement || settings.flags.cursor) {
-                associationsEnabled = settings.flags.phrases;
+                associationsEnabled = phrasesEnabled(settings.flags);
                 if (settings.flags.enabled(math)) builtinSettings = std::move(settings.revision);
             }
         }catch(...){}}
@@ -1987,11 +1990,11 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                 answer.ready=true;answer.text=std::move(suggested.candidate->text);answerKind=suggested.candidate->kind;
             }
         }
-        if(!answer.ready&&associationsEnabled&&!noLearn&&!privateInput&&before->caret==before->text.size()){
+        if (!answer.ready && associationsEnabled && !noLearn && !privateInput) {
             try{
                 if(!personalStore)personalStore=std::make_unique<wangshu::WindowsPersonalStore>();
                 auto settings = personalStore->readPredictionSettings();
-                if (settings.flags.phrases && (!cursorMovement || settings.flags.cursor)) {
+                if (phrasesEnabled(settings.flags) && (!cursorMovement || settings.flags.cursor)) {
                     auto manual=personalStore->readFresh();
                     if(!manual.fromBackup){std::vector<std::wstring> phrases;for(const auto& value:manual.data.phrases)phrases.push_back(wide(value.text));
                         auto suggestion=wangshu::phrase_association::suggest(before->text,before->caret,phrases);
