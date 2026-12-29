@@ -114,6 +114,61 @@ int main(int argc, char** argv) {
     }
     probe(true,u"Time: 01",u"09. ",u"",u"*");
     probe(false,u"日期：2024",u"2月29日。",u"",u"*");
+    // A Chinese date may already have a numeric separator. Fill the
+    // missing mark only, and keep the explicit ISO label strict.
+    probe(false,u"日期：2026-11",u"",u"-",u"",true);
+    probe(false,u"日期：2026/11",u"，备注",u"/",u"",true);
+    probe(true,u"Date: 2026",u"",u"-",u"",true);
+    probe(true,u"DATE: 2026/11",u"",u"/",u"",true);
+    probe(false,u"日期：2024",u"02-29",u"-",u"",true);
+    probe(false,u"日期：2000/02",u"29。",u"/",u"",true);
+    probe(true,u"date: 2028",u"06/30.",u"/",u"",true);
+    probe(true,u"Date: 2028-06",u"30!\r\nrest",u"-",u"",true);
+    probe(true,u"日期：2024-03",u"01",u"-",u"",true);
+    for (const auto& bad : {u"02-29",u"02/29",u"2/28",u"01-0",u"06-31",u"12-31Z",u"11/02/03"})
+        probe(false,u"日期：1900",bad,u"",u"*",true);
+    for (const auto& bad : {u"Date: 2028/13",u"Date: 01/02",u"日期：2026-0",u"日期：2026-1",
+                            u"日期：2025-02-28",u"ISO date: 2025/02",u"URL: http://Date: 2026",
+                            u"Date: 0000",u"Date: 2025-01-",u"Date: 2025/01/01"})
+        probe(true,bad,u"",u"",u"*",true);
+    probe(false,u"日期：2026",u" -03",u"",u"*",true);
+    probe(false,u"日期：2026年12",u" /01",u"",u"*",true);
+    probe(false,u"日期：2024",u"02-29",u"",u"*");
+    probe(true,u"Date: 2026/01",u"",u"",u"*");
+    // Colon-delimited clocks after a Chinese time label. No arbitrary
+    // one-digit minute, mixed separators or inference from bare numbers.
+    probe(false,u"时间：14",u"30",u":",u"",true);
+    probe(false,u"时间：9",u"02:04",u":",u"",true);
+    probe(false,u"时间：08:30",u"57",u":",u"",true);
+    probe(false,u"时间：23：59",u"58。",u"：",u"",true);
+    probe(true,u"时间：00",u"00：00",u"：",u"",true);
+    probe(true,u"Time: 07：03",u"49",u"：",u"",true);
+    probe(false,u"时间：14",u"7",u"",u"*",true);
+    probe(false,u"时间：14",u" :30",u"",u"*",true);
+    probe(false,u"时间：14",u" 30",u"",u"*",true);
+    probe(false,u"时间：14",u"：30",u"",u"*",true);
+    probe(false,u"时间：14",u"60:11",u"",u"*",true);
+    probe(false,u"时间：14",u"32：60",u"",u"*",true);
+    probe(false,u"时间：24",u"00",u"",u"*",true);
+    probe(false,u"时间：08:30",u"99",u"",u"*",true);
+    probe(false,u"时间：08:30",u"14秒",u"",u"*",true);
+    probe(false,u"时间：08",u"30:08秒",u"",u"*",true);
+    probe(false,u"时间：14",u"30",u"",u"*");
+    probe(false,u"08:30",u"14",u"",u"*",true);
+    // A percent sign is an explicit suffix, not an arithmetic operation.
+    probe(false,u"百分比：78",u"",u"%",u"",true);
+    probe(false,u"百分比： 0.0625",u"，备注",u"%",u"",true);
+    probe(true,u"Percentage: 100.00",u" ready",u"%",u"",true);
+    probe(true,u"Percentage: 0",u"\nnext",u"%",u"",true);
+    probe(true,u"  PERCENTAGE:\t37.5",u"",u"%",u"",true);
+    for (const auto& bad : {u"百分比：100.01",u"百分比：123",u"百分比：09",u"百分比：1.",
+                            u"百分比：.9",u"百分比：1.00000",u"百分比：3/4",u"Percentage: -1",
+                            u"Percentage: 2+3",u"Percentage: 12%",u"Percentage: 2 3",
+                            u"2+2=",u"20",u"PIN: 88",u"Amount: 23",u"http://percentage: 99"})
+        probe(true,bad,u"",u"",u"*",true);
+    for (const auto& right : {u"%",u"％",u" %",u" ％",u"0",u".05",u" 09",u"，50",u"\t/6"})
+        probe(false,u"百分比：12",right,u"",u"*",true);
+    probe(true,u"Percentage: 20",u"",u"",u"*");
     std::cout << "contexts " << count << " failures " << failures << '\n';
     return failures ? 1 : 0;
 }

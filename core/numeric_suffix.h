@@ -32,15 +32,22 @@ inline int daysInMonth(int year, int month) {
     return monthDays[month - 1] + (month == 2 && leapYear ? 1 : 0);
 }
 
-inline std::u16string_view date(std::u16string_view text, bool iso) {
+inline bool numericDateMark(char16_t c) { return c == u'-' || c == u'/'; }
+
+inline std::u16string_view dateSuffix(char16_t mark, bool afterYear) {
+    if (mark == u'年') return afterYear ? u"年" : u"月";
+    return mark == u'/' ? u"/" : u"-";
+}
+
+inline std::u16string_view date(std::u16string_view text, char16_t mark) {
     const int year = component(text, 4, 4, 1, 9999);
     if (year < 0) return {};
-    if (text.empty()) return iso ? u"-" : u"年";
-    if (!take(text, iso ? u'-' : u'年')) return {};
-    const int month = component(text, iso ? 2 : 1, 2, 1, 12);
+    if (text.empty()) return dateSuffix(mark, true);
+    if (!take(text, mark)) return {};
+    const int month = component(text, mark == u'年' ? 1 : 2, 2, 1, 12);
     if (month < 0) return {};
-    if (text.empty()) return iso ? u"-" : u"月";
-    if (iso || !take(text, u'月')) return {};
+    if (text.empty()) return dateSuffix(mark, false);
+    if (mark != u'年' || !take(text, u'月')) return {};
     return component(text, 1, 2, 1, daysInMonth(year, month)) >= 0 && text.empty() ? u"日" : u"";
 }
 
@@ -55,39 +62,62 @@ inline std::u16string_view time(std::u16string_view text, bool english) {
 
 // Fill a single missing separator. The rest of the line must finish the
 // labelled field, without consuming or replacing any surrounding text.
-inline std::u16string_view dateGap(std::u16string_view left, std::u16string_view right, bool iso) {
+inline std::u16string_view dateGap(std::u16string_view left, std::u16string_view right, char16_t mark) {
     const int year = component(left, 4, 4, 1, 9999);
     if (year < 0) return {};
-    const bool afterYear = left.empty();
-    if (!afterYear && !take(left, iso ? u'-' : u'年')) return {};
-    const int month = component(afterYear ? right : left, iso ? 2 : 1, 2, 1, 12);
+    const bool afterYear = left.empty(), chinese = mark == u'年';
+    if (!afterYear && !take(left, mark)) return {};
+    const int month = component(afterYear ? right : left, chinese ? 1 : 2, 2, 1, 12);
     if (month < 0 || !left.empty()) return {};
-    if (afterYear && !take(right, iso ? u'-' : u'月')) return {};
-    if (component(right, iso ? 2 : 1, 2, 1, daysInMonth(year, month)) < 0) return {};
-    if ((!iso && !take(right, u'日')) || !right.empty()) return {};
-    return iso ? u"-" : (afterYear ? u"年" : u"月");
+    if (afterYear && !take(right, chinese ? u'月' : mark)) return {};
+    if (component(right, chinese ? 1 : 2, 2, 1, daysInMonth(year, month)) < 0) return {};
+    if ((chinese && !take(right, u'日')) || !right.empty()) return {};
+    return dateSuffix(mark, afterYear);
 }
 
 inline std::u16string_view timeGap(std::u16string_view left, std::u16string_view right, bool english) {
-    const size_t width = english ? 2 : 1;
-    if (component(left, width, 2, 0, 23) < 0) return {};
+    if (component(left, english ? 2 : 1, 2, 0, 23) < 0) return {};
     const bool afterHour = left.empty();
-    if (!afterHour && !take(left, english ? u':' : u'时')) return {};
-    if (component(afterHour ? right : left, width, 2, 0, 59) < 0 || !left.empty()) return {};
+    // An explicit colon fixes the style on either side of the gap. A bare
+    // pair of minute digits on the right also calls for a colon.
+    const bool bareMinutes = right.size() == 2 && right[1] >= u'0' && right[1] <= u'9';
+    const char16_t mark = !afterHour ? left.front() : (right.size() > 2 ? right[2] : 0);
+    const bool clock = (afterHour && bareMinutes) || mark == u':' || mark == u'：';
+    if (english && !clock) return {};
+    const auto colon = mark == u'：' ? u"：" : u":";
+    if (!afterHour && !take(left, clock ? mark : u'时')) return {};
+    if (component(afterHour ? right : left, clock ? 2 : 1, 2, 0, 59) < 0 || !left.empty()) return {};
     if (afterHour) {
-        if (english && right.empty()) return u":";
-        if (!take(right, english ? u':' : u'分')) return {};
-        if (!english && right.empty()) return u"时";
+        if (clock && right.empty()) return colon;
+        if (!take(right, clock ? mark : u'分')) return {};
+        if (!clock && right.empty()) return u"时";
     }
-    if (component(right, width, 2, 0, 59) < 0) return {};
-    if ((!english && !take(right, u'秒')) || !right.empty()) return {};
-    return english ? u":" : (afterHour ? u"时" : u"分");
+    if (component(right, clock ? 2 : 1, 2, 0, 59) < 0) return {};
+    if ((!clock && !take(right, u'秒')) || !right.empty()) return {};
+    return clock ? colon : (afterHour ? u"时" : u"分");
+}
+
+inline bool percent(std::u16string_view text) {
+    const bool leadingZero = text.size() > 1 && text[0] == u'0' && text[1] != u'.';
+    if (leadingZero) return false;
+    const int whole = component(text, 1, 3, 0, 100);
+    if (whole < 0) return false;
+    if (text.empty()) return true;
+    return take(text, u'.') && component(text, 1, 4, 0, whole == 100 ? 0 : 9999) >= 0 && text.empty();
 }
 
 inline std::u16string_view suggest(std::u16string_view before, std::u16string_view after) {
     if (before.size() > 32768 || after.size() > 32768) return {};
     const bool gap = !after.empty() && after.front() >= u'0' && after.front() <= u'9';
     if (!gap && !after.empty() && !local_prediction::separator(after.front())) return {};
+    if (!gap) {
+        // Whitespace or a comma may hide an existing separator, a percent
+        // sign or a continuation of the same numeric value.
+        const auto at = after.find_first_not_of(u" \t,，");
+        if (at != std::u16string_view::npos &&
+            std::u16string_view(u"0123456789-/:：%％").find(after[at]) != std::u16string_view::npos)
+            return {};
+    }
     if (gap) {
         // Validate this entire labelled field. A single terminating mark and
         // horizontal padding are outside it; never hide notes or extra digits
@@ -111,10 +141,18 @@ inline std::u16string_view suggest(std::u16string_view before, std::u16string_vi
     const auto label = line.substr(0, separator);
     const auto value = trimLeadingSpace(line.substr(separator + 1));
     std::u16string_view suffix;
-    if (label == u"日期" || local_prediction::equalFold(label, u"ISO date"))
-        suffix = gap ? dateGap(value, after, label != u"日期") : date(value, label != u"日期");
-    else if (label == u"时间" || local_prediction::equalFold(label, u"time"))
+    const bool iso = local_prediction::equalFold(label, u"ISO date");
+    if (iso || label == u"日期" || local_prediction::equalFold(label, u"date")) {
+        // Only year-first dates; the ISO label accepts hyphens exclusively.
+        char16_t mark = label == u"日期" ? u'年' : u'-';
+        if (!iso && value.size() > 4 && numericDateMark(value[4])) mark = value[4];
+        if (!iso && gap && value.size() == 4 && after.size() > 2 && numericDateMark(after[2]))
+            mark = after[2];
+        suffix = gap ? dateGap(value, after, mark) : date(value, mark);
+    } else if (label == u"时间" || local_prediction::equalFold(label, u"time"))
         suffix = gap ? timeGap(value, after, label != u"时间") : time(value, label != u"时间");
+    else if (!gap && (label == u"百分比" || local_prediction::equalFold(label, u"percentage")) &&
+             percent(value)) suffix = u"%";
     return local_prediction::duplicate(suffix, after) ? std::u16string_view{} : suffix;
 }
 
