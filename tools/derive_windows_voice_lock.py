@@ -46,9 +46,15 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def local_path(path):
+    path = Path(path)
+    require((not path.anchor or path.is_absolute()) and not path.drive.startswith('\\\\')
+            and '..' not in path.parts, 'Use a local path with no implicit drive')
+    return path.absolute()
+
+
 def ordinary(path, directory=False):
-    path = Path(path).absolute()
-    require('..' not in path.parts and not path.drive.startswith('\\\\'), 'Use a canonical local path')
+    path = local_path(path)
     for component in (*reversed(path.parents), path):
         info = component.lstat()
         want_dir = directory or component != path
@@ -195,7 +201,25 @@ def dll_hash(source, member, architecture):
     return h.hexdigest()
 
 
-def runtime_members(source, dep, arch):
+HEADER = 'include/sherpa-onnx/c-api/c-api.h'
+
+
+def normalized_header(data):
+    require(0 < len(data) <= MIB and b'\x00' not in data, 'Invalid C API header')
+    return b'\n'.join(line.rstrip(b' \t') for line in data.replace(b'\r\n', b'\n').split(b'\n'))
+
+
+def header_evidence(spec):
+    path = ordinary(PROJECT / 'third_party/sherpa/c-api.h')
+    require(spec['source_archive'] == 'sherpa-windows-asr' and spec['member'] == HEADER
+            and path.stat().st_size <= MIB, 'Unexpected C API header source')
+    raw = path.read_bytes()
+    expected = spec['local_sha256']
+    require(sha(normalized_header(raw)) == expected, 'Vendored C API header differs from lock')
+    return dict(checked_out_sha256=sha(raw), normalized_sha256=expected)
+
+
+def runtime_members(source, dep, arch, header=None):
     root = dep['archive'].removesuffix('.tar.bz2')
     require(arch in ROOTS and root + '.tar.bz2' == dep['archive']
             and '-win-' + arch + '-' in root, 'Unexpected runtime release')
@@ -218,6 +242,14 @@ def runtime_members(source, dep, arch):
                 identity = (path, i != len(parts) or item.isdir())
                 require(prefixes.setdefault(path.casefold(), identity) == identity,
                         'Case collision or conflicting directory')
+            if header is not None and name == root + '/' + HEADER:
+                require(arch == 'x64' and item.isfile() and 0 < item.size <= MIB,
+                        'Invalid upstream C API header')
+                with package.extractfile(item) as stream:
+                    raw = stream.read(MIB + 1)
+                require(len(raw) == item.size and sha(normalized_header(raw)) == header['normalized_sha256'],
+                        'Upstream C API header differs from vendored declarations')
+                header.update(member=name, bytes=item.size, archive_member_sha256=sha(raw))
             leaf = parts[-1]
             if leaf.casefold() not in TARGETS:
                 continue
@@ -232,12 +264,16 @@ def runtime_members(source, dep, arch):
             require(not any(tail) and len(tail) % 512 == 0, 'Unexpected tar trailer')
         require(reader.last_nonzero <= package.offset and reader.total >= package.offset + 1024,
                 'Invalid tar end marker')
+    if header is not None:
+        require(root + '/' + HEADER in seen and 'member' in header, 'Missing upstream C API header')
     require(found.keys() >= LIBRARIES, 'Missing runtime DLL: ' + arch)
     return found
 
 
 def derive(archive, receipt, sha256, receipt_sha256, x86_build, x86_sha256,
            x64_archive, x86_archive, models_zip):
+    for path in (archive, receipt, x86_build, x64_archive, x86_archive, models_zip):
+        local_path(path)
     paths = {'x64': x64_archive, 'x86': x86_archive}
     for name in ('speech-dependencies.json', 'windows-speech-x86.json', 'voice-model-source.json'):
         require(ordinary(PROJECT / 'docs' / name).stat().st_size <= MIB, 'Oversize source lock')
@@ -282,11 +318,12 @@ def derive(archive, receipt, sha256, receipt_sha256, x86_build, x86_sha256,
 
     model_hashes = model_members(models_zip, models, license_file.read_text(encoding='utf-8'))
     members, runtimes = {}, {}
+    header = header_evidence(deps['vendored_c_api_header'])
     for arch, prefix in ROOTS.items():
         path = paths[arch]
         dep = deps['sherpa-windows-asr' + ('-x86' if arch == 'x86' else '')]
         with path.open('rb') as source:
-            found = runtime_members(source, dep, arch)
+            found = runtime_members(source, dep, arch, header if arch == 'x64' else None)
         runtimes[arch] = dict(archive=path.name, bytes=dep['bytes'], files=found)
         members[prefix + HELPER] = x64 if arch == 'x64' else x86
         members.update({prefix + name: value['sha256'] for name, value in found.items()})
@@ -299,7 +336,7 @@ def derive(archive, receipt, sha256, receipt_sha256, x86_build, x86_sha256,
                 members_sha256=members,
                 sources=dict(base_receipt_sha256=receipt_sha256, x86_lock_sha256=X86_LOCK_SHA256,
                              model_zip_sha256=MODEL_PACK[1], model_zip_bytes=MODEL_PACK[0],
-                             notice_sha256=NOTICE[1], notice_bytes=NOTICE[0], runtimes=runtimes))
+                             notice_sha256=NOTICE[1], notice_bytes=NOTICE[0], header=header, runtimes=runtimes))
     expected_files(base, production, helper, lock, inputs, deps, models)
     for path, expected in hashes.items():
         require(digest(ordinary(path)) == expected, 'Input changed while deriving lock: ' + path.name)
@@ -310,7 +347,7 @@ def derive(archive, receipt, sha256, receipt_sha256, x86_build, x86_sha256,
 
 def generate(output=None, **inputs):
     if output is not None:
-        output = output.absolute()
+        output = local_path(output)
         parent = ordinary(output.parent, directory=True)
         validate_names([output.name])
         require(output.suffix == '.json' and not os.path.lexists(output), 'Choose a new .json output file')

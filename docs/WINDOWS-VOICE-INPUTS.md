@@ -47,10 +47,28 @@ A second reviewer can derive the same `voice_sha256` independently using the ori
 - The model ZIP contains exactly `encoder.onnx`, `decoder.onnx`, `joiner.onnx`, `tokens.txt` and `NOTICE.txt`. Only the production model is supported. The experimental speech profiles are excluded.
 - This tool checks unsigned local evidence. It does not authenticate the publisher, check runtime behavior or review redistribution rights. The [assembled bundle verifier](../tools/verify_windows_voice_bundle.py) must still check every actual file against the independent digest before any separately authorized use. Refer to [Windows receipts and recovery](WINDOWS-RECEIPT-TOOLS.md).
 
+## 本地组装与复核 / Offline staging and readback
+
+清单生成器还会从 x64 原始归档核对 `include/sherpa-onnx/c-api/c-api.h`。按共享依赖记录将 CRLF 转成 LF，并仅删除行尾空格和制表符。保留上游成员原始摘要、签入工作区字节摘要以及规范化后的共同摘要。声明、前置空格和最后一个换行的变化都会导致失败。此前未含此证据的清单需要另存新版，保留原记录。
+
+取得独立核对的清单后，用[组装器](../tools/assemble_windows_voice_bundle.py)检查一次。保留原始输入和外部回执，确保核对期间目录没有其他写入者。需要先通过项目空间预算。两套离线语音树都含完整模型，按未压缩总量估计所需空间。
+
+```text
+python -I -B tools/assemble_windows_voice_bundle.py <base.zip> --sha256 <reviewed-base-hash> --receipt <artifact.json> --receipt-sha256 <reviewed-receipt-hash> --x86-build <voice-helper-source-attestation.json> --x86-sha256 <reviewed-x86-receipt-hash> --x64-archive <original-x64.tar.bz2> --x86-archive <original-x86.tar.bz2> --models-zip <wangshu-voice-zh-en-v1.zip> --voice-lock <voice-lock.json> --voice-sha256 <reviewed-voice-hash> --verify-only
+```
+
+1. 预检只核对来源与布局，输出 `VERIFIED_NOT_STAGED`、文件数和预计明文字节数。路径使用完整本地路径。预检通过后可将最后一个参数换成 `--destination <new-folder>`。父目录须已存在，目标在源码和所有输入目录以外。已有目录或中断的目录不能复用。
+2. 组装器逐项核对名称、长度和摘要，在 `payload/` 内放置完整基包及两套语音文件。回读所有成员并复核 PE 架构和原始输入后才写同级 `READY.json`。保留终端返回的 `receipt_sha256` 到该目录以外的独立记录。失败时停止使用该目录，保存失败现状和原有可恢复版本。
+3. 独立复查时将原命令末尾换为 `--check-staged <existing-folder> --ready-sha256 <reviewed-ready-hash>`。只读重算来源、目录树、成员、外部回执与语音清单，额外空目录、改名或硬链接也会失败。请从独立记录取得摘要。仅凭目录里存在 READY 文件无法确认身份。
+
+`STAGED_FILES_VERIFIED` covers the reviewed layout and file identities. It leaves code signing, opt-in model loading, registration, installation, upgrade, recovery and real-host tests outstanding. No runtime files are fetched, executed or committed by these tools. Keep the verified base and receipts outside the staging folder for independent recovery.
+
 ## 合成回归 / Synthetic contract
 
 ```text
-python -I -B tests/derive_windows_voice_lock_test.py <new-scratch-directory>
+python -I -B tests/derive_windows_voice_lock_test.py <new-derive-scratch>
+python -I -B tests/assemble_windows_voice_bundle_test.py <new-stage-scratch>
+python -I -B tests/windows_voice_bundle_test.py
 ```
 
-[测试](../tests/derive_windows_voice_lock_test.py)使用惰性 PE 头和极小的合成归档，不需要官方归档、模型、签名或已安装输入法。畸形归档仅在内存中构造。正向流程与文件检查把小型夹具留在新目录的 `SYNTHETIC-ONLY` 下供复核。不得将夹具用于交付。保留失败记录，按项目规则安排后续清理。
+[来源测试](../tests/derive_windows_voice_lock_test.py)和[组装测试](../tests/assemble_windows_voice_bundle_test.py)使用惰性 PE 头和极小的合成归档，不需要官方归档、模型、签名或已安装输入法。畸形归档仅在内存中构造。正向流程与文件检查把小型夹具留在新目录的 `SYNTHETIC-ONLY` 下供复核。不得将夹具用于交付。保留失败记录，按项目规则安排后续清理。

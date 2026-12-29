@@ -113,6 +113,23 @@ class StreamControls(unittest.TestCase):
             with self.assertRaises((OSError, ValueError, tarfile.TarError, EOFError)):
                 parse(broken)
 
+    def test_runtime_header_matches_normalized_declarations_only(self):
+        member = root('x64') + '/' + tool.HEADER
+        expected = sha(b'one\n two\n')
+
+        def check(extra):
+            proof = dict(normalized_sha256=expected)
+            tool.runtime_members(io.BytesIO(tar(libraries('x64') + extra)),
+                                 dict(archive=release('x64')), 'x64', proof)
+            return proof
+
+        raw = b'one  \r\n two\t\r\n'
+        self.assertEqual(check([(member, raw)])['archive_member_sha256'], sha(raw))
+        for extra in ([], [(member, b'one\ntwo\n')], [(member, b'one\n two\nx')],
+                      [(member, b'one\n two')], [(member.upper(), raw)]):
+            with self.assertRaises(ValueError):
+                check(extra)
+
     def test_model_identity_and_notice(self):
         with patch.object(tool, 'NOTICE', (len(NOTICE), sha(NOTICE))):
             actual = tool.model_members(io.BytesIO(packed(SEEDS)), MODEL, LICENSE)
@@ -163,11 +180,16 @@ def fixtures(folder):
     model = write(project / 'docs/voice-model-source.json', MODEL)
     args, records = {}, {}
     for arch in ('x64', 'x86'):
-        payload = tar(libraries(arch, provider=arch == 'x86'))
+        records_to_pack = libraries(arch, provider=arch == 'x86')
+        if arch == 'x64':
+            records_to_pack.append((root(arch) + '/' + tool.HEADER, b'synthetic \t'))
+        payload = tar(records_to_pack)
         args[arch + '_archive'] = write(folder / 'release' / release(arch), payload)
         records[arch] = dict(archive=release(arch), bytes=len(payload), sha256=sha(payload))
     deps = write(project / 'docs/speech-dependencies.json',
-                 {'version': 'fixture', 'sherpa-windows-asr': records['x64']})
+                 {'version': 'fixture', 'sherpa-windows-asr': records['x64'],
+                  'vendored_c_api_header': dict(source_archive='sherpa-windows-asr', member=tool.HEADER,
+                                                local_sha256=sha(b'synthetic'))})
     extra = write(project / 'docs/windows-speech-x86.json',
                   {'schema_version': 1, 'version': 'fixture', 'dependencies_sha256': tool.digest(deps),
                    'sherpa-windows-asr-x86': records['x86']})
@@ -180,7 +202,7 @@ def fixtures(folder):
     members = {**executables, tool.PRODUCTION: encoded(build(project, folder / 'x64', executables, True))}
     for name in ('install.cmd', 'uninstall.cmd', 'registration.cmd', 'INSTALL.md', 'PERSONAL-DATA.md',
                  'data/pinyin.tsv', 'data/symbols.tsv', 'data/SHERPA-ONNX-LICENSE.txt', 'evidence/runtime.json'):
-        members[name] = (project / name).read_bytes() if name.startswith('data/') else b''
+        members[name] = (project / name).read_bytes() if name.startswith('data/') else b'inert fixture\n'
     archive = write(folder / 'base/wangshu-ime-windows-personal-dev.zip', packed(members))
     args.update(archive=archive, sha256=tool.digest(archive))
     args['receipt'] = write(archive.parent / 'artifact.json',
@@ -222,6 +244,8 @@ class Contract(unittest.TestCase):
         self.assertEqual(result['members'], 17)
         self.assertEqual(set(lock['sources']['runtimes']['x86']['files']), tool.TARGETS)
         self.assertEqual(set(lock['sources']['runtimes']['x64']['files']), tool.LIBRARIES)
+        self.assertEqual(lock['sources']['header']['normalized_sha256'], sha(b'synthetic'))
+        self.assertNotEqual(lock['sources']['header']['archive_member_sha256'], sha(b'synthetic'))
         self.assertEqual(lock['members_sha256']['voice/voice-x86/' + tool.HELPER],
                          tool.digest(self.args['x86_build'].parent / tool.HELPER))
         self.assertTrue(result['written'])
