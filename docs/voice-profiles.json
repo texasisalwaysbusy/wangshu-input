@@ -38,6 +38,20 @@
           "sha256": "614878147c05121aeb1514ec4fb3e48b89751591532eca9208235b9ab868306a"
         }
       }
+    },
+    "windows_x86_probe": {
+      "sherpa_onnx": "1.13.4",
+      "onnxruntime": "1.27.0",
+      "files": {
+        "onnxruntime.dll": {
+          "bytes": 13701632,
+          "sha256": "97befda55eb61a09ed3d3ce4cac159041d8a715f878787c1811b0a8115d4b1d1"
+        },
+        "sherpa-onnx-c-api.dll": {
+          "bytes": 2589184,
+          "sha256": "873a8654e27109afb551a111970fb0cc20e1df41ac27bd9e20862b3e42d1bf14"
+        }
+      }
     }
   },
   "profiles": {

@@ -21,7 +21,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 # Explicit review is required for any new model, license, recipe or default.
-MANIFEST_LF_SHA256 = '9755e8205f2fb747b1bd14f6f77ebf18aa5063bd1c38d888afcd4d2518f995d9'
+MANIFEST_LF_SHA256 = '82acb0759bf72ff05024ba0fcad79acd54a0b27c5ce51c7181e4a219b78725ec'
 MODEL_SOURCE_LF_SHA256 = '876d7bd0b533ef025416ca049c4effa61fbc409c83cbea4602ad0fd5ba24a137'
 FILES = ('encoder.onnx', 'decoder.onnx', 'joiner.onnx', 'tokens.txt')
 NAMES = ('production', 'xasr-dev')
@@ -182,6 +182,27 @@ def check_android_isolation(manifest, source):
     return version('model_type')
 
 
+def check_probe_runtimes(runtimes, windows):
+    # Keep the architecture, pointer width and both DLL pins in the same
+    # preprocessor branch. Seeing two valid hashes somewhere is insufficient.
+    branches = []
+    for arch, condition, width in [
+            ('x64', '#ifdefined(__x86_64__)||defined(_M_X64)', 8),
+            ('x86', '#elifdefined(__i386__)||defined(_M_IX86)', 4)]:
+        spec = runtimes['windows_' + arch + '_probe']
+        require((spec['sherpa_onnx'], spec['onnxruntime']) == ('1.13.4', '1.27.0'),
+                'Unexpected development probe versions')
+        files = spec['files']
+        branches.extend((condition, 'static_assert(sizeof(void*)==' + str(width) + ');',
+                         'constexprchararchitecture[]=' + json.dumps(arch) + ';'))
+        for name, variable in [('sherpa-onnx-c-api.dll', 'sherpaHash'), ('onnxruntime.dll', 'ortHash')]:
+            branches.append('constexprchar' + variable + '[]=' + json.dumps(files[name]['sha256']) + ';')
+    expect(windows, ''.join(branches) + '#else#error',
+           'verify(sherpa,sherpaHash);verify(ort,ortHash);module=LoadLibraryExW(',
+           'std::string(version)!="1.13.4"',
+           r'<<"LOAD3\t"<<profile.label', r"<<digest<<'\t'<<architecture<<'\n';")
+
+
 def check_sources(manifest, source):
     mobile_type = check_android_isolation(manifest, source)
     android, windows = compact(source(REPLAY)), compact(source(PROBE))
@@ -220,12 +241,9 @@ def check_sources(manifest, source):
         expect(stream, 'model' + setter + '(newFile(folder,"' + name + '").getPath());')
         expect(windows, 'config.model_config.' + field + '=files[' + str(index) + '].c_str();')
         expect(helper, 'c.model_config.' + field + '=paths[' + str(index) + '].c_str();')
-    probe = manifest['runtimes']['windows_x64_probe']
-    expect(windows, 'std::string(version)!=' + json.dumps(probe['sherpa_onnx']),
-           'verify(path,profile.hashes[i]);', 'std::vector<float>tail(profile.tail);',
+    check_probe_runtimes(manifest['runtimes'], windows)
+    expect(windows, 'verify(path,profile.hashes[i]);', 'std::vector<float>tail(profile.tail);',
            'constexprintrate=wangshu::voice::SampleRate;', 'constexprintblock=rate/10;')
-    for name, variable in [('sherpa-onnx-c-api.dll', 'sherpa'), ('onnxruntime.dll', 'ort')]:
-        expect(windows, 'verify(' + variable + ',' + json.dumps(probe['files'][name]['sha256']) + ');')
     kind = json.dumps(manifest['profiles']['production']['model_type'])
     cpu = json.dumps(common['provider'])
     threads = str(common['num_threads'])

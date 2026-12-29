@@ -85,6 +85,30 @@ class StaticProfiles(unittest.TestCase):
         with self.assertRaises(ValueError):
             profiles.check_records(changed)
 
+    def test_probe_runtime_architecture_binding(self):
+        source = read(profiles.PROBE)
+        runtime = self.manifest['runtimes']
+        for target, other in [('x64', 'x86'), ('x86', 'x64')]:
+            item = runtime['windows_' + target + '_probe']
+            self.assertEqual((item['sherpa_onnx'], item['onnxruntime']), ('1.13.4', '1.27.0'))
+            for name, meta in item['files'].items():
+                foreign = runtime['windows_' + other + '_probe']['files'][name]
+                self.assertNotEqual(meta['sha256'], foreign['sha256'])
+                changed = source.replace(meta['sha256'], foreign['sha256'])
+                with self.subTest(target=target, name=name), self.assertRaises(ValueError):
+                    profiles.check_probe_runtimes(runtime, profiles.compact(changed))
+        for old, new in [
+                ('#elif defined(__i386__)', '#elif defined(__x86_64__)'),
+                ('sizeof(void*) == 8', 'sizeof(void*) == 4'),
+                ('architecture[] = "x86"', 'architecture[] = "x64"'),
+                ('verify(ort, ortHash);', 'verify(ort, sherpaHash);'),
+                ('verify(sherpa, sherpaHash);', ''),
+                ('LOAD3', 'LOAD2'), ('<< architecture', '<< profile.label')]:
+            self.assertIn(old, source)
+            changed = source.replace(old, new) + '\n// ' + old + '\n'
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                profiles.check_probe_runtimes(runtime, profiles.compact(changed))
+
     def test_android_and_windows_source_drift(self):
         for name, old, new in [
                 (profiles.JAVA + 'VoiceModels.java', '181895032L', '181895033L'),
