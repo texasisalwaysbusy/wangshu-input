@@ -225,6 +225,36 @@ inline bool lexicalOne(std::wstring_view text, size_t start) {
     if (text.substr(end, 2) == L"不落" || (end + 1 < text.size()
             && has(L"也都", text[end]) && has(L"别不没未无", text[end + 1]))) return true;
     if (text.substr(end, 1) == L"在" && (!left || has(L"，,。！？!?；;：:、", previous))) return true;
+    // Skip horizontal space within one spoken clause.
+    size_t word = end;
+    while (word < text.size() && (text[word] == L' ' || text[word] == L'\t')) ++word;
+    if (previous == L'是' && word < text.size()) {
+        const wchar_t head = text[word];
+        const bool subject = left >= 2 && has(L"这那我你他她它谁就只也真才便", text[left - 2]);
+        size_t limit = word;
+        while (limit < text.size() && limit - word < 10) {
+            const wchar_t c = text[limit];
+            if (c < L'\u4e00' || c > L'\u9fff' || digit(c) >= 0) break;
+            ++limit;
+        }
+        size_t modifier = word;
+        while (modifier < limit && text[modifier] != L'的') ++modifier;
+        const bool description = modifier >= word + 2 && modifier + 1 < limit;
+        const auto hint = text.substr(word, 2);
+        if (head >= L'\u4e00' && head <= L'\u9fff' && digit(head) < 0
+                && (subject || description) && hint != L"小时" && !has(L"月年季度周", head)
+                && hint != L"还是" && hint != L"或者" && hint != L"人次" && hint != L"人份")
+            return true;
+    }
+    if (unit == L'个' && word < text.size() && text[word] == L'人'
+            && text.substr(word, 2) != L"人次" && text.substr(word, 2) != L"人份"
+            && text.substr(word, 2) != L"人头") {
+        const auto cue = left >= 2 ? text.substr(left - 2, 2) : std::wstring_view{};
+        if (has(L"我你他她它谁", previous) || cue == L"自己" || cue == L"习惯"
+                || cue == L"喜欢" || cue == L"宁愿" || cue == L"打算"
+                || (previous == L'想' && left >= 2 && has(L"我你他她谁", text[left - 2]))
+                || text.substr(word + 1, 3) == L"的时候") return true;
+    }
     if (previous == L'是' || previous == L'有') {
         const auto hint = text.substr(end, 2);
         if (text.substr(end, 1) == L"很" || hint == L"非常" || text.substr(end, 1) == L"挺"

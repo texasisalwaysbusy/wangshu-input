@@ -202,6 +202,39 @@ final class VoiceNumberFormat {
             return true;
         if (text.startsWith("在", end) && (left == 0 || "，,。！？!?；;：:、".indexOf(previous) >= 0))
             return true;
+        // Skip horizontal space within one spoken clause.
+        int word = end;
+        while (word < text.length() && (text.charAt(word) == ' ' || text.charAt(word) == '\t')) word++;
+        // An identifying predicate needs a subject or a description.
+        // Preserve numeric answers ending in “是一个”.
+        if (previous == '是' && word < text.length()) {
+            char head = text.charAt(word);
+            boolean subject = left >= 2 && "这那我你他她它谁就只也真才便".indexOf(text.charAt(left - 2)) >= 0;
+            int limit = word;
+            while (limit < text.length() && limit - word < 10) {
+                char c = text.charAt(limit);
+                if (c < '\u4e00' || c > '\u9fff' || digit(c) >= 0) break;
+                limit++;
+            }
+            int modifier = word;
+            while (modifier < limit && text.charAt(modifier) != '的') modifier++;
+            boolean description = modifier >= word + 2 && modifier + 1 < limit;
+            if (head >= '\u4e00' && head <= '\u9fff' && digit(head) < 0
+                    && (subject || description)
+                    && !text.startsWith("小时", word) && "月年季度周".indexOf(head) < 0
+                    && !text.startsWith("还是", word) && !text.startsWith("或者", word)
+                    && !text.startsWith("人次", word) && !text.startsWith("人份", word)) return true;
+        }
+        // A solitary action has a subject or intent before 一个人. Bare 人数 and
+        // counters such as 一个人次 still use the quantitative formatter.
+        if (unit == '个' && text.startsWith("人", word) && !text.startsWith("人次", word)
+                && !text.startsWith("人份", word) && !text.startsWith("人头", word)) {
+            if ("我你他她它谁".indexOf(previous) >= 0 || text.startsWith("自己", left - 2)
+                    || text.startsWith("习惯", left - 2) || text.startsWith("喜欢", left - 2)
+                    || text.startsWith("宁愿", left - 2) || text.startsWith("打算", left - 2)
+                    || (previous == '想' && left >= 2 && "我你他她谁".indexOf(text.charAt(left - 2)) >= 0)
+                    || text.startsWith("的时候", word + 1)) return true;
+        }
         if (previous == '是' || previous == '有') {
             if (text.startsWith("很", end) || text.startsWith("非常", end) || text.startsWith("挺", end)
                     || text.startsWith("比较", end) || text.startsWith("值得", end)) return true;

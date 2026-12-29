@@ -133,6 +133,22 @@ public final class PresentationPolicyChecks {
         eq(VoiceNumberFormat.apply("只寄出一件件号有误的包裹。"),"只寄出1件件号有误的包裹。","count or verb 6");
         eq(VoiceNumberFormat.apply("逐一检查，只发现一件件数不符的货物。"),"逐一检查，只发现1件件数不符的货物。","count or verb 7");
         eq(VoiceNumberFormat.apply("货架上有十一件件号相同的产品。"),"货架上有11件件号相同的产品。","count or verb 8");
+        eq(VoiceNumberFormat.apply("那是一个熟悉的声音。"),"那是一个熟悉的声音。","description or quantity 1");
+        eq(VoiceNumberFormat.apply("这是一件好事。"),"这是一件好事。","description or quantity 2");
+        eq(VoiceNumberFormat.apply("春游是一个美好的回忆。"),"春游是一个美好的回忆。","description or quantity 3");
+        eq(VoiceNumberFormat.apply("她想一个人坐车。"),"她想一个人坐车。","description or quantity 4");
+        eq(VoiceNumberFormat.apply("习惯一个人走夜路。"),"习惯一个人走夜路。","description or quantity 5");
+        eq(VoiceNumberFormat.apply("一个人的时候先关门。"),"一个人的时候先关门。","description or quantity 6");
+        eq(VoiceNumberFormat.apply("我是一个人来的，带了一个袋子。"),"我是一个人来的，带了1个袋子。","description or quantity 7");
+        eq(VoiceNumberFormat.apply("我喜欢一个人读书。"),"我喜欢一个人读书。","description or quantity 8");
+        eq(VoiceNumberFormat.apply("请确认总数是一个。"),"请确认总数是1个。","description or quantity 9");
+        eq(VoiceNumberFormat.apply("这次活动总计一个人次。"),"这次活动总计1个人次。","description or quantity 10");
+        eq(VoiceNumberFormat.apply("这是一个小时的配额。"),"这是1个小时的配额。","description or quantity 11");
+        eq(VoiceNumberFormat.apply("那是一个月的库存。"),"那是1个月的库存。","description or quantity 12");
+        eq(VoiceNumberFormat.apply("这是一个还是两个？"),"这是1个还是2个？","description or quantity 13");
+        eq(VoiceNumberFormat.apply("这里能住十一个人。"),"这里能住11个人。","description or quantity 14");
+        eq(VoiceNumberFormat.apply("剩下一个人份的材料。"),"剩下1个人份的材料。","description or quantity 15");
+        eq(VoiceNumberFormat.apply("当日只收一件。"),"当日只收1件。","description or quantity 16");
         String ambiguous="一点点，下午三点五分，一百二个，一万二个，二〇二三年二月二十九日，编号为零九号，型号A三米，001个";
         eq(VoiceNumberFormat.apply(ambiguous),ambiguous,"preserve time, shorthand, invalid dates and ambiguous identifiers");
         eq(VoiceNumberFormat.apply("他说等一等。已经看过了吗？"),"他说等一等。已经看过了吗？",
