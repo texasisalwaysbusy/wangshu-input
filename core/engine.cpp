@@ -872,6 +872,113 @@ static void fillGap(std::u16string_view line, std::u16string_view right,
     output.push_back({utf8(missing), "语料补全", count});
 }
 
+namespace le = cp::long_english;
+
+// A lone initial is weak evidence. Only fill a blank row after three
+// consecutive dictionary words, with no right-hand text. Earlier words
+// from this clause can only nominate entries in the built-in lexicon.
+static void fillInitial(std::u16string_view line, std::vector<Candidate>& output) {
+    line = lp::trailingEnglishClause(line);
+    if (line.size() < 7 || !lp::letter(line.back()) || line[line.size()-2] != u' ' ||
+            !lp::letter(line[line.size()-3]) || cp::allCaps(line)) return;
+    const auto key = cp::englishKey(line.substr(line.size()-1));
+    line.remove_suffix(1);
+    if (!le::ordinaryWords(line)) return;
+
+    std::vector<cp::Result> matches;
+    for (size_t i = 0; i < 12 && matches.size() < 3; ++i) {
+        const auto word = cp::previousWord(line);
+        const auto id = cp::englishWordId(word);
+        if (!id) {
+            if (i < 3) return;
+            break;
+        }
+        if (word.size() < 2 || lp::fold(word.front()) != key.front()) continue;
+        const auto& entry = cp::englishWords[id-1];
+        const auto value = cp::text(entry.text);
+        if (std::all_of(value.begin(), value.end(), lp::letter))
+            cp::append(matches, std::u16string(value.substr(1)), entry.count, true, {}, false);
+    }
+    if (matches.size() < 3) cp::completeEnglish(key, {}, false, 3, matches);
+    for (const auto& item : matches)
+        output.push_back({utf8(item.suffix), "语料补全", item.count});
+}
+
+// Collect continuations of the last one and two words from existing
+// context tables, including the lower-frequency groups split by initial.
+static std::map<le::Id, unsigned> continuationCounts(le::Id older, le::Id last) {
+    std::map<le::Id, unsigned> counts;
+    auto offer = [&](le::Id id, unsigned count) {
+        auto& best = counts[id];
+        best = std::max(best, count);
+    };
+    for (const auto& rows : {le::find({1, last}), le::find({2, older, last})})
+        for (auto it = rows.first; it != rows.end; ++it)
+            offer(le::wordId(*it), le::frequency(*it));
+
+    const auto keys = std::begin(cp::englishPrefixKeys);
+    const auto stop = std::end(cp::englishPrefixKeys);
+    for (const auto key : {uint32_t(last), (uint32_t(older) << 16) | last}) {
+        const auto match = std::lower_bound(keys, stop, key);
+        if (match == stop || *match != key) continue;
+        const size_t group = match - keys;
+        const auto end = cp::englishPrefixOffset(group+1);
+        for (auto i = cp::englishPrefixOffset(group); i < end; ++i) {
+            const auto row = cp::englishPrefixRows[i];
+            offer(static_cast<le::Id>(row), 65535u - (row >> 16));
+        }
+    }
+    return counts;
+}
+
+// The caret must sit between two existing spaces. Propose a single word
+// without consuming either space or duplicating the following word.
+static void fillBetween(std::u16string_view line, std::u16string_view right,
+                        std::vector<Candidate>& output) {
+    if (right.size() < 2 || right.front() != u' ' || !lp::letter(right[1]) ||
+            right.find_first_of(u"\n\r") != std::u16string_view::npos || !lp::safeLine(right)) return;
+    line = lp::trailingEnglishClause(line);
+    if (line.size() < 4 || !le::ordinaryWords(line) || !lp::letter(line[line.size()-2]) ||
+            cp::allCaps(line)) return;
+    const auto last = cp::englishWordId(cp::previousWord(line));
+    const auto older = cp::englishWordId(cp::previousWord(line));
+    if (!older || !last) return;
+    size_t end = 1;
+    while (end < right.size() && lp::letter(right[end])) ++end;
+    if (end < right.size() && !lp::separator(right[end]) && !lp::sentencePeriod(right, end)) return;
+    const auto next = cp::englishWordId(right.substr(1, end-1));
+    if (!next) return;
+
+    auto support = [&](le::Rows rows) {
+        for (auto it = rows.first; it != rows.end; ++it)
+            if (le::wordId(*it) == next) return le::frequency(*it);
+        return 0u;
+    };
+    struct Match { le::Id id; unsigned direct, count; double weight; };
+    std::vector<Match> matches;
+    for (const auto& [id, prior] : continuationCounts(older, last)) {
+        if (id == next || id == last) continue;
+        const auto direct = support(le::find({2, last, id}));
+        const auto followers = le::find({1, id});
+        const auto following = support(followers);
+        if (!direct && (prior < 2 || following < 2)) continue;
+        const auto word = cp::text(cp::englishWords[id-1].text);
+        if (!std::all_of(word.begin(), word.end(), lp::letter) || lp::duplicate(word, right)) continue;
+        const auto weight = double(prior) * following / std::max(1u, le::mass(followers));
+        matches.push_back({id, direct, direct ? direct : std::min(prior, following), weight});
+    }
+    // Prefer direct three-word evidence, then weight left support by the
+    // right word's share among known continuations. Keep word ID ties stable.
+    std::stable_sort(matches.begin(), matches.end(), [](const Match& a, const Match& b) {
+        return a.direct != b.direct ? a.direct > b.direct : a.weight > b.weight;
+    });
+    for (const auto& item : matches) {
+        if (output.size() == 3) break;
+        const auto value = le::candidate(item.id, static_cast<int>(item.count), false);
+        output.push_back({utf8(value.suffix), "语料下一词", value.count});
+    }
+}
+
 static void supplement(const Engine& engine, const std::string& before, const std::string& after,
                        std::vector<Candidate>& output) {
     if (output.size() == 4 && (after.empty() || after == "." || after == " ") &&
@@ -886,13 +993,23 @@ static void supplement(const Engine& engine, const std::string& before, const st
         }
         return;
     }
-    if (!output.empty() || before.empty() || before.size() > 131072 ||
-            after.empty() || after.size() > 1024) return;
+    if (!output.empty() || before.empty() || before.size() > 131072 || after.size() > 1024) return;
+    if (after.empty() && (before.size() < 7 || before[before.size()-2] != ' ')) return;
     const auto left = utf16(before), right = utf16(after);
-    if (right.empty() || right.size() > 256 || !lp::letter(right.front()) ||
-            utf8(left) != before || utf8(right) != after) return;
+    if (right.size() > 256 || utf8(left) != before || utf8(right) != after) return;
     const auto line = lp::eligibleLine(left, {}, 4);
-    if (!line.empty()) fillGap(line, right, output);
+    if (line.empty()) return;
+    if (right.empty()) {
+        fillInitial(line, output);
+    } else if (lp::letter(right.front())) {
+        fillGap(line, right, output);
+    } else if (line.back() == u' ' && right.front() == u' ') {
+        // Preserve a deliberate refusal when the existing right word
+        // already matches an example or an ordinary mid-sentence candidate.
+        bool matched = false;
+        lp::suggest(left, right, true, 4, &matched);
+        if (!matched && cp::english(line, u" ", 4).empty()) fillBetween(line, right, output);
+    }
 }
 }  // namespace english_display
 

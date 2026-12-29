@@ -387,6 +387,50 @@ int main(int argc,char** argv){
         for(const auto& item:engine.predictForDisplay("一个小","，时"))
             require(item.text!="时","existing adjacent completion not repeated");
         require(engine.predictForDisplay("一个小",std::string("\xff",1)).empty(),"malformed right context rejected");
+        // Only the display route fills previously empty English rows. A
+        // nearby built-in word may repeat, without carrying editor history.
+        const std::string street = "the city streets c";
+        const auto initialFill = engine.predictForDisplay(street, "", true);
+        require(engine.predict(street, "", true).empty() && initialFill.size() == 3 &&
+                initialFill[0].text == "ity" && initialFill[0].annotation == "语料补全" &&
+                initialFill[0].score > 0, "empty initial uses a nearby dictionary word");
+        const auto nextStroke = engine.predictForDisplay(street + "i", "", true);
+        require(!nextStroke.empty() && nextStroke.front().text == "ty",
+                "typing another letter preserves a compatible completion tail");
+        require(same(initialFill, engine.predictForDisplay("the city streets C", "", true)),
+                "a capital initial inserts only its untyped tail");
+        require(engine.predictForDisplay(street, "", true, true).empty(),
+                "numeric mode never inherits an empty-row initial");
+        for (const auto& blocked : {"city streets c", "zzzzzz city streets c",
+                                    "https://the city streets c", "the city streets  c",
+                                    "the city. streets c", "the city streets\nc"})
+            require(engine.predictForDisplay(blocked, "", true).empty(),
+                    "initial requires an uninterrupted known context");
+        for (const auto& right : {" ", " ity", ".com", "ity", " next"})
+            require(engine.predictForDisplay(street, right, true).empty(),
+                    "a right context never triggers initial fallback");
+
+        const std::string wheels = "wooden wheels ";
+        const std::string cart = " the cart";
+        const auto bridge = engine.predictForDisplay(wheels, cart, true);
+        require(engine.predict(wheels, cart, true).empty() && !bridge.empty() &&
+                bridge.front().text == "of" && bridge.front().annotation == "语料下一词" &&
+                bridge.front().score > 0, "one missing word between existing spaces");
+        require(engine.predictForDisplay(wheels, cart, true, true).empty(),
+                "numeric mode does not fill an interword space");
+        for (const auto& item : engine.predictForDisplay(wheels, " of the cart", true))
+            require(item.text != "of", "existing following word must not be repeated");
+        for (const auto& rhs : {"the cart", "  the cart", " the cart2", " the cart.com",
+                                " the cart@home", " the\ncart", " the cart/blue"})
+            require(engine.predictForDisplay(wheels, rhs, true).empty(),
+                    "gap requires safe right context and exactly one space");
+        for (const auto& lhs : {"wooden wheels  ", "zzzzzz wheels ", "wooden\nwheels ",
+                                "http://wooden wheels ", "wooden4 wheels "})
+            require(engine.predictForDisplay(lhs, cart, true).empty(),
+                    "gap never bypasses context boundaries or unsafe text");
+        require(engine.predictForDisplay("I would ", " like", true).empty(),
+                "gap preserves an editorial duplicate veto");
+
         std::cout<<"TOTAL "<<checks<<" PASS; shared core, generated corpus/dictionary, device NOT_RUN\n";
         return 0;
     }catch(const std::exception& error){
