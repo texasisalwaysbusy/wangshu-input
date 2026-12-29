@@ -89,7 +89,7 @@ final class WangshuIme extends BaseService {
  VoiceCommitUndo voiceUndo,checkingVoiceUndo;EntryField voiceField;int pendingVoiceCaret=-1;void clearVoiceUndo(){voiceUndo=null;}
  void clearEmojiSearch(){} // Out of scope: the editor scenarios never enter the emoji panel.
  void stopClipboard(){}void syncClipboard(){}boolean voiceWork;Runnable voiceCancelHook;void cancelVoice(){voiceWork=false;voiceReview=null;reviewConnection=null;reviewSession=-1;voiceReviewRevision++;if(voiceCancelHook!=null){Runnable r=voiceCancelHook;voiceCancelHook=null;r.run();}}boolean hasVoiceWork(){return voiceWork;}int keySurfaceSession=-1;
- EntryField keySurfaceField;void rebuild(){SURFACE_GUARD keySurfaceSession=inputSession;keySurfaceField=new EntryField(getCurrentInputEditorInfo());refresh();}void refresh(){shownGeneration++;shownInput=buffer.toString();shownSession=inputSession;shownModes=candidateModes();shownPage=page;shownDictionaryReady=DataFiles.ready;current=noCandidates?new String[0]:new String[]{"你","fixture"};}void refreshAfterCandidate(boolean b){refresh();}String message="";void toast(String s){message=s;}boolean hintVisible;void showDeleteHint(boolean b){hintVisible=b;}boolean emojiPanelActive(){return testEmoji;}int candidateModes(){return english?1:0;}int dp(int x){return x;}
+ EntryField keySurfaceField;void rebuild(){SURFACE_GUARD if(digitFixture)redrawDigits();keySurfaceSession=inputSession;keySurfaceField=new EntryField(getCurrentInputEditorInfo());refresh();}void refresh(){if(digitFixture&&leaveMixedDigitsIfNeeded())return;shownGeneration++;shownInput=buffer.toString();shownSession=inputSession;shownModes=candidateModes();shownPage=page;shownDictionaryReady=DataFiles.ready;current=noCandidates?new String[0]:new String[]{"你","fixture"};}void refreshAfterCandidate(boolean b){refresh();}String message="";void toast(String s){message=s;}boolean hintVisible;void showDeleteHint(boolean b){hintVisible=b;}boolean emojiPanelActive(){return testEmoji;}int candidateModes(){return english?1:0;}int dp(int x){return x;}
  WangshuIme(InputConnection c){connection=c;createBackspace();EditorInfo info=new EditorInfo();ExtractedText initial=c.getExtractedText(new ExtractedTextRequest(),0);if(initial!=null){info.initialSelStart=initial.selectionStart;info.initialSelEnd=initial.selectionEnd;}onStartInput(info,false);}
  void appendPending(String s){buffer.append(s);updateEntryComposition(new TextWrite(this));}
  boolean fullSnapshot(){return snapshotFrom(connection)!=null;}
@@ -156,5 +156,38 @@ final class WangshuIme extends BaseService {
   PRESS_LISTENER
   return ()->b.callback.run(b);
  }
+ // Simulate only the key containers. The 123 action, mixed layout, bound click,
+ // local buffer, selected text write and display teardown come from the service.
+ static final class LinearLayout {
+  int rows;
+  void addView(LinearLayout row){ ++rows; }
+ }
+ final LinearLayout keys=new LinearLayout();
+ LinearLayout row(){return new LinearLayout();}
+ final java.util.Map<String,Runnable> digitTaps=new java.util.LinkedHashMap<>();
+ boolean digitFixture;
+ void add(LinearLayout row,String label,float weight,Runnable action) {
+   if(digitTaps.putIfAbsent(label,boundKeyAction(action))!=null)throw new AssertionError(label);
+ }
+ void addBackspace(LinearLayout row,float weight){add(row,"⌫",weight,this::backspace);}
+ void redrawDigits(){
+   ++emojiViewGeneration;
+   digitTaps.clear();
+   keys.rows=0;
+   if(mixedDigitsCurrent())mixedDigitKeys();
+ }
+ void openDigits(){
+   digitFixture=true;
+   boundKeyAction(this::openNumberKeys).run();
+ }
+ void digitTap(String label){
+   Runnable tap=digitTaps.get(label);
+   if(tap!=null)tap.run();
+   else if(numbers&&label.matches("[0-9.]"))boundKeyAction(()->key(label)).run();
+ }
+ boolean insertSyntheticChoice(String text){
+   return commitCandidate(new CandidateClick(this,shownGeneration,null),text);
+ }
+ DIGIT_METHODS
 PRODUCTION_METHODS
 }

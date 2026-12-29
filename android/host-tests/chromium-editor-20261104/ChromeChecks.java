@@ -6409,6 +6409,95 @@ public final class ChromeChecks {
     if(count!=690||failed!=0)throw new AssertionError("visibility audit");
   }
  }
+ // Use the real soft-panel branch, with a synthetic dictionary response.
+ public static final class MixedDigits {
+  static void one(int api,String scenario){
+   android.os.Build.VERSION.SDK_INT=api;
+   Connection original=new Connection("A__Z",1);
+   Connection other=new Connection("Other",2);
+   WangshuIme h=new WangshuIme(original);
+   String prefix=switch(scenario) {
+    case "ordinary" -> "ban";
+    case "alias" -> "\\pi";
+    case "empty" -> "";
+    case "limit" -> "ban`"+"Q".repeat(124);
+    case "last" -> "ban`"+"Q".repeat(123);
+    default -> "ban`Q";
+   };
+   if(scenario.equals("selection"))original.setSelection(1,3);
+   h.type(prefix);
+   h.openDigits();
+   boolean ok;
+   if(scenario.equals("ordinary")||scenario.equals("empty")||scenario.equals("alias")){
+    String raw=scenario.equals("ordinary")?"ban":"";
+    ok=h.numbers&&h.digitTaps.isEmpty()&&original.text.equals("A"+raw+"__Z")
+         &&(scenario.equals("alias")?prefix.contentEquals(h.buffer):h.buffer.length()==0);
+   }else{
+    ok=!h.numbers&&!h.math&&original.commits==0&&prefix.contentEquals(h.buffer)
+       &&h.keys.rows==4&&h.digitTaps.size()==16;
+    int opened=h.inputSession;
+    Runnable old=h.digitTaps.get("5");
+    switch(scenario){
+     case "other" -> {h.connection=other;if(old!=null)old.run();}
+     case "same" -> {h.testInfo.fieldId++;if(old!=null)old.run();}
+     case "hidden" -> {h.visible=false;if(old!=null)old.run();}
+     case "reopen" -> {
+       h.onFinishInput();h.connection=other;h.onStartInput(h.testInfo,false);
+       h.type("ni`R");if(old!=null)old.run();
+       ok &= "ni`R".contentEquals(h.buffer);
+     }
+     case "retired" -> {h.digitTap("ABC");if(old!=null)old.run();ok &= h.digitTaps.isEmpty();}
+     case "multi" -> {
+       for(char key:"0123456789-_.".toCharArray())h.digitTap(String.valueOf(key));
+       ok &= (prefix+"0123456789-_.").contentEquals(h.buffer);
+     }
+     case "back" -> {h.digitTap("5");h.digitTap("⌫");ok &= prefix.contentEquals(h.buffer);}
+     case "unwind" -> {
+       h.digitTap("⌫");h.digitTap("⌫");if(old!=null)old.run();
+       ok &= "ban".contentEquals(h.buffer)&&h.digitTaps.isEmpty();
+     }
+     case "limit","last" -> {
+       h.digitTap("5");h.digitTap("7");
+       ok &= h.buffer.length()==128&&(scenario.equals("limit")?prefix:prefix+"5").contentEquals(h.buffer);
+     }
+     case "close","selection" -> {
+       h.digitTap("5");h.digitTap("结束英段");if(old!=null)old.run();
+       ok &= "ban`Q5`".contentEquals(h.buffer)&&original.commits==0&&h.digitTaps.isEmpty();
+       if(ok)ok=h.insertSyntheticChoice("版Q5")&&original.commits==1
+           &&original.text.equals(scenario.equals("selection")?"A版Q5Z":"A版Q5__Z");
+     }
+     case "abc" -> {
+       h.digitTap("5");h.digitTap("ABC");h.type("R");
+       ok &= "ban`Q5R".contentEquals(h.buffer)&&h.digitTaps.isEmpty();
+     }
+     case "final" -> {
+       h.digitTap("5");ok &= h.confirmRaw();if(old!=null)old.run();
+       ok &= h.digitTaps.isEmpty()&&original.text.equals("AbanQ5__Z")&&original.commits==1;
+     }
+     default -> throw new AssertionError(scenario);
+    }
+    // A changed editor retires its old preedit. A hidden but still-owned
+    // surface simply cannot deliver this click.
+    if(scenario.equals("same")||scenario.equals("other"))
+      ok &= h.inputSession!=opened&&h.buffer.length()==0&&h.preeditOwner==null
+          &&h.preeditField==null&&h.digitTaps.isEmpty();
+    if(java.util.Set.of("hidden","retired").contains(scenario))
+      ok &= prefix.contentEquals(h.buffer);
+    if(!java.util.Set.of("close","selection","final").contains(scenario))
+      ok &= original.commits==0&&original.text.equals("A__Z");
+   }
+   check(ok&&other.commits==0&&other.text.equals("Other")&&original.deletes==0,
+         "mixed-digits "+api+"/"+scenario+" writes="+original.commits+
+         " length="+h.buffer.length()+" keys="+h.digitTaps.size());
+  }
+  public static void main(String[] args){
+   for(int api:new int[]{26,36})for(String scenario:new String[]{
+       "ordinary","empty","alias","other","same","hidden","reopen","retired","multi",
+       "back","unwind","limit","last","close","selection","abc","final"})one(api,scenario);
+   if(checks!=34||failures!=0)throw new AssertionError("mixed digit keys "+failures+"/"+checks);
+  }
+ }
+
  public static final class OpeningSignals {
   public static void main(String[] args) {
     for(int api:new int[]{26,31,32,33,36})

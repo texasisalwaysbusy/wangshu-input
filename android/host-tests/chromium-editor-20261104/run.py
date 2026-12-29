@@ -4,6 +4,7 @@ import ast, hashlib, json, re, subprocess, sys
 from pathlib import Path
 # Each independent entry has a fixed denominator and distinct receipt.
 groups={
+    'mixed-digits': ('mixedDigits',34,'MixedDigits'),
     'delete-signals': ('deleteSignals',166,'DeleteSignals'),
     'editable-draft': ('draft',44,None),
     'draft-ownership': ('ownership',52,'DraftOwnership'),
@@ -77,6 +78,22 @@ sigs.append('private void requestOpeningPosition(')
 sigs.append('private void undoBeforeCaret(')
 sigs.append('private static boolean voiceComposingSpan(')
 sigs += ['private final class CursorWatch ', 'private boolean observeTypingAnchor(']
+# Exercise the actual 123 branch. Old sources serve as the negative control.
+bottom=take(service,'private void bottom(')
+if 'add(r,"123",1,this::openNumberKeys)' in bottom:
+    assert 'else if(mixedDigitsCurrent())mixedDigitKeys();' in take(service,'private void rebuild(')
+    assert 'if(leaveMixedDigitsIfNeeded())return;' in take(service,'private void refresh(')
+    digits='private EntryField mixedDigitField;\n'+'\n'.join(take(service,key) for key in (
+        'private void openNumberKeys(', 'private boolean mixedDigitsCurrent(',
+        'private boolean leaveMixedDigitsIfNeeded(', 'private void mixedDigitKeys('))
+else:
+    legacy=re.search(r'add\(r,"123",1,\(\)->(\{[^{}]*\})\);',bottom)
+    if not legacy:raise ValueError('Cannot identify soft digit action')
+    digits='private void openNumberKeys()'+legacy.group(1)+"""
+        private boolean mixedDigitsCurrent(){return false;}
+        private boolean leaveMixedDigitsIfNeeded(){return false;}
+        private void mixedDigitKeys(){}
+    """
 fragments={sig:take(service,sig) for sig in sigs}
 # Compile the actual EmojiSelection adapter with simulated UI and favorites.
 math=take(service,'private void mathKeys()')
@@ -127,7 +144,7 @@ surface_guard='if (isInputViewShown() && adoptPasswordSurface()) return;'
 if 'adoptPasswordSurface(' in service:
  assert surface_guard in rebuild
 else:surface_guard=''
-stubs['org/wangshu/ime/WangshuIme.java']=(here/'Service.java.in').read_text().replace('SURFACE_GUARD',surface_guard).replace('PANEL_SELECTION',panel_selection).replace('EMOJI_ADAPTER',emoji).replace('PRESS_LISTENER',listener).replace('PRODUCTION_METHODS','\n'.join(fragments.values()))
+stubs['org/wangshu/ime/WangshuIme.java']=(here/'Service.java.in').read_text().replace('SURFACE_GUARD',surface_guard).replace('PANEL_SELECTION',panel_selection).replace('EMOJI_ADAPTER',emoji).replace('PRESS_LISTENER',listener).replace('DIGIT_METHODS',digits).replace('PRODUCTION_METHODS','\n'.join(fragments.values()))
 # Use the production same-thread revision channel, with only Android framework types stubbed.
 stubs['android/os/Bundle.java']="""package android.os;
 public final class Bundle {
@@ -174,6 +191,7 @@ receipt['positionMode']=groups[selected][0]+'-only' if selected else 'require-po
 receipt['touchStubSourceSha256']=hashlib.sha256(touch_source).hexdigest()
 receipt['editableDraft']='--require-editable-draft' in mode_args
 receipt['opaqueDelete']=opaque
+receipt['digit_source_sha256']=hashlib.sha256(digits.encode()).hexdigest()
 for field,_,_ in groups.values():receipt[field+'Cases']=[]
 receipt['positionCases']=[]
 entry=groups[selected][2] if selected else None

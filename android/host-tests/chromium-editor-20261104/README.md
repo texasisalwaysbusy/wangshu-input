@@ -10,6 +10,14 @@ focused stale deletion suite. The historical no-flag, position-only and draft
 ownership checks retain their original expectations, including known conflicts
 when independent editor positions are unavailable.
 
+Run `--require-mixed-digits` separately for the 34 soft-key cases. In an
+active English segment, 123 keeps the pending text local. ABC returns to
+letters, 结束英段 resumes pinyin, and confirmation can replace the original
+selection once. An editor change retires the old composition. The fixture
+uses the actual panel actions with synthetic containers, a simple backspace
+tap and a supplied candidate. It does not measure layout, touch dispatch,
+dictionary ranking or real editor behavior.
+
 This compiles the actual EditorActions, BeforeCaretEditor, BackspaceGesture,
 PendingTextCommit, SplitSelection, MixedComposition, FuzzyPinyin and EnterPolicy
 classes. It extracts the selected production WangshuIme method bodies unchanged,

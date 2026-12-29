@@ -1808,7 +1808,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         BeforeCaretEditor.Result result=beforeCaret.undo(ticket);
         if(result.state!=BeforeCaretEditor.State.APPLIED)toast(result.state==BeforeCaretEditor.State.UNCERTAIN?"撤销结果不明，请核对原文；未自动重试":"文字、光标或输入会话已变化，未覆盖当前内容");rebuild();
     }
-    private boolean functionLabel(String label){return java.util.Arrays.asList("↵","⌫","⌄","⌃","123","符号","ABC","中","英","密码·英","字母","数学","剪贴板","语音","数学语音","设置","完成","停止","返回").contains(label);}
+    private boolean functionLabel(String label){return java.util.Arrays.asList("↵","⌫","⌄","⌃","123","符号","ABC","中","英","密码·英","字母","数学","剪贴板","语音","数学语音","设置","完成","停止","返回","结束英段").contains(label);}
     // Keep the pressed key's editor while its synchronous action still owns the stack.
     private KeyTarget activeKeyTarget;
 
@@ -1902,6 +1902,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     private Button candidateButton(String text,int index){Button b=button("",displayedCandidate(index));b.setText(text);return b;}
     private void add(LinearLayout r,String label,float weight,Runnable action){r.addView(button(label,action),new LinearLayout.LayoutParams(0,dp(keyHeight()),weight));}
     private void rebuild(){
+        if(!mixedDigitsCurrent())mixedDigitField=null;
         resetEmojiSearchView();
         if(!emojiPanelActive()){emojiSearchKind=null;emojiFavoritesOpen=false;}
         if(root==null)return;
@@ -1937,7 +1938,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             }
         }
         keys=column();root.addView(keys);
-        if(phrasesOpen){phraseKeys();}else if(editing){editorKeys();}else if(!expandedCandidates||buffer.length()==0){if(math)mathKeys();else if(numbers)numberKeys();else letters();}refresh();
+        if(phrasesOpen){phraseKeys();}else if(editing){editorKeys();}else if(!expandedCandidates||buffer.length()==0){if(math)mathKeys();else if(numbers)numberKeys();else if(mixedDigitsCurrent())mixedDigitKeys();else letters();}refresh();
     }
     private LinearLayout positionReview;
 
@@ -2193,6 +2194,57 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         });
         b.setContentDescription(caseMode==0?"小写":caseMode==1?"下一字母大写":"大写锁定");row.addView(b,new LinearLayout.LayoutParams(0,dp(keyHeight()),weight));}
     private void letters(){for(String letters:new String[]{"qwertyuiop","asdfghjkl","zxcvbnm"}){LinearLayout r=row();boolean last=letters.equals("zxcvbnm");if(last)addCaseKey(r,1.5f);for(char c:letters.toCharArray()){String key=String.valueOf(caseMode!=0?Character.toUpperCase(c):c);add(r,key,1,()->{key(key);if(caseMode==1){caseMode=0;rebuild();}});}if(last)addBackspace(r,1.5f);keys.addView(r);}bottom();}
+    // Keep the digit surface local to this English segment. Switching the
+    // editor's number mode would finish the pending Chinese composition.
+    private EntryField mixedDigitField;
+
+    private void openNumberKeys(){
+        boolean command=buffer.toString().startsWith("\\");
+        if(!command&&!password&&!english&&!math&&!numbers&&MixedComposition.active(buffer)){
+            if(preeditOwner==null||preeditField==null)return;
+            mixedDigitField=preeditField;
+            rebuild();
+            return;
+        }
+        if(!command&&!finishRaw())return;
+        numbers=true;
+        math=false;
+        rebuild();
+    }
+
+    private boolean mixedDigitsCurrent(){
+        return mixedDigitField!=null&&mixedDigitField==preeditField&&preeditOwner!=null
+                &&!english&&!password&&!numbers&&!math&&!editing&&!phrasesOpen
+                &&MixedComposition.active(buffer);
+    }
+
+    private boolean leaveMixedDigitsIfNeeded(){
+        if(mixedDigitField==null||mixedDigitsCurrent())return false;
+        mixedDigitField=null;
+        rebuild();
+        return true;
+    }
+
+    private void mixedDigitKeys(){
+        for(String line:new String[]{"123-","456_","789."}){
+            LinearLayout r=row();
+            for(char c:line.toCharArray()){
+                String digit=String.valueOf(c);
+                add(r,digit,1,()->{if(mixedDigitsCurrent())key(digit);});
+            }
+            keys.addView(r);
+        }
+        LinearLayout r=row();
+        add(r,"ABC",1,()->{mixedDigitField=null;rebuild();});
+        add(r,"0",1,()->{if(mixedDigitsCurrent())key("0");});
+        add(r,"结束英段",1,()->{
+            if(!mixedDigitsCurrent())return;
+            if(buffer.length()>=128){toast("组合已满，请退格后结束英段");return;}
+            key("`");
+        });
+        addBackspace(r,1);
+        keys.addView(r);
+    }
     private void numberKeys(){
         LinearLayout layout=row();LinearLayout sidebar=column();ScrollView symbols=new ScrollView(this);symbols.setContentDescription("数字面板常用数学符号，可上下滚动");LinearLayout list=column();for(String symbol:MathSidebar.load(this)){Button b=button(symbol,()->key(symbol));b.setContentDescription("数字面板符号 "+symbol);list.addView(b,new LinearLayout.LayoutParams(-1,dp(keyHeight())));}symbols.addView(list);sidebar.addView(symbols,new LinearLayout.LayoutParams(-1,dp(keyHeight()*3)));Button more=button("符号",()->{numbers=false;math=true;rebuild();});sidebar.addView(more,new LinearLayout.LayoutParams(-1,dp(keyHeight())));layout.addView(sidebar,new LinearLayout.LayoutParams(dp(48),-2));
         LinearLayout grid=column();for(String line:new String[]{"1 2 3","4 5 6","7 8 9"}){LinearLayout r=row();for(String key:line.split(" "))add(r,key,1,()->key(key));grid.addView(r);}LinearLayout last=row();add(last,"返回",1,()->{numbers=false;math=false;rebuild();});add(last,"0",1,()->key("0"));add(last,".",1,()->key("."));grid.addView(last);layout.addView(grid,new LinearLayout.LayoutParams(0,-2,3));
@@ -2344,7 +2396,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         }});
     }
     private void bottom(){LinearLayout r=row();if(compact())add(r,"\\",.8f,()->{math=false;numbers=false;key("\\");rebuild();});
-        add(r,math?"ABC":"符号",1,()->{if(!finishRaw())return;math=!math;numbers=false;rebuild();});add(r,"123",1,()->{if(!buffer.toString().startsWith("\\")&&!finishRaw())return;numbers=true;math=false;rebuild();});
+        add(r,math?"ABC":"符号",1,()->{if(!finishRaw())return;math=!math;numbers=false;rebuild();});add(r,"123",1,this::openNumberKeys);
         boolean languageLeft=LanguageKeyPosition.left(LanguageKeyPosition.read(()->getSharedPreferences("keyboard",0).getInt("languageKeyPosition",LanguageKeyPosition.RIGHT)));
         add(r,english||password?",":"，",.8f,()->punctuation(','));if(languageLeft)addLanguageKey(r);add(r,"空格",3,this::space);add(r,english||password?".":"。",.8f,()->punctuation('.'));if(!languageLeft)addLanguageKey(r);
         if(compact()&&math)addBackspace(r,1);addEnterKey(r,1);keys.addView(r);
@@ -2438,7 +2490,10 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         composition.setMinHeight(0);
         composition.setOnClickListener(null);
     }
-    private void refresh(){if(root==null||composition==null||candidates==null)return;if(expandedCandidates&&buffer.length()==0){expandedCandidates=false;rebuild();return;}if(toolbar!=null)toolbar.setVisibility(buffer.length()==0?View.VISIBLE:View.GONE);showPositionReview();if(candidateLine!=null)candidateLine.setVisibility(buffer.length()>0?View.VISIBLE:View.GONE);if(candidateScroll!=null)candidateScroll.setVisibility(expandedCandidates?View.GONE:View.VISIBLE);if(expandedSummary!=null)expandedSummary.setVisibility(expandedCandidates?View.VISIBLE:View.GONE);if(candidateToggle!=null){candidateToggle.setText(expandedCandidates?"⌃":"⌄");candidateToggle.setContentDescription(expandedCandidates?"收回候选框":"展开候选框");}if(hideButton!=null)hideButton.setVisibility(buffer.length()==0?View.VISIBLE:View.GONE);refreshCompositionStatus();
+    private void refresh(){
+        if(root==null||composition==null||candidates==null)return;
+        if(leaveMixedDigitsIfNeeded())return;
+        if(expandedCandidates&&buffer.length()==0){expandedCandidates=false;rebuild();return;}if(toolbar!=null)toolbar.setVisibility(buffer.length()==0?View.VISIBLE:View.GONE);showPositionReview();if(candidateLine!=null)candidateLine.setVisibility(buffer.length()>0?View.VISIBLE:View.GONE);if(candidateScroll!=null)candidateScroll.setVisibility(expandedCandidates?View.GONE:View.VISIBLE);if(expandedSummary!=null)expandedSummary.setVisibility(expandedCandidates?View.VISIBLE:View.GONE);if(candidateToggle!=null){candidateToggle.setText(expandedCandidates?"⌃":"⌄");candidateToggle.setContentDescription(expandedCandidates?"收回候选框":"展开候选框");}if(hideButton!=null)hideButton.setVisibility(buffer.length()==0?View.VISIBLE:View.GONE);refreshCompositionStatus();
         // Retire captured taps before removing the buttons. A synchronous
         // callback may paint a newer composition while this row is clearing.
         final long rendering=++shownGeneration;
