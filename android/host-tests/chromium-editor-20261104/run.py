@@ -4,6 +4,7 @@ import ast, hashlib, json, subprocess, sys
 from pathlib import Path
 # Each independent entry has a fixed denominator and distinct receipt.
 groups={
+    'delete-signals': ('deleteSignals',166,'DeleteSignals'),
     'editable-draft': ('draft',44,None),
     'draft-ownership': ('ownership',52,'DraftOwnership'),
     'bulk-recovery': ('bulk',60,'BulkRecovery'),
@@ -22,10 +23,15 @@ groups={
     'opening-signals': ('openingSignals',720,'OpeningSignals'),
 }
 mode_args=sys.argv[3:]
+opaque=mode_args[-1:]==['--require-opaque-delete']
+if opaque:
+    mode_args=mode_args[:-1]
+    if mode_args not in ([],['--require-position'],['--require-position','--require-editable-draft']):
+        raise SystemExit('Use --require-opaque-delete with a whole-suite mode only')
 selected=next((label for label in groups if mode_args==['--require-'+label]),None)
 if len(sys.argv)<3 or (not selected and mode_args not in ([],['--require-position'],
                                                           ['--require-position','--require-editable-draft'])):
-    raise SystemExit('usage: run.py PROJECT NEW_OUTPUT_DIRECTORY ([--require-position] [--require-editable-draft] | '
+    raise SystemExit('usage: run.py PROJECT NEW_OUTPUT_DIRECTORY ([--require-position] [--require-editable-draft] [--require-opaque-delete] | '
                      +' | '.join('--require-'+label for label in groups)+')')
 root,out=map(lambda x:Path(x).resolve(),sys.argv[1:3]);out.mkdir(parents=True,exist_ok=False)
 here=Path(__file__).resolve().parent;src=root/'android/app/src/main/java/org/wangshu/ime'
@@ -88,11 +94,12 @@ stubs['android/view/ViewConfiguration.java']='package android.view;public class 
 stubs['android/view/KeyEvent.java']='''package android.view;
 public final class KeyEvent {
  public static final int META_SHIFT_ON=1,META_ALT_ON=2,META_CTRL_ON=4096,ACTION_DOWN=0,ACTION_UP=1;
- public static final int KEYCODE_ESCAPE=111,KEYCODE_DEL=67,KEYCODE_ENTER=66,KEYCODE_NUMPAD_ENTER=160,
+ public static final int KEYCODE_ESCAPE=111,KEYCODE_DEL=67,KEYCODE_FORWARD_DEL=112,KEYCODE_ENTER=66,KEYCODE_NUMPAD_ENTER=160,
    KEYCODE_SPACE=62,KEYCODE_PAGE_UP=92,KEYCODE_PAGE_DOWN=93;
  public final int action;
  final int unicode;
  int key;
+ public int getKeyCode(){return key;}
  public boolean isPrintingKey(){return unicode>=32&&unicode<127||key>=29&&key<=54||key>=7&&key<=16;}
  int device=1,repeats,modifiers;long down;
  public KeyEvent(long d,long e,int a,int c,int r,int m){action=a;unicode=0;key=c;}
@@ -162,10 +169,11 @@ receipt={'panel_sha256':hashlib.sha256(panel_source.encode()).hexdigest(),'scope
 receipt['positionMode']=groups[selected][0]+'-only' if selected else 'require-position' if mode_args else 'legacy'
 receipt['touchStubSourceSha256']=hashlib.sha256(touch_source).hexdigest()
 receipt['editableDraft']='--require-editable-draft' in mode_args
+receipt['opaqueDelete']=opaque
 for field,_,_ in groups.values():receipt[field+'Cases']=[]
 receipt['positionCases']=[]
 entry=groups[selected][2] if selected else None
-main=['org.wangshu.ime.ChromeChecks$'+entry] if entry else ['org.wangshu.ime.ChromeChecks',*mode_args]
+main=['org.wangshu.ime.ChromeChecks$'+entry] if entry else ['org.wangshu.ime.ChromeChecks',*mode_args,*(['--require-opaque-delete'] if opaque else [])]
 for label,cmd in [('compile',['java','-m','jdk.compiler/com.sun.tools.javac.Main','-encoding','UTF-8','-d',out/'classes',*files]),('run',['java','-cp',out/'classes',*main])]:
  result=subprocess.run(list(map(str,cmd)),capture_output=True,text=True);(out/(label+'.txt')).write_text(result.stdout+result.stderr);print(result.stdout+result.stderr,end='');receipt['commands'].append({'label':label,'command':list(map(str,cmd)),'returncode':result.returncode})
  if label=='run':

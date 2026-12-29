@@ -2,7 +2,9 @@
 """Compile production editing classes with explicit synthetic Android boundaries."""
 from pathlib import Path
 import argparse, hashlib, json, subprocess, sys
-p=argparse.ArgumentParser(description=__doc__);p.add_argument('project',type=Path);p.add_argument('output',type=Path);p.add_argument('--editor-source',type=Path);args=p.parse_args()
+p=argparse.ArgumentParser(description=__doc__);p.add_argument('project',type=Path);p.add_argument('output',type=Path);p.add_argument('--editor-source',type=Path)
+p.add_argument('--require-live-range',action='store_true')
+args=p.parse_args()
 root=args.project.resolve();out=args.output.resolve();out.mkdir(parents=True,exist_ok=False)
 here=Path(__file__).resolve().parent;src=root/'android/app/src/main/java/org/wangshu/ime'
 ime_source=(src/'WangshuIme.java').read_text();accessor='int editorSession(){return inputSession;}'
@@ -78,6 +80,8 @@ def run(name,cmd):
  r=subprocess.run([str(x) for x in cmd],capture_output=True,text=True,encoding='utf-8',errors='replace');(out/(name+'.txt')).write_text(r.stdout+r.stderr,encoding='utf-8');print(r.stdout+r.stderr,end='');receipt['commands'].append({'name':name,'command':list(map(str,cmd)),'returncode':r.returncode});return r.returncode==0
 try:
  if run('compile',['java','-m','jdk.compiler/com.sun.tools.javac.Main','-encoding','UTF-8','-source','17','-target','17','-d',out/'classes',*files]):
-  passed=[run(name,['java','-cp',out/'classes','org.wangshu.ime.'+name]) for name in ('EditorBoundaryChecks','BeforeCaretBoundaryChecks','SymbolBoundaryChecks')];receipt['success']=all(passed)
+  receipt['liveRange']=args.require_live_range
+  passed=[run(name,['java','-cp',out/'classes','org.wangshu.ime.'+name,
+                    *(['--require-live-range'] if args.require_live_range and name=='EditorBoundaryChecks' else [])]) for name in ('EditorBoundaryChecks','BeforeCaretBoundaryChecks','SymbolBoundaryChecks')];receipt['success']=all(passed)
 finally:(out/'RESULT.json').write_text(json.dumps(receipt,indent=2)+'\n',encoding='utf-8')
 sys.exit(0 if receipt['success'] else 1)

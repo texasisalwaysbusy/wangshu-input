@@ -1650,7 +1650,15 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         EntryField field = new EntryField(observed);
         String local = localEditConnectionId;
         String direct = typingConnectionId;
+        // NO_PERSONALIZED_LEARNING disables storage and suggestions. It does
+        // not turn an ordinary editor into an opaque password field.
+        boolean secret = password || passwordType(field.type);
         return new EditorActions.FieldGuard() {
+            @Override public boolean passwordField() { return secret; }
+            @Override public int deleteKey(boolean forward) {
+                return forward ? KeyEvent.KEYCODE_FORWARD_DEL : KeyEvent.KEYCODE_DEL;
+            }
+
             @Override public BooleanSupplier unchanged() {
                 return VoiceEditChannel.unchangedField(direct);
             }
@@ -1659,7 +1667,8 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 return direct == null ? null : VoiceEditChannel.capture(direct)::replace;
             }
             @Override public boolean matches(EditorInfo observed) {
-                return field.present && session == inputSession && (password || positionSession == session) && field.matches(observed)
+                return field.present && session == inputSession && (password || positionSession == session)
+                        && secret == (password || passwordType(field.type)) && field.matches(observed)
                         && java.util.Objects.equals(local, localEditConnectionId)
                         && (voiceConnectionId == null || voiceConnectionId.equals(local))
                         && java.util.Objects.equals(local, VoiceEditChannel.editConnection(observed));

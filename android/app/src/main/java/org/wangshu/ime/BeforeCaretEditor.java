@@ -298,7 +298,7 @@ public final class BeforeCaretEditor {
                 else if (!origin.getAsBoolean()
                         || !selected.same(read(owner, epoch))
                         || !EditorActions.checkReplacement(connection, before.text, start, end,
-                                () -> active(owner, epoch) && origin.getAsBoolean(), missingPrefix)
+                                () -> active(owner, epoch) && origin.getAsBoolean(), missingPrefix, true)
                         // A change between two relative reads can leave both
                         // replies plausible while selecting extra text.
                         || !selected.same(read(owner, epoch))

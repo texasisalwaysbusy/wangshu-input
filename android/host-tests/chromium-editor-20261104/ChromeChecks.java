@@ -301,14 +301,49 @@ public final class ChromeChecks {
    }
   }
  }
+ // Opaque fields return no content receipt. Model an editor handling one
+ // key itself, keeping editor actions separate from IME mutation counters.
+ static boolean requireOpaqueDelete;
+ static WangshuIme deletionHost(PanelEditor target) {
+  if (!(target instanceof OpaqueField)) return new WangshuIme(target);
+  // The test service reads an initial public fixture to seed EditorInfo.
+  // Open the restricted field through the actual lifecycle after that step.
+  WangshuIme ime = new WangshuIme(new PanelEditor());
+  ime.connection = target;
+  ime.testInfo.inputType = 129;
+  ime.testInfo.initialSelStart = target.start;
+  ime.testInfo.initialSelEnd = target.end;
+  PositionFallbackChecks.open(ime);
+  if (!ime.password) throw new AssertionError("expected restricted editor");
+  return ime;
+ }
+ static final class OpaqueField extends PanelEditor {
+  int downs, ups;
+  @Override public boolean sendKeyEvent(android.view.KeyEvent event) {
+   if (event.getKeyCode()!=android.view.KeyEvent.KEYCODE_DEL) return false;
+   if (event.action==android.view.KeyEvent.ACTION_DOWN) {
+    downs++;
+    if (start<=0 || end!=start) return false;
+    text=text.substring(0,start-1)+text.substring(end);
+    start=end=start-1;
+   } else if (event.action==android.view.KeyEvent.ACTION_UP) ups++;
+   else return false;
+   return true;
+  }
+  boolean handled(int expected) {
+   return downs==expected && ups==expected && commits==0 && deletes==0
+       && pointDeletes==0 && compositions==0 && finishes==0 && positions==0 && extractions==0
+       && text.equals(expected==1 ? "abcdeZ" : "abcdefZ");
+  }
+ }
  static void initialBackspaceChecks() {
   for (boolean hold : new boolean[]{false,true}) {
    for (boolean notify : new boolean[]{false,true}) {
     for (String mode : new String[]{"still","right","left","select","reverse","swap",
             "prefix","suffix","sameRange","sameReverse","pending","drained","newPending",
             "newPinyin","missing","private","combined","emoji"}) {
-     PanelEditor e = new PanelEditor();
-     WangshuIme ime = new WangshuIme(e);
+     PanelEditor e = requireOpaqueDelete && mode.equals("private") ? new OpaqueField() : new PanelEditor();
+     WangshuIme ime = deletionHost(e);
      BackspaceGesture g = ime.backspaceGesture;
      if (mode.equals("private")) ime.password = true;
      if (mode.equals("sameRange") || mode.equals("swap")) e.start = 4;
@@ -346,7 +381,9 @@ public final class ChromeChecks {
      boolean safe;
      switch(mode) {
       case "still": case "private":
-       safe = e.text.equals("abcdeZ") && e.deletes==1 && e.commits==0; break;
+       safe = e instanceof OpaqueField ? ((OpaqueField)e).handled(notify ? 0 : 1)
+               : e.text.equals("abcdeZ") && e.deletes==1 && e.commits==0;
+       break;
       case "sameRange": case "sameReverse":
        safe = e.text.equals("abcdZ") && e.commits==1 && e.deletes==0; break;
       case "pending":
@@ -366,10 +403,21 @@ public final class ChromeChecks {
  }
  static void repeatOwnershipChecks() {
   for (String mode : new String[] {"preview", "resume", "cancel", "private", "pending", "end"}) {
-   PanelEditor e = new PanelEditor();
-   WangshuIme ime = new WangshuIme(e);
+   PanelEditor e = requireOpaqueDelete && mode.equals("private") ? new OpaqueField() : new PanelEditor();
+   WangshuIme ime = deletionHost(e);
    BackspaceGesture g = ime.backspaceGesture;
    if (mode.equals("private")) ime.password = true;
+   if (e instanceof OpaqueField) {
+    long held = g.down(0,10,100);
+    ime.keyHandler.tick();
+    check(held>=0 && g.lastRepeat()==null && g.phase()==BackspaceGesture.Phase.IDLE,
+          "opaque delete does not arm a timer from an unverified edit");
+    g.move(held,0,10,0);
+    g.up(held,0,10,0);
+    check(((OpaqueField)e).handled(1) && !ime.beforeCaret.hasUndo(),"no bulk private");
+    check(g.lastRepeat()==null,"release repeat context private");
+    continue;
+   }
    if (mode.equals("pending")) ime.buffer.append("a");
    long token = repeat(ime);
    if (mode.equals("preview") || mode.equals("resume")) {
@@ -4664,6 +4712,228 @@ public final class ChromeChecks {
     }
  }
 
+ // Synthetic host evidence. A matching final document alone cannot
+ // distinguish a denied operation from an unsafe write followed by failure.
+ public static final class DeleteSignals {
+    static final int DEL=android.view.KeyEvent.KEYCODE_DEL,FORWARD=android.view.KeyEvent.KEYCODE_FORWARD_DEL;
+    static final class Probe extends ReceiptEditor {
+        final ReceiptEditor other=new ReceiptEditor();
+        int snapshots,windows,sides,styled,plain,down,up,code=-1;
+        int stale;
+        ExtractedText old;
+        String mode="";
+        boolean window,hideRange,dispatched;
+        WangshuIme h;
+        Runnable onDown;
+        void open(int type,int options){
+            h=new WangshuIme(this);
+            h.testInfo.inputType=type;
+            h.testInfo.imeOptions=options;
+            PositionFallbackChecks.open(h);
+            snapshots=windows=sides=styled=plain=0;
+        }
+        int reads(){return snapshots+windows+sides+styled+plain;}
+        int writes(){return commits+deletes+pointDeletes+compositions+positions+down+up;}
+        boolean isolated(){return other.commits+other.deletes+other.positions+other.finishes
+                +other.extractions+other.pointDeletes==0;}
+        void remember(int count){
+            old=super.getExtractedText(new ExtractedTextRequest(),0);
+            stale=count;
+        }
+        @Override public ExtractedText getExtractedText(ExtractedTextRequest r,int f){
+            snapshots++;
+            if(stale>0){stale--;return old;}
+            return super.getExtractedText(r,f);
+        }
+        @Override public SurroundingText getSurroundingText(int left,int right,int flags){
+            windows++;
+            return !window||hideRange&&start!=end?null:super.getSurroundingText(left,right,flags);
+        }
+        @Override public CharSequence getTextBeforeCursor(int count,int flags){
+            sides++;
+            return super.getTextBeforeCursor(count,flags);
+        }
+        @Override public CharSequence getTextAfterCursor(int count,int flags){
+            sides++;
+            return super.getTextAfterCursor(count,flags);
+        }
+        @Override public CharSequence getSelectedText(int flags){
+            if(start!=end){if(flags==0)plain++;else styled++;}
+            CharSequence result=super.getSelectedText(flags);
+            if(start==end||mode.isEmpty())return result;
+            if(flags!=0){
+                if(mode.equals("conflict"))return "ABCDEF";
+                if(mode.equals("styled"))return result;
+                if(mode.equals("owner"))h.connection=other;
+                return null;
+            }
+            switch(mode){
+                case "absent" -> {return null;}
+                case "short" -> {return "abc";}
+                case "wrong" -> {return "ABCDEF";}
+                case "throws" -> throw new IllegalStateException("plain selection");
+                case "switch" -> h.connection=other;
+                case "password" -> h.testInfo.inputType=129;
+                case "move" -> {start=3;end=5;}
+                case "notice" -> {
+                    h.onUpdateSelection(0,6,1,4,-1,-1);
+                    h.onUpdateSelection(1,4,0,6,-1,-1);
+                }
+            }
+            return result;
+        }
+        @Override public boolean sendKeyEvent(android.view.KeyEvent event){
+            if(event.action==android.view.KeyEvent.ACTION_DOWN){
+                down++;code=event.getKeyCode();
+                if(onDown!=null)onDown.run();
+                if(mode.equals("throws"))throw new IllegalStateException("down");
+            }else if(event.action==android.view.KeyEvent.ACTION_UP){
+                up++;
+                if(event.getKeyCode()!=code)throw new AssertionError("unpaired key");
+            }
+            return !mode.equals("reject");
+        }
+        void report(String name,boolean safe){
+            check(safe&&isolated(),"delete-signals "+android.os.Build.VERSION.SDK_INT+"/"+name
+                    +" full="+snapshots+" windows="+windows+" sides="+sides
+                    +" styled="+styled+" plain="+plain+" selections="+positions
+                    +" commits="+commits+" deletes="+deletes+" keys="+down+"/"+up+" code="+code
+                    +" finishes="+finishes+" isolated="+isolated());
+        }
+    }
+
+    // The emulated older editor distinguishes a null styles reply from a
+    // contradictory reply. Only explicit selection text can supply the range.
+    static void prefix(String event){
+        Probe e=new Probe();
+        e.mode=event;
+        e.window=e.hideRange=true;
+        e.open(1,0);
+        BeforeCaretEditor.Result applied=e.h.beforeCaret.deleteBeforeCaret();
+        boolean available=event.equals("plain")||event.equals("styled");
+        boolean noRetry=event.equals("styled")||event.equals("conflict")||event.equals("owner");
+        boolean safe=e.styled>0&&e.plain==(noRetry?0:1)
+                &&e.deletes+e.pointDeletes+e.down+e.up==0&&e.batches==1&&e.ends==1;
+        if(available){
+            safe &= applied.state==BeforeCaretEditor.State.APPLIED&&applied.undoAvailable
+                    &&e.text.equals("Z")&&e.commits==1&&e.start==0&&e.end==0;
+            safe &= e.h.beforeCaret.undo().state==BeforeCaretEditor.State.APPLIED
+                    &&!e.h.beforeCaret.hasUndo()&&e.text.equals("abcdefZ")&&e.start==6&&e.end==6
+                    &&e.commits==2&&e.batches==2&&e.ends==2;
+        }else{
+            safe &= applied.state!=BeforeCaretEditor.State.APPLIED&&!applied.undoAvailable
+                    &&!e.h.beforeCaret.hasUndo()&&e.commits==0&&e.text.equals("abcdefZ");
+            if(event.equals("absent"))safe &= e.positions==2&&e.start==6&&e.end==6;
+            else safe &= e.positions==1;
+            if(event.equals("move"))safe &= e.start==3&&e.end==5;
+        }
+        e.report("prefix/"+event,safe);
+    }
+
+    // Keep both full text and the ordered endpoints stale after finish.
+    // The independent relative responses use the actual live selection.
+    static void deletion(String event,boolean reverse){
+        Probe e=new Probe();
+        e.window=event.equals("window");
+        boolean valid=event.equals("steady")||event.equals("noLearn");
+        boolean point=event.equals("expand");
+        if(event.equals("sameText"))e.text="AbcDbcZ";
+        e.start=reverse&&!point?3:1;e.end=reverse||point?1:3;
+        e.open(1,event.equals("noLearn")?EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING:0);
+        String before=e.text;
+        if(!valid)e.finishHook=()->{
+            e.dispatched=true;
+            e.remember(event.equals("once")?1:3);
+            if(point){e.start=1;e.end=3;}
+            else if(event.equals("shrink")){e.start=1;e.end=1;}
+            else if(event.equals("switch"))e.h.connection=e.other;
+            else if(event.equals("owner"))e.h.testInfo.fieldId++;
+            else {e.start=reverse?6:4;e.end=reverse?4:6;}
+        };
+        boolean accepted=e.h.editorActions.delete(point&&reverse);
+        boolean safe=valid?accepted&&e.commits==1&&e.deletes==0&&e.start==1&&e.end==1
+                &&e.text.equals("adefZ"):!accepted&&e.dispatched&&e.writes()==0&&before.equals(e.text);
+        e.report("delete/"+event+"/"+(reverse?"reverse":"forward"),safe);
+    }
+
+    static void navigate(String event,boolean reverse){
+        Probe e=new Probe();
+        e.start=reverse?3:1;e.end=reverse?1:3;
+        e.open(1,0);
+        EditorActions a=e.h.editorActions;
+        boolean enter=event.startsWith("enter"),move=event.startsWith("move");
+        boolean valid=event.endsWith("Fresh");
+        boolean safe=enter||a.toggle()&&a.selecting;
+        if(!valid)e.extractHook=()->{
+            e.dispatched=true;
+            if(event.endsWith("Range")){e.start=5;e.end=4;}
+            if(event.endsWith("Text"))e.text="ABCDEFZ";
+            if(event.endsWith("Flip")){int tmp=e.start;e.start=e.end;e.end=tmp;}
+        };
+        boolean accepted=move?a.move(reverse?-1:1,false):a.toggle();
+        int focus=move?(reverse?0:4):(reverse?1:3);
+        if(valid)safe &= accepted&&a.selecting==(move||enter)&&e.positions==(enter?0:1)
+                &&e.end==focus&&e.start==(enter||move?(reverse?3:1):focus);
+        else safe &= !accepted&&e.dispatched&&e.writes()==0&&a.selecting!=enter;
+        e.report("endpoint/"+event+"/"+(reverse?"reverse":"forward"),safe);
+    }
+
+    static void secret(int type,String event){
+        Probe e=new Probe();
+        e.open(type,0);
+        e.mode=event;
+        boolean safe=e.h.password;
+        boolean navigation=event.equals("select")||event.equals("move");
+        boolean stale=event.equals("retarget")||event.equals("notice");
+        if(event.equals("redraw"))e.onDown=()->e.h.connection=e.other;
+        switch(event){
+            case "tap" -> tap(e.h);
+            case "select" -> safe &= !e.h.editorActions.toggle();
+            case "move" -> safe &= !e.h.editorActions.move(-1,false);
+            case "retarget","notice" -> {
+                long token=e.h.backspaceGesture.down(0,10,10);
+                if(event.equals("retarget"))e.h.connection=e.other;
+                else e.h.onUpdateSelection(6,6,4,4,-1,-1);
+                e.h.backspaceGesture.up(token,0,10,10);
+            }
+            default -> {
+                boolean forward=event.equals("forward");
+                EditorActions.Deletion result=e.h.editorActions.deleteDetails(forward);
+                safe &= result.accepted==(forward||event.equals("back"))&&!result.changed
+                        &&result.textAfter==null&&!result.completion.getAsBoolean();
+            }
+        }
+        int expected=navigation||stale?0:1;
+        safe &= e.reads()==0&&e.down==expected&&e.up==expected&&e.writes()==2*expected
+                &&(expected==0||e.code==(event.equals("forward")?FORWARD:DEL))
+                &&e.finishes==0&&!e.h.beforeCaret.hasUndo();
+        e.report("password/"+type+"/"+event,safe);
+    }
+
+    public static void main(String[] args){
+        if(args.length!=0)throw new IllegalArgumentException("no arguments expected");
+        for(int api:new int[]{26,36}){
+            android.os.Build.VERSION.SDK_INT=api;
+            for(String event:new String[]{"styled","plain","absent","short","wrong","conflict",
+                    "throws","switch","password","move","notice","owner"})prefix(event);
+            for(boolean reverse:new boolean[]{false,true}){
+                for(String event:new String[]{"steady","noLearn","once","persist","sameText",
+                        "window","expand","shrink","switch","owner"})deletion(event,reverse);
+                for(String event:new String[]{"enterFresh","moveFresh","exitFresh","enterRange",
+                        "moveRange","exitRange","moveText","exitText","moveFlip","exitFlip"})
+                    navigate(event,reverse);
+            }
+            for(int type:new int[]{129,145,225,18}){
+                for(String event:new String[]{"tap","back","forward","select","move","notice","retarget"})
+                    secret(type,event);
+            }
+            for(String event:new String[]{"throws","reject","redraw"})secret(129,event);
+        }
+        System.out.println("DELETE SIGNALS "+checks+" checks; failures="+failures+"; synthetic host only");
+        if(checks!=166||failures!=0)throw new AssertionError("delete signals");
+    }
+ }
+
  public static final class BulkRecovery {
     static final class Probe extends ReceiptEditor {
         final String event;
@@ -6156,6 +6426,8 @@ public final class ChromeChecks {
  }
 
  public static void main(String[] args){
+  requireOpaqueDelete=args.length>0 && args[args.length-1].equals("--require-opaque-delete");
+  if(requireOpaqueDelete) args=java.util.Arrays.copyOf(args,args.length-1);
   requirePosition=args.length>0 && args[0].equals("--require-position");
   requireEditableDraft=args.length>0 && args[args.length-1].equals("--require-editable-draft");
   if(args.length!=(requirePosition?1:0)+(requireEditableDraft?1:0))

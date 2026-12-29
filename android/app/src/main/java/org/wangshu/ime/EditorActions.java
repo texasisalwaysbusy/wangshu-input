@@ -18,6 +18,8 @@ final class EditorActions {
 
     interface FieldGuard extends BooleanSupplier {
         boolean matches(EditorInfo observed);
+        default boolean passwordField() { return false; }
+        default int deleteKey(boolean forward) { return 0; }
         default LocalWrite captureWrite() { return null; }
         default BooleanSupplier unchanged() { return () -> true; }
     }
@@ -27,16 +29,20 @@ final class EditorActions {
                         String value, int after, BooleanSupplier current);
     }
 
-    static BooleanSupplier unchangedField(BooleanSupplier owner) {
-        if (!(owner instanceof FieldTarget)) return () -> true;
+    private static FieldGuard policy(BooleanSupplier owner) {
+        if (!(owner instanceof FieldTarget)) return null;
         BooleanSupplier field = ((FieldTarget) owner).field;
-        return field instanceof FieldGuard ? ((FieldGuard) field).unchanged() : () -> true;
+        return field instanceof FieldGuard ? (FieldGuard) field : null;
+    }
+
+    static BooleanSupplier unchangedField(BooleanSupplier owner) {
+        FieldGuard guard = policy(owner);
+        return guard == null ? () -> true : guard.unchanged();
     }
 
     static LocalWrite localWrite(BooleanSupplier owner) {
-        if (!(owner instanceof FieldTarget)) return null;
-        BooleanSupplier field = ((FieldTarget) owner).field;
-        return field instanceof FieldGuard ? ((FieldGuard) field).captureWrite() : null;
+        FieldGuard guard = policy(owner);
+        return guard == null || guard.passwordField() ? null : guard.captureWrite();
     }
 
     // Inspect only an existing binding. A nested lookup can publish a new
@@ -402,7 +408,9 @@ final class EditorActions {
                                    Completion deletion, Press press) {
         // current() can reenter the editor. Check local eligibility after
         // the last callback and before asking for any document text.
-        if (!readable(owner, deletion) || !mayRead.getAsBoolean()) return null;
+        FieldGuard guard = policy(owner.field);
+        if ((guard != null && guard.passwordField())
+                || !readable(owner, deletion) || !mayRead.getAsBoolean()) return null;
         ExtractedTextRequest request=new ExtractedTextRequest();
         // Reserve a whole surrogate pair beyond the accepted length.
         request.hintMaxChars=MAX_SNAPSHOT+2;
@@ -425,9 +433,16 @@ final class EditorActions {
         ExtractedText frozen=new ExtractedText();frozen.text=text;frozen.selectionStart=start;frozen.selectionEnd=end;
         return frozen;
     }
+    // A host can silently change text or reverse a selection while returning
+    // the first snapshot. Never collapse or extend its old active endpoint.
+    private boolean stillAt(Owner owner, ExtractedText before, long mark) {
+        ExtractedText now = snapshot(owner);
+        return now != null && now.selectionStart == before.selectionStart
+                && now.selectionEnd == before.selectionEnd && before.text.equals(now.text)
+                && current(owner) && unchangedSinceRead(mark, before.selectionStart, before.selectionEnd);
+    }
     private boolean setSelection(Owner owner, ExtractedText before, long mark, int start, int end) {
-        // current() may synchronously deliver an anchor without changing selectionRevision.
-        if (!current(owner) || !unchangedSinceRead(mark, before.selectionStart, before.selectionEnd)) return false;
+        if (!stillAt(owner, before, mark)) return false;
         long written = readMark();
         long revision = selectionRevision;
         if (!owner.connection.setSelection(start, end) || !sameOwner(owner)) return false;
@@ -466,8 +481,7 @@ final class EditorActions {
                 selecting=false;
                 return true;
             }
-            if (!atSelectionBoundaries(value,boundary) || !current(owner)
-                    || !unchangedSinceRead(mark, value.selectionStart, value.selectionEnd)) return false;
+            if (!atSelectionBoundaries(value,boundary) || !stillAt(owner, value, mark)) return false;
             selecting=true;return true;
         }catch(RuntimeException uncertain){return false;}finally{busy=false;}
     }
@@ -503,15 +517,19 @@ final class EditorActions {
         Owner owner=begin();if(owner==null)return false;
         try{
             if(!current(owner))return false;
-            int meta=selecting?KeyEvent.META_SHIFT_ON:0;long now=android.os.SystemClock.uptimeMillis();
-            boolean down=false,up=false;
-            try{down=owner.connection.sendKeyEvent(new KeyEvent(now,now,KeyEvent.ACTION_DOWN,code,0,meta));}
-            finally{
-                // Release only the captured connection, even if the down callback changed owners.
-                up=owner.connection.sendKeyEvent(new KeyEvent(now,now,KeyEvent.ACTION_UP,code,0,meta));
-            }
-            return down&&up&&sameOwner(owner);
+            return sendKey(owner, code, selecting ? KeyEvent.META_SHIFT_ON : 0);
         }catch(RuntimeException uncertain){return false;}finally{busy=false;}
+    }
+    private boolean sendKey(Owner owner, int code, int meta) {
+        long now = android.os.SystemClock.uptimeMillis();
+        boolean down, up;
+        try {
+            down = owner.connection.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0, meta));
+        } finally {
+            // Always release on the captured connection, never a newly focused one.
+            up = owner.connection.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, code, 0, meta));
+        }
+        return down && up && sameOwner(owner);
     }
     enum DeleteFailure {
         OWNER("编辑会话或选区已变化"),
@@ -620,13 +638,18 @@ final class EditorActions {
                 && press.insertionOrigins.test(lastOriginStart, lastOriginEnd);
     }
 
+    private static boolean samePressOwner(Press press, Owner owner) {
+        Owner original = press.owner;
+        return original.field == owner.field && original.generation == owner.generation
+                && original.session == owner.session && original.connection == owner.connection;
+    }
+
     private boolean matchesPress(Press press, Owner owner, ExtractedText value) {
         if (press == null) return true;
         if (!knownOrigin(press, press.noticed)
                 || !unchangedForDeletion(press.noticed, value.selectionStart, value.selectionEnd)) return false;
+        if (!samePressOwner(press, owner)) return false;
         Owner original = press.owner;
-        if (original.field != owner.field || original.generation != owner.generation
-                || original.session != owner.session || original.connection != owner.connection) return false;
         if (selectionRevision != original.selection &&
                 (selectionRevision - original.selection > matchingSelectionCount ||
                  notifiedStart != value.selectionStart || notifiedEnd != value.selectionEnd)) return false;
@@ -639,13 +662,15 @@ final class EditorActions {
     // A local observation can veto a write. It never supplies a deletion range.
     private boolean windowAgrees(Owner owner, String expected, int start, int end,
                                  int from, int to, boolean complexEdge, BooleanSupplier active) {
-        if (ime.privateInput()) return true;
+        // Opaque password targets never reach this method. A no-learning
+        // flag still permits ephemeral checks of an explicit deletion.
+        boolean privateField = ime.privateInput();
         // A host may acknowledge finish before its local composing span
         // disappears. Use the existing reads as vetoes, never as a new range.
         final int flags = InputConnection.GET_TEXT_WITH_STYLES;
         final int radius = 32;
         boolean clipped = false;
-        if (android.os.Build.VERSION.SDK_INT >= 31) {
+        if (!privateField && android.os.Build.VERSION.SDK_INT >= 31) {
             if (!current(owner) || !active.getAsBoolean()) return false;
             SurroundingText window = owner.connection.getSurroundingText(radius, radius, flags);
             if (!current(owner) || !active.getAsBoolean()) return false;
@@ -665,14 +690,18 @@ final class EditorActions {
                 }
                 clipped = left < Math.min(radius, start - from)
                         || actual.length() - right < Math.min(radius, to - end);
-                if (!clipped && !complexEdge) return true;
+                if (!clipped && !complexEdge && (offset >= 0 || start == end)) return true;
             }
         }
-        // A separate cursor-side read cannot establish either selection endpoint.
-        // Even two cached answers may agree across an emoji or accent.
+        // A cached full extraction can disagree with the live selection
+        // even after finish. Never spend commitText("") on an unconfirmed
+        // range. Reuse the independent text and unique-context checks.
+        if (start != end) {
+            return checkReplacement(owner.connection, expected, start, end,
+                    () -> current(owner) && active.getAsBoolean(), null, false);
+        }
         // Check the deletion side near a multi-unit cluster or when a
         // window is missing or short. Never retry a conflict or a write.
-        if (start != end) return true;
         if (!current(owner) || !active.getAsBoolean()) return false;
         boolean backward = from < start;
         CharSequence side = backward ? owner.connection.getTextBeforeCursor(radius, flags)
@@ -685,7 +714,19 @@ final class EditorActions {
         String actual = side.toString();
         int count = actual.length();
         if (count < Math.min(radius, to - from) || count > radius) return false;
-        return expected.regionMatches(backward ? start - count : end, actual, 0, count);
+        if (!expected.regionMatches(backward ? start - count : end, actual, 0, count)) return false;
+        // The deletion side alone can still match when a collapsed caret
+        // expanded into a range on the other side of the same point.
+        if (!current(owner) || !active.getAsBoolean()) return false;
+        CharSequence opposite = backward ? owner.connection.getTextAfterCursor(radius, flags)
+                : owner.connection.getTextBeforeCursor(radius, flags);
+        if (!current(owner) || !active.getAsBoolean()) return false;
+        if (opposite == null) return !clipped;
+        if (opposite.length() > radius || hasComposition(opposite)) return false;
+        String far = opposite.toString();
+        int available = backward ? expected.length() - end : start;
+        return far.length() == Math.min(radius, available)
+                && expected.regionMatches(backward ? end : start - far.length(), far, 0, far.length());
     }
 
     boolean delete(boolean forward){return deleteDetails(forward).accepted;}
@@ -707,6 +748,22 @@ final class EditorActions {
         long noticed = deletionNotice;
         Owner owner=begin();if(owner==null)return new Deletion(DeleteFailure.OWNER);
         try{
+            FieldGuard guard = policy(owner.field);
+            if (guard != null && guard.passwordField()) {
+                // Password selection and character boundaries belong to the
+                // host. Send just one bound press. A dispatched pair is never
+                // proof of a document change and cannot arm repeat or undo.
+                int code = guard.deleteKey(forward);
+                if (code <= 0 || previous != null || previousText != null || previousCaret >= 0
+                        || !current(owner) || !active.getAsBoolean() || deletionNotice != noticed
+                        || (press != null && (press.before != null || !samePressOwner(press, owner)
+                                || press.noticed != noticed || press.owner.selection != owner.selection))) {
+                    return new Deletion(DeleteFailure.CHANGED);
+                }
+                clearSelection();
+                return sendKey(owner, code, 0) ? new Deletion(null, -1, false, -1, () -> false)
+                        : new Deletion(DeleteFailure.WRITE);
+            }
             LocalWrite local = press == null ? localWrite(owner.field) : press.local;
             // Separate surrounding/selected-text APIs may withhold or truncate data,
             // even below their requested limits. Only a complete bounded snapshot
@@ -823,13 +880,14 @@ final class EditorActions {
     // destination from a local reply or retry the write.
     static boolean matchesReplacement(InputConnection connection, String text,
                                       int anchor, int focus, BooleanSupplier active) {
-        return checkReplacement(connection, text, anchor, focus, active, null);
+        return checkReplacement(connection, text, anchor, focus, active, null, true);
     }
 
     // The optional output distinguishes an unavailable prefix range receipt
     // from a contradictory reply. Neither permits replacing any text.
     static boolean checkReplacement(InputConnection connection, String text,
-                                    int anchor, int focus, BooleanSupplier active, boolean[] missingPrefix) {
+                                    int anchor, int focus, BooleanSupplier active,
+                                    boolean[] missingPrefix, boolean inspectWindow) {
         if (missingPrefix != null) missingPrefix[0] = false;
         int start = Math.min(anchor, focus), end = Math.max(anchor, focus);
         if (start < 0 || end > text.length() || !active.getAsBoolean()) return false;
@@ -839,7 +897,7 @@ final class EditorActions {
         boolean rangeSeen = false;
         int leftSeen = 0, rightSeen = 0;
         boolean readLeft = false, readRight = false;
-        if (android.os.Build.VERSION.SDK_INT >= 31) {
+        if (inspectWindow && android.os.Build.VERSION.SDK_INT >= 31) {
             SurroundingText window = connection.getSurroundingText(radius, radius, flags);
             if (!active.getAsBoolean()) return false;
             if (window != null) {
@@ -864,6 +922,16 @@ final class EditorActions {
         if (!active.getAsBoolean()) return false;
         CharSequence selected = connection.getSelectedText(flags);
         if (!active.getAsBoolean()) return false;
+        // An older editor may answer only the plain-text variant. This is
+        // specific to our temporary prefix, after a successful setSelection
+        // and a full styled read. Never replace a conflicting answer or an
+        // exception. Missing, ambiguous or changing ranges remain unwritable.
+        boolean plainPrefix = selected == null && !rangeSeen && missingPrefix != null
+                && anchor == 0 && focus == end && end > 0;
+        if (plainPrefix) {
+            selected = connection.getSelectedText(0);
+            if (!active.getAsBoolean()) return false;
+        }
         if (selected != null) {
             if (selected.length() != end - start) return false;
             String actual = selected.toString();
@@ -955,6 +1023,7 @@ final class EditorActions {
             if (text.startsWith(left, pos)
                     && text.startsWith(right, pos + sampleEnd - sampleStart - right.length())) return false;
         }
+        if (plainPrefix && (!readLeft || !readRight)) return false;
         if (missingRange) {
             // Both relative endpoints must be observed, even the empty side
             // at the beginning. This can justify only a guarded collapse.

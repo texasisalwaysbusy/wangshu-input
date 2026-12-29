@@ -159,6 +159,8 @@ public final class EditorBoundaryChecks {
  }
 
  public static void main(String[] args){
+  boolean live = args.length == 1 && args[0].equals("--require-live-range");
+  if (!live && args.length != 0) throw new IllegalArgumentException("unexpected editor test mode");
   windowChecks();
   for (boolean forward : new boolean[]{false, true}) {
       for (boolean window : new boolean[]{false, true}) {
@@ -273,7 +275,30 @@ public final class EditorBoundaryChecks {
   attempt("connection lookup reentry cannot recapture new owner",f->{f.ime.onConnection=f::swap;return !f.actions.move(1,false)&&f.first.extracts==0&&f.second.selections==0;});
   attempt("lifecycle reset during extraction invalidates move",f->{f.first.extractHook=f.actions::reset;return !f.actions.move(1,false)&&f.first.selections==0;});
   attempt("toggle collapse never writes replacement editor",f->{f.actions.toggle();f.first.extractHook=f::swap;return !f.actions.toggle()&&f.first.selections==0&&f.second.selections==0;});
-  attempt("delete never guesses a range from separate selected/surrounding reads",f->{f.first.start=1;f.first.end=3;f.first.selectedHook=f::swap;return f.actions.delete(false)&&f.first.selectedReads==0&&f.first.beforeReads==0&&f.first.afterReads==0&&f.first.commits==1;});
+  if (live) {
+   // A verified absolute window can confirm an existing range. A relative
+   // reply can veto an edit but cannot choose the destination.
+   attempt("confirmed absolute selection stays on the original field", f -> {
+    f.first.visibleWindow=true;
+    f.first.start=1;f.first.end=3;f.first.selectedHook=f::swap;
+    return f.actions.delete(false) && f.first.surroundingReads>0
+        && f.first.selectedReads==0 && f.first.commits==1 && "aXYZ".equals(f.first.text)
+        && f.second.commits==0;
+   });
+   attempt("field change during a local selection check vetoes both writes", f -> {
+    f.first.start=1;f.first.end=3;f.first.selectedHook=f::swap;
+    return !f.actions.delete(false) && f.first.selectedReads==1
+        && f.first.commits==0 && f.first.deletes==0 && f.second.commits==0 && f.second.deletes==0
+        && "abcXYZ".equals(f.first.text) && "abcXYZ".equals(f.second.text);
+   });
+   attempt("uncertain full snapshot cannot borrow a relative range", f -> {
+    f.first.start=1;f.first.end=3;f.first.omitExtract=true;
+    return !f.actions.delete(false) && f.first.selectedReads==0 && f.first.beforeReads==0
+        && f.first.afterReads==0 && f.first.commits==0 && f.first.deletes==0;
+   });
+  } else {
+    attempt("delete never guesses a range from separate selected/surrounding reads",f->{f.first.start=1;f.first.end=3;f.first.selectedHook=f::swap;return f.actions.delete(false)&&f.first.selectedReads==0&&f.first.beforeReads==0&&f.first.afterReads==0&&f.first.commits==1;});
+  }
   attempt("delete owner switch during full snapshot prevents every write",f->{f.first.extractHook=f::swap;return !f.actions.delete(false)&&f.first.deletes==0&&f.first.commits==0;});
   attempt("delete same-connection new session during snapshot prevents write",f->{f.first.extractHook=()->f.ime.inputSession++;return !f.actions.delete(false)&&f.first.deletes==0;});
   attempt("reentrant move cannot duplicate editor writes",f->{final boolean[] nested={true};f.first.extractHook=()->nested[0]=f.actions.move(1,false);return f.actions.move(1,false)&&!nested[0]&&f.first.selections==1;});
