@@ -972,6 +972,22 @@ struct WindowsPersonalTestAccess {
         expect(service->popup != nullptr);
         TextService::WindowProc(service->popup, HostEditMessage, 0, 0);
     }
+    static void paintPopup(HWND window) {
+        expect(window && IsWindow(window));
+        InvalidateRect(window, nullptr, FALSE);
+#ifdef WANGSHU_ISOLATED_TSF_HOST
+        // A message-only window can have an empty client rectangle. Requesting
+        // UpdateWindow on an empty update region does not deliver WM_PAINT.
+        // Exercise the same procedure as mouse(), without setting any service
+        // state or showing a window on the desktop.
+        expect(GetWindowThreadProcessId(window, nullptr) == GetCurrentThreadId());
+        if (!GetUpdateRect(window, nullptr, FALSE)) {
+            TextService::WindowProc(window, WM_PAINT, 0, 0);
+            return;
+        }
+#endif
+        UpdateWindow(window);
+    }
     static void mouse(HWND window, UINT message, int y=56) {
         TextService::WindowProc(window,message,0,MAKELPARAM(20,y));
     }
@@ -982,8 +998,7 @@ static void speechPointerSuite() {
     auto paint=[](Fixture& f) {
         HWND window=Access::popup(f.s);
         expect(window&&IsWindow(window));
-        InvalidateRect(window,nullptr,FALSE);
-        UpdateWindow(window);
+        Access::paintPopup(window);
         return window;
     };
     auto key=[](Fixture& f,WPARAM value) {
@@ -991,6 +1006,30 @@ static void speechPointerSuite() {
         expect(SUCCEEDED(scriptedTestKeyDown(f.s,f.c,value,&eaten))&&eaten);
         expect(SUCCEEDED(scriptedKeyDown(f.s,f.c,value,&eaten))&&eaten);
     };
+#ifdef WANGSHU_ISOLATED_TSF_HOST
+    test("an unpainted speech row cannot be clicked", [] {
+        Fixture f;
+        f.m->allowOwnUI = true;
+        f.stage();
+        HWND window = Access::popup(f.s);
+        expect(window && IsWindow(window));
+        InvalidateRect(window, nullptr, FALSE);
+        const bool pending = GetUpdateRect(window, nullptr, FALSE);
+        UpdateWindow(window);
+        // A nonempty update region may already have dispatched the paint.
+        std::cout << "ISOLATED_PAINT update_region=" << pending << '\n';
+        if (!pending) {
+            Access::mouse(window, WM_LBUTTONDOWN);
+            Access::mouse(window, WM_LBUTTONUP);
+            expect(!f.c->doc.textAttempts && !f.c->doc.selectionAttempts &&
+                   TextServiceTestAccess::hasVoice(f.s));
+        }
+        Access::paintPopup(window);
+        Access::mouse(window, WM_LBUTTONDOWN);
+        Access::mouse(window, WM_LBUTTONUP);
+        expect(f.c->doc.textAttempts == 1 && f.c->doc.value == L"beforespeechafter");
+    });
+#endif
     for (auto same : {true,false}) {
         test(same?"old press cannot accept a second identical review":
                   "old press cannot accept different speech in the same popup",[&] {
@@ -1066,8 +1105,7 @@ static void ordinaryPointerSuite() {
             const auto window=Access::popup(f.s);
             auto paint=[&] {
                 expect(window==Access::popup(f.s)&&IsWindow(window));
-                InvalidateRect(window,nullptr,FALSE);
-                UpdateWindow(window);
+                Access::paintPopup(window);
             };
             paint();
             const bool valid=name=="normal"||name=="repaint"||name=="retry"||name=="second-up"||name=="timer";
@@ -1114,8 +1152,7 @@ static void interruptedPointerSuite() {
             HWND window=Access::popup(f.s);
             auto paint=[&] {
                 expect(window&&IsWindow(window));
-                InvalidateRect(window,nullptr,FALSE);
-                UpdateWindow(window);
+                Access::paintPopup(window);
             };
             paint();
             Access::mouse(window,WM_LBUTTONDOWN);
@@ -1155,8 +1192,7 @@ static void interruptedPointerSuite() {
             HWND window=Access::popup(f.s);
             auto paint=[&] {
                 expect(window&&IsWindow(window));
-                InvalidateRect(window,nullptr,FALSE);
-                UpdateWindow(window);
+                Access::paintPopup(window);
             };
             paint();
             f.c->deferred=true;
@@ -1207,21 +1243,18 @@ static void clipboardPointerSuite(const std::filesystem::path& folder) {
         Access::openClipboard(f.s,f.c,store);
         HWND window=Access::popup(f.s);
         expect(window&&IsWindow(window));
-        InvalidateRect(window,nullptr,FALSE);
-        UpdateWindow(window);
+        Access::paintPopup(window);
         BOOL eaten=FALSE;
         expect(SUCCEEDED(scriptedTestKeyDown(f.s,f.c,'2',&eaten))&&eaten);
         expect(SUCCEEDED(scriptedKeyDown(f.s,f.c,'2',&eaten))&&eaten);
         Access::mouse(window,WM_LBUTTONDOWN);
-        InvalidateRect(window,nullptr,FALSE);
-        UpdateWindow(window);
+        Access::paintPopup(window);
         Access::mouse(window,WM_LBUTTONUP);
         expect(f.c->doc.value==L"beforeafter"&&!f.c->doc.textAttempts&&!f.c->doc.selectionAttempts);
         Access::mouse(window,WM_LBUTTONDOWN);
         Access::mouse(window,WM_LBUTTONUP);
         expect(f.c->doc.value==L"beforeHiafter"&&f.c->doc.textAttempts==1);
-        InvalidateRect(window,nullptr,FALSE);
-        UpdateWindow(window);
+        Access::paintPopup(window);
         Access::mouse(window,WM_LBUTTONDOWN);
         bool fired=false;
         f.c->doc.onRead=[&] {
