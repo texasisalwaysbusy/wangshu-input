@@ -5293,6 +5293,766 @@ public final class ChromeChecks {
     }
  }
 
+ public static final class PreeditVisit {
+    final PositionFallbackChecks.DraftEditor a=field("AZ"),b=field("BZ");
+    final WangshuIme h=new WangshuIme(a);
+    final EditorInfo info=h.testInfo;
+    int visitReads;
+
+    static PositionFallbackChecks.DraftEditor field(String text) {
+        PositionFallbackChecks.DraftEditor value=new PositionFallbackChecks.DraftEditor();
+        value.readable=true;
+        value.text=text;
+        value.start=value.end=1;
+        return value;
+    }
+    void original(){
+        info.packageName="synthetic.ime";
+        info.fieldName="field-a";
+        info.fieldId=101;
+        info.inputType=1;
+        info.imeOptions=0;
+        info.initialSelStart=info.initialSelEnd=1;
+        h.connection=a;
+    }
+    int reads(){return a.bodyReads+a.receipts+b.bodyReads+b.receipts;}
+    void visit(){
+        int before=reads();
+        h.onViewClicked(false);  // no focus hint and no selection event
+        visitReads+=reads()-before;
+    }
+    void one(int api,String event) {
+        original();
+        PositionFallbackChecks.open(h);
+        h.type("ni");
+        h.captureRow();
+        Runnable oldSpace=h.captureKey(1);
+        boolean ready=h.buffer.toString().equals("ni")&&a.commits==0&&a.compositions==0;
+        String expected="AZ";
+        boolean revoked=false,local=true;
+        if(event.startsWith("same")){
+            visit();
+            local=h.buffer.toString().equals("ni");
+            if(event.equals("sameRow")){h.commitRow();expected="A你Z";}
+            else {
+                if(event.equals("sameMore"))h.hardware('h');
+                h.confirmRaw();
+                expected=event.equals("sameMore")?"AnihZ":"AniZ";
+            }
+        }else if(event.equals("nested")){
+            h.nextInfo=()->{
+                info.fieldId=202;
+                a.text="BZ";
+                h.onStartInput(info,false);
+                h.hardware('h');
+                EditorInfo retired=new EditorInfo();
+                retired.fieldId=303;
+                return retired;
+            };
+            h.onViewClicked(false);
+            local=h.buffer.toString().equals("h");
+            h.confirmRaw();
+            expected="BhZ";
+        }else{
+            switch(event){
+                case "name" -> info.fieldName="field-b";
+                case "app" -> info.packageName="synthetic.other";
+                case "noLearn" -> info.imeOptions=EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+                case "owner" -> h.connection=b;
+                default -> info.fieldId=202;
+            }
+            boolean key=event.equals("crossKey")||event.equals("confirmB");
+            if(key)a.text="BZ";
+            visit();
+            revoked=h.buffer.length()==0;
+            local=revoked;
+            if(key){
+                h.hardware('h');
+                local &= h.buffer.toString().equals("h")&&a.text.equals("BZ")&&a.commits==0;
+            }
+            if(event.equals("confirmB")){
+                h.confirmRaw();
+                expected="BhZ";
+            }else{
+                if(key)a.text="AZ";
+                original();
+                visit();
+                local &= h.buffer.length()==0;
+                if(event.equals("queued"))oldSpace.run();
+                else if(event.equals("name")||event.equals("owner"))h.commitRow();
+                else h.confirmRaw();
+            }
+        }
+        int wanted=expected.equals("AZ")?0:1;
+        boolean ok=ready&&local&&visitReads==0&&h.buffer.length()==0&&a.text.equals(expected)
+                &&a.commits==wanted&&a.mutations()==wanted&&b.mutations()==0&&b.text.equals("BZ");
+        check(ok,"preedit-visit "+api+"/"+event+" ready="+ready+" retired="+revoked+" local="+local
+                +" clickReads="+visitReads+" first="+a.mutations()+" second="+b.mutations()
+                +" expected="+wanted+" size="+a.text.length()+" pending="+h.buffer.length());
+    }
+    public static void main(String[] args) {
+        if(args.length!=0)throw new IllegalArgumentException("no arguments");
+        for(int api:new int[]{26,36}) {
+            android.os.Build.VERSION.SDK_INT=api;
+            for(String event:new String[]{"sameRaw","sameMore","sameRow","id","name","app","noLearn",
+                    "owner","crossKey","confirmB","nested","queued"})new PreeditVisit().one(api,event);
+        }
+        System.out.println("PREEDIT VISIT "+checks+" checks; failures="+failures+"; Android and Chrome NOT_RUN");
+        if(checks!=24||failures!=0)throw new AssertionError("preedit visit");
+    }
+ }
+
+ // A physical key, click on a queued control, direct command or stationary
+ // selection receipt may be the sole evidence of a visit to another editor.
+ public static final class PreeditEvents {
+    final PreeditVisit p=new PreeditVisit();
+    final WangshuIme h=p.h;
+    final EditorInfo info=p.info;
+    final PositionFallbackChecks.DraftEditor a=p.a,b=p.b;
+
+    void notice(){h.onUpdateSelection(1,1,1,1,-1,-1);}
+    void newInput(){
+        info.fieldId=202;
+        h.connection=b;
+        h.onStartInput(info,false);
+        h.hardware('h');
+    }
+    boolean special(int code,boolean up){
+        android.view.KeyEvent e=new android.view.KeyEvent(33,34,up?1:0,code,0,0,7,0);
+        return up?h.onKeyUp(code,e):h.onKeyDown(code,e);
+    }
+    void one(int api,String event){
+        p.original();
+        if(event.equals("channel"))info.packageName="org.wangshu.ime";
+        PositionFallbackChecks.open(h);
+        h.type("ni");
+        h.captureRow();
+        Runnable space=h.captureKey(1),letter=h.captureKey(0);
+        boolean ready=h.buffer.toString().equals("ni")&&a.mutations()==0&&b.mutations()==0;
+        String first="AZ",second="BZ",pending="";
+        int before=p.reads();
+        boolean local,handled=true;
+        int observed;
+        if(event.equals("sameOwnerNested")||event.equals("freshNested")){
+            h.connectionHook=this::newInput;
+            if(event.equals("sameOwnerNested"))h.onViewClicked(false);else h.hardware('x');
+            observed=p.reads()-before;
+            local=h.buffer.toString().equals("h")&&b.mutations()==0;
+            h.confirmRaw();
+            second="BhZ";
+        }else if(event.startsWith("same")){
+            switch(event){
+                case "sameAction" -> {info.actionId=3;info.imeOptions=EditorInfo.IME_ACTION_SEARCH;}
+                case "sameType" -> info.inputType=0;
+                case "sameLayout" -> info.inputType|=android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE;
+                case "sameUnknown" -> h.nextInfo=()->null;
+                case "sameMissing" -> {h.connection=null;h.nextInfo=()->null;}
+                case "sameOwnerMissing" -> h.connection=null;
+            }
+            if(event.equals("sameNotice"))notice();
+            else if(event.equals("sameCommand"))h.commandButton();
+            else h.onViewClicked(false);
+            observed=p.reads()-before;
+            info.actionId=0;
+            p.original();
+            if(event.equals("sameCommand")){
+                pending="\\";
+                local=h.buffer.toString().equals(pending);
+            }else{
+                local=h.buffer.toString().equals("ni")&&observed==0;
+                h.confirmRaw();
+                first="AniZ";
+            }
+        }else if(event.startsWith("fresh")||event.equals("letterReturn")){
+            boolean other=event.equals("freshConnection"),secret=event.equals("freshPassword");
+            if(other)h.connection=b;
+            else {
+                a.text=first="BZ";
+                if(secret)info.inputType=129;
+                else if(event.equals("freshNoLearn"))info.imeOptions=EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+                else info.fieldId=202;
+            }
+            handled=h.hardware('h');
+            observed=p.reads()-before;
+            if(secret){
+                first="BhZ";
+                local=h.password&&h.suppressClipboardUntilChange&&observed==0;
+            }else{
+                local=h.buffer.toString().equals("h")&&a.mutations()+b.mutations()==0;
+                if(event.equals("freshNoLearn")){
+                    pending="h";
+                    local &= observed==0;
+                }else if(event.equals("letterReturn")){
+                    a.text=first="AZ";
+                    p.original();
+                    h.confirmRaw();
+                }else{
+                    h.confirmRaw();
+                    if(other)second="BhZ";else first="BhZ";
+                }
+            }
+            space.run();
+        }else{
+            switch(event){
+                case "noticeName" -> info.fieldName="field-b";
+                case "noticePackage" -> info.packageName="synthetic.other";
+                case "noticePassword" -> info.inputType=129;
+                case "noticeNoLearn" -> info.imeOptions=EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+                case "noticeConnection" -> h.connection=b;
+                case "channel" -> VoiceEditChannel.open(info);
+                case "firstOnly" -> h.nextInfo=()->{
+                    EditorInfo transientField=new EditorInfo();
+                    transientField.fieldId=202;
+                    return transientField;
+                };
+                case "ownerOnly" -> {h.connection=b;h.connectionHook=()->h.connection=a;}
+                default -> info.fieldId=202;
+            }
+            switch(event){
+                case "keySpace" -> handled=h.hardware(' ');
+                case "keyDigit" -> handled=h.hardware('1');
+                case "keyPunct" -> handled=h.hardware(',');
+                case "keyDelete" -> handled=special(android.view.KeyEvent.KEYCODE_DEL,false);
+                case "keyEscape" -> handled=special(android.view.KeyEvent.KEYCODE_ESCAPE,false);
+                case "keyEnter" -> {
+                    handled=special(android.view.KeyEvent.KEYCODE_ENTER,false);
+                    handled &= special(android.view.KeyEvent.KEYCODE_ENTER,true);
+                }
+                case "firstOnly","ownerOnly" -> handled=h.hardware('h');
+                case "oldLetter" -> letter.run();
+                case "queued" -> space.run();
+                case "raw" -> h.confirmRaw();
+                case "candidate" -> h.commitRow();
+                case "command" -> h.commandButton();
+                default -> notice();
+            }
+            observed=p.reads()-before;
+            local=h.buffer.length()==0&&a.mutations()+b.mutations()==0&&observed==0;
+            if(event.equals("noticePassword"))local &= h.password;
+            // The two fields can have identical document contents and offsets.
+            // Re-enter A without a new lifecycle event and dispatch an old action.
+            p.original();
+            info.extras=null;
+            space.run();
+            h.commitRow();
+            h.confirmRaw();
+        }
+        int one=first.length()>2?1:0,two=second.length()>2?1:0;
+        boolean ok=ready&&local&&handled&&pending.contentEquals(h.buffer)
+                &&a.text.equals(first)&&b.text.equals(second)&&a.mutations()==one&&a.commits==one
+                &&b.mutations()==two&&b.commits==two&&a.finishes+b.finishes==0;
+        check(ok,"preedit-events "+api+"/"+event+" ready="+ready+" local="+local+" handled="+handled
+                +" reads="+observed+" writes="+a.mutations()+"/"+b.mutations()+" expected="+one+"/"+two
+                +" pending="+h.buffer.length()+" expectedLocal="+pending.length());
+    }
+    public static void main(String[] args){
+        if(args.length!=0)throw new IllegalArgumentException("no arguments");
+        for(int api:new int[]{26,36}){
+            android.os.Build.VERSION.SDK_INT=api;
+            for(String event:new String[]{
+                "sameID","sameAction","sameType","sameLayout","sameUnknown","sameMissing",
+                "sameOwnerMissing","sameNotice","sameCommand","sameOwnerNested","freshLetter","freshConnection",
+                "freshNested","freshPassword","freshNoLearn","keySpace","keyDigit","keyDelete",
+                "keyEnter","keyPunct","keyEscape","queued","oldLetter","raw",
+                "candidate","command","notice","noticeName","noticePackage","noticePassword",
+                "noticeConnection","noticeNoLearn","channel","letterReturn","firstOnly","ownerOnly"
+            })new PreeditEvents().one(api,event);
+        }
+        System.out.println("PREEDIT EVENTS "+checks+" checks; failures="+failures+"; Android and Chrome NOT_RUN");
+        if(checks!=72||failures!=0)throw new AssertionError("preedit events");
+    }
+ }
+
+ public static final class PreeditBoundary {
+    final PreeditVisit p=new PreeditVisit();
+    final WangshuIme h=p.h;
+    final EditorInfo info=p.info;
+    final PositionFallbackChecks.DraftEditor a=p.a,b=p.b;
+    boolean key(int code,int modifiers,int repeat,boolean up){
+        android.view.KeyEvent event=new android.view.KeyEvent(55,56+repeat,up?1:0,code,repeat,modifiers,3,0);
+        return up?h.onKeyUp(code,event):h.onKeyDown(code,event);
+    }
+    void one(int api,String event){
+        p.original();
+        PositionFallbackChecks.open(h);
+        h.type("ni");
+        Runnable stale=h.captureKey(1);
+        boolean ready="ni".contentEquals(h.buffer)&&a.mutations()+b.mutations()==0;
+        int before=p.reads();
+        boolean local=true;
+        String expected="AZ";
+        int code=android.view.KeyEvent.KEYCODE_DEL;
+        if(event.startsWith("unbound")){
+            boolean missing=event.equals("unboundMissing");
+            h.connection=missing?null:b;
+            h.type("x");
+            // The unbound inner action must not mutate another owner's
+            // local text. A confirmed visit still ends its permission.
+            local="ni".contentEquals(h.buffer)&&p.reads()==before&&a.mutations()+b.mutations()==0;
+            p.original();
+            if(missing){
+                h.confirmRaw();
+                expected="AniZ";
+            }else if(event.equals("unboundFresh")){
+                h.hardware('h');
+                local &= "h".contentEquals(h.buffer);
+                h.confirmRaw();
+                expected="AhZ";
+            }else stale.run();
+        }else if(event.equals("sameAnchor")){
+            h.anchor(1,1,-1);
+            local="ni".contentEquals(h.buffer)&&p.reads()==before;
+            h.confirmRaw();
+            expected="AniZ";
+        }else{
+            info.fieldId=202;
+            switch(event){
+                case "moved" -> h.onUpdateSelection(1,1,0,0,-1,-1);
+                case "span" -> h.onUpdateSelection(1,1,1,1,0,1);
+                case "anchor" -> h.anchor(1,1,-1);
+                case "movedAnchor" -> h.anchor(0,0,-1);
+                case "ownerMissing" -> {h.connection=null;h.hardware('x');}
+                case "system" -> {
+                    // Hardware volume-up carries no printable character.
+                    local=!key(24,0,0,false)&&!key(24,0,0,true)
+                            &&h.delegatedDown==1&&h.delegatedUp==1;
+                }
+                case "ctrl","alt" -> {
+                    int modifier=event.equals("alt")?android.view.KeyEvent.META_ALT_ON:android.view.KeyEvent.META_CTRL_ON;
+                    local=!key(code,modifier,0,false);
+                    local &= !key(code,0,1,false);
+                    local &= !key(code,0,0,true)&&h.delegatedDown==2&&h.delegatedUp==1;
+                }
+                case "hold","late","enter","recovery" -> {
+                    if(event.equals("enter"))code=android.view.KeyEvent.KEYCODE_ENTER;
+                    local=key(code,0,0,false);
+                    local &= key(code,0,1,false);
+                    local &= key(code,0,0,true);
+                    if(event.equals("late"))local &= key(code,0,2,false);
+                    local &= h.delegatedDown==0&&h.delegatedUp==0;
+                }
+                default -> throw new AssertionError(event);
+            }
+            local &= h.buffer.length()==0&&a.mutations()+b.mutations()==0&&p.reads()==before;
+            p.original();
+            stale.run();
+            if(event.equals("recovery")){
+                h.hardware('h');
+                h.hardware('e');
+                local &= "he".contentEquals(h.buffer);
+                h.confirmRaw();
+                expected="AheZ";
+            }
+        }
+        int count=expected.length()>2?1:0;
+        boolean ok=ready&&local&&h.buffer.length()==0&&a.text.equals(expected)
+                &&a.mutations()==count&&a.commits==count&&b.mutations()==0
+                &&b.text.equals("BZ")&&a.finishes+b.finishes==0;
+        check(ok,"preedit-boundary "+api+"/"+event+" local="+local+" ready="+ready
+                +" reads="+(p.reads()-before)+" writes="+a.mutations()+"/"+b.mutations()+" expected="+count
+                +" pending="+h.buffer.length()+" delegated="+h.delegatedDown+"/"+h.delegatedUp);
+    }
+    public static void main(String[] args){
+        if(args.length!=0)throw new IllegalArgumentException("no arguments");
+        for(int api:new int[]{26,36}){
+            android.os.Build.VERSION.SDK_INT=api;
+            for(String event:new String[]{"unboundReturn","unboundFresh","unboundMissing","sameAnchor",
+                    "moved","span","anchor","movedAnchor","ownerMissing","system","ctrl","alt",
+                    "hold","late","enter","recovery"})new PreeditBoundary().one(api,event);
+        }
+        System.out.println("PREEDIT BOUNDARY "+checks+" checks; failures="+failures+"; Android and Chrome NOT_RUN");
+        if(checks!=32||failures!=0)throw new AssertionError("preedit boundary");
+    }
+ }
+
+ public static final class PreeditRepeat {
+    final PreeditVisit p=new PreeditVisit();
+    final WangshuIme h=p.h;
+    final EditorInfo info=p.info;
+    final PositionFallbackChecks.DraftEditor a=p.a,b=p.b;
+    static final int DELETE=android.view.KeyEvent.KEYCODE_DEL,SPACE=android.view.KeyEvent.KEYCODE_SPACE,H=36;
+    boolean down(int code,long time,int repeat,int mods){
+        int unicode=code==SPACE?' ':code==H?'h':0;
+        return h.onKeyDown(code,new android.view.KeyEvent(unicode,time,7,repeat,mods));
+    }
+    boolean up(int code,long time){
+        return h.onKeyUp(code,new android.view.KeyEvent(time,time+1,1,code,0,0,7,0));
+    }
+    void switchField(boolean secret){
+        h.connection=b;
+        info.fieldId=202;
+        if(secret)info.inputType=129;
+        PositionFallbackChecks.open(h);
+    }
+    void repeat(int api,int code,String event) {
+        p.original();
+        PositionFallbackChecks.open(h);
+        h.type("ni");
+        boolean consumed=down(code,101,0,0);
+        String start=code==SPACE?"A你Z":"AZ";
+        int writes=code==SPACE?1:0;
+        String first=code==SPACE?"":code==DELETE?"n":"nih";
+        boolean ready=consumed&&first.contentEquals(h.buffer)&&a.text.equals(start)
+                &&a.commits==writes&&a.mutations()==writes&&b.mutations()==0;
+        boolean released=event.equals("sameFresh")||event.equals("late");
+        if(released)up(code,101);
+        switch(event){
+            case "sameHold","sameFresh" -> {}
+            case "restart" -> h.onStartInput(info,true);
+            case "owner" -> h.connection=b;
+            case "field" -> info.fieldId=202;
+            case "hidden","returned" -> {
+                h.visible=false;
+                h.onWindowHidden();
+                if(event.equals("returned")){h.visible=true;h.onWindowShown();}
+            }
+            case "newField","late","password" -> switchField(event.equals("password"));
+            default -> throw new AssertionError(event);
+        }
+        int prior=p.reads();
+        boolean again=event.equals("sameFresh")?down(code,202,0,0):down(code,101,1,0);
+        boolean ended=released||up(code,101);
+        if(event.equals("sameFresh"))up(code,202);
+        int reads=p.reads()-prior;
+        boolean same=event.startsWith("same");
+        String local=same&&code==H?"nihh":"";
+        if(same&&code==SPACE){start="A你 Z";writes=2;}
+        boolean clean=a.text.equals(start)&&a.mutations()==writes&&a.commits==writes
+                &&b.text.equals("BZ")&&b.mutations()==0&&h.buffer.toString().equals(local);
+        int body=a.mutations()+b.mutations(),left=h.buffer.length();
+        boolean fresh=true;
+        if(event.equals("newField")||event.equals("late")){
+            fresh=down(H,303,0,0)&&"h".contentEquals(h.buffer);
+            up(H,303);
+            h.confirmRaw();
+            fresh &= "BhZ".equals(b.text)&&b.mutations()==1&&b.commits==1;
+        }
+        check(ready&&again&&clean&&fresh&&(same||(ended&&reads==0))&&a.finishes+b.finishes==0,
+                "preedit-repeat "+api+"/"+event+"/"+code+" ready="+ready+" again="+again
+                +" up="+ended+" clean="+clean+" reads="+reads+" writes="+body
+                +" expected="+writes+" left="+left+" fresh="+fresh);
+    }
+    void shortcut(int api,int modifier){
+        p.original();
+        PositionFallbackChecks.open(h);
+        h.type("ni");
+        boolean passed=!down(DELETE,11,0,modifier);
+        switchField(false);
+        int before=p.reads();
+        passed &= !down(DELETE,11,1,0);
+        passed &= !up(DELETE,11);
+        check(passed&&h.delegatedDown==2&&h.delegatedUp==1&&a.mutations()+b.mutations()==0
+                &&before==p.reads()&&h.buffer.length()==0,"preedit-repeat "+api+"/shortcut/"+modifier
+                +" delegated="+h.delegatedDown+"/"+h.delegatedUp+" writes="+(a.mutations()+b.mutations()));
+    }
+    public static void main(String[] args){
+        if(args.length!=0)throw new IllegalArgumentException("no arguments");
+        for(int api:new int[]{26,36}){
+            android.os.Build.VERSION.SDK_INT=api;
+            for(int code:new int[]{H,SPACE,DELETE})for(String event:new String[]{"sameHold","sameFresh",
+                    "restart","owner","field","hidden","returned","newField","late","password"})
+                new PreeditRepeat().repeat(api,code,event);
+            for(int mod:new int[]{android.view.KeyEvent.META_CTRL_ON,android.view.KeyEvent.META_ALT_ON})
+                new PreeditRepeat().shortcut(api,mod);
+        }
+        System.out.println("PREEDIT REPEAT "+checks+" checks; failures="+failures+"; Android and Chrome NOT_RUN");
+        if(checks!=64||failures!=0)throw new AssertionError("preedit repeat");
+    }
+ }
+
+ // No previous composition. The first physical key can start one, write
+ // directly or delete text. Repeats must still belong to that first field.
+ public static final class PreeditFirst {
+    final PreeditRepeat r=new PreeditRepeat();
+    final PreeditVisit p=r.p;
+    final WangshuIme h=p.h;
+    final EditorInfo info=p.info;
+    final PositionFallbackChecks.DraftEditor a=p.a,b=p.b;
+    static final int H=PreeditRepeat.H,SPACE=PreeditRepeat.SPACE,DELETE=PreeditRepeat.DELETE;
+
+    void start(String mode){
+        p.original();
+        info.initialSelStart=info.initialSelEnd=a.start=a.end=3;
+        a.text="ABCZ";
+        b.text="XYZ";
+        b.start=b.end=2;
+        if(mode.equals("secret"))info.inputType=129;
+        if(mode.equals("private"))info.imeOptions=EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+        PositionFallbackChecks.open(h);
+        h.english=mode.equals("direct");
+        h.rebuild();
+    }
+    void next(boolean secret){
+        info.initialSelStart=info.initialSelEnd=2;
+        info.imeOptions=0;
+        info.inputType=1;
+        h.english=false;
+        r.switchField(secret);
+        h.english=false;
+        h.rebuild();
+    }
+    boolean otherDevice(int count){
+        return h.onKeyDown(H,new android.view.KeyEvent('h',101L,8,count,0));
+    }
+    void first(int api,String mode,String event){
+        start(mode);
+        boolean local=mode.equals("pinyin")||mode.equals("private");
+        boolean sensitive=mode.equals("private")||mode.equals("secret");
+        int code=mode.equals("space")?SPACE:mode.equals("delete")?DELETE:H;
+        boolean nested=event.equals("nested");
+        if(nested)h.connectionHook=()->next(false);
+        int firstRead=p.reads();
+        boolean ready=r.down(code,101,0,0);
+        String initial=local||nested?"ABCZ":code==DELETE?"ABZ":code==SPACE?"ABC Z":"ABChZ";
+        String firstLocal=local&&!nested?"h":"";
+        int firstCount=a.mutations()+b.mutations();
+        ready &= initial.equals(a.text)&&"XYZ".equals(b.text)&&firstLocal.contentEquals(h.buffer)
+                &&b.mutations()==0&&(!sensitive||nested||p.reads()==firstRead);
+        boolean released=event.equals("sameFresh")||event.equals("late")||event.equals("newerUp");
+        if(released)r.up(code,101);
+        switch(event){
+            case "sameHold","sameFresh","nested" -> {}
+            case "restart" -> h.onStartInput(info,true);
+            case "owner" -> h.connection=b;
+            case "returned" -> {
+                h.visible=false;h.onWindowHidden();h.visible=true;h.onWindowShown();
+            }
+            case "visit" -> {
+                info.fieldId=202;h.onViewClicked(false);info.fieldId=101;
+            }
+            case "notice" -> {
+                h.connection=b;h.onUpdateSelection(a.start,a.end,a.start,a.end,-1,-1);h.connection=a;
+            }
+            case "newField","late","password","newerUp","otherDevice" -> {
+                next(event.equals("password"));
+                if(event.equals("otherDevice"))ready &= otherDevice(0)&&"h".contentEquals(h.buffer);
+                if(event.equals("newerUp")){
+                    ready &= r.down(code,303,0,0);
+                    r.up(code,303);
+                }
+            }
+            default -> throw new AssertionError(event);
+        }
+        int before=p.reads(),writes=a.mutations()+b.mutations();
+        String oldA=a.text,oldB=b.text;
+        String pending=event.equals("otherDevice")||event.equals("newerUp")&&code==H?"h":"";
+        boolean again=event.equals("sameFresh")?r.down(code,202,0,0):r.down(code,101,1,0);
+        boolean ended=released||r.up(code,101);
+        if(event.equals("sameFresh"))r.up(code,202);
+        int reads=p.reads()-before,edits=a.mutations()+b.mutations()-writes,left=h.buffer.length();
+        boolean same=event.startsWith("same");
+        boolean clean;
+        if(same){
+            String repeated=local?"ABCZ":code==DELETE?"AZ":code==SPACE?"ABC  Z":"ABChhZ";
+            clean=repeated.equals(a.text)&&"XYZ".equals(b.text)&&(local?"hh":"").contentEquals(h.buffer)
+                    &&(!sensitive||reads==0)&&b.mutations()==0;
+        }else{
+            clean=ended&&oldA.equals(a.text)&&oldB.equals(b.text)&&pending.contentEquals(h.buffer)
+                    &&edits==0&&reads==0;
+        }
+        boolean fresh=true;
+        if(event.equals("otherDevice")){
+            fresh=otherDevice(1)&&"hh".contentEquals(h.buffer);
+            h.onKeyUp(H,new android.view.KeyEvent(101,102,1,H,0,0,8,0));
+            h.confirmRaw();
+            fresh &= "XYhhZ".equals(b.text)&&b.commits==1;
+        }else if(event.equals("late")||event.equals("newField")){
+            // Reusing the timestamp after release is a legitimate new DOWN.
+            fresh=r.down(H,101,0,0)&&"h".contentEquals(h.buffer);
+            r.up(H,101);
+            h.confirmRaw();
+            fresh &= "XYhZ".equals(b.text)&&b.commits==1;
+        }
+        check(ready&&again&&clean&&fresh,"preedit-first "+api+"/"+mode+"/"+event+" ready="+ready
+                +" firstCalls="+firstCount+" again="+again+" up="+ended+" clean="+clean
+                +" reads="+reads+" delta="+edits+" left="+left+" fresh="+fresh);
+    }
+    void shortcut(int api,int code,int modifier){
+        start("pinyin");
+        boolean delegated=!r.down(code,11,0,modifier);
+        next(false);
+        int before=p.reads();
+        delegated &= !r.down(code,11,1,0);
+        delegated &= !r.up(code,11);
+        check(delegated&&h.delegatedDown==2&&h.delegatedUp==1&&a.mutations()+b.mutations()==0
+                &&p.reads()==before&&h.buffer.length()==0,"preedit-first "+api+"/modifier/"+code+"/"+modifier
+                +" delegated="+h.delegatedDown+"/"+h.delegatedUp+" edits="+(a.mutations()+b.mutations()));
+    }
+    public static void main(String[] args){
+        if(args.length!=0)throw new IllegalArgumentException("no arguments");
+        for(int api:new int[]{26,36}){
+            android.os.Build.VERSION.SDK_INT=api;
+            for(String mode:new String[]{"pinyin","direct","space","delete","private","secret"})
+                for(String event:new String[]{"sameHold","sameFresh","nested","restart","owner","returned","visit",
+                        "notice","newField","late","password","newerUp","otherDevice"})
+                    new PreeditFirst().first(api,mode,event);
+            for(int code:new int[]{H,SPACE,DELETE})
+                for(int mod:new int[]{android.view.KeyEvent.META_CTRL_ON,android.view.KeyEvent.META_ALT_ON})
+                    new PreeditFirst().shortcut(api,code,mod);
+        }
+        System.out.println("PREEDIT FIRST "+checks+" checks; failures="+failures+"; Android and Chrome NOT_RUN");
+        if(checks!=168||failures!=0)throw new AssertionError("preedit first");
+    }
+ }
+
+ public static final class PreeditRelease {
+    final PreeditFirst x=new PreeditFirst();
+    final WangshuIme h=x.h;
+    static final int H=36,J=38,CTRL=android.view.KeyEvent.META_CTRL_ON;
+    boolean down(int code,int device,int repeat,int mod){
+        return h.onKeyDown(code,new android.view.KeyEvent(code==H?'h':code==J?'j':code==8?'1':0,
+                101L,device,repeat,mod));
+    }
+    boolean up(int code,int device){
+        return h.onKeyUp(code,new android.view.KeyEvent(101,111,1,code,0,0,device,0));
+    }
+    boolean retained(int code,int device){return h.retainsKey(device,code,101L);}
+    void hide(){h.visible=false;h.onWindowHidden();}
+    void step(int api,String mode,String event){
+        x.start(mode);
+        boolean shortcut=mode.equals("shortcut");
+        boolean accepted=down(H,7,0,shortcut?CTRL:0)!=shortcut;
+        int writes=x.a.mutations();
+        switch(event){
+            case "hide" -> hide();
+            case "finish" -> h.onFinishInput();
+            case "switch" -> x.next(false);
+            case "password" -> x.next(true);
+            case "restart" -> h.onStartInput(x.info,true);
+            case "up" -> {}
+            default -> throw new AssertionError(event);
+        }
+        boolean detached=event.equals("up")||!retained(H,7);
+        boolean delivered=up(H,7)!=shortcut;
+        boolean erased=!retained(H,7);
+        check(accepted&&detached&&delivered&&erased&&x.a.mutations()==writes&&x.b.mutations()==0,
+                "preedit-release "+api+"/"+mode+"/"+event+" accepted="+accepted+" detached="+detached
+                +" delivered="+delivered+" erased="+erased);
+    }
+    void overlapping(int api,String event){
+        x.start("pinyin");
+        boolean scoped=true,paired=true,clean=true;
+        if(event.equals("overflow")){
+            for(int i=1;i<=33;i++)scoped &= down(H,i,0,0);
+            scoped &= !retained(H,1)&&retained(H,33)&&h.buffer.length()==33;
+            int before=x.p.reads();
+            scoped &= down(H,1,1,0)&&h.buffer.length()==33&&before==x.p.reads();
+            hide();
+            for(int i=1;i<=33;i++)clean &= !retained(H,i);
+            for(int i=2;i<=33;i++)paired &= up(H,i);
+            // The first ticket exceeded the bound. Its stale repeat must
+            // remain inert even if matching the old UP is no longer possible.
+            up(H,1);
+        }else if(event.equals("blocked")){
+            h.type("ni");
+            x.info.fieldId=202;
+            scoped=down(8,7,0,0)&&h.buffer.length()==0;
+            hide();
+            clean=!retained(8,7);
+            paired=up(8,7);
+            clean &= !retained(8,7);
+        }else{
+            int second=event.equals("system")?24:J;
+            int mod=event.equals("mixed")?CTRL:0;
+            boolean delegate=second==24||mod!=0;
+            scoped=down(H,7,0,0)&&down(second,7,0,mod)!=delegate;
+            if(event.equals("hiddenPair")){
+                hide();
+                clean=!retained(H,7)&&!retained(J,7);
+            }
+            if(event.equals("system")){
+                paired=!up(second,7)&&up(H,7);
+            }else{
+                paired=up(H,7)&&up(second,7)!=delegate;
+            }
+            clean &= !retained(H,7)&&!retained(second,7);
+            scoped &= h.delegatedDown==(delegate?1:0)&&h.delegatedUp==(delegate?1:0);
+        }
+        check(scoped&&paired&&clean&&x.a.mutations()+x.b.mutations()==0,
+                "preedit-release "+api+"/"+event+" scoped="+scoped+" paired="+paired+" clean="+clean);
+    }
+    public static void main(String[] args){
+        if(args.length!=0)throw new IllegalArgumentException("no arguments");
+        for(int api:new int[]{26,36}){
+            android.os.Build.VERSION.SDK_INT=api;
+            for(String mode:new String[]{"pinyin","direct","private","secret","shortcut"})
+                for(String event:new String[]{"hide","finish","switch","password","restart","up"})
+                    new PreeditRelease().step(api,mode,event);
+            for(String event:new String[]{"overflow","blocked","system","mixed","pair","hiddenPair"})
+                new PreeditRelease().overlapping(api,event);
+        }
+        System.out.println("PREEDIT RELEASE "+checks+" checks; failures="+failures+"; Android and Chrome NOT_RUN");
+        if(checks!=72||failures!=0)throw new AssertionError("preedit release");
+    }
+ }
+
+ // Observe only synthetic call counts. No character or search term is retained.
+ public static final class PreeditRouting {
+    final PreeditFirst x=new PreeditFirst();
+    final WangshuIme h=x.h;
+    final PreeditRepeat r=x.r;
+    static final int CONTROL=android.view.KeyEvent.META_CTRL_ON,ALT=android.view.KeyEvent.META_ALT_ON;
+    static final class Search extends WangshuIme.EmojiPanel.Search {
+        int letters,removals;
+        @Override void append(int ignored){letters++;}
+        @Override void backspace(){removals++;}
+        boolean seen(int count,boolean delete){return delete?removals==count&&letters==0:letters==count&&removals==0;}
+    }
+    void panel(Search current){
+        h.testEmoji=h.math=current!=null;
+        h.emojiSearchView=current;
+    }
+    void one(int api,String event,boolean delete){
+        int code=delete?PreeditRepeat.DELETE:PreeditRepeat.H;
+        boolean search=event.startsWith("search");
+        boolean bodyFirst=event.equals("searchOpening");
+        boolean delegate=event.startsWith("shortcut");
+        boolean released=event.startsWith("late");
+        int modifier=event.endsWith("Alt")?ALT:event.endsWith("Control")?CONTROL:0;
+        Search original=new Search(),replacement=new Search();
+        x.start("pinyin");
+        if(search&&!bodyFirst)panel(original);
+        if(!search)h.type("ni");
+        boolean first=r.down(code,101,0,delegate?modifier:0)!=delegate;
+        if(search&&!bodyFirst)first &= original.seen(1,delete);
+        if(released)first &= r.up(code,101);
+        int calls=x.a.mutations()+x.b.mutations();
+        switch(event){
+            case "switchAlt","switchControl","lateAlt","lateControl","shortcutAlt","shortcutControl" -> x.next(false);
+            case "searchNext","searchOpening" -> panel(replacement);
+            case "searchClosed" -> panel(null);
+            case "searchSwitch" -> {panel(null);x.next(false);panel(replacement);}
+            case "searchPassword" -> {panel(null);x.next(true);}
+        }
+        int before=x.p.reads(),local=h.buffer.length();
+        boolean again=r.down(code,101,1,modifier)!=delegate;
+        boolean ended=released||r.up(code,101)!=delegate;
+        boolean clean=local==h.buffer.length()&&calls==x.a.mutations()+x.b.mutations()
+                &&before==x.p.reads()&&h.delegatedDown==(delegate?2:0)&&h.delegatedUp==(delegate?1:0);
+        int wanted=bodyFirst||!search?0:event.equals("searchHold")?2:1;
+        boolean route=original.seen(wanted,delete)&&replacement.seen(0,delete);
+        if(h.emojiSearchView==replacement){
+            route &= r.down(code,202,0,0)&&r.up(code,202)&&replacement.seen(1,delete);
+        }
+        check(first&&again&&ended&&clean&&route,"preedit-routing "+api+"/"+event+"/"+(delete?"delete":"letter")
+                +" first="+first+" again="+again+" ended="+ended+" clean="+clean+" route="+route
+                +" delegated="+h.delegatedDown+"/"+h.delegatedUp);
+    }
+    public static void main(String[] args){
+        if(args.length!=0)throw new IllegalArgumentException("no arguments");
+        for(int api:new int[]{26,36}){
+            android.os.Build.VERSION.SDK_INT=api;
+            for(boolean delete:new boolean[]{false,true})
+                for(String event:new String[]{"addControl","addAlt","switchControl","switchAlt","lateControl","lateAlt",
+                        "shortcutControl","shortcutAlt","searchHold","searchNext","searchClosed","searchOpening",
+                        "searchSwitch","searchPassword","searchControl","searchAlt"})
+                    new PreeditRouting().one(api,event,delete);
+        }
+        System.out.println("PREEDIT ROUTING "+checks+" checks; failures="+failures+"; Android and Chrome NOT_RUN");
+        if(checks!=64||failures!=0)throw new AssertionError("preedit routing");
+    }
+ }
+
  public static final class PhraseSourceChecks {
   public static void main(String[] args){
    if(args.length!=0)throw new IllegalArgumentException("expected no arguments");

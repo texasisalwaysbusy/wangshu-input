@@ -42,6 +42,15 @@ final class WangshuIme extends BaseService {
  EmojiPanel.Search emojiSearchView;
  void moveCandidatePage(int direction){}
  boolean hardware(char c){return onKeyDown(c==' '?KeyEvent.KEYCODE_SPACE:0,new KeyEvent(c));}
+ boolean anchor(int start,int end,int composing){return observeTypingAnchor(start,end,composing);}
+ // Only report whether a synthetic character key still has an exact
+ // binding. Never print or store key values in release diagnostics.
+ boolean retainsKey(int device,int code,long time){
+  return cursorWatch.textKeys.owns(device,code,time)||cursorWatch.retiredKeys.owns(device,code,time)
+          ||cursorWatch.releasedKeys.owns(device,code,time)||cursorWatch.passedShortcuts.owns(device,code,time)
+          ||cursorWatch.draftDeletes.owns(device,code,time)||hardwareEnterSequences.owns(device,code,time)
+          ||cursorWatch.repeats!=null&&cursorWatch.repeats.keys.owns(device,code,time);
+ }
  long voiceEditEpoch, voiceReviewRevision;
  String voiceReview;int reviewSession=-1;InputConnection reviewConnection;
  int positionSession=-1;

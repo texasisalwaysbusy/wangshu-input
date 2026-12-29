@@ -236,6 +236,48 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     // says nothing about delivery or the current selection. The existing
     // anchor path still treats reports as hints, never as edit permission.
     private final class CursorWatch {
+        // Even the identity getters can reenter. Do not let a nested
+        // confirmation use the old caret while a notice is being checked.
+        boolean preeditNotice(EntryField origin) {
+            if (origin == null) {
+                RepeatField held = repeats;
+                if (held != null) observeRepeat(held, getCurrentInputEditorInfo());
+                return false;
+            }
+            BooleanSupplier allowed = origin.preeditCurrent;
+            origin.preeditCurrent = () -> false;
+            try {
+                return retireChangedPreedit(origin, getCurrentInputEditorInfo(), null);
+            } finally {
+                origin.preeditCurrent = allowed;
+            }
+        }
+
+        // A host can lend the same connection to another field and restore
+        // the original metadata before the next key. Once we see that
+        // transition, retire both the preedit and the actions that could
+        // confirm it. An absent observation, layout or action change alone
+        // does not identify another field.
+        boolean retireChangedPreedit(EntryField origin, EditorInfo live, Object owner) {
+            if (origin != preeditField) return true;
+            if (origin == null) return false;
+            boolean changed = origin.detached || (live != null && passwordType(live.inputType));
+            if (!changed && live != null && origin.present) {
+                changed = origin.id != live.fieldId
+                        || !java.util.Objects.equals(origin.app, live.packageName)
+                        || !java.util.Objects.equals(origin.field, live.fieldName)
+                        || ((origin.options ^ live.imeOptions) & EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0
+                        || !java.util.Objects.equals(localEditConnectionId, VoiceEditChannel.editConnection(live));
+            }
+            if (!changed) {
+                if (owner == null) owner = getCurrentInputConnection();
+                if (origin != preeditField) return true;
+                if (owner == null || preeditOwner == null || owner == preeditOwner) return false;
+            }
+            resetFocusedInput(live);
+            return true;
+        }
+
         private final class Request {
             final int session;
             final EntryField field;
@@ -333,8 +375,66 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         private Runnable redact;
         private Runnable redrawDraft;
         private final EnterSequenceTracker draftDeletes = new EnterSequenceTracker();
-        private final EnterSequenceTracker releasedDeletes = new EnterSequenceTracker();
+        // Only local Delete uses a post-release marker. Never keep a typed key code here.
+        private final EnterSequenceTracker releasedKeys = new EnterSequenceTracker();
         private final EnterSequenceTracker passedShortcuts = new EnterSequenceTracker();
+        private final EnterSequenceTracker retiredKeys = new EnterSequenceTracker();
+
+        // A held confirmation may have already cleared the preedit before
+        // its first repeat arrives. Keep only numeric press tickets across
+        // fields, never a character, editor contents or a strong connection.
+        private final EnterSequenceTracker textKeys = new EnterSequenceTracker();
+        private final class RepeatField {
+            final int session = inputSession;
+            final EnterSequenceTracker keys = new EnterSequenceTracker();
+            final EntryField field;
+            final java.lang.ref.WeakReference<InputConnection> owner;
+            final java.lang.ref.WeakReference<Object> search;
+            RepeatField(EntryField field, InputConnection owner, Object target) {
+                // For private fields rely solely on the current session's
+                // opening identity. Do not retain another metadata snapshot.
+                this.field = password || (field.options & EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0
+                        ? null : field;
+                this.owner = new java.lang.ref.WeakReference<>(owner);
+                search = target == null ? null : new java.lang.ref.WeakReference<>(target);
+            }
+            boolean targets(Object target) {
+                return search == null ? target == null : target != null && search.get() == target;
+            }
+            boolean sameField(EditorInfo live) {
+                EntryField id = field == null ? voiceField : field;
+                return session == inputSession && id != null && id.present && id.matches(live)
+                        && java.util.Objects.equals(localEditConnectionId, VoiceEditChannel.editConnection(live));
+            }
+            boolean matches(InputConnection current, EditorInfo live) {
+                return current != null && owner.get() == current && sameField(live);
+            }
+        }
+        private RepeatField repeats;
+
+        void observeRepeat(RepeatField held, EditorInfo live) {
+            if (held == null || held != repeats) return;
+            if (live != null && !held.sameField(live)) {
+                repeats = null;
+                return;
+            }
+            InputConnection now = getCurrentInputConnection();
+            if (held == repeats && now != null && now != held.owner.get()) repeats = null;
+        }
+
+        void holdTextKey(int device, int code, long down, InputConnection owner, EditorInfo live,
+                         EntryField field, Object search) {
+            if (repeats == null || !repeats.matches(owner, live) || !repeats.targets(search))
+                repeats = new RepeatField(field, owner, search);
+            repeats.keys.own(device, code, down);
+        }
+
+        boolean releaseTextKey(int device, int code, long down) {
+            boolean entered = textKeys.release(device, down);
+            boolean live = repeats != null && repeats.keys.release(device, code, down);
+            if (live && repeats.keys.isEmpty()) repeats = null;
+            return entered || live;
+        }
 
         private void retireReview() {
             Runnable cleanup = redact;
@@ -991,6 +1091,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         }
 
         void stop() {
+            if (repeats != null && repeats.session != inputSession) repeats = null;
             clearPrefixClick();
             discardDraft();
             ++generation;
@@ -1163,16 +1264,21 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             resetFocusedInput(null);
             return;
         }
-        // A click alone does not invalidate local composition. A newly
-        // sensitive live editor does, even if the focus hint was omitted.
+        // A click alone does not invalidate local composition. Capture
+        // its origin before either getter can start a different preedit.
         int session = inputSession;
         long epoch = voiceEditEpoch, revision = voiceReviewRevision;
+        EntryField pending = preeditField;
+        CursorWatch.RepeatField held = cursorWatch.repeats;
         BooleanSupplier previous = editorActions.observedTarget();
         EditorInfo live = getCurrentInputEditorInfo();
+        if (session != inputSession) return;
+        if (pending == null && held != null) cursorWatch.observeRepeat(held, live);
         if (session != inputSession) return;
         if (!password && live != null && passwordType(live.inputType)) {
             resetFocusedInput(live);
         } else if (!password) {
+            if (cursorWatch.retireChangedPreedit(pending, live, null)) return;
             cursorWatch.observeField(live);
             if (session != inputSession) return;
             // A click may be the only sign of a temporary change of field.
@@ -1189,8 +1295,10 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     private boolean adoptPasswordSurface() {
         if (password) return false;
         int session = inputSession;
+        EntryField pending = preeditField;
         EditorInfo live = getCurrentInputEditorInfo();
         if (session != inputSession) return true;
+        if (cursorWatch.retireChangedPreedit(pending, live, null)) return true;
         if (live == null) return false;
         if (!passwordType(live.inputType)) {
             // A freshly visible control may precede both show callbacks.
@@ -2839,7 +2947,10 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         if(selected.owner==null||selected.owner!=preeditOwner||selected.field==null||selected.field.unsafeBoundary
                 ||!candidateClickFields(selected,false))return false;
         InputConnection now=getCurrentInputConnection();
-        return now==selected.owner&&selected.field.matches(getCurrentInputEditorInfo())
+        if(selected.session!=inputSession||selected.field!=preeditField)return false;
+        EditorInfo live=getCurrentInputEditorInfo();
+        return !cursorWatch.retireChangedPreedit(selected.field,live,now)
+                &&now==selected.owner&&selected.field.matches(live)
                 &&selected.field==preeditField&&now==preeditOwner&&candidateClickFields(selected,false);
     }
     private boolean candidateAfterCommitCurrent(CandidateClick selected){
@@ -3177,6 +3288,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         final String field,app;
         final boolean present;
         boolean unsafeBoundary;
+        boolean detached;
         java.util.function.BooleanSupplier preeditCurrent = () -> true;
         EntryField(EditorInfo info){
             present=info!=null;
@@ -3229,6 +3341,18 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         InputConnection now=getCurrentInputConnection();return now==selected.owner&&textWriteFields(selected,pending);
     }
     private boolean prepareTextWrite(TextWrite selected,boolean invalidateUndo){
+        if (selected.session == inputSession && preeditField != null) {
+            EntryField origin = preeditField;
+            if (selected.owner != null && preeditOwner != null && selected.owner != preeditOwner) {
+                // A bare inner action cannot edit or clear somebody else's
+                // local text. A confirmed departure still ends the right
+                // to confirm that text, even after the old owner returns.
+                if (selected.raw.contentEquals(buffer) && selected.owner == getCurrentInputConnection()
+                        && origin == preeditField) origin.detached = true;
+                return false;
+            }
+            if (cursorWatch.retireChangedPreedit(origin,getCurrentInputEditorInfo(),selected.owner))return false;
+        }
         if(!textWriteCurrent(selected,selected.raw))return false;
         if(invalidateUndo&&beforeCaret!=null)beforeCaret.invalidate();
         if(!textWriteCurrent(selected,selected.raw))return false;
@@ -3682,6 +3806,10 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                         original.start, original.end);
         boolean external=preeditSelection.externalMove(oldStart,oldEnd,newStart,newEnd,unreadable);
         boolean cleared=(displaced && !possibleEcho) || (unreadable && (external || compositionChanged));
+        // Check the origin before clearing a moved preedit. Otherwise an
+        // old queued confirmation could outlive the field as a plain space.
+        if ((preeditField != null || cursorWatch.repeats != null) && (cursorWatch.preeditNotice(preeditField)
+                || session != inputSession || !preeditSelection.isLatestNotice(notice))) return;
         if(cleared)discardPreedit();
         else if(retire)shownGeneration++;
         if (possibleEcho) {
@@ -3732,48 +3860,101 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     private final EnterSequenceTracker hardwareEnterSequences=new EnterSequenceTracker();
     private static boolean isHardwareEnter(int code){return code==KeyEvent.KEYCODE_ENTER||code==KeyEvent.KEYCODE_NUMPAD_ENTER;}
     @Override public boolean onKeyDown(int keyCode,KeyEvent event){
+        int device = event.getDeviceId();
+        long time = event.getDownTime();
+        if (cursorWatch.retiredKeys.owns(device,keyCode,time)) return true;
+        if (cursorWatch.releasedKeys.owns(device,keyCode,time)) {
+            // A late repeat is never a fresh press. Some keyboards reuse
+            // their timestamp on a new non-repeated DOWN after release.
+            if (event.getRepeatCount() > 0) return true;
+            cursorWatch.releasedKeys.abandon(device,keyCode);
+        }
+        int unicode = event.getUnicodeChar();
+        boolean shortcut = event.isCtrlPressed() || event.isAltPressed();
+        boolean textKey = keyCode == KeyEvent.KEYCODE_SPACE || keyCode == KeyEvent.KEYCODE_DEL
+                || (!isHardwareEnter(keyCode) && unicode >= 32 && unicode < 128);
+        boolean activeKey = cursorWatch.repeats != null && cursorWatch.repeats.keys.owns(device,keyCode,time);
+        if (event.getRepeatCount() > 0 && (textKey || event.isPrintingKey())) {
+            // Do not hand half a press to a different action when a
+            // modifier changes. A shortcut must have started as one.
+            if (!activeKey && cursorWatch.passedShortcuts.pending(device,time)) {
+                if (cursorWatch.repeats == null && cursorWatch.textKeys.pending(device,time)) return true;
+                return super.onKeyDown(keyCode,event);
+            }
+            if (shortcut) return true;
+        }
+        boolean repeating = textKey && event.getRepeatCount() > 0 && !shortcut;
+        if (repeating && (cursorWatch.repeats == null || cursorWatch.repeats.session != inputSession
+                || !cursorWatch.repeats.keys.owns(device,keyCode,time))) return true;
         Runnable localDelete = null;
         if (keyCode == KeyEvent.KEYCODE_DEL) {
             // Bind before any lookup that can focus a different editor.
-            int device = event.getDeviceId();
-            long time = event.getDownTime();
             if (cursorWatch.draftDeletes.owns(device,keyCode,time)) return true;
-            if (cursorWatch.releasedDeletes.owns(device,keyCode,time)) {
-                // A late repeat is never a fresh press. Some keyboards reuse
-                // their timestamp on a new non-repeated DOWN after release.
-                if (event.getRepeatCount() > 0) return true;
-                cursorWatch.releasedDeletes.abandon(device,keyCode);
-            }
-            if (cursorWatch.passedShortcuts.owns(device,keyCode,time)) return super.onKeyDown(keyCode,event);
             if (!event.isCtrlPressed() && !event.isAltPressed()) localDelete = cursorWatch.captureDraftDelete();
             if (localDelete != null) {
                 cursorWatch.draftDeletes.own(device,keyCode,time);
                 if (event.getRepeatCount() > 0) return true;
             }
         }
+        // Reserve the matching UP before a getter can start another input.
+        // Only the original live target below can authorize auto-repeat.
+        boolean firstText = textKey && !shortcut && localDelete == null && event.getRepeatCount() == 0;
+        if (firstText) cursorWatch.textKeys.reserve(device,time);
         int session = inputSession;
         long position = preeditSelection.writeRevision();
         long composition = preeditSelection.compositionRevision();
+        EntryField pending = preeditField;
         InputConnection owner = getCurrentInputConnection();
-        EntryField field = new EntryField(getCurrentInputEditorInfo());
+        EditorInfo live = getCurrentInputEditorInfo();
+        EntryField field = new EntryField(live);
+        if (session != inputSession || pending != preeditField) return true;
+        boolean crossed = pending != null && cursorWatch.retireChangedPreedit(pending, live, owner);
+        if (repeating && (crossed || cursorWatch.repeats == null || !cursorWatch.repeats.matches(owner, live))) {
+            cursorWatch.repeats = null;
+            return true;
+        }
+        if (crossed) {
+            // A fresh letter may start a new composition after all the
+            // original key's checks below. Do not reinterpret an old
+            // confirmation, command or deletion as an edit in the new field.
+            if (++session != inputSession || preeditField != null) return true;
+            boolean letter = unicode >= 'a' && unicode <= 'z' || unicode >= 'A' && unicode <= 'Z';
+            boolean edit = textKey || isHardwareEnter(keyCode)
+                    || keyCode == KeyEvent.KEYCODE_ESCAPE || keyCode == KeyEvent.KEYCODE_PAGE_UP
+                    || keyCode == KeyEvent.KEYCODE_PAGE_DOWN;
+            if (edit && !password && !shortcut
+                    && (!letter || event.getRepeatCount() != 0)) {
+                if (keyCode == KeyEvent.KEYCODE_DEL) {
+                    if (firstText) cursorWatch.releaseTextKey(device,keyCode,time);
+                    cursorWatch.draftDeletes.own(device,keyCode,time);
+                } else if (!textKey) cursorWatch.retiredKeys.own(device,keyCode,time);
+                return true;
+            }
+        }
         cancelBackspace();
         cancelHoldForOtherInput();
         if (session != inputSession) return true;
         // A held or duplicated Enter must not confirm a candidate and then execute another action.
         if(isHardwareEnter(keyCode)&&hardwareEnterSequences.owns(event.getDeviceId(),keyCode,event.getDownTime()))return true;
         if(isHardwareEnter(keyCode)&&event.getRepeatCount()>0&&!event.isCtrlPressed()&&!event.isAltPressed())return true;
-        if(event.isCtrlPressed()||event.isAltPressed()){
+        if(shortcut){
             if(isHardwareEnter(keyCode)&&event.getRepeatCount()==0)hardwareEnterSequences.abandon(event.getDeviceId(),keyCode);
             // Keep the original shortcut owner through release, even when
-            // Ctrl or Alt is lifted before the Delete key.
-            if(keyCode==KeyEvent.KEYCODE_DEL&&event.getRepeatCount()==0&&cursorWatch.holding())
-                cursorWatch.passedShortcuts.own(event.getDeviceId(),keyCode,event.getDownTime());
+            // Ctrl or Alt is lifted before its text key.
+            if(event.getRepeatCount()==0 && (textKey || event.isPrintingKey()))
+                cursorWatch.passedShortcuts.reserve(device,time);
             return super.onKeyDown(keyCode,event);
         }
-        if (owner == null) return localDelete != null || super.onKeyDown(keyCode,event);
+        if (owner == null) {
+            if (firstText) cursorWatch.releaseTextKey(device,keyCode,time);
+            return localDelete != null || super.onKeyDown(keyCode,event);
+        }
         // The same physical key may cross our own protective reset once,
         // but never a nested editor switch or a second metadata change.
-        if (adoptPasswordSurface()) session++;
+        if (adoptPasswordSurface()) {
+            if (!password) return true;
+            session++;
+        }
         if (session != inputSession || owner != getCurrentInputConnection()
                 || !field.matches(getCurrentInputEditorInfo()) || session != inputSession) return true;
         if (position != preeditSelection.writeRevision()
@@ -3783,7 +3964,13 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             return true;
         }
         EmojiPanel.Search search=emojiSearchView;
-        if(search!=null&&emojiPanelActive()&&isInputViewShown()){
+        if (search != null && (!emojiPanelActive() || !isInputViewShown())) search = null;
+        if (repeating && (cursorWatch.repeats == null || !cursorWatch.repeats.targets(search))) {
+            cursorWatch.repeats = null;
+            return true;
+        }
+        if (firstText) cursorWatch.holdTextKey(device,keyCode,time,owner,live,field,search);
+        if(search!=null){
             if(keyCode==KeyEvent.KEYCODE_ESCAPE){search.close();return true;}
             if(keyCode==KeyEvent.KEYCODE_DEL){search.backspace();return true;}
             if(isHardwareEnter(keyCode)){
@@ -3791,15 +3978,13 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 search.chooseFirst();
                 return true;
             }
-            int queryLetter=event.getUnicodeChar();
-            if(queryLetter>=32&&queryLetter<127){search.append(queryLetter);return true;}
+            if(unicode>=32&&unicode<127){search.append(unicode);return true;}
         }
         if(keyCode==KeyEvent.KEYCODE_ESCAPE&&buffer.length()>0){if(commitPending(""))refresh();return true;}
         if((keyCode==KeyEvent.KEYCODE_PAGE_UP||keyCode==KeyEvent.KEYCODE_PAGE_DOWN)&&buffer.length()>0){moveCandidatePage(keyCode==KeyEvent.KEYCODE_PAGE_UP?-1:1);return true;}
         if(keyCode==KeyEvent.KEYCODE_DEL){backspace();return true;}
         if(keyCode==KeyEvent.KEYCODE_SPACE){if(event.isShiftPressed()){if(!finishRaw())return true;english=!english;rebuild();}else space();return true;}
         if(isHardwareEnter(keyCode)){hardwareEnterSequences.own(event.getDeviceId(),keyCode,event.getDownTime());enter(event.isShiftPressed());return true;}
-        int unicode=event.getUnicodeChar();
         if(!english&&!password&&MixedComposition.active(buffer)&&unicode>=32&&unicode<127){key(String.valueOf((char)unicode));return true;}
         if(unicode>='0'&&unicode<='9'&&buffer.toString().startsWith("\\")&&DataFiles.ready&&NativeBridge.lookup(buffer.toString()+(char)unicode,0).length>0){key(String.valueOf((char)unicode));return true;}
         if(unicode>='1'&&unicode<='9'&&buffer.length()>0){choose(unicode-'1');return true;}
@@ -4047,6 +4232,8 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         long serial = ++cursorWatch.anchorSerial;
         SplitSelection.Snapshot original = preeditSnapshot;
         EntryField field = preeditField;
+        if ((field != null || cursorWatch.repeats != null) && (cursorWatch.preeditNotice(field)
+                || serial != cursorWatch.anchorSerial)) return false;
         if (composing < 0 && original != null && field != null && buffer.length() > 0
                 && !preeditSelection.publishing() && (start != original.start || end != original.end)
                 && preeditSelection.earlierInsertion(start, end, start, end, original.start, original.end)) {
@@ -4265,15 +4452,19 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         refresh();
     }
     @Override public boolean onKeyUp(int keyCode,KeyEvent event){
-        if(keyCode==KeyEvent.KEYCODE_DEL){
-            int device=event.getDeviceId();
-            long time=event.getDownTime();
-            if(cursorWatch.draftDeletes.release(device,keyCode,time)){
-                cursorWatch.releasedDeletes.own(device,keyCode,time);
-                return true;
-            }
-            if(cursorWatch.releasedDeletes.owns(device,keyCode,time))return true;
-            cursorWatch.passedShortcuts.release(device,keyCode,time);
+        int device=event.getDeviceId();
+        long time=event.getDownTime();
+        if (cursorWatch.retiredKeys.release(device,keyCode,time)) return true;
+        if (cursorWatch.draftDeletes.release(device,keyCode,time)) {
+            cursorWatch.releasedKeys.own(device,keyCode,time);
+            return true;
+        }
+        if (cursorWatch.releasedKeys.owns(device,keyCode,time)) return true;
+        if (cursorWatch.repeats != null && cursorWatch.repeats.keys.owns(device,keyCode,time))
+            return cursorWatch.releaseTextKey(device,keyCode,time);
+        if (keyCode==KeyEvent.KEYCODE_DEL || keyCode==KeyEvent.KEYCODE_SPACE || event.isPrintingKey()) {
+            if (cursorWatch.passedShortcuts.release(device,time)) return super.onKeyUp(keyCode,event);
+            if (cursorWatch.releaseTextKey(device,keyCode,time)) return true;
         }
         if(isHardwareEnter(keyCode)&&hardwareEnterSequences.release(event.getDeviceId(),keyCode,event.getDownTime()))return true;
         return super.onKeyUp(keyCode,event);

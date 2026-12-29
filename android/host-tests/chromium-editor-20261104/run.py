@@ -11,6 +11,13 @@ groups={
     'prefix-rebind': ('rebind',56,'PrefixRebind'),
     'prefix-move': ('move',46,'PrefixMove'),
     'prefix-notice': ('notice',6,'PrefixNotice'),
+    'preedit-visit': ('visit',24,'PreeditVisit'),
+    'preedit-events': ('event',72,'PreeditEvents'),
+    'preedit-boundary': ('boundary',32,'PreeditBoundary'),
+    'preedit-repeat': ('repeat',64,'PreeditRepeat'),
+    'preedit-first': ('first',168,'PreeditFirst'),
+    'preedit-release': ('release',72,'PreeditRelease'),
+    'preedit-routing': ('routing',64,'PreeditRouting'),
 }
 mode_args=sys.argv[3:]
 selected=next((label for label in groups if mode_args==['--require-'+label]),None)
@@ -83,12 +90,15 @@ public final class KeyEvent {
    KEYCODE_SPACE=62,KEYCODE_PAGE_UP=92,KEYCODE_PAGE_DOWN=93;
  public final int action;
  final int unicode;
+ int key;
+ public boolean isPrintingKey(){return unicode>=32&&unicode<127||key>=29&&key<=54||key>=7&&key<=16;}
  int device=1,repeats,modifiers;long down;
- public KeyEvent(long d,long e,int a,int c,int r,int m){action=a;unicode=0;}
+ public KeyEvent(long d,long e,int a,int c,int r,int m){action=a;unicode=0;key=c;}
  public KeyEvent(long d,long e,int a,int c,int r,int m,int id,int scan){
     this(d,e,a,c,r,m);device=id;down=d;repeats=r;modifiers=m;
  }
  public KeyEvent(int unicode){this.action=ACTION_DOWN;this.unicode=unicode;}
+ public KeyEvent(int unicode,long time,int id,int count,int mods){this(unicode);down=time;device=id;repeats=count;modifiers=mods;}
  public int getDeviceId(){return device;}public long getDownTime(){return down;}
  public int getRepeatCount(){return repeats;}public int getUnicodeChar(){return unicode;}
  public boolean isAltPressed(){return (modifiers&META_ALT_ON)!=0;}
