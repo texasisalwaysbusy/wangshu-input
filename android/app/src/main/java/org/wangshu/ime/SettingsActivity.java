@@ -249,23 +249,14 @@ public final class SettingsActivity extends Activity {
         status.setText("正在校验本地语音包，请稍候…");
         Runnable task = () -> {
             Thread operation = Thread.currentThread();
-            boolean installed = false;
             String message;
             try {
                 VoiceModels.install(this, getContentResolver().openInputStream(data.getData()));
-                installed = true;
-                if (BuildConfig.DEV_XASR) {
-                    runOnUiThread(() -> {
-                        if (voiceImport == operation && !isDestroyed() && !isFinishing())
-                            status.setText("研发语音包已导入，正在准备模型。麦克风不会启动。");
-                    });
-                    message = OfflineVoice.prepare(getApplicationContext());
-                } else {
-                    message = "离线语音包已校验 · 可在键盘中点击语音";
-                }
+                message = BuildConfig.DEV_XASR
+                        ? "研发语音包已校验。首次使用时加载模型，显示“本地聆听”后再说话。"
+                        : "离线语音包已校验 · 可在键盘中点击语音";
             } catch (Exception | LinkageError | OutOfMemoryError failure) {
-                message = installed ? "研发语音包已导入，模型暂未加载。键盘仍可使用。"
-                        : getString(R.string.voice_import_incomplete, failure.getMessage());
+                message = getString(R.string.voice_import_incomplete, failure.getMessage());
             }
             String detail = message;
             runOnUiThread(() -> {

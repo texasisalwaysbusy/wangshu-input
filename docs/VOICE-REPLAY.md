@@ -57,7 +57,7 @@ gradle --offline --no-daemon -Pandroid.builder.sdkDownload=false -PwangshuDevXas
 
 - 研发主包为 `android/app/build/xasr-lab/outputs/apk/full/debug/app-full-debug.apk`。测试包位于同一 `outputs/apk/` 下的 `androidTest/full/debug/app-full-debug-androidTest.apk`。原生构建中间目录为 `android/app/.cxx/xasr-lab/`。
 - 此应用独立于早期 `.xasrdev` 实验。不得继承旧测试、授权、数据或安装结论。两个普通版本与研发应用各自拥有设置、学习数据和权限。切回普通 P 需选择普通 Full，不能把 X 包导入普通应用。
-- X 仅在明确导入后由后台线程校验和尝试准备。四件、NOTICE 与原 ZIP 全部匹配后才提交到私有版本目录。准备不启动麦克风。模型已导入、已加载和可录音须分开观察。低内存、取消或录音占用可使加载暂缓，基础打字仍应可用。
+- X 导入仅校验并保存完整语音包，四件、NOTICE 与原 ZIP 全部匹配后才提交到私有版本目录。导入不加载识别器或打开麦克风。P 与 X 在键盘发起语音后按需加载。模型准备中结束操作只提示尚未进入聆听，不提交文字或换行。取消或失焦不提示。
 - 冷准备可能明显慢于 P。只在界面确认聆听后说话。对比须记录原始输出、首个非空预览对应的输入进度、实际等待时长与松手耗时。两种模型的补零时长均不计入录音时长。研发模式的质量与延迟仍须单独评测。
 
 The lab build has separate app data and does not replace the ordinary IME. No model is bundled. Keep the original packages and rollback evidence. Never assume an installation, microphone grant or successful recording from a build or host check.

@@ -63,41 +63,6 @@ final class OfflineVoice {
         }
         return shared;
     }
-    // Only the isolated development import worker may request warm-up. Reserve
-    // both admissions without waiting for an active or queued capture. Never
-    // construct a stream, recorder or recognition service for this operation.
-    static String prepare(Context context) {
-        if (!BuildConfig.DEV_XASR) throw new UnsupportedOperationException();
-        if (Looper.myLooper() == Looper.getMainLooper()) throw new IllegalStateException("仅后台准备语音");
-        final String deferred = "研发语音包已导入，暂未加载。下次使用语音时将重新准备。";
-        if (!Task.admissions.tryAcquire(2)) return deferred;
-        try {
-            synchronized (OfflineVoice.class) {
-                if (trimQueued.get() || captureReleaseUnconfirmed || Thread.currentThread().isInterrupted())
-                    return deferred;
-                boolean cold = shared == null;
-                recognizer(context.getApplicationContext());
-                if (Thread.currentThread().isInterrupted() || trimQueued.get()) {
-                    if (cold) {
-                        OnlineRecognizer loaded = shared;
-                        shared = null;
-                        loaded.release();
-                    }
-                    return deferred;
-                }
-                return "X-ASR 研发语音包已导入，模型已加载。";
-            }
-        } catch (ModelLoadFailure failure) {
-            if (failure.getCause() instanceof java.io.InterruptedIOException) return deferred;
-            return "研发语音包已导入，读取或校验失败，请重新核对模型。";
-        } catch (OutOfMemoryError failure) {
-            return "研发语音包已导入，内存不足，模型暂未加载。键盘仍可使用。";
-        } catch (RuntimeException | LinkageError failure) {
-            return "研发语音包已导入，模型启动失败。键盘仍可使用。";
-        } finally {
-            Task.admissions.release(2);
-        }
-    }
 
     private static int tailSamples(int rate) {
         if (!BuildConfig.DEV_XASR) return rate / 2;
@@ -161,6 +126,8 @@ final class OfflineVoice {
         private Capture recording;
         private volatile ScheduledFuture<?> captureDeadline;
         private boolean captureStarted;
+        // Worker only. Keep the distinction after cleanup resets captureStarted.
+        private boolean enteredListening;
         // Held only while a read may still be using the native recorder.
         private boolean readPending;
         private volatile String captureFailure;
@@ -302,6 +269,7 @@ final class OfflineVoice {
                     if(cancelled||finish)return false;
                     clearResourceWatch();
                     captureDeadline=captureClock.schedule(this::stopRecording,captureLimitMs,TimeUnit.MILLISECONDS);
+                    enteredListening=true;
                     return true;
                 }
             }
@@ -386,6 +354,10 @@ final class OfflineVoice {
             }
             String unconfirmed=captureFailure();
             if(unconfirmed!=null)failure=unconfirmed;
+            // Empty text is a legitimate right-side newline after listening.
+            // Never dispatch that action for a release during setup or handoff.
+            if(failure==null&&!cancelled&&finish&&!enteredListening)
+                failure="本次语音在进入聆听前结束，请等到显示“本地聆听”再说话";
             // A final UI callback is enqueued only after capture cleanup completes.
             if(failure!=null){
                 String message=failure;
@@ -401,7 +373,7 @@ final class OfflineVoice {
 
         private String recognize() throws Exception {
             if(cancelled||finish)return "";
-            state("正在准备本地语音…",true);
+            state("正在准备本地语音，请稍候…",true);
             synchronized(OfflineVoice.class){
                 if(cancelled||finish)return "";
                 if(captureReleaseUnconfirmed){

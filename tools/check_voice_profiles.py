@@ -152,7 +152,10 @@ def check_android_isolation(manifest, source):
     settings = compact(source(JAVA + 'SettingsActivity.java'))
     expect(settings, '!BuildConfig.DEV_XASR&&Build.VERSION.SDK_INT>=31&&android.speech.'
            'SpeechRecognizer.isOnDeviceRecognitionAvailable(this)',
-           'message=OfflineVoice.prepare(getApplicationContext());')
+           'VoiceModels.install(this,getContentResolver().openInputStream(data.getData()));')
+    for page in (settings, java):
+        require(not any(token in page for token in ('OfflineVoice', 'OnlineRecognizer', 'AudioRecord')),
+                'Import must not initialize a recognizer or microphone')
     instrumentation = compact(source('android/app/src/androidTest/java/org/wangshu/ime/ImeInstrumentation.java'))
     expect(instrumentation, 'if(BuildConfig.DEV_XASR||replayRequested){finishReplay();return;}',
            '!"xasr-dev".equals(replayProfile)', '!"org.wangshu.ime.xasrlab".equals(BuildConfig.APPLICATION_ID)',

@@ -112,6 +112,10 @@ class StaticProfiles(unittest.TestCase):
                 (profiles.JAVA + 'VoiceModels.java', '11877L', '11878L'),
                 (profiles.JAVA + 'OfflineVoice.java', 'rate * 1920', 'rate * 1000'),
                 (profiles.JAVA + 'SettingsActivity.java', '!BuildConfig.DEV_XASR&&', ''),
+                (profiles.JAVA + 'SettingsActivity.java', 'VoiceModels.install(',
+                 'OfflineVoice.prepare(getApplicationContext()); VoiceModels.install('),
+                (profiles.JAVA + 'VoiceModels.java', 'source.finish(buffer);',
+                 'source.finish(buffer); new OnlineRecognizer(null, config);'),
                 ('android/app/src/androidTest/java/org/wangshu/ime/ImeInstrumentation.java',
                  'BuildConfig.DEV_XASR || replayRequested', 'replayRequested')]:
             original = read(name)

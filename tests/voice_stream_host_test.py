@@ -157,6 +157,164 @@ static void verifyForLoad(Context c)throws java.io.IOException{
  if(!Thread.holdsLock(MODEL_FILES_LOCK))throw new AssertionError("Model verification requires the import lock");
 }
 static File folder(Context c){return new File("unused-model-double");}}''',
+    'org/wangshu/ime/VoiceStartChecks.java': r'''package org.wangshu.ime;
+
+import android.content.Context;
+import android.media.AudioRecord;
+import android.os.Handler;
+import android.os.SystemClock;
+import com.k2fsa.sherpa.onnx.OnlineRecognizer;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import static org.wangshu.ime.VoiceHoldController.*;
+import static org.wangshu.ime.VoiceStreamChecks.require;
+
+/** Real Task and hold controller with a synthetic recorder and a commit observer, never an editor. */
+public final class VoiceStartChecks implements Host, OfflineVoice.Listener {
+    private final String mode;
+    private final Context context = new Context();
+    private final CountDownLatch entered = new CountDownLatch(1);
+    private final CountDownLatch resume = new CountDownLatch(1);
+    private final VoiceStreamChecks.Source source = new VoiceStreamChecks.Source() {
+        @Override public void start() {
+            if (mode.startsWith("starting-")) stall();
+            super.start();
+        }
+    };
+    private Runnable alarm;
+    private final VoiceHoldController hold = new VoiceHoldController(this,
+            (delay, action) -> { alarm = action; return () -> {}; }, 200, 5);
+    private Token token;
+    private OfflineVoice.Task task;
+    private int results, failed, proposed, opened, warnings;
+    private String message = "", value;
+
+    private VoiceStartChecks(String name) {
+        mode = name;
+    }
+
+    private void stall() {
+        entered.countDown();
+        try {
+            require(resume.await(6, TimeUnit.SECONDS), "release synthetic preparation");
+        } catch (InterruptedException ex) {
+            throw new AssertionError(ex);
+        }
+    }
+
+    @Override public boolean beginVoice(Token t) {
+        task = new OfflineVoice.Task(context, this, () -> { opened++; return source; });
+        task.start();
+        return true;
+    }
+    @Override public void finishVoice(Token t) { task.finish(); }
+    @Override public void cancelVoice(Token t, CancelReason reason) { task.cancel(); }
+    @Override public void tapSpace(long session) { throw new AssertionError("unexpected space"); }
+    @Override public void commitPreview(Token t, String text, Completion completion) {
+        // Observe exactly what the service would propose before checking the input connection.
+        proposed++;
+        value = text + (completion.appendNewline() ? "\n" : "");
+        task.cancel();
+    }
+    @Override public void discardPreview(Token t, CancelReason reason) {}
+    @Override public void update(State state) {}
+    @Override public void failed(Token t, String detail) { failed++; message = detail; }
+    @Override public void state(String text) {}
+    @Override public void partial(String text) {}
+    @Override public void captureWarning() { warnings++; }
+    @Override public void result(String text) {
+        results++;
+        if (!mode.equals("cold-toolbar")) hold.result(token, text);
+    }
+    @Override public void failure(String text) {
+        if (mode.equals("cold-toolbar")) failed(null, text);
+        else hold.failure(token, text);
+    }
+
+    private void down() {
+        if (mode.equals("cold-toolbar")) {
+            beginVoice(null);
+            return;
+        }
+        hold.bindInputSession(1);
+        if (mode.equals("cold-keep")) hold.rightAction(RightAction.KEEP_TEXT, "keep", null);
+        token = hold.down(0, 50, 10, 0);
+        alarm.run();
+        require(hold.targets(token, new Region(0, 0, 20, 20), new Region(80, 0, 100, 20)), "targets");
+    }
+
+    private void exercise() throws Exception {
+        boolean queued = mode.equals("queued-right") || mode.equals("expired");
+        boolean live = mode.equals("silence") || mode.equals("spoken");
+        OfflineVoice.Task first = null;
+        if (live) {
+            if (mode.equals("silence")) OnlineRecognizer.blankUntil = Integer.MAX_VALUE;
+            OnlineRecognizer.duringDecode = entered::countDown;
+        } else if (mode.startsWith("stream-")) {
+            OnlineRecognizer.beforeCreateStream = this::stall;
+            source.failClose = mode.equals("stream-close");
+        } else if (mode.startsWith("starting-")) {
+            source.failStart = mode.equals("starting-error");
+        } else {
+            OnlineRecognizer.beforeLoad = () -> {
+                stall();
+                if (mode.equals("cold-oom")) throw new OutOfMemoryError("synthetic load failure");
+            };
+        }
+        if (queued) {
+            SystemClock.fixed = 100;
+            first = new OfflineVoice.Task(context, this, () -> { throw new AssertionError("old capture"); });
+            first.start();
+            require(entered.await(4, TimeUnit.SECONDS), "old owner");
+        }
+        try {
+            down();
+            require(entered.await(4, TimeUnit.SECONDS), "requested stage");
+            if (mode.equals("cold-toolbar")) task.finish();
+            else hold.up(token, 0, mode.equals("cold-center") ? 50 : mode.equals("cold-left") ? 10 : 90, 10, 400);
+            if (mode.equals("cold-focus")) hold.clearInputSession();
+            if (mode.equals("expired")) SystemClock.fixed = 5000;
+            if (first != null) first.cancel();
+        } finally {
+            resume.countDown();
+        }
+        if (first != null) require(first.awaitStopped(4500), "old stop");
+        require(task.awaitStopped(4500), "task stop");
+        if (mode.equals("cold-late")) hold.clearInputSession();
+        Handler.drain();
+        System.out.println(mode + " opens=" + opened + " starts=" + source.starts + " reads=" + source.reads
+                + " results=" + results + " errors=" + failed + " proposals=" + proposed
+                + " newline=" + "\n".equals(value) + " early=" + message.contains("进入聆听")
+                + " warnings=" + warnings);
+        require(!hold.busy() && warnings == 0 && AudioRecord.opens == 0, "closed synthetic session");
+        require(source.closes == opened, "release before final callback");
+        if (live) {
+            String expected = mode.equals("silence") ? "\n" : "synthetic hypothesis\n";
+            require(proposed == 1 && failed == 0 && results == 1 && expected.equals(value), "started behavior");
+            require(source.starts == 1 && source.stops == 1 && source.reads >= 1, "started cleanup");
+            return;
+        }
+        require(source.reads == 0 && source.stops == source.starts, "no new read after early release");
+        if (!mode.startsWith("starting-")) require(source.starts == 0, "no start");
+        require(proposed == 0 && results == 0, "unfinished preparation must not deliver text or newline");
+        if (mode.equals("cold-left") || mode.equals("cold-focus") || mode.equals("cold-late")) {
+            require(failed == 0, "discard and focus change never prompt");
+            return;
+        }
+        require(failed == 1, "one failure notification");
+        if (mode.equals("stream-close")) require(message.contains("释放未确认"), "release error wins");
+        else if (mode.equals("expired")) require(message.contains("上次录音"), "owner timeout wins");
+        else if (mode.equals("cold-oom") || mode.equals("starting-error")) {
+            require(!message.isEmpty() && !message.contains("进入聆听"), "resource error wins");
+        } else require(message.contains("进入聆听") && message.contains("本地聆听"), "prepare guidance");
+    }
+
+    public static void main(String[] args) throws Exception {
+        BuildConfig.DEV_XASR = args[0].equals("X");
+        new VoiceStartChecks(args[1]).exercise();
+    }
+}
+''',
     'org/wangshu/ime/VoiceStreamChecks.java': '''package org.wangshu.ime;
 import android.content.Context;import android.os.Handler;import android.os.SystemClock;
 import android.media.AudioRecord;
@@ -317,7 +475,7 @@ public class VoiceStreamChecks {
   old.closeEntered=new CountDownLatch(1);old.allowClose=new CountDownLatch(1);
   Events owner=new Events();owner.source=old;
   Events waiting=new Events(){
-   public void result(String text){require(text.isEmpty(),"Queued finish produces no text");results++;}
+   public void failure(String text){failures++;failureText=text;}
   };
   waiting.source=next;
   OfflineVoice.Task active=new OfflineVoice.Task(context,owner,()->old);
@@ -331,8 +489,8 @@ public class VoiceStreamChecks {
   require(active.awaitStopped(3000)&&queued.awaitStopped(3000),"Queued requests retired");
   Handler.drain();
   require(next.starts==0&&next.reads==0&&next.closes==0,"No deferred audio after queued end");
-  require(waiting.results==(cancel?0:1)&&waiting.failures==0&&waiting.warnings==0,
-          "Only a queued finish may deliver an empty result");
+  require(waiting.results==0&&waiting.failures==(cancel?0:1)&&waiting.warnings==0
+          &&(cancel||waiting.failureText.contains("进入聆听")),"No queued empty action");
  }
  static void uninterruptedCapture(Context context)throws Exception {
   Source source=new Source();
@@ -632,8 +790,9 @@ public class VoiceStreamChecks {
   require(source.starts==1&&source.stops==1&&source.closes==1&&source.closed,
           "Exactly one stop and close after "+stall);
   require(source.reads==(stall==DriverStall.START?0:2),"No extra read after end request");
-  require(events.results==(cancel?0:1)&&events.partials==0&&events.failures==0,
-          "Only finish delivers a single result after release");
+  boolean early=stall==DriverStall.START;
+  require(events.results==(cancel||early?0:1)&&events.partials==0&&events.failures==(!cancel&&early?1:0)
+          &&(cancel||!early||events.failureText.contains("进入聆听")),"Release distinguishes a pending start");
   require(returned,"UI end request waited for stalled "+stall);
  }
  static void endDuringStreamCreation(Context context,boolean cancel)throws Exception {
@@ -643,8 +802,9 @@ public class VoiceStreamChecks {
   try {
    task.start();require(task.awaitStopped(3000),"Early end stopped worker");Handler.drain();
    require(source.starts==0&&source.reads==0,"Ending during decoder setup cannot start capture");
-   require(source.closed&&source.stops==0&&events.partials==0&&events.failures==0,"Unstarted capture only closes");
-   require(events.results==(cancel?0:1),"Only early finish delivers an empty result");
+   require(source.closed&&source.stops==0&&events.partials==0,"Unstarted capture only closes");
+   require(events.results==0&&events.failures==(cancel?0:1)&&(cancel||events.failureText.contains("进入聆听")),
+           "Early finish gives guidance, cancellation stays silent");
   } finally {OnlineRecognizer.beforeCreateStream=null;}
  }
  static void stopFailure(Context context,boolean cancel)throws Exception {
@@ -974,56 +1134,34 @@ public class VoiceStreamChecks {
   require(following.failures==1&&following.results==0&&following.warnings==0
       &&following.error.contains("释放未确认")==badRelease,"Independent next request");
  }
+ static void loadError(Context context,Runnable fault)throws Exception {
+  OnlineRecognizer.beforeLoad=fault;
+  Events e=new Events();e.source=new Source();e.source.closed=true;
+  OfflineVoice.Task task=new OfflineVoice.Task(context,e,()->{throw new AssertionError("No failed-load capture");});
+  task.start();require(task.awaitStopped(3000),"Failed load stopped");Handler.drain();
+  require(e.failures==1&&e.results==0&&e.warnings==0&&!e.failureText.contains("进入聆听"),"Load error retained");
+  OnlineRecognizer.beforeLoad=null;
+ }
  static void lab(Context context)throws Exception {
-  try{OfflineVoice.prepare(context);throw new AssertionError("No automatic ordinary preloading");}
-  catch(UnsupportedOperationException expected){}
   BuildConfig.DEV_XASR=true;
-  android.os.Looper.current=android.os.Looper.getMainLooper();
-  try{OfflineVoice.prepare(context);throw new AssertionError("No UI warm-up");}
-  catch(IllegalStateException expected){}
-  android.os.Looper.current=null;
   VoiceModels.invalid=true;
-  require(OfflineVoice.prepare(context).contains("校验失败"),"Invalid files reported separately");
+  loadError(context,null);
   VoiceModels.invalid=false;
-  OnlineRecognizer.beforeLoad=()->{throw new OutOfMemoryError("synthetic allocation");};
-  require(OfflineVoice.prepare(context).contains("内存不足"),"Allocation failure is recoverable");
-  OnlineRecognizer.beforeLoad=()->{throw new UnsatisfiedLinkError("synthetic runtime");};
-  require(OfflineVoice.prepare(context).contains("启动失败"),"Runtime failure is recoverable");
-  Thread.currentThread().interrupt();
-  try{require(OfflineVoice.prepare(context).contains("暂未加载"),"Interrupted preparation deferred");}
-  finally{Thread.interrupted();}
-  CountDownLatch loading=new CountDownLatch(1),resume=new CountDownLatch(1);
-  OnlineRecognizer.beforeLoad=()->{
-    loading.countDown();
-    try{require(resume.await(4,TimeUnit.SECONDS),"Release synthetic cold load");}
-    catch(InterruptedException interrupted){throw new AssertionError(interrupted);}
-  };
-  String[] result={null};
-  Thread worker=new Thread(()->result[0]=OfflineVoice.prepare(context));
-  worker.start();
-  try{
-    require(loading.await(3,TimeUnit.SECONDS),"Cold prepare reached recognizer");
-    Events busy=new Events();busy.source=new Source();busy.source.closed=true;
-    OfflineVoice.Task attempt=new OfflineVoice.Task(context,busy,()->{throw new AssertionError("Unexpected capture");});
-    attempt.start();Handler.drain();
-    require(busy.failures==1&&busy.results==0&&busy.failureText.contains("准备"),"No capture queued behind preparation");
-    require(OfflineVoice.prepare(context).contains("暂未加载"),"A second prepare does not wait");
-  }finally{resume.countDown();worker.join(4000);}
-  require(!worker.isAlive()&&result[0]!=null&&result[0].contains("已加载"),"Cold prepare succeeded");
-  require(AudioRecord.opens==0&&OnlineRecognizer.streams==0,"Warm-up never creates streams or recordings");
-  require("zipformer2".equals(OnlineRecognizer.kind),"Pinned X model family");
-  OnlineRecognizer.beforeLoad=()->{throw new AssertionError("Reuse prepared model");};
+  loadError(context,()->{throw new OutOfMemoryError("synthetic allocation");});
+  loadError(context,()->{throw new UnsatisfiedLinkError("synthetic runtime");});
+  require(AudioRecord.opens==0&&OnlineRecognizer.streams==0,"Failed loads opened no streams");
   OfflineVoice.transcribe(context,new float[800],8000);
   require(OnlineStream.lastFinishedFrames==800+15360,"X file tail follows sample rate");
+  require("zipformer2".equals(OnlineRecognizer.kind),"Pinned X model family");
+  OnlineRecognizer.beforeLoad=()->{throw new AssertionError("Reuse active model");};
   Source source=new Source();Events live=new Events();live.source=source;
   OfflineVoice.Task task=new OfflineVoice.Task(context,live,()->source);
   task.start();preview(live);
-  require(OfflineVoice.prepare(context).contains("暂未加载"),"Active recording blocks another prepare");
   task.finish();require(task.awaitStopped(3000),"Finish X recording");Handler.drain();
   require(OnlineStream.lastFinishedFrames==1600+30720&&live.results==1&&live.failures==0,
       "X live path adds only the prescribed tail");
   require(source.closes==1&&source.stops==1&&AudioRecord.opens==0,"No device or second capture");
-  System.out.println("PASS isolated X prepare, admission, errors, file and live tails");
+  System.out.println("PASS isolated X on-demand load, errors, file and live tails");
  }
  public static void main(String[] args)throws Exception {
   Context context=new Context();
@@ -1098,7 +1236,7 @@ for name, text in sources.items():
     java_sources.append(str(target))
 production = root / 'android/app/src/main/java/org/wangshu/ime'
 inputs = [production / 'OfflineVoice.java', production / 'VoicePreviewDelivery.java',
-          root / 'tests/jvm/VoicePreviewDeliveryChecks.java']
+          root / 'tests/jvm/VoicePreviewDeliveryChecks.java', production / 'VoiceHoldController.java']
 if jni_directory is not None:
     inputs.append(production / 'NativeBridge.java')
 classes = out / 'classes'
@@ -1118,6 +1256,11 @@ checks += [('VoiceStreamChecks', ['recorder', scenario, 'during'])
            for scenario in ('init-query', 'init-query-release', 'start-query', 'start-query-release',
                             'stop-query', 'stop-query-release')]
 checks.append(('VoiceStreamChecks', ['lab']))
+checks += [('VoiceStartChecks', [profile, case])
+           for profile in ('P', 'X')
+           for case in ('cold-right', 'cold-center', 'cold-keep', 'cold-toolbar', 'stream-right',
+                        'queued-right', 'starting-right', 'cold-left', 'cold-focus', 'cold-late',
+                        'cold-oom', 'stream-close', 'expired', 'silence', 'spoken', 'starting-error')]
 targeted = [('VoiceStreamChecks', ['live-stop'])]
 checks = targeted if args.live_stop_only else targeted + checks
 failed = []
