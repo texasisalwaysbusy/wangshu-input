@@ -30,8 +30,10 @@ final class OfflineVoice {
     }
 
     private static final class CaptureOverflow extends IllegalStateException { }
+    private static final class AudioProfileMismatch extends IllegalStateException { }
 
     static String failureMessage(Throwable failure) {
+        if (failure instanceof AudioProfileMismatch) return "音频格式与本地识别参数不匹配，未开始录音";
         if (failure instanceof CaptureOverflow) return "录音处理积压，本次语音未提交，请重试";
         if (failure instanceof ModelLoadFailure) return "离线语音模型无法读取或校验，请重新导入语音包";
         return "本地语音未完成（"+failure.getClass().getSimpleName()+"），未转云";
@@ -41,6 +43,10 @@ final class OfflineVoice {
         if(shared==null){
             File folder=VoiceModels.folder(c);
             OnlineRecognizerConfig config=new OnlineRecognizerConfig();
+            // Match the feature contract checked by the two offline replay profiles.
+            FeatureConfig features=config.getFeatConfig();
+            if(features.getSampleRate()!=16000||features.getFeatureDim()!=80||features.getDither()!=0)
+                throw new AudioProfileMismatch();
             OnlineModelConfig model=config.getModelConfig();
             model.setTokens(new File(folder,"tokens.txt").getPath());
             model.setModelType(BuildConfig.DEV_XASR ? "zipformer2" : "zipformer");
@@ -93,6 +99,10 @@ final class OfflineVoice {
         public void validate(){
             if(audio.getState()!=AudioRecord.STATE_INITIALIZED)
                 throw new IllegalStateException("microphone unavailable");
+            // read(short[]) feeds a mono PCM16 stream to a fixed-rate decoder.
+            if(audio.getSampleRate()!=16000||audio.getChannelCount()!=1
+                    ||audio.getAudioFormat()!=AudioFormat.ENCODING_PCM_16BIT)
+                throw new AudioProfileMismatch();
         }
         public void start(){
             audio.startRecording();

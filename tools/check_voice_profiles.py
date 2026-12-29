@@ -203,6 +203,26 @@ def check_probe_runtimes(runtimes, windows):
            r'<<"LOAD3\t"<<profile.label', r"<<digest<<'\t'<<architecture<<'\n';")
 
 
+def check_live_frontend(common, stream):
+    """Check requested PCM, actual recorder output and recognizer features separately."""
+    rate = str(common['sample_rate'])
+    mono = 'AudioFormat.CHANNEL_IN_MONO'
+    pcm = 'AudioFormat.ENCODING_PCM_16BIT'
+    require(common['channels'] == 1, 'Live voice input must be mono')
+    request = ','.join([rate, mono, pcm])
+    expect(stream,
+           'FeatureConfigfeatures=config.getFeatConfig();'
+           'if(features.getSampleRate()!=' + rate
+           + '||features.getFeatureDim()!=' + str(common['feature_dim'])
+           + '||features.getDither()!=' + str(common['dither']) + ')thrownewAudioProfileMismatch();',
+           'AudioRecord.getMinBufferSize(' + request + ');',
+           'newAudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION,' + request + ',',
+           'if(audio.getSampleRate()!=' + rate + '||audio.getChannelCount()!=' + str(common['channels'])
+           + '||audio.getAudioFormat()!=' + pcm + ')thrownewAudioProfileMismatch();',
+           'audio.validate();', 'short[]pcm=newshort[' + str(common['block_samples_16k']) + '];',
+           'stream.acceptWaveform(samples,' + rate + ');')
+
+
 def check_sources(manifest, source):
     mobile_type = check_android_isolation(manifest, source)
     android, windows = compact(source(REPLAY)), compact(source(PROBE))
@@ -210,6 +230,7 @@ def check_sources(manifest, source):
     stream = compact(source(JAVA + 'OfflineVoice.java'))
     helper = compact(source('windows/voice_helper.cpp'))
     common = manifest['decoder']
+    check_live_frontend(common, stream)
     names = ','.join(map(json.dumps, FILES))
     expect(android, 'FILES={' + names + '};')
     expect(java, 'NAMES={' + names + '};')

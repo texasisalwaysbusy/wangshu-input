@@ -9,8 +9,11 @@ import subprocess
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("output", type=Path)
-parser.add_argument("--live-stop-only", action="store_true",
-                    help="Only the capture/decoder isolation tests, with synthetic inputs.")
+selection = parser.add_mutually_exclusive_group()
+selection.add_argument("--live-stop-only", action="store_true",
+                       help="Only the capture/decoder isolation tests, with synthetic inputs.")
+selection.add_argument("--format-only", action="store_true",
+                       help="Only synthetic recording and feature configuration checks.")
 parser.add_argument("--jni-directory", type=Path,
                     help="Existing host build of production voice_tone_jni.cpp")
 args = parser.parse_args()
@@ -66,6 +69,13 @@ public int getState(){
  if(scenario.startsWith("init-query"))queryFault();
  return scenario.startsWith("init-")?0:STATE_INITIALIZED;
 }
+public int getSampleRate(){
+ if(scenario.equals("audio-query"))queryFault();
+ if(scenario.equals("audio-8k"))return 8000;
+ return scenario.startsWith("audio-48k")?48000:16000;
+}
+public int getChannelCount(){return scenario.equals("audio-stereo")?2:1;}
+public int getAudioFormat(){return scenario.equals("audio-float")?4:AudioFormat.ENCODING_PCM_16BIT;}
 public int getRecordingState(){
  if(stops==0){
   startChecks++;
@@ -103,11 +113,19 @@ public void release(){
 public class OnlineModelConfig {String type;public void setTokens(String s){}public void setModelType(String s){type=s;}
 public void setNumThreads(int n){}public void setProvider(String s){}public OnlineModelConfig getTransducer(){return this;}
 public void setEncoder(String s){}public void setDecoder(String s){}public void setJoiner(String s){}}''',
+    'com/k2fsa/sherpa/onnx/FeatureConfig.java': '''package com.k2fsa.sherpa.onnx;
+public class FeatureConfig {
+    public static String scenario="";
+    public int getSampleRate(){return scenario.startsWith("feature-rate")?8000:16000;}
+    public int getFeatureDim(){return scenario.equals("feature-bins")?40:80;}
+    public float getDither(){return scenario.equals("feature-dither")?0.25f:0;}
+}''',
     'com/k2fsa/sherpa/onnx/OnlineRecognizerConfig.java': '''package com.k2fsa.sherpa.onnx;
 public class OnlineRecognizerConfig {
     String decoding;
     int paths;
     boolean endpoint=true;
+    final FeatureConfig features=new FeatureConfig(); public FeatureConfig getFeatConfig(){return features;}
     final OnlineModelConfig model=new OnlineModelConfig();public OnlineModelConfig getModelConfig(){return model;}
     public void setEnableEndpoint(boolean enabled){endpoint=enabled;}
     public void setDecodingMethod(String method){decoding=method;}
@@ -1229,6 +1247,59 @@ public class VoiceStreamChecks {
   @Override public void result(String text){results++;transcript=text;}
   @Override public void failure(String text){failures++;error=text;}
  }
+ static void formatCase(Context context,String profile,String scenario)throws Exception {
+  BuildConfig.DEV_XASR=profile.equals("X");
+  boolean healthy=scenario.equals("healthy");
+  boolean feature=scenario.startsWith("feature-");
+  boolean during=scenario.equals("audio-query");
+  boolean cancel=during||scenario.endsWith("-cancel");
+  boolean release=scenario.endsWith("-release");
+  AudioRecord.pauseQuery=during;
+  AudioRecord.scenario=scenario;
+  com.k2fsa.sherpa.onnx.FeatureConfig.scenario=scenario;
+  TerminalEvents events=new TerminalEvents();
+  OfflineVoice.Task task=new OfflineVoice.Task(context,events);
+  task.start();
+  // A valid capture blocks in its second read. A format rejection never starts it.
+  long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(3);
+  boolean cancelledDuringQuery=false;
+  try {
+   while(!task.awaitStopped(10)&&System.nanoTime()<end){
+    if(during&&AudioRecord.querying.getCount()==0){
+     task.cancel();cancelledDuringQuery=true;
+     require(AudioRecord.releases==0,"No release under format query");
+     AudioRecord.resume.countDown();break;
+    }
+    if(AudioRecord.inRead.getCount()==0){task.finish();break;}
+   }
+   require(task.awaitStopped(3000),"Bounded recording format validation");
+  } finally {
+   AudioRecord.resume.countDown();
+   AudioRecord.stopped.countDown();
+  }
+  if(cancel&&!during)task.cancel();
+  Handler.drain();
+  System.out.println("FORMAT "+profile+" "+scenario+" opened="+AudioRecord.opens+
+      " starts="+AudioRecord.starts+" reads="+AudioRecord.reads+" stops="+AudioRecord.stops+
+      " releases="+AudioRecord.releases+" streams="+OnlineRecognizer.streams+
+      " results="+events.results+" failures="+events.failures+" warnings="+events.warnings);
+  require(cancelledDuringQuery==during,"Cancellation while checking capture format");
+  require(AudioRecord.opens==(feature?0:1)&&AudioRecord.releases==AudioRecord.opens,
+      "Only create the recorder after matching features and release it once");
+  require(AudioRecord.starts==(healthy?1:0)&&AudioRecord.stops==AudioRecord.starts
+      &&AudioRecord.reads==(healthy?2:0),"No recording with a mismatched profile");
+  require(OnlineRecognizer.streams==(healthy?1:0)&&(!feature||OnlineRecognizer.kind==null),
+      "Reject invalid features before model load and invalid input before stream creation");
+  require(events.results==(healthy?1:0)&&events.failures==(cancel||healthy?0:1)
+      &&events.warnings==0&&events.partials==0&&events.states.isEmpty(),"One terminal decision");
+  if(healthy){
+   require("synthetic hypothesis".equals(events.transcript)
+       &&OnlineStream.lastFinishedFrames==1600+(BuildConfig.DEV_XASR?30720:8000),"Profile tail preserved");
+  }else{
+   require(OnlineStream.lastFinishedFrames==0,"No decoding of a malformed input");
+   if(!cancel)require(events.error.contains(release?"释放未确认":"不匹配"),"Relevant failure message");
+  }
+ }
  static void recorderCase(Context context,String scenario,String timing)throws Exception {
   boolean during=timing.equals("during");
   boolean cancel=during||Boolean.parseBoolean(timing);
@@ -1318,6 +1389,9 @@ public class VoiceStreamChecks {
  }
  public static void main(String[] args)throws Exception {
   Context context=new Context();
+  if(args.length==3&&args[0].equals("format")){
+   formatCase(context,args[1],args[2]);return;
+  }
   if(args.length==1&&args[0].equals("lab")){lab(context);return;}
   if(args.length==3&&args[0].equals("recorder")){
    recorderCase(context,args[1],args[2]);return;
@@ -1415,7 +1489,12 @@ checks += [('VoiceStartChecks', [profile, case])
                         'queued-right', 'starting-right', 'cold-left', 'cold-focus', 'cold-late',
                         'cold-oom', 'stream-close', 'expired', 'silence', 'spoken', 'starting-error', 'live-focus')]
 targeted = [('VoiceStreamChecks', ['live-stop'])]
-checks = targeted if args.live_stop_only else targeted + checks
+formats = [('VoiceStreamChecks', ['format', profile, scenario])
+           for profile in ('P', 'X')
+           for scenario in ('healthy', 'feature-rate', 'feature-bins', 'feature-dither',
+                            'audio-8k', 'audio-48k', 'audio-stereo', 'audio-float', 'feature-rate-cancel',
+                            'audio-48k-cancel', 'audio-query', 'audio-48k-release')]
+checks = targeted if args.live_stop_only else formats if args.format_only else targeted + checks + formats
 failed = []
 for name, extra in checks:
     run = subprocess.run(['java', '-XX:-UsePerfData', *jni_options, '-cp', str(classes), 'org.wangshu.ime.' + name, *extra])
@@ -1425,7 +1504,7 @@ if failed:
     raise SystemExit(f"Voice checks failed: {failed}")
 (out / 'RESULT.json').write_text(json.dumps(dict(
     status='PASS', scope='Production Task with synthetic Android/decoder/capture; not voice quality or phone acceptance',
-    selection='live-stop' if args.live_stop_only else 'complete',
+    selection='live-stop' if args.live_stop_only else 'format' if args.format_only else 'complete',
     tone_guard='real JNI' if jni_directory is not None else 'double',
     sources={str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest() for path in inputs}
 ), indent=2), encoding='utf-8')
