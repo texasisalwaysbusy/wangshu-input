@@ -36,6 +36,20 @@ if (withNextWord) {
         throw new GradleException('Next-word build requires the pinned ONNX Runtime 1.22 C header')
     }
 }
+// Only a command-line -PwangshuDevXasr=1 selects this isolated developer build.
+// Do not read an environment variable or a persistent gradle.properties setting.
+def labArgument = gradle.startParameter.projectProperties['wangshuDevXasr']
+if (labArgument != null && labArgument != '1') {
+    throw new GradleException('Use -PwangshuDevXasr=1 or omit the property')
+}
+def devXasr = labArgument == '1'
+if (devXasr) {
+    layout.buildDirectory.set(layout.projectDirectory.dir('build/xasr-lab'))
+    androidComponents.beforeVariants(androidComponents.selector().all()) { variant ->
+        if (variant.name != 'fullDebug') variant.enable = false
+    }
+}
+
 android {
     namespace 'org.wangshu.ime'
     compileSdk 36
@@ -45,8 +59,8 @@ android {
         applicationId 'org.wangshu.ime'
         minSdk 26
         targetSdk 36
-        versionCode 172
-        versionName '0.1.0-internal.172'
+        versionCode 173
+        versionName '0.1.0-internal.173'
         testInstrumentationRunner 'org.wangshu.ime.ImeInstrumentation'
         ndk { abiFilters 'arm64-v8a','armeabi-v7a','x86','x86_64' }
         externalNativeBuild { cmake { arguments '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON' } }
@@ -57,6 +71,11 @@ android {
         full {
             dimension 'capability'
             buildConfigField 'boolean', 'BASIC_TYPING_PREVIEW', 'false'
+            buildConfigField 'boolean', 'DEV_XASR', devXasr.toString()
+            if (devXasr) {
+                applicationIdSuffix '.xasrlab'
+                versionNameSuffix '-xasr-dev'
+            }
             buildConfigField 'boolean', 'NEXT_WORD_MODEL', withNextWord.toString()
             if (withNextWord) {
                 externalNativeBuild { cmake { arguments "-DWANGSHU_NEXT_WORD_HEADERS=${new File(nextWordHeaders).canonicalPath}" } }
@@ -67,6 +86,7 @@ android {
             applicationIdSuffix '.typingpreview'
             versionNameSuffix '-basic-typing-preview'
             buildConfigField 'boolean', 'BASIC_TYPING_PREVIEW', 'true'
+            buildConfigField 'boolean', 'DEV_XASR', 'false'
             buildConfigField 'boolean', 'NEXT_WORD_MODEL', 'false'
         }
     }
@@ -79,9 +99,16 @@ android {
         full {
             java { srcDirs=['src/main/java']; include 'org/wangshu/ime/OfflineVoice.java' }
             if (withNextWord) assets.srcDir(nextWordRoot)
+            if (devXasr) res.srcDir('src/xasrLab/res')
         }
     }
-    externalNativeBuild { cmake { path 'src/main/cpp/CMakeLists.txt';version '3.22.1' } }
+    externalNativeBuild {
+        cmake {
+            path 'src/main/cpp/CMakeLists.txt'
+            version '3.22.1'
+            if (devXasr) buildStagingDirectory file('.cxx/xasr-lab')
+        }
+    }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17;targetCompatibility JavaVersion.VERSION_17 }
     buildTypes { debug { debuggable true;jniDebuggable false } }
     packaging { jniLibs { useLegacyPackaging true } }

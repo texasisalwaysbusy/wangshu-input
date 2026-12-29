@@ -24,7 +24,7 @@ public final class ImeInstrumentation extends Instrumentation {
             diagnosticSyntheticOnly="synthetic-only".equals(args.getString("diagnostics"));
             // Never fall through to core (which can launch an editor) on
             // malformed or incomplete requests carrying replay arguments.
-            replayRequested=suite.startsWith("voice-profile") || args.containsKey("replayProfile")
+            replayRequested=suite==null || suite.startsWith("voice-profile") || args.containsKey("replayProfile")
                     || args.containsKey("replayFlow") || args.containsKey("replayInput");
             if (replayRequested) {
                 replayProfile=args.getString("replayProfile");
@@ -42,6 +42,10 @@ public final class ImeInstrumentation extends Instrumentation {
             result.putString("result","Explicit voice-profile-replay suite required");
         } else if (BuildConfig.BASIC_TYPING_PREVIEW) {
             result.putString("result","File replay requires the Full test APK");
+        } else if (BuildConfig.DEV_XASR && (!"xasr-dev".equals(replayProfile)
+                || !"org.wangshu.ime.xasrlab".equals(BuildConfig.APPLICATION_ID)
+                || !"org.wangshu.ime.xasrlab.test".equals(getContext().getPackageName()))) {
+            result.putString("result","X-ASR requires its isolated application and test profile");
         } else {
             try {
                 // This fixed class exists only in androidTestFull. No external
@@ -60,7 +64,9 @@ public final class ImeInstrumentation extends Instrumentation {
     private void settle(){waitForIdleSync();SystemClock.sleep(400);}
     private void awaitEditor(Activity activity,EditText editor)throws Exception{diagnostics.awaitReady(activity,editor);}
     @Override public void onStart(){
-        if (replayRequested) {
+        // Historical suites can open an editor, query the ordinary IME or exercise
+        // a live capture. The lab only accepts one explicitly bound asset replay.
+        if (BuildConfig.DEV_XASR || replayRequested) {
             finishReplay();
             return;
         }

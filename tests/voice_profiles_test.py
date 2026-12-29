@@ -88,7 +88,7 @@ class StaticProfiles(unittest.TestCase):
     def test_android_and_windows_source_drift(self):
         for name, old, new in [
                 (profiles.JAVA + 'VoiceModels.java', '181895032L', '181895033L'),
-                (profiles.JAVA + 'OfflineVoice.java', 'new float[8000]', 'new float[30720]'),
+                (profiles.JAVA + 'OfflineVoice.java', 'tailSamples(16000)', 'tailSamples(8000)'),
                 (profiles.REPLAY, '"zipformer2"', '"zipformer"'),
                 (profiles.REPLAY, 'setMaxActivePaths(4)', 'setMaxActivePaths(1)'),
                 (profiles.PROBE, '30720', '8000'),
@@ -99,6 +99,24 @@ class StaticProfiles(unittest.TestCase):
             self.assertIn(old, original)
             # An old declaration in a comment cannot satisfy the live contract.
             changed = original.replace(old, new) + '\n// ' + old + '\n'
+            with self.subTest(name=name, old=old), self.assertRaises(ValueError):
+                profiles.check_sources(self.manifest, lambda key: changed if key == name else read(key))
+
+    def test_lab_profile_cannot_be_selected_or_redirected_implicitly(self):
+        for name, old, new in [
+                ('android/app/build.gradle', "projectProperties['wangshuDevXasr']", "projectProperties['other']"),
+                ('android/app/build.gradle', "'.xasrlab'", "'.xasrdev'"),
+                ('android/app/build.gradle', "variant.name != 'fullDebug'", 'false'),
+                (profiles.JAVA + 'VoiceModels.java', '169240342L', '169240343L'),
+                (profiles.JAVA + 'VoiceModels.java', 'source.finish(buffer);', ''),
+                (profiles.JAVA + 'VoiceModels.java', '11877L', '11878L'),
+                (profiles.JAVA + 'OfflineVoice.java', 'rate * 1920', 'rate * 1000'),
+                (profiles.JAVA + 'SettingsActivity.java', '!BuildConfig.DEV_XASR&&', ''),
+                ('android/app/src/androidTest/java/org/wangshu/ime/ImeInstrumentation.java',
+                 'BuildConfig.DEV_XASR || replayRequested', 'replayRequested')]:
+            original = read(name)
+            self.assertIn(old, original)
+            changed = original.replace(old, new)
             with self.subTest(name=name, old=old), self.assertRaises(ValueError):
                 profiles.check_sources(self.manifest, lambda key: changed if key == name else read(key))
 

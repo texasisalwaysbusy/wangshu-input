@@ -10,6 +10,9 @@ final class OfflineVoice {
     interface Capture extends AutoCloseable {void start();int read(short[] samples);void stop();void close();}
     interface CaptureFactory {Capture create() throws Exception;}
     static void trimMemory() { }
+    static String prepare(Context context) {
+        throw new UnsupportedOperationException(PreviewFeatures.VOICE_UNAVAILABLE);
+    }
     static String transcribe(Context context,float[] samples,int sampleRate) {
         throw new UnsupportedOperationException(PreviewFeatures.VOICE_UNAVAILABLE);
     }

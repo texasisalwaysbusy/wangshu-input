@@ -57,21 +57,25 @@ public final class ToolbarVoiceChecks {
     private void refresh() { refreshCompositionStatus(); }
     private void refreshCompositionStatus() { displayedStatus = offlineTask == null ? "" : voiceState; }
     private void cancelHoldForOtherInput() { voiceEditEpoch++; }
-    private boolean finishRaw() { return true; }
+    private int finishes, permissions, settings, queries, creates, modelChecks;
+    private boolean granted = true, available = true;
+    private boolean finishRaw() { finishes++; return true; }
     private void toast(String message) { notice = message; }
     private VoiceResultPolicy captureVoiceResultPolicy() { return VoiceResultPolicy.RAW; }
     private String formatVoiceResult(VoiceResultPolicy policy, String raw) { onFormat.run(); return raw; }
     private void pressCopy(long revision) { /* COPY */ }
-    private void startActivity(Intent intent) {}
-    private int checkSelfPermission(String requested) { return PackageManager.PERMISSION_GRANTED; }
+    private void startActivity(Intent intent) { settings++; }
+    private int checkSelfPermission(String requested) { permissions++; return granted ? PackageManager.PERMISSION_GRANTED : -1; }
 
-    static final class BuildConfig { static final boolean BASIC_TYPING_PREVIEW = false; }
+    static final class BuildConfig { static boolean BASIC_TYPING_PREVIEW, DEV_XASR; }
     static final class PreviewFeatures { static final String VOICE_UNAVAILABLE = ""; }
-    static final class Build { static final class VERSION { static final int SDK_INT = 36; } }
+    static final class Build { static final class VERSION { static int SDK_INT = 36; } }
     static final class Manifest { static final class permission { static final String RECORD_AUDIO = ""; } }
     static final class PackageManager { static final int PERMISSION_GRANTED = 0; }
     static final class SettingsActivity {}
-    static final class VoiceModels { static boolean available(ToolbarVoiceChecks owner) { return bundled; } }
+    static final class VoiceModels {
+        static boolean available(ToolbarVoiceChecks owner) { owner.modelChecks++; return bundled; }
+    }
     static final class View { static final int GONE = 8; void setVisibility(int v) {} }
     static final class ToolbarIcon { enum Kind { STOP, BUSY, MICROPHONE } }
     private void voiceToolState(String name, ToolbarIcon.Kind icon) {}
@@ -115,8 +119,12 @@ public final class ToolbarVoiceChecks {
         Runnable duringCleanup = NONE;
         int starts, cancels, destroys;
         boolean rejectCancel;
-        static boolean isOnDeviceRecognitionAvailable(ToolbarVoiceChecks owner) { return true; }
+        static boolean isOnDeviceRecognitionAvailable(ToolbarVoiceChecks owner) {
+            owner.queries++;
+            return owner.available;
+        }
         static SpeechRecognizer createOnDeviceSpeechRecognizer(ToolbarVoiceChecks owner) {
+            owner.creates++;
             SpeechRecognizer created = new SpeechRecognizer();
             last = created;
             onCreateRecognizer.run();
@@ -188,6 +196,82 @@ public final class ToolbarVoiceChecks {
         if (!passed) failures++;
         System.out.println((passed ? "PASS " : "FAIL ") + label);
     }
+
+    // X-isolation begin
+    public static final class XIsolation {
+        private static final boolean[] BOTH = {false,true};
+        private static boolean idle(ToolbarVoiceChecks h) {
+            return h.queries == 0 && h.creates == 0 && SpeechRecognizer.last == null && h.recognizer == null
+                    && h.settings == 0 && h.permissions == 0 && h.finishes == 0
+                    && h.offlineTask == null && OfflineVoice.Task.last == null && h.voiceState.isEmpty()
+                    && h.clipboardManager.clip == null;
+        }
+        private static void start(int api, boolean x, boolean local, boolean device, boolean permission) {
+            ToolbarVoiceChecks h = setup(local);
+            BuildConfig.DEV_XASR = x;
+            h.available = device;
+            h.granted = permission;
+            h.startVoice();
+            boolean query = !local && !x && api >= 31;
+            boolean usable = local || (query && device);
+            boolean start = usable && permission;
+            boolean system = start && !local;
+            boolean blocked = x && !local;
+            boolean ok = h.modelChecks == 1 && h.queries == (query ? 1 : 0)
+                    && h.permissions == (usable ? 1 : 0) && h.settings == (blocked || start ? 0 : 1)
+                    && h.finishes == (start ? 1 : 0) && h.creates == (system ? 1 : 0)
+                    && (system ? h.recognizer != null && h.recognizer == SpeechRecognizer.last && h.recognizer.starts == 1
+                               : h.recognizer == null && SpeechRecognizer.last == null)
+                    && (start && local ? h.offlineTask != null && h.offlineTask == OfflineVoice.Task.last && h.offlineTask.starts == 1
+                                       : h.offlineTask == null && OfflineVoice.Task.last == null)
+                    && (h.toolbarVoice != null) == start && h.toolbarOpening == null && h.voiceReview == null
+                    && (!blocked || (idle(h) && h.notice.contains("X-ASR") && h.notice.contains("模型")))
+                    && h.cursorWatch.repeats == null;
+            check(ok, "route api=" + api + " x=" + x + " local=" + local + " device=" + device
+                    + " granted=" + permission + " query/create/perm/finish/settings="
+                    + h.queries + "/" + h.creates + "/" + h.permissions + "/" + h.finishes + "/" + h.settings);
+        }
+        private static void deviceEntry(int api, boolean local, boolean stale) {
+            ToolbarVoiceChecks h = setup(local);
+            BuildConfig.DEV_XASR = true;
+            ToolbarVoice capture = new ToolbarVoice(h.a, h.inputSession, VoiceResultPolicy.RAW);
+            ToolbarVoice next = new ToolbarVoice(h.a, h.inputSession, VoiceResultPolicy.RAW);
+            h.toolbarVoice = stale ? next : capture;
+            h.startDeviceVoice(capture);
+            check(idle(h) && h.modelChecks == 0 && (stale ? h.toolbarVoice == next && h.notice.isEmpty()
+                    : h.toolbarVoice == null && h.notice.contains("X-ASR")),
+                    "X direct entry api=" + api + " local=" + local + " stale=" + stale + " creates=" + h.creates);
+        }
+        private static void boundary(int api, String mode) {
+            ToolbarVoiceChecks h = setup(false);
+            boolean review = mode.equals("review");
+            BuildConfig.BASIC_TYPING_PREVIEW = mode.equals("preview");
+            BuildConfig.DEV_XASR = !BuildConfig.BASIC_TYPING_PREVIEW;
+            h.password = mode.equals("password");
+            h.shown = !mode.equals("hidden");
+            if (review) h.showVoiceReview("sample", "", h.a, h.inputSession, true);
+            long revision = h.voiceReviewRevision;
+            h.startVoice();
+            check(idle(h) && h.toolbarVoice == null && h.toolbarOpening == null && h.modelChecks == (review ? 1 : 0)
+                    && (review ? "sample".equals(h.voiceReview) && h.reviewCanInsert && h.reviewConnection == h.a
+                    && h.voiceReviewRevision == revision && h.notice.contains("X-ASR") : h.voiceReview == null),
+                    "boundary api=" + api + " mode=" + mode);
+            BuildConfig.BASIC_TYPING_PREVIEW = false;
+        }
+        public static void main(String[] args) {
+            for (int api : new int[]{26,36}) {
+                Build.VERSION.SDK_INT = api;
+                for (boolean x : BOTH) for (boolean local : BOTH)
+                    for (boolean device : BOTH) for (boolean permission : BOTH)
+                        start(api, x, local, device, permission);
+                for (boolean local : BOTH) for (boolean stale : BOTH) deviceEntry(api, local, stale);
+                for (String mode : List.of("hidden","password","preview","review")) boundary(api, mode);
+            }
+            System.out.printf("TOTAL %d X-isolation checks; %d failures%n", cases, failures);
+            if (cases != 48 || failures != 0) throw new AssertionError("X isolation");
+        }
+    }
+    // X-isolation end
 
     private static void previewChecks() {
         var h = setup(true);

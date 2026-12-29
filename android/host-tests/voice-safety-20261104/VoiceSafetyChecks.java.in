@@ -290,7 +290,7 @@ public final class WangshuIme extends VoiceContext {
         }
     }
     static class ViewConfiguration {static int getLongPressTimeout(){return 500;}static ViewConfiguration get(Object c){return new ViewConfiguration();}int getScaledTouchSlop(){return 8;}}
-    static class BuildConfig {static boolean BASIC_TYPING_PREVIEW;}
+    static class BuildConfig {static boolean BASIC_TYPING_PREVIEW, DEV_XASR;}
     static class PreviewFeatures {static final String VOICE_UNAVAILABLE="unavailable";}
     static class Manifest {static class permission {static final String RECORD_AUDIO="record";}}
     static class PackageManager {static final int PERMISSION_GRANTED=0;}

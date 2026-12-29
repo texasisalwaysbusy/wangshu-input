@@ -15,6 +15,45 @@ Use one explicit profile, fixture and flow per invocation. These checks cover fi
 
 The fixed model hashes are in the [native probe](../tools/speech_profile_probe.cpp) and [Full test class](../android/app/src/androidTestFull/java/org/wangshu/ime/VoiceProfileReplay.java). Submit the encoder, decoder, joiner and matching token file together. The X configuration is a local experiment. Consult the [model card](https://huggingface.co/GilgameshWind/X-ASR-zh-en) and the export notice before using an approved local copy.
 
+## 应用身份与本地校验 / Application identities and local checks
+
+|构建|应用包及测试包|允许的语音路径|
+|---|---|---|
+|普通 Full| `org.wangshu.ime` 和 `org.wangshu.ime.test` |键盘只加载原 P。未安装本地包时保留原工具栏设备端识别路径。独立资产回放可指定 P 或 X。|
+|打字预览| `org.wangshu.ime.typingpreview` 和 `org.wangshu.ime.typingpreview.test` |无语音运行库，不支持导入、准备、录音或资产回放。|
+|隔离研发 Full| `org.wangshu.ime.xasrlab` 和 `org.wangshu.ime.xasrlab.test` |仅 X，禁用系统识别兜底。测试入口只允许下文指定的 X 资产回放，拒绝历史套件。|
+
+[两套模型清单](voice-profiles.json)包含各自的上游来源、文件映射、长度、SHA-256、运行库和解码参数。核对原作者的[固定版本卡片](https://huggingface.co/GilgameshWind/X-ASR-zh-en/tree/689ff18c584d29910da37b6fe904db0c1489c9d1)及导出说明。X 的 NOTICE 明示仅限开发测试。模型、运行库与语料的许可和分发权限各自独立。未获得具体授权时不得把模型或测试资产随产品上传、安装或分发。
+
+在仓库根使用已审查的工具。前两项只需 Python 3.11+，无需模型。其余命令仅适用于已批准的本地原件。变量分别代表两个原 ZIP、JDK 的 Java 可执行文件与全新的隔离临时目录。
+
+```sh
+python -I -B tools/check_voice_profiles.py
+python -I -B tests/voice_profiles_test.py
+python -I -B tools/check_voice_profiles.py --profile production --package "$P_ZIP"
+python -I -B tools/check_voice_profiles.py --profile xasr-dev --package "$X_ZIP"
+python -I -B tests/voice_archive_host_test.py "$JAVA" "$SCRATCH" "$P_ZIP" "$X_ZIP"
+```
+
+The package checker binds the exact rebuilt archives, including their distinct notices. The JVM test uses the app parser with no staging directory. It compiles synthetic contexts in scratch, streams the original archives, and never extracts or loads a model. A successful run establishes archive identity and parser behavior only. Ordinary Full retains its earlier four-component import contract.
+
+## Android 研发构建 / Isolated Android lab build
+
+从 `android/` 执行，使用项目现有离线 Gradle、SDK、NDK、签名配置与已核验的 ASR-only AAR。只在有独立构建空间时运行。示例仅构建和检查，不安装应用或导入模型。
+
+```sh
+gradle --offline --no-daemon -Pandroid.builder.sdkDownload=false -PwangshuDevXasr=1 :app:assembleFullDebug :app:assembleFullDebugAndroidTest :app:lintFullDebug
+```
+
+只有本次 Gradle 命令的项目参数 `-PwangshuDevXasr=1` 选择研发模式。该模式只构建 Full Debug，版本后缀为 `-xasr-dev`。普通构建省略该参数。两套 Full 使用相同的源码命名空间和相同的产物文件名，须按完整目录、包名、签名、版本及 APK SHA-256 区分。
+
+- 研发主包为 `android/app/build/xasr-lab/outputs/apk/full/debug/app-full-debug.apk`。测试包位于同一 `outputs/apk/` 下的 `androidTest/full/debug/app-full-debug-androidTest.apk`。原生构建中间目录为 `android/app/.cxx/xasr-lab/`。
+- 此应用独立于早期 `.xasrdev` 实验。不得继承旧测试、授权、数据或安装结论。两个普通版本与研发应用各自拥有设置、学习数据和权限。切回普通 P 需选择普通 Full，不能把 X 包导入普通应用。
+- X 仅在明确导入后由后台线程校验和尝试准备。四件、NOTICE 与原 ZIP 全部匹配后才提交到私有版本目录。准备不启动麦克风。模型已导入、已加载和可录音须分开观察。低内存、取消或录音占用可使加载暂缓，基础打字仍应可用。
+- 冷准备可能明显慢于 P。只在界面确认聆听后说话。对比须记录原始输出、首个非空预览对应的输入进度、实际等待时长与松手耗时。两种模型的补零时长均不计入录音时长。研发模式的质量与延迟仍须单独评测。
+
+The lab build has separate app data and does not replace the ordinary IME. No model is bundled. Keep the original packages and rollback evidence. Never assume an installation, microphone grant or successful recording from a build or host check.
+
 ## Windows x64 主机 / Host
 
 在仓库根用已核验的本地 MinGW、Python 与隔离工作目录。下方变量仅表示本地已批准的输入或新的可执行文件输出。探针锁定 Sherpa-ONNX C API 1.13.4 及匹配的 ONNX Runtime 1.27.0 DLL。正式交付须另核[当前运行库](speech-dependencies.json)。不要将探针或实验库复制到输入法安装目录。
@@ -50,7 +89,7 @@ The dedicated test branch uses the test APK's asset manager. A separately approv
 |测试参数 / Test argument|可接受值 / Allowed values|
 |---|---|
 |`suite`|`voice-profile-replay`|
-|`replayProfile`|`production` 或 `xasr-dev`|
+|`replayProfile`|普通 Full 可选 `production` 或 `xasr-dev`，隔离研发版只接受 `xasr-dev`|
 |`replayFlow`|`file` 或 `stream`|
 |`replayInput`|上述六个标签之一 / one of the six fixture labels|
 

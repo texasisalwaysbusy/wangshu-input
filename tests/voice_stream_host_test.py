@@ -22,7 +22,10 @@ out.mkdir(parents=True)
 sources = {
     'android/content/Context.java': 'package android.content; public class Context {public Context getApplicationContext(){return this;}}',
     'android/annotation/SuppressLint.java': 'package android.annotation; public @interface SuppressLint {String[] value();}',
-    'android/os/Looper.java': 'package android.os; public class Looper {public static Looper getMainLooper(){return new Looper();}}',
+    'org/wangshu/ime/BuildConfig.java': 'package org.wangshu.ime; class BuildConfig {static boolean DEV_XASR;}',
+    'android/os/Looper.java': '''package android.os; public class Looper {
+public static Looper current;private static final Looper main=new Looper();
+public static Looper getMainLooper(){return main;}public static Looper myLooper(){return current;}}''',
     'android/os/Handler.java': '''package android.os; import java.util.concurrent.ConcurrentLinkedQueue;
 public class Handler { public static final ConcurrentLinkedQueue<Runnable> queue=new ConcurrentLinkedQueue<>();
 public Handler(Looper loop){} public boolean post(Runnable action){queue.add(action);return true;}
@@ -97,7 +100,7 @@ public void release(){
 }
 }''',
     'com/k2fsa/sherpa/onnx/OnlineModelConfig.java': '''package com.k2fsa.sherpa.onnx;
-public class OnlineModelConfig {public void setTokens(String s){}public void setModelType(String s){}
+public class OnlineModelConfig {String type;public void setTokens(String s){}public void setModelType(String s){type=s;}
 public void setNumThreads(int n){}public void setProvider(String s){}public OnlineModelConfig getTransducer(){return this;}
 public void setEncoder(String s){}public void setDecoder(String s){}public void setJoiner(String s){}}''',
     'com/k2fsa/sherpa/onnx/OnlineRecognizerConfig.java': '''package com.k2fsa.sherpa.onnx;
@@ -105,7 +108,7 @@ public class OnlineRecognizerConfig {
     String decoding;
     int paths;
     boolean endpoint=true;
-    public OnlineModelConfig getModelConfig(){return new OnlineModelConfig();}
+    final OnlineModelConfig model=new OnlineModelConfig();public OnlineModelConfig getModelConfig(){return model;}
     public void setEnableEndpoint(boolean enabled){endpoint=enabled;}
     public void setDecodingMethod(String method){decoding=method;}
     public void setMaxActivePaths(int limit){paths=limit;}
@@ -123,12 +126,16 @@ public void acceptWaveform(float[] samples,int rate){
 public void inputFinished(){lastFinishedFrames=frames;if(beforeInputFinished!=null)beforeInputFinished.run();}public void release(){}}''',
     'com/k2fsa/sherpa/onnx/OnlineRecognizer.java': '''package com.k2fsa.sherpa.onnx;
 public class OnlineRecognizer {
-public static Runnable beforeCreateStream;
+public static Runnable beforeCreateStream,beforeLoad;
+public static String kind;
+public static int streams;
 public OnlineRecognizer(Object assets,OnlineRecognizerConfig config){
+    if(beforeLoad!=null)beforeLoad.run();
+    kind=config.model.type;
     if(!"modified_beam_search".equals(config.decoding)||config.paths!=4||config.endpoint)
         throw new AssertionError("Offline decoder candidate configuration");
 }
-public OnlineStream createStream(String s){if(beforeCreateStream!=null)beforeCreateStream.run();return new OnlineStream();}
+public OnlineStream createStream(String s){streams++;if(beforeCreateStream!=null)beforeCreateStream.run();return new OnlineStream();}
 public boolean isReady(OnlineStream stream){return stream.pending>0;}
  public static volatile Runnable duringDecode;
  public void decode(OnlineStream stream){
@@ -144,7 +151,9 @@ public void release(){}public static class Result {
  public String getText(){return visible?"synthetic hypothesis":"";}}}''',
     'org/wangshu/ime/VoiceModels.java': '''package org.wangshu.ime; import android.content.Context; import java.io.File;
 class VoiceModels {static final Object MODEL_FILES_LOCK=new Object();static boolean available(Context c){return true;}
+static boolean invalid;
 static void verifyForLoad(Context c)throws java.io.IOException{
+ if(invalid)throw new java.io.IOException("synthetic missing model");
  if(!Thread.holdsLock(MODEL_FILES_LOCK))throw new AssertionError("Model verification requires the import lock");
 }
 static File folder(Context c){return new File("unused-model-double");}}''',
@@ -965,8 +974,60 @@ public class VoiceStreamChecks {
   require(following.failures==1&&following.results==0&&following.warnings==0
       &&following.error.contains("释放未确认")==badRelease,"Independent next request");
  }
+ static void lab(Context context)throws Exception {
+  try{OfflineVoice.prepare(context);throw new AssertionError("No automatic ordinary preloading");}
+  catch(UnsupportedOperationException expected){}
+  BuildConfig.DEV_XASR=true;
+  android.os.Looper.current=android.os.Looper.getMainLooper();
+  try{OfflineVoice.prepare(context);throw new AssertionError("No UI warm-up");}
+  catch(IllegalStateException expected){}
+  android.os.Looper.current=null;
+  VoiceModels.invalid=true;
+  require(OfflineVoice.prepare(context).contains("校验失败"),"Invalid files reported separately");
+  VoiceModels.invalid=false;
+  OnlineRecognizer.beforeLoad=()->{throw new OutOfMemoryError("synthetic allocation");};
+  require(OfflineVoice.prepare(context).contains("内存不足"),"Allocation failure is recoverable");
+  OnlineRecognizer.beforeLoad=()->{throw new UnsatisfiedLinkError("synthetic runtime");};
+  require(OfflineVoice.prepare(context).contains("启动失败"),"Runtime failure is recoverable");
+  Thread.currentThread().interrupt();
+  try{require(OfflineVoice.prepare(context).contains("暂未加载"),"Interrupted preparation deferred");}
+  finally{Thread.interrupted();}
+  CountDownLatch loading=new CountDownLatch(1),resume=new CountDownLatch(1);
+  OnlineRecognizer.beforeLoad=()->{
+    loading.countDown();
+    try{require(resume.await(4,TimeUnit.SECONDS),"Release synthetic cold load");}
+    catch(InterruptedException interrupted){throw new AssertionError(interrupted);}
+  };
+  String[] result={null};
+  Thread worker=new Thread(()->result[0]=OfflineVoice.prepare(context));
+  worker.start();
+  try{
+    require(loading.await(3,TimeUnit.SECONDS),"Cold prepare reached recognizer");
+    Events busy=new Events();busy.source=new Source();busy.source.closed=true;
+    OfflineVoice.Task attempt=new OfflineVoice.Task(context,busy,()->{throw new AssertionError("Unexpected capture");});
+    attempt.start();Handler.drain();
+    require(busy.failures==1&&busy.results==0&&busy.failureText.contains("准备"),"No capture queued behind preparation");
+    require(OfflineVoice.prepare(context).contains("暂未加载"),"A second prepare does not wait");
+  }finally{resume.countDown();worker.join(4000);}
+  require(!worker.isAlive()&&result[0]!=null&&result[0].contains("已加载"),"Cold prepare succeeded");
+  require(AudioRecord.opens==0&&OnlineRecognizer.streams==0,"Warm-up never creates streams or recordings");
+  require("zipformer2".equals(OnlineRecognizer.kind),"Pinned X model family");
+  OnlineRecognizer.beforeLoad=()->{throw new AssertionError("Reuse prepared model");};
+  OfflineVoice.transcribe(context,new float[800],8000);
+  require(OnlineStream.lastFinishedFrames==800+15360,"X file tail follows sample rate");
+  Source source=new Source();Events live=new Events();live.source=source;
+  OfflineVoice.Task task=new OfflineVoice.Task(context,live,()->source);
+  task.start();preview(live);
+  require(OfflineVoice.prepare(context).contains("暂未加载"),"Active recording blocks another prepare");
+  task.finish();require(task.awaitStopped(3000),"Finish X recording");Handler.drain();
+  require(OnlineStream.lastFinishedFrames==1600+30720&&live.results==1&&live.failures==0,
+      "X live path adds only the prescribed tail");
+  require(source.closes==1&&source.stops==1&&AudioRecord.opens==0,"No device or second capture");
+  System.out.println("PASS isolated X prepare, admission, errors, file and live tails");
+ }
  public static void main(String[] args)throws Exception {
   Context context=new Context();
+  if(args.length==1&&args[0].equals("lab")){lab(context);return;}
   if(args.length==3&&args[0].equals("recorder")){
    recorderCase(context,args[1],args[2]);return;
   }
@@ -1056,6 +1117,7 @@ checks += [('VoiceStreamChecks', ['recorder', scenario, cancel])
 checks += [('VoiceStreamChecks', ['recorder', scenario, 'during'])
            for scenario in ('init-query', 'init-query-release', 'start-query', 'start-query-release',
                             'stop-query', 'stop-query-release')]
+checks.append(('VoiceStreamChecks', ['lab']))
 targeted = [('VoiceStreamChecks', ['live-stop'])]
 checks = targeted if args.live_stop_only else targeted + checks
 failed = []

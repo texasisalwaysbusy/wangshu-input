@@ -136,7 +136,51 @@ def expect(source, *snippets):
         require(source.count(snippet) == 1, 'Missing or ambiguous declaration: ' + snippet[:55])
 
 
+def check_android_isolation(manifest, source):
+    ordinary, lab = [manifest['profiles'][name] for name in NAMES]
+    java = compact(source(JAVA + 'VoiceModels.java'))
+    gradle = compact(source('android/app/build.gradle'))
+    expect(gradle, "deflabArgument=gradle.startParameter.projectProperties['wangshuDevXasr']",
+           "defdevXasr=labArgument=='1'", "if(variant.name!='fullDebug')variant.enable=false",
+           "layout.buildDirectory.set(layout.projectDirectory.dir('build/xasr-lab'))",
+           "if(devXasr)buildStagingDirectoryfile('.cxx/xasr-lab')",
+           "buildConfigField'boolean','DEV_XASR',devXasr.toString()",
+           "buildConfigField'boolean','DEV_XASR','false'",
+           "if(devXasr){applicationIdSuffix'.xasrlab'versionNameSuffix'-xasr-dev'}",
+           "if(devXasr)res.srcDir('src/xasrLab/res')")
+    require('WANGSHU_DEV_XASR' not in gradle, 'No implicit environment selection')
+    settings = compact(source(JAVA + 'SettingsActivity.java'))
+    expect(settings, '!BuildConfig.DEV_XASR&&Build.VERSION.SDK_INT>=31&&android.speech.'
+           'SpeechRecognizer.isOnDeviceRecognitionAvailable(this)',
+           'message=OfflineVoice.prepare(getApplicationContext());')
+    instrumentation = compact(source('android/app/src/androidTest/java/org/wangshu/ime/ImeInstrumentation.java'))
+    expect(instrumentation, 'if(BuildConfig.DEV_XASR||replayRequested){finishReplay();return;}',
+           '!"xasr-dev".equals(replayProfile)', '!"org.wangshu.ime.xasrlab".equals(BuildConfig.APPLICATION_ID)',
+           '!"org.wangshu.ime.xasrlab.test".equals(getContext().getPackageName())')
+    select = 'BuildConfig.DEV_XASR?'
+
+    def version(field):
+        return select + json.dumps(lab[field]) + ':' + json.dumps(ordinary[field])
+
+    def table(field, item_type, java_literal):
+        def declaration(profile):
+            entries = profile['selected_files']
+            return 'new' + item_type + '[]{' + ','.join(java_literal(entries[n][field]) for n in FILES) + '}'
+        return select + declaration(lab) + ':' + declaration(ordinary)
+
+    expect(java, 'VERSION=' + version('version') + ';',
+           'SIZES=' + table('bytes', 'long', lambda v: str(v) + 'L') + ';',
+           'HASHES=' + table('sha256', 'String', json.dumps) + ';',
+           '"org.wangshu.ime.xasrlab".equals(c.getPackageName())',
+           'source.finish(buffer);', 'if(!noticeSeen)thrownewIOException(')
+    for prefix, item in [('ZIP', lab['package']), ('NOTICE', lab['package']['notice'])]:
+        expect(java, prefix + '_SIZE=' + str(item['bytes']) + 'L;',
+               prefix + '_SHA=' + select + json.dumps(item['sha256']) + ':"";')
+    return version('model_type')
+
+
 def check_sources(manifest, source):
+    mobile_type = check_android_isolation(manifest, source)
     android, windows = compact(source(REPLAY)), compact(source(PROBE))
     java = compact(source(JAVA + 'VoiceModels.java'))
     stream = compact(source(JAVA + 'OfflineVoice.java'))
@@ -155,12 +199,11 @@ def check_sources(manifest, source):
         expect(android, letter + '(' + head + ',newint[]{' + ','.join(sizes) + '},' + hashes + ')')
         expect(windows, 'constexprProfile' + symbol + '{' + head + ',{' + hashes + '}};')
         if key == 'production':
-            expect(java, 'VERSION=' + json.dumps(spec['version']) + ';',
-                   'SIZES={' + ','.join(s + 'L' for s in sizes) + '};', 'HASHES={' + hashes + '};')
             expect(helper, 'hashes[]={' + hashes + '};', 'verify(path,hashes[i])',
                    'std::vector<float>silence(sampleRate/2);')
-            expect(stream, 'VoiceModels.verifyForLoad(c);', 'newfloat[8000],16000',
-                   'newfloat[sampleRate/2],sampleRate')
+            expect(stream, 'VoiceModels.verifyForLoad(c);', 'newfloat[tailSamples(16000)],16000',
+                   'newfloat[tailSamples(sampleRate)],sampleRate',
+                   'if(!BuildConfig.DEV_XASR)returnrate/2;', 'return(int)((long)rate*1920/1000);')
     rate, dimension = str(common['sample_rate']), str(common['feature_dim'])
     expect(compact(source('core/voice_tone.h')), 'constexprintSampleRate=' + rate + ';')
     expect(android, 'RATE=' + rate + ',BLOCK=' + str(common['block_samples_16k']) + ';',
@@ -185,7 +228,7 @@ def check_sources(manifest, source):
     threads = str(common['num_threads'])
     decoder = json.dumps(common['decoding_method'])
     paths = str(common['max_active_paths'])
-    for code, variable, model in ((android, 'selected', 'profile.type'), (stream, 'model', kind)):
+    for code, variable, model in ((android, 'selected', 'profile.type'), (stream, 'model', mobile_type)):
         expect(code, variable + '.setModelType(' + model + ');',
                variable + '.setProvider(' + cpu + ');', variable + '.setNumThreads(' + threads + ');',
                'config.setEnableEndpoint(false);', 'config.setDecodingMethod(' + decoder + ');',

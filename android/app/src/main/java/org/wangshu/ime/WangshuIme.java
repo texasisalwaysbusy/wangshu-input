@@ -5076,6 +5076,15 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             InputConnection editor = getCurrentInputConnection();
             if (!opening.matches(editor) || !voiceWriteCurrent(epoch, session, editor)) return;
             bundled = VoiceModels.available(this);
+            // The isolated lab build measures its own recognizer only. Even
+            // probing Android's service would violate that routing boundary.
+            if (!bundled && BuildConfig.DEV_XASR) {
+                if (voiceWriteCurrent(epoch, session, editor) && !opening.cancelled
+                        && review == voiceReviewRevision && sequence == voiceCaptureSequence) {
+                    toast("X-ASR 研发语音包未就绪，请在本应用中核对模型");
+                }
+                return;
+            }
             if (!bundled && (Build.VERSION.SDK_INT < 31
                     || !SpeechRecognizer.isOnDeviceRecognitionAvailable(this))) {
                 if (!voiceWriteCurrent(epoch, session, editor)) return;
@@ -5154,6 +5163,10 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     }
 
     private void startDeviceVoice(ToolbarVoice capture){
+        if(BuildConfig.DEV_XASR){
+            failToolbarVoice(capture,"X-ASR 研发版仅使用本应用内的语音模型");
+            return;
+        }
         if(Build.VERSION.SDK_INT<31){
             failToolbarVoice(capture,"当前 Android 版本不支持设备端语音，请导入离线语音包");
             return;

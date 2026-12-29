@@ -43,7 +43,7 @@ final class OfflineVoice {
             OnlineRecognizerConfig config=new OnlineRecognizerConfig();
             OnlineModelConfig model=config.getModelConfig();
             model.setTokens(new File(folder,"tokens.txt").getPath());
-            model.setModelType("zipformer");
+            model.setModelType(BuildConfig.DEV_XASR ? "zipformer2" : "zipformer");
             model.setNumThreads(2);
             model.setProvider("cpu");
             model.getTransducer().setEncoder(new File(folder,"encoder.onnx").getPath());
@@ -63,8 +63,50 @@ final class OfflineVoice {
         }
         return shared;
     }
+    // Only the isolated development import worker may request warm-up. Reserve
+    // both admissions without waiting for an active or queued capture. Never
+    // construct a stream, recorder or recognition service for this operation.
+    static String prepare(Context context) {
+        if (!BuildConfig.DEV_XASR) throw new UnsupportedOperationException();
+        if (Looper.myLooper() == Looper.getMainLooper()) throw new IllegalStateException("仅后台准备语音");
+        final String deferred = "研发语音包已导入，暂未加载。下次使用语音时将重新准备。";
+        if (!Task.admissions.tryAcquire(2)) return deferred;
+        try {
+            synchronized (OfflineVoice.class) {
+                if (trimQueued.get() || captureReleaseUnconfirmed || Thread.currentThread().isInterrupted())
+                    return deferred;
+                boolean cold = shared == null;
+                recognizer(context.getApplicationContext());
+                if (Thread.currentThread().isInterrupted() || trimQueued.get()) {
+                    if (cold) {
+                        OnlineRecognizer loaded = shared;
+                        shared = null;
+                        loaded.release();
+                    }
+                    return deferred;
+                }
+                return "X-ASR 研发语音包已导入，模型已加载。";
+            }
+        } catch (ModelLoadFailure failure) {
+            if (failure.getCause() instanceof java.io.InterruptedIOException) return deferred;
+            return "研发语音包已导入，读取或校验失败，请重新核对模型。";
+        } catch (OutOfMemoryError failure) {
+            return "研发语音包已导入，内存不足，模型暂未加载。键盘仍可使用。";
+        } catch (RuntimeException | LinkageError failure) {
+            return "研发语音包已导入，模型启动失败。键盘仍可使用。";
+        } finally {
+            Task.admissions.release(2);
+        }
+    }
+
+    private static int tailSamples(int rate) {
+        if (!BuildConfig.DEV_XASR) return rate / 2;
+        if (rate < 1 || rate > 192000) throw new IllegalArgumentException("Unsupported sample rate");
+        return (int) ((long) rate * 1920 / 1000);
+    }
+
     static String transcribe(Context c,float[] samples,int sampleRate){
-        synchronized(OfflineVoice.class){OnlineRecognizer r=recognizer(c);OnlineStream s=r.createStream("");try{s.acceptWaveform(samples,sampleRate);s.acceptWaveform(new float[sampleRate/2],sampleRate);s.inputFinished();while(r.isReady(s))r.decode(s);return r.getResult(s).getText().trim();}finally{s.release();}}
+        synchronized(OfflineVoice.class){OnlineRecognizer r=recognizer(c);OnlineStream s=r.createStream("");try{s.acceptWaveform(samples,sampleRate);s.acceptWaveform(new float[tailSamples(sampleRate)],sampleRate);s.inputFinished();while(r.isReady(s))r.decode(s);return r.getResult(s).getText().trim();}finally{s.release();}}
     }
     interface Capture extends AutoCloseable {
         default void validate() { }
@@ -149,7 +191,10 @@ final class OfflineVoice {
         // Reserve before spawning. Only one short handoff can wait for the previous owner.
         void start(){
             if(!admissions.tryAcquire()){
-                busy();
+                if (BuildConfig.DEV_XASR) ui.post(() -> {
+                    if (!cancelled) listener.failure("X-ASR 正在准备或使用中，请稍后再试");
+                });
+                else busy();
                 return;
             }
             boolean reserved=owner.tryAcquire();
@@ -477,7 +522,7 @@ final class OfflineVoice {
                 if(end<decodedThrough)restart();
                 decodeThrough(end);
                 if(cancelled)return "";
-                stream.acceptWaveform(new float[8000],16000);
+                stream.acceptWaveform(new float[tailSamples(16000)],16000);
                 stream.inputFinished();
                 while(!cancelled&&recognizer.isReady(stream))recognizer.decode(stream);
                 return cancelled?"":recognizer.getResult(stream).getText().trim();
