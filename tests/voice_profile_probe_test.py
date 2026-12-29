@@ -73,7 +73,7 @@ def receipt(data, profile, flow, frames, fixture=None):
     """Parse only after a successful exit. All timings are elapsed milliseconds."""
     expected = {'production': ('zipformer', '8000'), 'xasr-dev': ('zipformer2', '30720')}
     lines = data.decode('ascii').splitlines()
-    if flow not in FLOWS or not frames or len(lines) != len(frames) + 2:
+    if profile not in expected or flow not in FLOWS or not frames or len(lines) != len(frames) + 2:
         raise ValueError('incomplete receipt')
     head = lines[0].split('\t')
     v2 = head[0] == 'LOAD2'
@@ -117,8 +117,17 @@ def receipt(data, profile, flow, frames, fixture=None):
             rows[-1].update(windowsNumbers=bytes.fromhex(fields[16]).decode('utf-8'),
                             beforePaddingSteps=before_pad, afterPaddingSteps=after_pad,
                             afterFinishSteps=after_finish, submittedTail=padding)
-    return dict(profile=profile, flow=flow, modelType=head[3], tail=int(head[4]), fixture=fixture,
-                sherpa=head[5], modelLoadMs=float(head[6]), peakWorkingSetBytes=int(peak), rows=rows)
+    result = dict(profile=profile, flow=flow, modelType=head[3], tail=int(head[4]), fixture=fixture,
+                  sherpa=head[5], modelLoadMs=float(head[6]), peakWorkingSetBytes=int(peak), rows=rows)
+    if v2:
+        # The fixture digest has already been checked against the binary's
+        # receipt. Legacy multi-row receipts do not carry such an identity.
+        row = rows[0]
+        negative = fixture in ('silence-1s', 'synthetic-pulse', 'synthetic-tone')
+        failed = (row['firstFrame'] != -1 or bool(row['raw'])) if negative else not row['raw'].strip()
+        result.update(pcmSha256=head[7], screen='negative-empty' if negative else 'speech-present',
+                      status='FAIL' if failed else 'PASS', accuracy='NOT_RUN')
+    return result
 
 
 class Protocol(unittest.TestCase):
@@ -192,6 +201,32 @@ class Protocol(unittest.TestCase):
                 self.assertEqual(result.stdout, b'')
                 self.assertEqual(result.stderr.decode().strip(), 'ERROR ' + message)
 
+    def test_fixture_screen_never_replaces_raw_or_scores(self):
+        def parse(label, raw, preview=''):
+            n, digest = INPUTS[label]
+            row = ['ROW', 0, n, 0, n, 0, 0, 0, int(bool(preview)),
+                   1600 if preview else -1, 9 if preview else -1, 1, 12,
+                   preview.encode().hex(), '', raw.encode().hex(), '', 1, 0, 2, 8000]
+            data = (f'LOAD2\tproduction\tandroid-stream\tzipformer\t8000\t1.13.4\t10\t{digest}\n'
+                    + '\t'.join(map(str, row)) + '\nPEAK\t1000\n')
+            result = receipt(data.encode('ascii'), 'production', 'android-stream', [n], label)
+            self.assertEqual(result['pcmSha256'], digest)
+            self.assertEqual(result['accuracy'], 'NOT_RUN')
+            self.assertEqual(result['rows'][0]['raw'], raw)
+            self.assertEqual(result['rows'][0]['first'], preview)
+            return result
+
+        for label in ('silence-1s', 'synthetic-tone', 'synthetic-pulse'):
+            self.assertEqual(parse(label, '')['screen'], 'negative-empty')
+            self.assertEqual(parse(label, '')['status'], 'PASS')
+            for raw, preview in (('A', ''), ('', 'A'), (' ', '')):
+                self.assertEqual(parse(label, raw, preview)['status'], 'FAIL')
+        for label in ('public-zh', 'public-en', 'public-mixed'):
+            self.assertEqual(parse(label, 'x')['screen'], 'speech-present')
+            self.assertEqual(parse(label, 'x')['status'], 'PASS')
+            for raw in ('', ' ', '\u3000', '\u00a0', '\x85'):
+                self.assertEqual(parse(label, raw, 'partial')['status'], 'FAIL')
+
 
 def replay_cli(argv):
     cli = argparse.ArgumentParser(description='One approved sample; the output is file replay only.')
@@ -209,13 +244,13 @@ def replay_cli(argv):
                               input=packet, capture_output=True, timeout=120, check=True)
     result = receipt(observed.stdout, args.profile, args.flow, [INPUTS[args.fixture][0]], args.fixture)
     print(json.dumps(result, ensure_ascii=True, allow_nan=False))
+    return 1 if result['status'] == 'FAIL' else 0
 
 
 executable = None
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--replay']:
-        replay_cli(sys.argv[2:])
-        raise SystemExit(0)
+        raise SystemExit(replay_cli(sys.argv[2:]))
     if len(sys.argv) == 2:
         executable = Path(sys.argv.pop()).resolve(strict=True)
     unittest.main(verbosity=2)

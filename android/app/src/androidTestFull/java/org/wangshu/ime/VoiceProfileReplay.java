@@ -175,12 +175,7 @@ public final class VoiceProfileReplay {
             } finally {
                 recognizer.release();
             }
-            // A completed replay does not certify accuracy or IME insertion.
-            boolean silent=input==Input.SILENCE;
-            boolean failed=silent && (!out.getString("raw").isEmpty() || out.getInt("firstPreviewFrame")>=0);
-            out.putString("status",failed?"FAIL":"PASS");
-            out.putString("result",failed?"Nonempty silence result":"Single offline test-asset replay completed");
-            out.putString("accuracy","NOT_RUN");
+            assessReplay(out);
             return out;
         } catch (FileNotFoundException unavailable) {
             return blocked("Missing test APK asset");
@@ -189,6 +184,33 @@ public final class VoiceProfileReplay {
         } catch (LinkageError | OutOfMemoryError | RuntimeException unavailable) {
             return blocked("Test decoder unavailable: "+unavailable.getClass().getSimpleName());
         }
+    }
+
+    // Fixture-level checks only. Never alter decoder output, including known
+    // false positives in unguarded file flows. This is not an editor policy.
+    static void assessReplay(Bundle out) {
+        String raw=out.getString("raw");
+        boolean negative=switch (out.getString("fixture")) {
+            case "silence-1s","synthetic-pulse","synthetic-tone" -> true;
+            case "public-zh","public-en","public-mixed" -> false;
+            default -> throw new IllegalArgumentException("Unknown replay fixture");
+        };
+        boolean preview=out.getInt("firstPreviewFrame")!=-1
+                || !out.getString("firstPreview").isEmpty() || !out.getString("lastPreview").isEmpty();
+        boolean failed=negative ? preview || !raw.isEmpty() : isBlank(raw);
+        out.putString("screen",negative?"negative-empty":"speech-present");
+        out.putString("status",failed?"FAIL":"PASS");
+        out.putString("result",!failed?"Single offline test-asset replay completed":
+                negative?"Unexpected preview or transcript for non-speech":"Empty speech transcript");
+        out.putString("accuracy","NOT_RUN");
+    }
+
+    private static boolean isBlank(String text) {
+        for (int i=0;i<text.length();++i) {
+            char c=text.charAt(i);
+            if (!Character.isWhitespace(c) && !Character.isSpaceChar(c) && c!=0x85) return false;
+        }
+        return true;
     }
 
     private static final class Session {

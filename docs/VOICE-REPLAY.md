@@ -88,6 +88,28 @@ Only these six fixed inputs are accepted. For the five file fixtures also supply
 
 The Windows process models the submission order of both platforms using the same C API. It does not execute Android JNI. A nonempty unguarded negative control is a decoder observation, with no text submitted to an editor. The probe polls previews after each audio block. UI throttling, display and cancellation require separate verification.
 
+## 回放筛查 / Fixture checks
+
+主机单段回放和 Android Full 测试分别记录 `pcmSha256`、`screen`、`status` 和 `accuracy`。原文及预览照常保留。没有样本身份的历史多段主机回执沿用旧格式。
+
+|筛查 / Screen|输入 / Inputs|失败条件 / Failure|
+|---|---|---|
+|`negative-empty`|`silence-1s`、`synthetic-pulse`、`synthetic-tone`|解码器曾给出非空预览或终稿。撤回过的预览也计入。|
+|`speech-present`|`public-zh`、`public-en`、`public-mixed`|终稿为空或仅含空白。只有预览也会失败。|
+
+主机命令 `--replay` 已取得有效回执时，会先输出 JSON，再按筛查结果退出。通过为 0，失败为 1。进程错误、缺件或身份检查失败时不要从退出码推断已得到有效的语音结果。普通文件路径和带保护的流式路径分别记录。某条路径通过不得抵消另一条路径误出字。屏幕上看到的实际预览、松手落点、编辑器写入和用户选择均需另验。
+
+The V2 CLI retains its JSON when a fixture check fails and exits with code 1. A missing valid receipt cannot establish a transcript. A nonblank result can still be wrong. The separate `accuracy` field stays `NOT_RUN` until a reference-based evaluation is performed. Negative fixture checks inspect decoder snapshots, not actual screen rendering.
+
+以下命令只检查合成回执和离线诊断。第二项使用已核准的 JDK、项目 ASR-only AAR 和 Kotlin 2.2.21 标准库，在新目录中编译 Full 测试类。不加载识别模型或 JNI。
+
+```sh
+python -I -B tests/voice_trial_diagnostics_test.py
+python -I -B tests/voice_replay_screen_test.py "$JAVA" "$NEW_SCRATCH" "$KOTLIN_STDLIB_JAR"
+```
+
+[开发诊断](../tools/voice_trial_diagnostics.py)接收已核准的样点或文字。首末快照中的英文位置指参考词序。重复词不能唯一定位时标出歧义。拼读连写只供独立比较，原始得分保持原样。低电平只描述输入信号，不能确定一次漏词的原因。
+
 ## Android Full 专用测试 / Full-only instrumentation
 
 使用独立的 [Full 测试源集](https://developer.android.com/studio/test/advanced-test-setup)。只读取测试 APK 内预先核准的固定 assets。不会读取目标应用模型目录、安装模型、申请权限或调用系统语音。正常检出的仓库没有这些资产，默认结果为 **BLOCKED**。禁止将模型、WAV 或带这些资产的测试 APK 提交到仓库或复制到正式产品。
