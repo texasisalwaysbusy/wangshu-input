@@ -417,7 +417,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     }
     struct VoiceUndoClaim {
         LPARAM message;
-        unsigned long long generation;
+        unsigned long long generation, transaction;
         bool confirmedAtInquiry;
     };
     std::optional<VoiceUndoClaim> voiceUndoClaim;
@@ -529,6 +529,21 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     };
     unsigned long long transactionRevision = 0;
     bool lastBoundaryStarted = false;
+
+    // RequestEditSession can deliver the enclosing transaction's start
+    // before our callback. A complete extra transaction, or an end alone,
+    // cannot belong to this entry. Never use this to grant a write lock.
+    bool transactionEntryValid(unsigned long long requested) const {
+        return transactionRevision == requested ||
+            (transactionRevision == requested + 1 && lastBoundaryStarted);
+    }
+
+    // A boundary is allowed on return only to close that same start.
+    bool transactionReturnValid(unsigned long long requested, unsigned long long entered) const {
+        return transactionRevision == entered ||
+            (entered == requested + 1 && transactionRevision == entered + 1 && !lastBoundaryStarted);
+    }
+
     unsigned long long textEditBinding=0;
     bool textEditFocus=false;
     struct BackspaceClaim {
@@ -2643,6 +2658,7 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     }
     void undoVoiceWrite(ITfContext* context) noexcept {
         try{
+            const auto requested = transactionRevision;
             auto undo=std::move(voiceUndo);
             clearVoiceUndo();
             if (!undo || context != undo->owner.get() || GetTickCount64() >= undo->expires ||
@@ -2650,11 +2666,11 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             const auto stamp=revision, epoch=focusEpoch, edit=hostEditRevision;
             const auto notifications=backspaceEditRevision;
             const auto generation=voiceGeneration, ticket=voiceUndoGeneration;
-            std::optional<unsigned long long> undoTransaction;
+            auto undoTransaction = requested;
             auto owned=[&]{
                 return epoch==focusEpoch&&stamp==revision&&edit==hostEditRevision&&
                     notifications==backspaceEditRevision&&!editNotificationDepth&&
-                    (!undoTransaction || *undoTransaction == transactionRevision) &&
+                    undoTransaction == transactionRevision &&
                     ticket==voiceUndoGeneration&&generation==voiceGeneration&&GetTickCount64()<undo->expires&&
                     loaded&&!listening&&!composition&&buffer.empty()&&!privateInput;
             };
@@ -2668,8 +2684,9 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
             if(!current())return;
             bool attempted=false, verified=false;
             const auto result=runSynchronousEdit(context,TF_ES_READWRITE,[&](TfEditCookie cookie)->HRESULT{
-                // Normal transaction start/end may bracket DoEditSession.
-                // A change while using its cookie invalidates our checks.
+                // Only the enclosing start may intervene between this request
+                // and the cookie. A replacement transaction cannot adopt an undo.
+                if (!transactionEntryValid(requested)) return E_ABORT;
                 undoTransaction = transactionRevision;
                 VoiceGuard guard(context);
                 auto locked=[&]{
@@ -2808,9 +2825,10 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
                     context, cookie, after, false, allowed) == S_OK && after == expected && allowed();
                 return verified ? S_OK : E_FAIL;
             }, true);
-            undoTransaction.reset();
-            if(!current())return;
-            status=verified && result==S_OK?L"已撤销本次语音":attempted?
+            const bool returned = transactionReturnValid(requested, undoTransaction);
+            undoTransaction = transactionRevision;
+            if (!current()) return;
+            status=returned && verified && result==S_OK?L"已撤销本次语音":attempted?
                 L"编辑器未确认撤销结果，请核对正文":L"正文或位置已变化，本次语音未撤销";
             update();
         }catch(...){}
@@ -3748,7 +3766,7 @@ public:
             if(voiceUndoShortcut(k)&&((voiceUndo&&voiceUndo->owner.get()==c)||voiceUndoKeyDown)){
                 // Consume a nested press without allowing its delayed down
                 // to undo a write acknowledged only after the inquiry.
-                voiceUndoClaim = VoiceUndoClaim{message, voiceUndoGeneration,
+                voiceUndoClaim = VoiceUndoClaim{message, voiceUndoGeneration, transactionRevision,
                                                 voiceUndo && voiceUndo->requestConfirmed};
                 voiceUndoKeyDown=true;
                 *eat=TRUE;
@@ -4134,8 +4152,16 @@ public:
             if(undoClaim&&undoClaim->message==l){
                 *eat=TRUE;
                 if (!(l & PreviousKeyDown) && voiceUndoShortcut(k) && undoClaim->confirmedAtInquiry &&
-                    undoClaim->generation == voiceUndoGeneration && voiceUndo && voiceUndo->requestConfirmed)
-                    undoVoiceWrite(c);
+                    undoClaim->generation == voiceUndoGeneration && voiceUndo && voiceUndo->requestConfirmed) {
+                    if (undoClaim->transaction == transactionRevision) {
+                        undoVoiceWrite(c);
+                    } else {
+                        // Consume the key already claimed by this generation.
+                        // Do not pass it to the host as a general Undo.
+                        clearVoiceUndo();
+                        update();
+                    }
+                }
                 return S_OK;
             }
         }

@@ -847,6 +847,22 @@ static void formatSuite(const std::filesystem::path& folder){
   const std::wstring ambiguous=L"一点点，下午三点五分，一百二个，一万二个，二〇二三年二月二十九日，编号为零九号，型号A三米，001个";
   const std::wstring prose=L"他说等一等。已经看过了吗？";
   const std::pair<std::wstring,std::wstring> examples[]={
+   {L"另有一个疑问，出发前能解决吗？",L"另有一个疑问，出发前能解决吗？"},
+   {L"我发现了一个变化。",L"我发现了一个变化。"},
+   {L"能不能换一个角度看？",L"能不能换一个角度看？"},
+   {L"她想到一个办法，但还需要一个人。",L"她想到一个办法，但还需要1个人。"},
+   {L"能不能商量一件事？",L"能不能商量一件事？"},
+   {L"他一个劲儿地摆手。",L"他一个劲儿地摆手。"},
+   {L"她一个不小心弄洒了水。",L"她一个不小心弄洒了水。"},
+   {L"我有\t一个 问题啊。",L"我有\t一个 问题啊。"},
+   {L"我有一个建议，限领一件外套。",L"我有一个建议，限领1件外套。"},
+   {L"他们总计提出了一个问题和两条建议。",L"他们总计提出了1个问题和两条建议。"},
+   {L"提一个问题就够了。",L"提1个问题就够了。"},
+   {L"我有一个问题清单。",L"我有1个问题清单。"},
+   {L"我打算问十一个问题。",L"我打算问11个问题。"},
+   {L"你有一个问题还是两个问题？",L"你有1个问题还是2个问题？"},
+   {L"能不能只问一个问题？",L"能不能只问1个问题？"},
+   {L"不能多问一个问题。",L"不能多问1个问题。"},
    {L"库里还缺一件件号以甲开头的备件。",L"库里还缺1件件号以甲开头的备件。"},
    {L"核对下来，只有一件件数标错的快递。",L"核对下来，只有1件件数标错的快递。"},
    {L"工人把包裹一件件数清，发现还差一件。",L"工人把包裹一件件数清，发现还差1件。"},
@@ -2253,7 +2269,119 @@ static int speechStatusChecks() {
     return errors || total != 63 || objectCount ? 1 : 0;
 }
 
+#ifdef WANGSHU_ISOLATED_TSF_HOST
+// A claimed key can outlive a transaction, even when the next editor restores
+// both the same text and the same selection. Only the ordinary enclosing
+// transaction may start between requesting the undo and receiving its cookie.
+static int speechUndoEntryChecks() {
+    int total = 0, failures = 0;
+    for (const std::string trigger : {"enter", "click", "queue"}) {
+        for (const std::string phase : {"claimed", "repeated", "status", "grant"}) {
+            for (const std::string event : {"normal", "unsupported", "foreign", "prior-empty",
+                                            "interrupted", "same-text"}) {
+                ++total;
+                bool ok = false;
+                const bool allow = event != "interrupted" && event != "same-text";
+                std::cout << "UNDO_ENTRY trigger=" << trigger << " phase=" << phase
+                          << " event=" << event << " allow=" << allow;
+                try {
+                    Fixture f;
+                    auto* c = f.c;
+                    auto& doc = c->doc;
+                    c->supportsEditSink = true;
+                    c->supportsTransactions = event != "unsupported";
+                    f.s->OnSetFocus(TRUE);
+                    expect(c->editSink && bool(c->transactions) == c->supportsTransactions);
+                    f.stage();
+                    if (trigger == "enter") expect(f.enter());
+                    else {
+                        c->deferred = trigger == "queue";
+                        expect(TextServiceTestAccess::click(f.s, c, "speech"));
+                        if (c->deferred) {
+                            c->deferred = false;
+                            expect(c->queued.size() == 1);
+                            c->writeClient = 203;
+                            c->boundary(true);
+                            const auto result = c->flush();
+                            c->boundary(false);
+                            c->writeClient.reset();
+                            expect(result.size() == 1 && result.front() == S_OK);
+                        }
+                    }
+                    expect(doc.value == L"beforespeechafter" && doc.cursor == 12 &&
+                           doc.selectionEnd < 0 && doc.textAttempts == 1 && doc.textWrites == 1 &&
+                           TextServiceTestAccess::canUndoSpeech(f.s));
+                    if (event == "prior-empty") {
+                        c->boundary(true);
+                        c->boundary(false);
+                    }
+
+                    int fired = 0;
+                    auto interrupt = [&] {
+                        ++fired;
+                        if (event == "normal" || event == "prior-empty") return;
+                        if (event == "foreign") {
+                            auto* other = new Context;
+                            c->boundary(true, other);
+                            c->boundary(false, other);
+                            other->Release();
+                            return;
+                        }
+                        // RequestEditSession has already opened the enclosing
+                        // transaction at grant. Close it and open its successor.
+                        const bool atGrant = phase == "grant";
+                        c->boundary(!atGrant);
+                        if (event == "same-text") doc.value.replace(6, 6, L"speech");
+                        c->boundary(atGrant);
+                    };
+                    const auto moves = doc.selectionAttempts;
+                    const bool claimed = claimUndo(f, 141);
+                    if (phase == "claimed" || phase == "repeated") interrupt();
+                    const bool repeated = phase != "repeated" || claimUndo(f, 141);
+                    if (phase == "status") c->onStatus = interrupt;
+                    if (phase == "grant") c->beforeWriteSession = interrupt;
+                    const bool consumed = claimed && dispatchUndo(f, c, 141);
+                    c->onStatus = {};
+                    c->beforeWriteSession = {};
+                    const bool kept = doc.value == (allow ? L"beforeafter" : L"beforespeechafter") &&
+                        doc.cursor == (allow ? 6 : 12) && doc.selectionEnd < 0 &&
+                        (allow || doc.selectionAttempts == moves);
+                    const int writes = doc.textWrites;
+                    const bool confirmed = TextServiceTestAccess::speechUndoConfirmed(f.s);
+                    const bool retired = !TextServiceTestAccess::canUndoSpeech(f.s);
+                    const bool once = doc.textAttempts == writes && writes == 1 + int(allow);
+                    BOOL eaten = FALSE;
+                    f.s->OnKeyUp(c, 'Z', 141, &eaten);
+                    const auto saved = doc.value;
+                    const auto position = doc.cursor;
+                    const bool fresh = TextServiceTestAccess::stageVoice(f.s, c, "fresh") &&
+                        f.enter() && claimUndo(f, 142) && dispatchUndo(f, c, 142) &&
+                        doc.textAttempts == writes + 2 && doc.textWrites == writes + 2 &&
+                        doc.value == saved && doc.cursor == position && doc.selectionEnd < 0 &&
+                        !TextServiceTestAccess::canUndoSpeech(f.s);
+                    ok = fired == 1 && claimed && repeated && consumed && kept && once &&
+                        confirmed == allow && retired && fresh;
+                    std::cout << " fired=" << fired << " claimed=" << claimed << " repeated=" << repeated
+                              << " consumed=" << consumed << " confirmed=" << confirmed << " kept=" << kept
+                              << " writes=" << writes << " retired=" << retired << " fresh=" << fresh;
+                } catch (const std::exception& error) {
+                    std::cout << " fixture=" << error.what();
+                }
+                std::cout << " ok=" << ok << std::endl;
+                if (!ok) ++failures;
+            }
+        }
+    }
+    std::cout << "UNDO_ENTRY_TOTAL cases=" << total << " failures=" << failures
+              << " objects=" << objectCount << std::endl;
+    return total == 72 && !failures && !objectCount ? 0 : 1;
+}
+#endif
+
 int main(int argc,char** argv){
+#ifdef WANGSHU_ISOLATED_TSF_HOST
+ if (argc == 3 && std::string(argv[2]) == "undo-entry") return speechUndoEntryChecks();
+#endif
  if (argc == 3 && std::string(argv[2]) == "undo-status") return speechStatusChecks();
  // Exercise formatter persistence and the undo contract without the helper
  // process, pointer suites, clipboard, or a real TSF context.

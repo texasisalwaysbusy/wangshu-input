@@ -14,19 +14,6 @@
         return op.statusRevision == batchStatusRevision && op.transaction == transactionRevision;
     }
 
-    // RequestEditSession can deliver the enclosing transaction's start
-    // before our callback. A complete extra transaction, or an end alone,
-    // cannot belong to this entry. Never use this to grant a write lock.
-    bool batchEntryValid(unsigned long long requested) const {
-        return transactionRevision == requested ||
-            (transactionRevision == requested + 1 && lastBoundaryStarted);
-    }
-
-    // A boundary is allowed on return only to close that same start.
-    bool batchReturnValid(unsigned long long requested, unsigned long long entered) const {
-        return transactionRevision == entered ||
-            (entered == requested + 1 && transactionRevision == entered + 1 && !lastBoundaryStarted);
-    }
 
     void clearBatchDelete() {
         ++batchGeneration;
@@ -83,7 +70,7 @@
         Snapshot before;
         bool captured = false;
         const auto result = runSynchronousEdit(context, TF_ES_READ, [&](TfEditCookie cookie) -> HRESULT {
-            if (!batchEntryValid(requested)) return E_ABORT;
+            if (!transactionEntryValid(requested)) return E_ABORT;
             previewTransaction = transactionRevision;
             VoiceGuard guard(context, true);
             // A status or focus query can change the input scope. Only local
@@ -98,7 +85,7 @@
             captured = true;
             return S_OK;
         }, true);
-        if (!batchReturnValid(requested, previewTransaction)) return {};
+        if (!transactionReturnValid(requested, previewTransaction)) return {};
         previewTransaction = transactionRevision;
         // A successful request and session result do not prove execution.
         if (result != S_OK || !captured || !current()) return {};
@@ -436,7 +423,7 @@
             bool attempted = false, verified = false;
             if (!owned()) { update(); return; }
             const auto result = runSynchronousEdit(context, TF_ES_READWRITE, [&](TfEditCookie cookie) -> HRESULT {
-                if (!batchEntryValid(requested)) return E_ABORT;
+                if (!transactionEntryValid(requested)) return E_ABORT;
                 batchTransaction = transactionRevision;
                 VoiceGuard guard(context, true);
                 auto writable = [&]{ return current() && ownsWrite(); };
@@ -521,7 +508,7 @@
                 verified = true;
                 return S_OK;
             }, true);
-            const bool returned = batchReturnValid(requested, batchTransaction);
+            const bool returned = transactionReturnValid(requested, batchTransaction);
             const auto publication = transactionRevision;
             // Status and focus checks below can dispatch another edit by
             // the same client. It cannot belong to the finished request.
