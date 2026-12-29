@@ -5,7 +5,11 @@
 
 #include "tsf_edit_record.h"
 
-int main() {
+int main(int argc, char** argv) {
+    // The original probe assumed unknown status still allowed a first
+    // letter. Keep that expectation reproducible for historical comparisons.
+    const bool legacy = argc == 2 && std::string(argv[1]) == "--legacy-first-key";
+    if (argc != 1 && !legacy) return 2;
     try {
         moduleHandle=GetModuleHandleW(nullptr);
         auto* service=new TextService;
@@ -306,10 +310,14 @@ int main() {
             const HRESULT a=service->OnTestKeyDown(first,'A',message,&letter);
             const HRESULT b=service->OnTestKeyDown(first,VK_LEFT,message,&arrow);
             std::cout<<"CONTROL hr="<<std::hex<<injected<<std::dec<<" A="<<letter<<" LEFT="<<arrow<<"\n";
-            if(FAILED(a)||FAILED(b)||!letter||arrow||first->doc.textAttempts||first->doc.selectionAttempts)++gapFailures;
+            const bool expectedLetter = legacy || injected == S_OK;
+            if (a != S_OK || b != S_OK || bool(letter) != expectedLetter || arrow ||
+                first->doc.textAttempts || first->doc.selectionAttempts ||
+                first->doc.value != accent) ++gapFailures;
             first->statusResult=S_OK;
         }
-        check(!gapFailures,"only explicit status success permits grapheme backspace while other keys retain routing");
+        check(!gapFailures, legacy ? "legacy letter routing under unknown status" :
+              "first letters and cluster edits require confirmed status, arrows stay with the editor");
 
         // Host capability and the actual number of selections are distinct.
         for (const std::string mode:{"one","two","late","empty","partial","denied"}) {
@@ -403,7 +411,12 @@ int main() {
                   "modified backspace remains owned by the editor");
             const ScriptedKeyboardState previousShift(true);
             deletes(L"e\u0301","plain key is isolated from previous thread modifiers");
-            check((GetKeyState(VK_SHIFT)&0x8000)!=0,"restore the fixture thread modifier after dispatch");
+#ifdef WANGSHU_ISOLATED_TSF_HOST
+            const auto shift = tsf_fixture::keyState(VK_SHIFT);
+#else
+            const auto shift = GetKeyState(VK_SHIFT);
+#endif
+            check((shift & 0x8000) != 0, "restore the fixture thread modifier after dispatch");
         }
         complex();
         first->scope=IS_PASSWORD;

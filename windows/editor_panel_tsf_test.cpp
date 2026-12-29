@@ -8,16 +8,6 @@ void require(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
 }
 
-struct Keyboard {
-    BYTE previous[256]{};
-    explicit Keyboard(bool chord) {
-        BYTE keys[256]{};
-        if (chord) keys[VK_CONTROL] = keys[VK_SHIFT] = 0x80;
-        require(GetKeyboardState(previous) && SetKeyboardState(keys), "keyboard");
-    }
-    ~Keyboard() { SetKeyboardState(previous); }
-};
-
 struct Fixture {
     TextService* service = new TextService;
     Manager* manager = new Manager;
@@ -48,7 +38,7 @@ struct Fixture {
         return used != FALSE;
     }
     bool key(WPARAM key, bool chord = false, LPARAM message = 1) {
-        Keyboard keyboard(chord);
+        ScriptedKeyboardState keyboard(chord, chord);
         const bool accepted = test(key, message) && dispatch(key, message);
         BOOL used = FALSE;
         service->OnTestKeyUp(context, key, 2, &used);

@@ -4,17 +4,6 @@
 #undef main
 
 namespace {
-struct Keyboard {
-    BYTE saved[256]{};
-    Keyboard(bool shift=false,bool ctrl=false,bool caps=false){
-        BYTE keys[256]{};
-        if(shift)keys[VK_SHIFT]=0x80;
-        if(ctrl)keys[VK_CONTROL]=0x80;
-        if(caps)keys[VK_CAPITAL]=1;
-        if(!GetKeyboardState(saved)||!SetKeyboardState(keys))throw std::runtime_error("mock keyboard state");
-    }
-    ~Keyboard(){SetKeyboardState(saved);}
-};
 struct Fixture {
     TextService* service=new TextService;
     Manager* manager=new Manager;
@@ -39,7 +28,7 @@ struct Fixture {
         return consumed!=FALSE;
     }
     bool key(WPARAM letter,bool shift=false,bool ctrl=false,bool caps=false,LPARAM message=0){
-        Keyboard keys(shift,ctrl,caps);
+        ScriptedKeyboardState keys(shift, ctrl, caps);
         return test(letter,message)&&dispatch(letter,message);
     }
     bool arm(){return key('U',true,true);}
