@@ -62,6 +62,8 @@ final class LearningStore {
                 synchronized(epochGate){preferenceTicket=preferenceEpoch;}
                 try{value=prefs.getBoolean(ENABLED,false);}catch(ClassCastException invalid){value=false;}
                 loaded=openVersioned(owner.getFilesDir());
+            }catch(IncompleteMigration incomplete){
+                failure=incomplete;
             }catch(IOException|RuntimeException error){failure=new IOException("本机个人排序文件无法读取，原文件保留",error);}
             ArrayList<Runnable> notify;
             synchronized(LearningStore.class){
@@ -80,6 +82,7 @@ final class LearningStore {
         LearningStore current=instance;if(current!=null)return current;
         if(ready&&loadedBacking!=null){synchronized(LearningStore.class){if(instance==null)instance=loadedBacking;return instance;}}
         if(!ready){prepare(context,null);throw new LoadingException();}
+        if (loadFailure instanceof IncompleteMigration) throw new IncompleteMigration();
         if(loadFailure!=null)throw new IOException("本机个人排序文件无法读取，原文件保留",loadFailure);
         throw new IOException("本机个人排序不可用");
     }
@@ -99,29 +102,105 @@ final class LearningStore {
 
     private LearningStore legacyMirror, migrationBase;
 
+    // Publish the baseline last. A v1 mirror cannot represent segmented keys,
+    // so an already published baseline must never recreate a missing primary.
+    private static final String INITIAL_BASE = "candidate-learning-migration-start.tsv";
+    static final class IncompleteMigration extends IOException {
+        private static final long serialVersionUID = 1L;
+        IncompleteMigration() {
+            super("个人排序文件不完整，已停止写入。请保留现有文件，恢复同一份完整备份后重启。");
+        }
+    }
+
+    private static byte[] committedBytes(File source) throws IOException {
+        File backup = new File(source + ".bak");
+        return readExisting(backup.exists() ? backup : source);
+    }
+
+    private static void requireNoInitialBase(File directory) throws IOException {
+        for (String suffix : new String[]{"", ".bak", ".new"}) {
+            File stage = new File(directory, INITIAL_BASE + suffix);
+            if (!java.nio.file.Files.notExists(stage.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                throw new IncompleteMigration();
+        }
+    }
+
+    private static LearningStore initialize(File baseline, File starting, LearningStore previous,
+                                            LearningStore active) throws IOException {
+        // If the first start was interrupted, accept only a complete copy of
+        // the same original. No side may contain a later, divergent update.
+        LearningStore stage = new LearningStore(starting, true);
+        byte[] original = previous.model.encode();
+        if (stage.observedDigest == null) {
+            stage.save(previous.model.copy(), CandidateLearning.Update.CHANGED);
+        }
+        if (!Arrays.equals(original, readExisting(starting))) throw new IncompleteMigration();
+        if (active.observedDigest == null) {
+            active.save(previous.model.copy(), CandidateLearning.Update.CHANGED);
+        }
+        if (!Arrays.equals(original, readExisting(active.target))) throw new IncompleteMigration();
+        previous.requireCurrent();
+        active.requireCurrent();
+        stage.requireCurrent();
+        for (String suffix : new String[]{"", ".bak", ".new"}) {
+            File dest = new File(baseline + suffix);
+            if (!java.nio.file.Files.notExists(dest.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                throw new IncompleteMigration();
+        }
+        // Same private directory. Do not request replacement of an existing file.
+        java.nio.file.Files.move(starting.toPath(), baseline.toPath());
+        requireNoInitialBase(baseline.getParentFile());
+        if (!Arrays.equals(original, readExisting(baseline))) throw new IncompleteMigration();
+        return new LearningStore(baseline, true);
+    }
+
+    private static final Object migrationGate = new Object();
     static LearningStore openVersioned(File directory) throws IOException {
+        synchronized (migrationGate) {
+            return openUnderLock(directory);
+        }
+    }
+
+    private static LearningStore openUnderLock(File directory) throws IOException {
         File target = new File(directory, "candidate-learning-v2.tsv");
         File legacy = new File(directory, "candidate-learning-v1.tsv");
         File baseline = new File(directory, "candidate-learning-migration-base.tsv");
-        // AtomicFile.openRead() may replace the primary with .bak or discard
-        // .new before the decoder sees either. Check all three roles first.
+        File starting = new File(directory, INITIAL_BASE);
+        // AtomicFile.openRead() can replace the primary with a backup or
+        // discard a pending write. Inspect all roles before resolving any.
         inspectPending(legacy, true);
         inspectPending(baseline, true);
         inspectPending(target, false);
         boolean hasBase = hasFile(baseline);
         boolean hasTarget = hasFile(target);
-        if (hasTarget && !hasBase) throw new IOException("Missing learning migration baseline");
+        if (hasBase) {
+            if (!hasTarget) throw new IncompleteMigration();
+            requireNoInitialBase(directory);
+        } else {
+            inspectPending(starting, true);
+            // Existing installations with a missing file are ambiguous. Only
+            // a new bootstrap with byte-identical roles can be resumed.
+            boolean hasStart = hasFile(starting);
+            if (hasTarget && !hasStart) throw new IncompleteMigration();
+            if (hasStart) {
+                byte[] original = hasFile(legacy)
+                        ? CandidateLearning.decodeLegacy(committedBytes(legacy)).encode()
+                        : new CandidateLearning().encode();
+                if (!Arrays.equals(original, committedBytes(starting)) ||
+                        (hasTarget && !Arrays.equals(original, committedBytes(target))))
+                    throw new IncompleteMigration();
+            }
+        }
         // Old builds cannot express segmented identities. A v2 file in either
         // legacy slot could turn a misplaced backup into an apparent deletion.
         LearningStore previous = new LearningStore(legacy, true);
-        LearningStore snapshot = new LearningStore(baseline, true);
+        LearningStore active = new LearningStore(target);
+        LearningStore snapshot = hasBase ? new LearningStore(baseline, true)
+                : initialize(baseline, starting, previous, active);
         // A missing mirror is not evidence that the old version removed every word.
         if (hasBase && snapshot.size() > 0 && !hasFile(legacy)) {
-            throw new IOException("Missing learning rollback mirror");
+            throw new IncompleteMigration();
         }
-        if (!hasBase) snapshot.save(previous.model.copy(), CandidateLearning.Update.CHANGED);
-        LearningStore active = new LearningStore(target);
-        if (!hasTarget) active.save(snapshot.model.copy(), CandidateLearning.Update.CHANGED);
         if (!Arrays.equals(snapshot.model.encode(), previous.model.encode())) {
             CandidateLearning merged = CandidateLearning.mergeAfterRollback(snapshot.model, previous.model, active.model);
             // Commit and verify the result before advancing the legacy snapshot.
@@ -223,6 +302,7 @@ final class LearningStore {
     }
 
     private void requireCurrentGroup() throws IOException {
+        requireNoInitialBase(target.getParentFile());
         requireCurrent();
         legacyMirror.requireCurrent();
         migrationBase.requireCurrent();

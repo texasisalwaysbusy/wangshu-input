@@ -45,6 +45,66 @@ final class LearningStoreChecks {
         }
     }
 
+    private static void checkMissingPrimary(File parent, long now) throws IOException {
+        for (int kind = 0; kind < 3; ++kind) {
+            CandidateLearning original = new CandidateLearning();
+            if (kind == 1) original.pin("xian", "先", now);
+            byte[] plain = original.encode();
+            original.pin("xi'an", "西安", now);
+            byte[] complete = original.encode();
+            for (String phase : new String[]{"old", "staged", "first-write", "changed", "unexpected"}) {
+                String label = "migration " + kind + "/" + phase;
+                File directory = new File(parent, "missing-primary-" + kind + "-" + phase);
+                if (!directory.mkdir()) throw new IOException("new migration fixture");
+                File mirror = new File(directory, "candidate-learning-v1.tsv");
+                File baseline = new File(directory, "candidate-learning-migration-base.tsv");
+                File current = new File(directory, "candidate-learning-v2.tsv");
+                File starting = new File(directory, "candidate-learning-migration-start.tsv");
+                if (kind != 2) write(mirror, plain);
+                boolean old = phase.equals("old");
+                boolean unexpected = phase.equals("unexpected");
+                boolean changed = phase.equals("changed");
+                if (!old) write(starting, plain);
+                if (old || unexpected) write(baseline, plain);
+                if (changed || unexpected) write(current, complete);
+                if (phase.equals("first-write")) write(current, plain);
+                if (old || changed || unexpected) {
+                    for (int attempt = 0; attempt < 2; ++attempt) {
+                        try {
+                            LearningStore.openVersioned(directory);
+                            throw new AssertionError("accepted incomplete " + label);
+                        } catch (LearningStore.IncompleteMigration expected) {
+                            check((kind == 2 ? !mirror.exists() : Arrays.equals(bytes(mirror), plain))
+                                    && (old ? !starting.exists() : Arrays.equals(bytes(starting), plain))
+                                    && (old ? !current.exists() : Arrays.equals(bytes(current), complete))
+                                    && (changed ? !baseline.exists() : Arrays.equals(bytes(baseline), plain)),
+                                    label + " untouched " + attempt);
+                        }
+                    }
+                    if (!old) continue;
+                    write(current, complete);
+                }
+                LearningStore opened = LearningStore.openVersioned(directory);
+                check(opened.pinned("xi'an", "西安") == old && opened.pinned("xian", "先") == (kind == 1)
+                        && !starting.exists() && Arrays.equals(bytes(baseline), plain)
+                        && Arrays.equals(bytes(current), old ? complete : plain), label + " recovered");
+                if (!old) opened.pin("xi'an", "西安", now);
+                check(LearningStore.openVersioned(directory).pinned("xi'an", "西安"), label + " reopened");
+                if (phase.equals("staged")) {
+                    write(starting, plain);
+                    byte[] before = bytes(current);
+                    try {
+                        opened.pin("nihao", "你好", now);
+                        throw new AssertionError("stale writer accepted a new migration");
+                    } catch (IOException expected) {
+                        check(opened.writeUncertain() && Arrays.equals(bytes(current), before)
+                                && Arrays.equals(bytes(starting), plain), label + " stale writer stopped");
+                    }
+                }
+            }
+        }
+    }
+
     private static void checkMigration(File folder, long now) throws IOException {
         File source = new File(folder, "migration");
         File missing = new File(folder, "missing-mirror");
@@ -166,6 +226,7 @@ final class LearningStoreChecks {
         File corrupt=new File(folder,"corrupt.tsv");write(corrupt,new byte[]{(byte)0xff,0,1});before=bytes(corrupt);refused=false;try{new LearningStore(corrupt);}catch(IOException expected){refused=true;}
         check(refused&&Arrays.equals(before,bytes(corrupt)),"corrupt existing data is rejected without replacement");
         checkMigration(folder, now);
+        checkMissingPrimary(folder, now);
         checkFullReplacement(folder, now);
         checkMigrationRoles(folder, now);
         checkPendingFiles(folder, now);
