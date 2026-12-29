@@ -29,7 +29,10 @@ final class OfflineVoice {
         ModelLoadFailure(java.io.IOException cause) { super(cause); }
     }
 
+    private static final class CaptureOverflow extends IllegalStateException { }
+
     static String failureMessage(Throwable failure) {
+        if (failure instanceof CaptureOverflow) return "录音处理积压，本次语音未提交，请重试";
         if (failure instanceof ModelLoadFailure) return "离线语音模型无法读取或校验，请重新导入语音包";
         return "本地语音未完成（"+failure.getClass().getSimpleName()+"），未转云";
     }
@@ -122,6 +125,7 @@ final class OfflineVoice {
         private boolean captureFaultReported; // Main thread only.
         private static final String RELEASE_NOT_CONFIRMED="本地录音释放未确认，请核对系统麦克风指示";
         private final VoicePreviewDelivery preview;
+        private final PcmQueue pendingAudio=new PcmQueue();
         private final long captureLimitMs;
         Task(Context c,Listener l){this(c,l,Microphone::new);}
         // Package-private source injection tests the production session with synthetic PCM, not a physical microphone.
@@ -194,6 +198,7 @@ final class OfflineVoice {
             // Quarantine the task, not the driver. The owner alone completes normal cleanup.
             finish=true;
             cancelled=true;
+            pendingAudio.discard();
             ui.post(this::warnCancelledCapture);
         }
         boolean awaitStopped(long milliseconds)throws InterruptedException{Thread t=thread;if(t==null)return true;t.join(milliseconds);return !t.isAlive();}
@@ -225,6 +230,7 @@ final class OfflineVoice {
             if(cancelled)return;
             cancelled=true;
             finish();
+            pendingAudio.discard();
             // Cancellation may arrive after stop failed but before close returns.
             if(captureFailure!=null)ui.post(this::warnCancelledCapture);
         }
@@ -486,21 +492,109 @@ final class OfflineVoice {
             }
         }
 
-        private void readCapture(Capture audio,CaptureDecoder decoder){
+        // Capture publishes copies of completed reads. The decoder may block
+        // inside JNI, so the producer never waits for free queue space.
+        private static final class PcmQueue {
+            private static final int MAX_BLOCKS=64; // 200 KiB of full 100 ms reads
+            private final java.util.ArrayDeque<short[]> blocks=new java.util.ArrayDeque<>(MAX_BLOCKS);
+            private boolean done;
+            private boolean discarded;
+            private Throwable failure;
+            private int total;
+
+            synchronized void publish(short[] data,int count){
+                if(discarded)return;
+                if(blocks.size()==MAX_BLOCKS||count>32*16000-total)throw new CaptureOverflow();
+                blocks.addLast(java.util.Arrays.copyOf(data,count));
+                total+=count;
+                notifyAll();
+            }
+
+            synchronized short[] take()throws InterruptedException{
+                while(blocks.isEmpty()&&!done&&!discarded)wait();
+                if(failure instanceof RuntimeException runtime)throw runtime;
+                if(failure instanceof Error error)throw error;
+                return blocks.pollFirst();
+            }
+
+            synchronized void discard(){
+                discarded=true;
+                blocks.clear();
+                notifyAll();
+            }
+
+            synchronized void complete(Throwable error){
+                failure=error;
+                done=true;
+                if(error!=null)discard();
+                notifyAll();
+            }
+        }
+
+        private void produce(Capture audio,long deadline){
+            Throwable error=null;
+            try{
+                try{
+                    short[] pcm=new short[1600];
+                    while(!cancelled&&!finish&&SystemClock.elapsedRealtime()<deadline){
+                        int size=readSamples(audio,pcm);
+                        if(cancelled)break;
+                        // stop() can interrupt a blocking read. Never mask an
+                        // invalid size or a dead recorder as a clean ending.
+                        if(finish&&(size==-1||size==-3))break;
+                        if(size<0||size>pcm.length)throw new IllegalStateException("audio read");
+                        if(size==0){SystemClock.sleep(10);continue;}
+                        pendingAudio.publish(pcm,size);
+                    }
+                }finally{
+                    finish=true;
+                    currentStatus=null;
+                    preview.close();
+                    releaseCapture();
+                }
+            }catch(RuntimeException|Error failure){
+                error=failure;
+            }finally{
+                // EOF is visible only after the driver has been closed. A
+                // failed capture must never publish a successful prefix.
+                pendingAudio.complete(error);
+            }
+        }
+
+        private void readCapture(Capture audio,CaptureDecoder decoder)throws InterruptedException{
             if(!startCapture()||cancelled||finish)return;
             state("本地聆听 · 点击“完成”后核对文字",true);
-            short[] pcm=new short[1600];
             long deadline=SystemClock.elapsedRealtime()+captureLimitMs;
+            Thread producer=new Thread(()->produce(audio,deadline),"ime-voice-input");
+            producer.start();
+            try{
+                consume(decoder);
+            }finally{
+                // Even decoder errors and interrupted waits must stop capture.
+                // Never release ownership or publish a result before the
+                // producer has stopped using the recorder.
+                requestStop();
+                pendingAudio.discard();
+                boolean interrupted=false;
+                while(producer.isAlive()){
+                    try{producer.join();}
+                    catch(InterruptedException ignored){interrupted=true;}
+                }
+                if(interrupted){
+                    Thread.currentThread().interrupt();
+                    throw new InterruptedException("capture shutdown interrupted");
+                }
+            }
+        }
+
+        private void consume(CaptureDecoder decoder)throws InterruptedException{
             long nextPreview=0;
             boolean published=false;
             String lastPreview="";
-            while(!cancelled&&!finish&&SystemClock.elapsedRealtime()<deadline){
-                int size=readSamples(audio,pcm);
-                if(cancelled)break;
-                if(size<0){if(finish)break;throw new IllegalStateException("audio read");}
-                if(size==0){SystemClock.sleep(10);continue;}
-                if(size>pcm.length)throw new IllegalStateException("audio buffer size");
-                decoder.accept(pcm,size);
+            while(!cancelled){
+                short[] pcm=pendingAudio.take();
+                if(pcm==null||cancelled||captureFailure!=null)break;
+                decoder.accept(pcm,pcm.length);
                 long now=SystemClock.elapsedRealtime();
                 // A blank result must not delay the first real hypothesis.
                 // After publication keep the existing 200 ms polling clock.

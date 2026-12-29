@@ -115,7 +115,11 @@ public class OnlineStream {
 public static Runnable beforeInputFinished;
 public static int lastFinishedFrames;
 int pending,frames;
-public void acceptWaveform(float[] samples,int rate){pending++;frames+=samples.length;}
+public static java.util.function.Consumer<float[]> observe;
+public void acceptWaveform(float[] samples,int rate){
+ if(observe!=null)observe.accept(samples);
+ pending++;frames+=samples.length;
+}
 public void inputFinished(){lastFinishedFrames=frames;if(beforeInputFinished!=null)beforeInputFinished.run();}public void release(){}}''',
     'com/k2fsa/sherpa/onnx/OnlineRecognizer.java': '''package com.k2fsa.sherpa.onnx;
 public class OnlineRecognizer {
@@ -174,13 +178,13 @@ public class VoiceStreamChecks {
  static class Events implements OfflineVoice.Listener {
   Source source;int partials,results,failures,warnings;
   public void captureWarning(){warnings++;}
-  String transcript;
+  String transcript,failureText;
   final java.util.List<String> states=new java.util.ArrayList<>();
   public void state(String s){states.add(s);}
   public void partial(String text){partials++;require(!source.closed,"Preview before cleanup");}
   public void result(String text){transcript=text;results++;require(source.closed&&(source.stopped||source.starts==0),"Final result follows recorder cleanup");
    if(source.starts==0)require(text.isEmpty(),"Early finish returns no text");}
-  public void failure(String text){failures++;require(source.closed,"Failure follows recorder cleanup");}
+  public void failure(String text){failureText=text;failures++;require(source.closed,"Failure follows recorder cleanup");}
  }
  static void preview(Events events)throws Exception {
   long deadline=SystemClock.elapsedRealtime()+3000;
@@ -364,6 +368,9 @@ public class VoiceStreamChecks {
   Source source=new Source(){
    public void close(){super.close();closedSignal.countDown();}
    public int read(short[] samples){
+    // Hold input at one block while the decoder is stalled. An instant,
+    // endless source would exercise queue overflow instead of the deadline.
+    if(reads>0)return 0;
     // Exercise the live decoder, not the final silence or stream cleanup.
     for(int i=0;i<samples.length;i++)samples[i]=(short)((i*2131+reads*4177)%15581-7700);
     reads++;
@@ -437,12 +444,95 @@ public class VoiceStreamChecks {
   require(source.closes==1&&source.stops==1&&events.results==1&&events.failures==0&&
       events.warnings==0&&OnlineStream.lastFinishedFrames==11200,"Last read must be retained once before the half-second tail");
  }
+ static void captureBacklog(Context context,String mode,int count)throws Exception {
+  CountDownLatch stalled=new CountDownLatch(1),resume=new CountDownLatch(1),
+      supplied=new CountDownLatch(1),stopSignal=new CountDownLatch(1),closedSignal=new CountDownLatch(1);
+  boolean cancel=mode.equals("cancel");
+  boolean overflow=mode.equals("overflow");
+  boolean readError=mode.equals("read-error")||mode.equals("stop-read-error");
+  Source source=new Source(){
+   void gate(CountDownLatch latch){
+    try{require(latch.await(5,TimeUnit.SECONDS),"Backlog test synchronization");}
+    catch(InterruptedException e){throw new AssertionError(e);}
+   }
+   @Override public int read(short[] samples){
+    require(!stopped&&!closed,"No read after stop");
+    int block=++reads;
+    if(block==2)gate(stalled);
+    if(block<=count){
+     int size=block==count?731:samples.length;
+     for(int i=0;i<size;i++)samples[i]=(short)(block*271+i);
+     return size;
+    }
+    supplied.countDown();
+    if(!mode.equals("read-error"))gate(stopSignal);
+    return readError?-6:-3;
+   }
+   @Override public void stop(){super.stop();stopSignal.countDown();}
+   @Override public void close(){super.close();closedSignal.countDown();}
+  };
+  Events events=new Events();events.source=source;
+  OfflineVoice.Task task=new OfflineVoice.Task(context,events,()->source);
+  int[] received={0,0};
+  OnlineStream.lastFinishedFrames=0;
+  OnlineStream.observe=samples->{
+   if(samples.length==8000){
+    for(float sample:samples)require(sample==0,"Expected a silence tail");
+    received[1]++;
+    return;
+   }
+   int n=++received[0];
+   require(samples.length==(n==count?731:1600),"Read size changed");
+   for(int i=0;i<samples.length;i++)
+    require(samples[i]*32768f==n*271+i,"Queued PCM was lost, reordered, duplicated or overwritten");
+  };
+  OnlineRecognizer.duringDecode=()->{
+   stalled.countDown();
+   try{require(resume.await(8,TimeUnit.SECONDS),"Backlog decoder did not resume");}
+   catch(InterruptedException e){throw new AssertionError(e);}
+  };
+  try{
+   task.start();
+   require(stalled.await(2,TimeUnit.SECONDS),"Live decoder did not stall");
+   if(!overflow&&!mode.equals("read-error")){
+    require(supplied.await(2,TimeUnit.SECONDS),"Recorder stopped reading while decoder stalled");
+    if(cancel)task.cancel();else task.finish();
+   }
+   require(closedSignal.await(2,TimeUnit.SECONDS),"Capture must close independently of decoder");
+   Handler.drain();
+   require(events.results+events.failures+events.warnings+events.partials==0,
+       "No result, error or preview before the stalled decoder finishes");
+  }finally{
+   if(!source.closed)task.cancel();
+   resume.countDown();
+   boolean joined=task.awaitStopped(3000);
+   OnlineRecognizer.duringDecode=null;OnlineStream.observe=null;
+   require(joined,"Backlog worker did not stop");Handler.drain();
+  }
+  require(source.stops==1&&source.closes==1&&events.warnings==0&&events.partials==0,"Backlog cleanup");
+  if(cancel||overflow||readError){
+   require(events.results==0&&events.failures==(cancel?0:1)&&received[1]==0&&OnlineStream.lastFinishedFrames==0,
+       "Interrupted input cannot deliver a successful prefix");
+   if(cancel)require(received[0]==1,"Discard queued input on cancellation");
+   if(overflow)require(events.failureText.contains("积压")&&source.reads==66,"Reject at the bounded queue limit");
+  }else{
+   require(events.results==1&&events.failures==0&&received[0]==count&&received[1]==1
+       &&OnlineStream.lastFinishedFrames==(count-1)*1600+731+8000,
+       "Finish must include all supplied PCM and one silence tail");
+  }
+ }
  static void liveStopCases(Context context){
   int failures=0;
   for(LiveEnd request:LiveEnd.values()){
    failures+=checkCleanup("independent release during "+request,()->endInsideLiveDecode(context,request));
   }
   failures+=checkCleanup("successful stop with an outstanding read",()->lastReadAfterStop(context));
+  failures+=checkCleanup("one pending short read",()->captureBacklog(context,"finish",2));
+  failures+=checkCleanup("three pending reads with a short tail",()->captureBacklog(context,"finish",4));
+  failures+=checkCleanup("cancel discards pending input",()->captureBacklog(context,"cancel",4));
+  failures+=checkCleanup("read failure invalidates queued input",()->captureBacklog(context,"read-error",4));
+  failures+=checkCleanup("dead recorder at stop rejects result",()->captureBacklog(context,"stop-read-error",4));
+  failures+=checkCleanup("bounded queue refuses incomplete prefix",()->captureBacklog(context,"overflow",66));
   require(failures==0,"Live decoder stop failures: "+failures);
  }
  static void slowPostReleaseDecode(Context context)throws Exception {
@@ -788,22 +878,25 @@ public class VoiceStreamChecks {
   CountDownLatch consumed=new CountDownLatch(1);
   Source source=new Source(){
    public int read(short[] samples){
-    if(++reads<=2){SystemClock.fixed=reads*100;return samples.length;}
+    if(++reads<=2)return samples.length;
     consumed.countDown();SystemClock.sleep(2);return 0;
    }
   };
   Events events=new Events();events.source=source;
   OfflineVoice.Task task=new OfflineVoice.Task(context,events,()->source);
   SystemClock.fixed=0;OnlineRecognizer.blankUntil=3200;
+  OnlineRecognizer.duringDecode=()->SystemClock.fixed+=100;
   try{
    task.start();
    require(consumed.await(3,TimeUnit.SECONDS),"Two capture blocks consumed");
-   Handler.drain();
+   long waitUntil=System.nanoTime()+TimeUnit.SECONDS.toNanos(2);
+   while(events.partials==0&&System.nanoTime()<waitUntil){Handler.drain();Thread.sleep(3);}
+   require(SystemClock.fixed==200,"Two decoded frames on the preview clock");
    require(events.partials==1&&events.results==0,"First nonempty decode must preview at 200 ms, before the next periodic poll");
   }finally{
    task.cancel();
    require(task.awaitStopped(3000),"Timed preview worker stopped");
-   OnlineRecognizer.blankUntil=0;SystemClock.fixed=-1;Handler.drain();
+   OnlineRecognizer.duringDecode=null;OnlineRecognizer.blankUntil=0;SystemClock.fixed=-1;Handler.drain();
   }
   require(events.results==0&&events.failures==0&&source.closed,"Cancellation after early preview cannot commit");
   System.out.println("PASS first nonempty capture block and cancellation");
