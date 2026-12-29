@@ -6062,6 +6062,99 @@ public final class ChromeChecks {
   }
  }
 
+ // The field returns no complete snapshot. The first action must work at the
+ // reported position, even before the observer starts, but cannot target a
+ // silently different caret or replace another selection. Keep the historical
+ // legacy and require-position expectations separate from these entries.
+ public static final class OpeningVisibility {
+  static int count, failed;
+  static void one(int api,String phase,String kind,String event,String signal) {
+    android.os.Build.VERSION.SDK_INT=api;
+    PositionFallbackChecks.Field e=new PositionFallbackChecks.Field();
+    // 26 has just extraction. 31/33 use only the window. 32/36 offer the fallback.
+    e.primary=api==31||api==33;
+    e.available=!e.primary;
+    boolean secret=event.equals("password"), restricted=event.equals("private")||secret;
+    boolean selected=event.equals("selected");
+    boolean move=event.equals("move")||event.equals("replace");
+    boolean opaque=signal.equals("opaque");
+    if(opaque)e.available=e.primary=false;
+    e.start=selected?2:6;
+    e.end=selected?5:6;
+    WangshuIme h=new WangshuIme(e);
+    EditorInfo info=h.testInfo;
+    if(signal.equals("missing")||signal.equals("first")||opaque)
+        info.initialSelStart=info.initialSelEnd=-1;
+    else if(signal.equals("moved"))info.initialSelStart=info.initialSelEnd=3;
+    else {info.initialSelStart=e.start;info.initialSelEnd=e.end;}
+    if(kind.endsWith("nter"))info.inputType|=android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE;
+    if(secret)info.inputType=129;
+    if(event.equals("private"))info.imeOptions|=EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+    h.visible=phase.equals("already")||phase.equals("early");
+    int openReads=e.reads+e.windows;
+    h.onStartInput(info,false);
+    if(!phase.equals("early")){
+      h.visible=true;
+      h.onStartInputView(info,false);
+      if(!phase.equals("queued"))for(Runnable r:new java.util.ArrayList<>(h.keyHandler.posts)) {
+        h.keyHandler.posts.remove(r);r.run();
+      }
+    }
+    if(signal.equals("duplicate")||signal.equals("moved")||signal.equals("first"))
+        h.onUpdateSelection(info.initialSelStart,info.initialSelEnd,e.start,e.end,-1,-1);
+    boolean preedit=kind.equals("candidate")||kind.equals("raw");
+    if(preedit)h.type("ni");
+    Runnable action=sendAction(h,kind);
+    int reads=e.reads,win=e.windows;
+    boolean[] fired={false};
+    if(move)h.connectionHook=()->{
+        fired[0]=true;
+        e.start=event.equals("replace")?2:3;
+        e.end=event.equals("replace")?5:3;
+    };
+    action.run();
+    int sync=e.reads-reads+e.windows-win;
+    boolean written=e.commits!=0;
+    boolean deny=move||opaque;
+    boolean correct=e.text.equals(deny?"abcdefZ":(selected?"ab":"abcdef")+guardedText(kind)+(selected?"fZ":"Z"));
+    boolean ok=(!move||fired[0])&&correct&&e.commits==(deny?0:1)&&e.deletes+e.positions+e.pointDeletes+e.compositions==0;
+    if(restricted)ok &= e.reads+e.windows==openReads;
+    if(opaque)ok &= preedit?"ni".contentEquals(h.buffer):"x".equals(h.heldKey());
+    count++;if(!ok)failed++;
+    String label=signal.isEmpty()?"visibility":"opening-signals";
+    System.out.println((ok?"PASS ":"FAIL ")+label+" "+api+"/"+phase+"/"+kind+"/"+event
+        +(signal.isEmpty()?"":"/"+signal)
+        +" fired="+fired[0]+" calls="+e.commits+" sync="+sync+" correct="+correct
+        +" unsafe="+(deny&&written)+" denied="+(!deny&&!written)
+        +(signal.isEmpty()?"":" preedit="+h.buffer.length()+" held="+h.heldKey().length()));
+  }
+  public static void main(String[] args) {
+    for(int api:new int[]{26,31,32,33,36})
+      for(String phase:new String[]{"already","queued","shown"}) {
+        for(String kind:new String[]{"key","text","hard","number","enter","hardEnter","candidate","raw","symbol","emoji","favorite"})
+          for(String event:new String[]{"caret","selected","move","replace"})one(api,phase,kind,event,"");
+        for(String event:new String[]{"password","private"})one(api,phase,"text",event,"");
+      }
+    System.out.println("VISIBILITY checked="+count+" failed="+failed);
+    if(count!=690||failed!=0)throw new AssertionError("visibility audit");
+  }
+ }
+ public static final class OpeningSignals {
+  public static void main(String[] args) {
+    for(int api:new int[]{26,31,32,33,36})
+      for(String phase:new String[]{"early","already","queued","shown"})
+        for(String kind:new String[]{"text","candidate","raw"}) {
+          for(String signal:new String[]{"duplicate","moved","first","missing","opaque"})
+            for(String event:new String[]{"caret","replace"})
+              OpeningVisibility.one(api,phase,kind,event,signal);
+          for(String event:new String[]{"selected","move"})
+            OpeningVisibility.one(api,phase,kind,event,"moved");
+        }
+    System.out.println("OPENING SIGNALS checked="+OpeningVisibility.count+" failed="+OpeningVisibility.failed);
+    if(OpeningVisibility.count!=720||OpeningVisibility.failed!=0)throw new AssertionError("opening signals");
+  }
+ }
+
  public static void main(String[] args){
   requirePosition=args.length>0 && args[0].equals("--require-position");
   requireEditableDraft=args.length>0 && args[args.length-1].equals("--require-editable-draft");

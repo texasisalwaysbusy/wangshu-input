@@ -18,6 +18,8 @@ groups={
     'preedit-first': ('first',168,'PreeditFirst'),
     'preedit-release': ('release',72,'PreeditRelease'),
     'preedit-routing': ('routing',64,'PreeditRouting'),
+    'visibility': ('visible',690,'OpeningVisibility'),
+    'opening-signals': ('openingSignals',720,'OpeningSignals'),
 }
 mode_args=sys.argv[3:]
 selected=next((label for label in groups if mode_args==['--require-'+label]),None)

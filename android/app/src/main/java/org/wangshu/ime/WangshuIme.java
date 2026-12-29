@@ -916,6 +916,21 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             return confirmPosition(owner, null, -1);
         }
 
+        private boolean knownOpening() {
+            return preeditSelection.needsReadback() && !preeditSelection.needsWindow()
+                    && !preeditSelection.earlierReport();
+        }
+
+        // An explicit move resets the hint. The first stationary echo of a
+        // known opening also supersedes the early notice ticket. Neither
+        // a lone unanchored echo nor a composition end proves an opening.
+        void reportedOpening(int session, boolean moved, boolean corroborated, long notice) {
+            if (!moved && (!corroborated || earlySession != session || earlyNotice + 1 != notice)) return;
+            if (session == receiptSession || awaitingEvidence() || preeditSelection.needsReadback()
+                    || !eligible(session, voiceField) || !isInputViewShown()) return;
+            preeditSelection.armFirstPosition();
+        }
+
         private boolean confirmPosition(InputConnection owner, EntryField multiline, long gestureNotice) {
             if (checkingPosition || holding()) return false;
             boolean blind = awaitingEvidence();
@@ -1000,14 +1015,13 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                                 || (gestureNotice >= 0 && gestureNotice != notice))) return false;
                         return repeatedCaret(owner, verified, true, reported ? left : withdrawnCaret);
                     }
-                    // While the monitor is still queued after a rebind, the
-                    // legacy endpoint query may already be available. Never
-                    // use that late observation to replace a selection.
+                    // While the monitor is queued, either position channel
+                    // may already work. Never replace a selection this way.
                     if (waitingView == session) {
                         waitingView = -1;
                         BooleanSupplier verified = () -> current.getAsBoolean() && liveOwner(session, field, owner)
                                 && current.getAsBoolean();
-                        if (repeatedCaret(owner, verified, false, -1)) return true;
+                        if (repeatedCaret(owner, verified, true, -1)) return true;
                         if (!verified.getAsBoolean()) return false;
                     }
                     if (!warned) {
@@ -1037,12 +1051,14 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 int expectedStart = follow && notice == receiptNotice ? receiptStart : left;
                 int expectedEnd = follow && notice == receiptNotice ? receiptEnd : right;
                 long pair;
-                if ((starting || (follow && !receiptExtracted)) && Build.VERSION.SDK_INT >= 31) {
+                boolean viaExtraction = follow ? receiptExtracted : window && extractedWindow;
+                if ((starting || knownOpening() || (follow && !receiptExtracted)) && Build.VERSION.SDK_INT >= 31) {
                     pair = readPosition(owner);
                     if (pair < 0) {
                         if (!current.getAsBoolean() || !liveOwner(session, field, owner)
                                 || !current.getAsBoolean()) return false;
                         pair = readExtractedPosition(owner);
+                        viaExtraction = true;
                     }
                 } else {
                     pair = window && !extractedWindow ? readPosition(owner) : readExtractedPosition(owner);
@@ -1051,7 +1067,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 if (!current.getAsBoolean() || !liveOwner(session, field, owner)
                         || !current.getAsBoolean()) return false;
                 if (matches) {
-                    rememberPosition(owner, pair, follow ? receiptExtracted : window && extractedWindow);
+                    rememberPosition(owner, pair, viaExtraction);
                     if (!follow) preeditSelection.checkedPosition(true);
                 } else withdraw(session, owner, notice, pair, expectedStart, expectedEnd);
                 return matches;
@@ -1138,6 +1154,12 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 waitingView = unobservedSession = session;
                 unobservedNotice = preeditSelection.noticeRevision();
                 warned = false;
+            } else if (earlySession != session && receiptSession != session && active == null
+                    && !awaitingEvidence() && !preeditSelection.needsReadback() && isInputViewShown()) {
+                // onStartInput may have run with a hidden keyboard. A known
+                // EditorInfo position is still only a hint. Arm its check now,
+                // before the deferred monitor and on pre-33 devices without one.
+                preeditSelection.armFirstPosition();
             }
             keyHandler.post(() -> start(ticket, session, field));
         }
@@ -3275,7 +3297,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         // Use a numeric receipt only if the same visible field provided
         // one. Do not read a new document to fill in a missing snapshot.
         if (expected == null) {
-            if (cursorWatch.awaitingEvidence() || cursorWatch.earlySession == inputSession
+            if (cursorWatch.awaitingEvidence() || cursorWatch.knownOpening() || cursorWatch.earlySession == inputSession
                     || cursorWatch.receiptSession == inputSession) {
                 // Keep the keyboard's preedit locally until the field supplies
                 // evidence or changes. Never replay this rejected confirmation.
@@ -3822,6 +3844,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 && preeditSelection.earlierInsertion(oldStart, oldEnd, newStart, newEnd,
                         original.start, original.end);
         boolean external=preeditSelection.externalMove(oldStart,oldEnd,newStart,newEnd,unreadable);
+        if (!conflictingSpan && !composing) cursorWatch.reportedOpening(session, moved, corroborated, notice);
         boolean cleared=(displaced && !possibleEcho) || (unreadable && (external || compositionChanged));
         // Check the origin before clearing a moved preedit. Otherwise an
         // old queued confirmation could outlive the field as a plain space.
