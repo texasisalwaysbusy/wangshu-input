@@ -14,11 +14,57 @@ public final class ImeInstrumentation extends Instrumentation {
     private boolean diagnosticSyntheticOnly;private ImeTestDiagnostics diagnostics;
     private int count=0;private final StringBuilder log=new StringBuilder();
     private void check(boolean ok,String label){if(!ok){if(diagnostics!=null)diagnostics.record("assertion-failed "+label);throw new AssertionError(label);}count++;log.append("PASS ").append(label).append('\n');android.util.Log.i("WangshuImeTest","PASS "+label);}
-    @Override public void onCreate(Bundle args){super.onCreate(args);if(args!=null){suite=args.getString("suite","core");diagnosticSyntheticOnly="synthetic-only".equals(args.getString("diagnostics"));}start();}
+    private boolean replayRequested;
+    private String replayProfile, replayFlow, replayInput;
+
+    @Override public void onCreate(Bundle args) {
+        super.onCreate(args);
+        if (args!=null) {
+            suite=args.getString("suite","core");
+            diagnosticSyntheticOnly="synthetic-only".equals(args.getString("diagnostics"));
+            // Never fall through to core (which can launch an editor) on
+            // malformed or incomplete requests carrying replay arguments.
+            replayRequested=suite.startsWith("voice-profile") || args.containsKey("replayProfile")
+                    || args.containsKey("replayFlow") || args.containsKey("replayInput");
+            if (replayRequested) {
+                replayProfile=args.getString("replayProfile");
+                replayFlow=args.getString("replayFlow");
+                replayInput=args.getString("replayInput");
+            }
+        }
+        start();
+    }
+
+    private void finishReplay() {
+        Bundle result=new Bundle();
+        result.putString("status","BLOCKED");
+        if (!"voice-profile-replay".equals(suite)) {
+            result.putString("result","Explicit voice-profile-replay suite required");
+        } else if (BuildConfig.BASIC_TYPING_PREVIEW) {
+            result.putString("result","File replay requires the Full test APK");
+        } else {
+            try {
+                // This fixed class exists only in androidTestFull. No external
+                // input selects code. The preview build has no Sherpa classes.
+                Class<?> replay=Class.forName("org.wangshu.ime.VoiceProfileReplay");
+                result=(Bundle)replay.getMethod("run",android.content.res.AssetManager.class,
+                        String.class,String.class,String.class).invoke(null,
+                        getContext().getAssets(),replayProfile,replayFlow,replayInput);
+            } catch (ReflectiveOperationException | LinkageError | RuntimeException | OutOfMemoryError e) {
+                result.putString("result","Full test replay unavailable");
+            }
+        }
+        finish("PASS".equals(result.getString("status"))?Activity.RESULT_OK:Activity.RESULT_CANCELED,result);
+    }
     private String text(EditText editor){final String[] result={""};runOnMainSync(()->result[0]=editor.getText().toString());return result[0];}
     private void settle(){waitForIdleSync();SystemClock.sleep(400);}
     private void awaitEditor(Activity activity,EditText editor)throws Exception{diagnostics.awaitReady(activity,editor);}
-    @Override public void onStart(){Bundle result=new Bundle();try{
+    @Override public void onStart(){
+        if (replayRequested) {
+            finishReplay();
+            return;
+        }
+        Bundle result=new Bundle();try{
         if (suite.equals("undo-dispatch")) {
             result.putString("result", UndoDispatchChecks.run(this));
             finish(Activity.RESULT_OK, result);
