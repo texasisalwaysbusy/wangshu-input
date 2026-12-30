@@ -72,17 +72,21 @@ final class VoiceModels {
         if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("操作已取消");
     }
 
-    // Called under MODEL_FILES_LOCK immediately before constructing a recognizer.
+    private static boolean markerMatches(File directory) throws IOException {
+        try (InputStream in = new FileInputStream(new File(directory, "verified"))) {
+            for (byte b : marker())
+                if (in.read() != (b & 255)) return false;
+            return in.read() == -1;
+        }
+    }
+
+    // Called under MODEL_FILES_LOCK before recognizer construction or on re-import.
     static void verifyForLoad(Context context) throws IOException {
         if (!available(context)) throw new IOException("离线语音模型未就绪，请重新导入语音包");
         File directory = folder(context);
         byte[] buffer = new byte[65536];
         if (BuildConfig.DEV_XASR) {
-            try (InputStream in = new FileInputStream(new File(directory, "verified"))) {
-                for (byte b : marker())
-                    if (in.read() != (b & 255)) throw new IOException("研发语音包标识不符");
-                if (in.read() != -1) throw new IOException("研发语音包标识不符");
-            }
+            if (!markerMatches(directory)) throw new IOException("研发语音包标识不符");
             verifyFile(new File(directory, NOTICE), NOTICE_SIZE, NOTICE_SHA, buffer);
         }
         for (int i = 0; i < NAMES.length; i++)
@@ -201,8 +205,38 @@ final class VoiceModels {
         checkInterrupted();
     }
 
+    // Import worker only. Keep available() a cheap check on the keyboard path.
+    private static boolean matchesInstallation(Context c, File target) throws InterruptedIOException {
+        synchronized (MODEL_FILES_LOCK) {
+            checkInterrupted();
+            if (!target.equals(folder(c)) || !available(c)) return false;
+            try {
+                File expected = new File(target.getParentFile().getCanonicalFile(), VERSION);
+                if (!expected.equals(target.getCanonicalFile())) return false;
+                File[] members = target.listFiles();
+                if (members == null || members.length != NAMES.length + (BuildConfig.DEV_XASR ? 2 : 1))
+                    return false;
+                for (File member : members)
+                    if (!member.isFile() || !new File(expected, member.getName()).equals(member.getCanonicalFile()))
+                        return false;
+                // The production loader supports older markers. Only a current,
+                // byte-exact receipt qualifies for a no-op import.
+                if (!BuildConfig.DEV_XASR && !markerMatches(target)) return false;
+                verifyForLoad(c);
+                checkInterrupted();
+                return true;
+            } catch (InterruptedIOException cancelled) {
+                throw cancelled;
+            } catch (IOException stale) {
+                checkInterrupted();
+                return false;
+            }
+        }
+    }
+
     static synchronized void install(Context c, InputStream input) throws IOException {
         File target, parent, temp = null;
+        boolean reuse;
         boolean success = false;
         try {
             try (InputStream source = input) {
@@ -212,13 +246,23 @@ final class VoiceModels {
                 checkInterrupted();
                 target = folder(c);
                 parent = target.getParentFile();
-                if (!parent.isDirectory() && !parent.mkdirs()) throw new IOException("无法创建语音目录");
-                File staging = new File(parent, "import-" + UUID.randomUUID() + ".part");
-                if (!staging.mkdir()) throw new IOException("无法准备语音包");
-                temp = staging;
+                reuse = matchesInstallation(c, target);
+                if (!reuse) {
+                    if (!parent.isDirectory() && !parent.mkdirs()) throw new IOException("无法创建语音目录");
+                    File staging = new File(parent, "import-" + UUID.randomUUID() + ".part");
+                    if (!staging.mkdir()) throw new IOException("无法准备语音包");
+                    temp = staging;
+                }
+                // Never hold the model lock across provider reads or close.
+                // A null destination still validates the incoming archive.
                 readArchive(source, temp);
             }
             checkInterrupted();
+            if (reuse) {
+                if (!matchesInstallation(c, target))
+                    throw new IOException("校验期间本地语音模型已改变，请重新导入");
+                return;
+            }
             try (FileOutputStream file = new FileOutputStream(new File(temp, "verified"))) {
                 file.write(marker());
                 file.getFD().sync();
