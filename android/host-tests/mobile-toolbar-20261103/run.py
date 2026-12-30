@@ -90,6 +90,10 @@ parts = {
         'private void toggleAlternativeCandidates(',
     )),
     'BOTTOM': method(source, 'private void bottom()'),
+    'DIGITS': '\n'.join(method(source, signature) for signature in (
+        'private void openNumberKeys(', 'private boolean mixedDigitsCurrent(',
+        'private boolean leaveMixedDigitsIfNeeded(', 'private void mixedDigitKeys(',
+    )),
     'ENTER': method(source, 'private void addEnterKey('),
     'LANGUAGE': method(source, 'private void addLanguageKey('),
     'BUTTON': method(source, 'private Button button('),
@@ -109,7 +113,7 @@ generated.write_text(template)
     'project': str(project),
     'kind': 'actual extracted Java methods/fragments with fake Android views',
     'sources': {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in
-                [java / 'WangshuIme.java', java / 'ToolbarIcon.java', java / 'PreeditSelection.java', java / 'LanguageKeyPosition.java', java / 'CandidatePages.java']},
+                [java / 'WangshuIme.java', java / 'ToolbarIcon.java', java / 'PreeditSelection.java', java / 'LanguageKeyPosition.java', java / 'CandidatePages.java', java / 'MixedComposition.java']},
     'fragments': {k: hashlib.sha256(v.encode()).hexdigest() for k, v in parts.items()},
 }, indent=2) + '\n')
 

@@ -225,6 +225,9 @@ public final class MobilePresentationChecks {
     void renderStrip(){/*EXTRACT_STRIP*/}
     /*EXTRACT_EXPANDED*/
     /*EXTRACT_ALTERNATIVES*/
+    Object preeditOwner;
+    EntryField preeditField,mixedDigitField;
+    /*EXTRACT_DIGITS*/
     /*EXTRACT_BOTTOM*/
     /*EXTRACT_ENTER*/
     /*EXTRACT_LANGUAGE*/
@@ -342,6 +345,41 @@ public final class MobilePresentationChecks {
         check(LanguageKeyPosition.read(()->{throw new ClassCastException();})==LanguageKeyPosition.RIGHT,"corrupt preference type defaults right");
     }
 
+    static void mixedDigitChecks(){
+        for(boolean compact:new boolean[]{false,true}){
+            MobilePresentationChecks h=new MobilePresentationChecks();
+            h.isCompact=compact;
+            h.buffer.setLength(0);
+            h.buffer.append("ban`Q");
+            h.preeditOwner=h.inputOwner;
+            h.preeditField=new EntryField(h.editor);
+            h.finish=false;
+            h.bottom();
+            label(h.keys,"123").press();
+            check(h.mixedDigitsCurrent()&&!h.numbers&&!h.math&&h.rebuilds==1,
+                  "123 keeps active English segment independent from number mode");
+            h.keys.removeAllViews();
+            h.mixedDigitKeys();
+            check(h.keys.children.size()==4,"mixed layout uses four keyboard rows");
+            for(Node row:h.keys.children){
+                check(row.children.size()==4,"four equal cells per row");
+                for(Node item:row.children){
+                    LinearLayout.LayoutParams p=(LinearLayout.LayoutParams)item.params;
+                    check(p.width==0&&p.height==h.keyHeight()&&p.weight==1,
+                          "digit cell respects keyboard height and row weights");
+                }
+            }
+            for(char item:"1234567890-_.".toCharArray())label(h.keys,String.valueOf(item)).press();
+            check("ban`Q1234567890-_.".contentEquals(h.buffer),"all mixed numeric symbols keep literal spelling");
+            Button stale=label(h.keys,"5");
+            label(h.keys,"结束英段").press();
+            stale.press();
+            check("ban`Q1234567890-_.`".contentEquals(h.buffer)&&h.leaveMixedDigitsIfNeeded()
+                &&h.rebuilds==2&&!h.mixedDigitsCurrent(),"segment end closes the grid and rejects stale input");
+            check(label(h.keys,"ABC")!=null&&label(h.keys,"⌫")!=null,"return and backspace remain on the grid");
+        }
+    }
+
     static void mixedEntryChecks(){
         MobilePresentationChecks h=new MobilePresentationChecks();LinearLayout line=h.row();h.buffer.setLength(0);h.buffer.append("nihao");h.addLanguageKey(line);Button key=(Button)line.children.get(0);
         check(key.tooltip.contains("长按")&&key.description.contains("英文字面段"),"mixed segment help is exposed without adding controls");
@@ -361,6 +399,7 @@ public final class MobilePresentationChecks {
         test("toolbar: single Settings corner, no language action, uniform seven-slot structure",MobilePresentationChecks::toolbarChecks);
         test("bottom language key: left/right, corrupt settings, passwords and pending input",MobilePresentationChecks::bottomChecks);
         test("mixed segment existing-key entry",MobilePresentationChecks::mixedEntryChecks);
+        test("mixed numeric surface and owner",MobilePresentationChecks::mixedDigitChecks);
         System.out.println("RESULT "+passed+" groups PASS / "+failed+" FAIL; "+assertions+" assertions executed. Extracted production code with fake Android views only.");
         if(failed!=0)System.exit(1);
     }
