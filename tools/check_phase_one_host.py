@@ -68,6 +68,23 @@ def main():
         run('settings',['python3',project/'android/host-tests/settings-backup-20261103/run.py',project,output/'settings'])
         run('editor-boundaries',['python3',project/'android/host-tests/editor-boundary-20261103/run.py',project,output/'editor-boundaries'])
         run('chromium-editor-preedit',['python3',project/'android/host-tests/chromium-editor-20261104/run.py',project,output/'chromium-editor-preedit'])
+        # Keep the original compatibility replays above and report the
+        # current contracts separately. All runs contribute to the result.
+        android_host = project/'android/host-tests'
+        checks = (
+            ('editor-live-range', 'editor-boundary-20261103', '--require-live-range'),
+            ('chromium-position-draft', 'chromium-editor-20261104', '--require-position',
+             '--require-editable-draft', '--require-opaque-delete'),
+            ('chromium-delete-signals', 'chromium-editor-20261104', '--require-delete-signals'),
+            ('chromium-mixed-digits', 'chromium-editor-20261104', '--require-mixed-digits'),
+            ('batch-cleanup', 'batch-cleanup-20261101'),
+            ('voice-capture-lifecycle', 'voice-safety-20261104', '--require-capture-lifecycle'),
+            ('voice-draft-release', 'voice-safety-20261104', '--require-draft-release'),
+            ('landscape-review', 'landscape-voice-review'),
+            ('model-reimport', 'voice-model-reimport'),
+        )
+        for label, directory, *flags in checks:
+            run(label, ['python3', android_host/directory/'run.py', project, output/label, *flags])
         run('clipboard-boundaries',['python3',project/'android/host-tests/editor-boundary-20261103/run_clipboard.py',project,output/'clipboard-boundaries'])
         run('settings-boundaries',['python3',project/'android/host-tests/editor-boundary-20261103/run_settings.py',project,output/'settings-boundaries'])
         run('associations',['python3',project/'android/host-tests/association-cancel-20261101/run.py',project,output/'associations'])
