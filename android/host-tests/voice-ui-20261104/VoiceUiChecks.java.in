@@ -60,7 +60,13 @@ public final class VoiceUiChecks {
         final SharedPreferences preferences=new SharedPreferences();
         TextView composition=new TextView(this);StringBuilder buffer=new StringBuilder();
         boolean editing,numbers,math,english,password;BeforeCaretEditor beforeCaret;
-        OfflineVoice.Task offlineTask;HeldVoice heldVoice;SpeechRecognizer recognizer;Object toolbarVoice;
+        static class ToolbarVoice { Runnable deadline; }
+        // The status-only fixture never schedules a recognition timeout.
+        static class Handler {
+            void removeCallbacks(Runnable runnable){throw new AssertionError("unexpected deadline");}
+        }
+        final Handler keyHandler=new Handler();
+        OfflineVoice.Task offlineTask;HeldVoice heldVoice;SpeechRecognizer recognizer;ToolbarVoice toolbarVoice;
         String voiceReview,voiceReviewReason="",voiceState="";Object reviewConnection;int reviewSession=-1;boolean reviewCanInsert=true;
         long voiceReviewRevision;
         View voiceReviewPanel;int holdCancels,toolUpdates;String tool;

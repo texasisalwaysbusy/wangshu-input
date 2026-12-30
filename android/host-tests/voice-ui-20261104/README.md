@@ -1,5 +1,14 @@
 # Voice UI regressions, 2026-11-04
 
+For the separate Windows host replay of the Android toolbar use
+`python run_toolbar.py PROJECT NEW_OUTPUT_DIRECTORY --require-device-preview`.
+The 46 synthetic API 31 and 36 cases exercise the service's callback methods,
+offline Chinese request, status visibility guard, deadline, cancellation and
+reentry. The recognizer, editor, clipboard and clock are doubles. The test
+cannot establish service availability, actual partial results, timing or
+microphone release on a device. Use a separate directory and
+`--require-x-isolation` for the development flavor isolation checks.
+
 Run `python3 run.py PROJECT NEW_OUTPUT_DIRECTORY` with the existing JDK 17+ launcher.
 The runner only writes generated Java, classes and receipts below the output directory.
 It does not use a phone, microphone, Android SDK, model, personal data, network, package

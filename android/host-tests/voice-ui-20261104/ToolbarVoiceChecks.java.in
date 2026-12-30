@@ -55,7 +55,7 @@ public final class ToolbarVoiceChecks {
     private boolean isInputViewShown() { return shown; }
     private void rebuild() { refreshCompositionStatus(); }
     private void refresh() { refreshCompositionStatus(); }
-    private void refreshCompositionStatus() { displayedStatus = offlineTask == null ? "" : voiceState; }
+    private void refreshCompositionStatus() { displayedStatus = /* DISPLAY */ ? voiceState : ""; }
     private void cancelHoldForOtherInput() { voiceEditEpoch++; }
     private int finishes, permissions, settings, queries, creates, modelChecks;
     private boolean granted = true, available = true;
@@ -78,7 +78,22 @@ public final class ToolbarVoiceChecks {
     }
     static final class View { static final int GONE = 8; void setVisibility(int v) {} }
     static final class ToolbarIcon { enum Kind { STOP, BUSY, MICROPHONE } }
-    private void voiceToolState(String name, ToolbarIcon.Kind icon) {}
+    private static final class Timer {
+        Runnable pending;
+        boolean reject;
+        long delay;
+        boolean postDelayed(Runnable r,long ms){
+            if(reject)return false;
+            if(pending!=null)throw new AssertionError("two active deadlines");
+            pending=r;
+            delay=ms;
+            return true;
+        }
+        void removeCallbacks(Runnable r){ if(r==pending)pending=null; }
+    }
+    private final Timer keyHandler=new Timer();
+    private String tool="";
+    private void voiceToolState(String name, ToolbarIcon.Kind icon) { tool=name; }
     enum VoiceResultPolicy { RAW, MATH_SYMBOLS }
 
     static final class HeldVoice { OfflineVoice.Task task; }
@@ -131,7 +146,8 @@ public final class ToolbarVoiceChecks {
             return created;
         }
         void setRecognitionListener(RecognitionListener newListener) { listener = newListener; }
-        void startListening(Intent intent) { starts++; }
+        Intent intent;
+        void startListening(Intent intent) { starts++; this.intent=intent; }
         void cancel() {
             cancels++;
             cleanUp();
@@ -148,19 +164,27 @@ public final class ToolbarVoiceChecks {
     static final class Bundle {
         final ArrayList<String> results;
         Bundle(String text) { results = new ArrayList<>(List.of(text)); }
-        ArrayList<String> getStringArrayList(String key) { return results; }
+        boolean fault;
+        Runnable beforeRead=NONE;
+        ArrayList<String> getStringArrayList(String key) {
+            beforeRead.run();
+            if(fault)throw new IllegalStateException("unavailable results");
+            return results;
+        }
     }
     static final class Intent {
         static final int FLAG_ACTIVITY_NEW_TASK = 1;
+        final java.util.Map<String,Object> extras=new java.util.HashMap<>();
         Intent(String action) {}
         Intent(ToolbarVoiceChecks owner, Class<?> activity) {}
         Intent addFlags(int flags) { return this; }
-        void putExtra(String key, String value) {}
-        void putExtra(String key, boolean value) {}
+        void putExtra(String key, String value) { extras.put(key,value); }
+        void putExtra(String key, boolean value) { extras.put(key,value); }
     }
     static final class RecognizerIntent {
-        static final String ACTION_RECOGNIZE_SPEECH = "", EXTRA_LANGUAGE = "", EXTRA_LANGUAGE_MODEL = "",
-            LANGUAGE_MODEL_FREE_FORM = "", EXTRA_PREFER_OFFLINE = "";
+        static final String ACTION_RECOGNIZE_SPEECH = "", EXTRA_LANGUAGE = "language",
+            EXTRA_LANGUAGE_MODEL = "language-model", LANGUAGE_MODEL_FREE_FORM = "",
+            EXTRA_PREFER_OFFLINE = "local", EXTRA_PARTIAL_RESULTS = "partial";
     }
     final class ClipboardManager {
         ClipData clip;
@@ -198,6 +222,130 @@ public final class ToolbarVoiceChecks {
     }
 
     // X-isolation begin
+    public static final class DevicePreview {
+        private static boolean cancelled(ToolbarVoiceChecks h, SpeechRecognizer d) {
+            return d.cancels==1&&d.destroys==1&&h.recognizer==null&&h.toolbarVoice==null
+                &&h.voiceReview==null&&h.displayedStatus.isEmpty()&&h.keyHandler.pending==null;
+        }
+        private static void scenario(int api,String name) {
+            Build.VERSION.SDK_INT=api;
+            var h=setup(false);
+            h.keyHandler.reject=name.equals("refused");
+            h.startVoice();
+            var device=SpeechRecognizer.last;
+            var events=device.listener;
+            var deadline=h.keyHandler.pending;
+            boolean ok=false;
+            try {
+                if(name.equals("refused")){
+                    ok=device.starts==0&&cancelled(h,device);
+                }else if(name.equals("request")){
+                    var extras=device.intent.extras;
+                    ok=Boolean.TRUE.equals(extras.get("partial"))&&Boolean.TRUE.equals(extras.get("local"))
+                       &&"zh-CN".equals(extras.get("language"))&&device.starts==1;
+                }else if(name.equals("opening")){
+                    ok=deadline!=null&&h.keyHandler.delay==30_000
+                        &&h.displayedStatus.contains("设备端中文")&&!h.displayedStatus.contains("聆听");
+                }else if(name.equals("no-partial")){
+                    device.result("终稿");
+                    ok="终稿".equals(h.voiceReview)&&device.destroys==1&&h.keyHandler.pending==null;
+                }else{
+                    events.onReadyForSpeech(null);
+                    if(name.equals("ready")){
+                        ok=h.displayedStatus.contains("设备端中文")&&h.displayedStatus.contains("聆听")
+                            &&h.tool.contains("取消");
+                    }else{
+                        events.onPartialResults(new Bundle("待改"));
+                        switch(name){
+                            case "partial" -> ok="待改".equals(h.displayedStatus)&&h.voiceReview==null;
+                            case "revise" -> {
+                                events.onPartialResults(new Bundle("改写"));
+                                events.onReadyForSpeech(null);
+                                ok="改写".equals(h.displayedStatus)&&h.voiceReview==null;
+                            }
+                            case "empty","null","bad-text","broken" -> {
+                                var value=new Bundle(name.equals("bad-text")?"坏"+(char)0xd800:"");
+                                value.fault=name.equals("broken");
+                                events.onPartialResults(name.equals("null")?null:value);
+                                ok=h.displayedStatus.contains("设备端中文")&&h.voiceReview==null&&h.recognizer==device;
+                            }
+                            case "end" -> {
+                                events.onEndOfSpeech();
+                                events.onReadyForSpeech(null);
+                                events.onPartialResults(new Bundle("迟到"));
+                                ok=h.displayedStatus.contains("等待结果")&&h.voiceReview==null;
+                                device.result("终稿");
+                                ok &= "终稿".equals(h.voiceReview)&&device.destroys==1&&h.keyHandler.pending==null;
+                            }
+                            case "final" -> {
+                                device.result("终稿");
+                                device.result("第二份");
+                                events.onPartialResults(new Bundle("迟到"));
+                                if(deadline!=null)deadline.run();
+                                ok="终稿".equals(h.voiceReview)&&device.destroys==1&&h.keyHandler.pending==null;
+                            }
+                            case "no-final-text" -> {
+                                events.onResults(null);
+                                ok=h.voiceReview==null&&h.recognizer==null&&h.keyHandler.pending==null
+                                    &&device.destroys==1&&h.displayedStatus.isEmpty();
+                            }
+                            case "broken-final" -> {
+                                var b=new Bundle("不可读");
+                                b.fault=true;
+                                events.onResults(b);
+                                ok=cancelled(h,device);
+                            }
+                            case "cancel","error","connection","hidden","private","timeout" -> {
+                                switch(name){
+                                    case "cancel" -> h.startVoice();
+                                    case "error" -> events.onError(7);
+                                    case "connection" -> h.active=h.b;
+                                    case "hidden" -> h.shown=false;
+                                    case "private" -> h.password=true;
+                                    case "timeout" -> {if(deadline!=null)deadline.run();}
+                                }
+                                events.onPartialResults(new Bundle("旧内容"));
+                                boolean cleared=cancelled(h,device);
+                                device.result("旧终稿");
+                                ok=cleared&&cancelled(h,device);
+                            }
+                            case "successor" -> {
+                                h.cancelVoice();
+                                h.startVoice();
+                                var next=h.recognizer;
+                                next.listener.onPartialResults(new Bundle("新内容"));
+                                events.onPartialResults(new Bundle("旧内容"));
+                                device.result("旧终稿");
+                                if(deadline!=null)deadline.run();
+                                ok=h.recognizer==next&&next.cancels==0&&h.keyHandler.pending!=null
+                                    &&"新内容".equals(h.displayedStatus)&&h.voiceReview==null;
+                            }
+                            case "reentrant" -> {
+                                var old=new Bundle("旧稿");
+                                old.beforeRead=()->{h.cancelVoice();h.startVoice();
+                                    h.recognizer.listener.onPartialResults(new Bundle("新稿"));};
+                                events.onPartialResults(old);
+                                ok="新稿".equals(h.displayedStatus)&&h.recognizer!=device&&h.voiceReview==null;
+                            }
+                            default -> throw new AssertionError(name);
+                        }
+                    }
+                }
+            } catch(RuntimeException invalid){ok=false;}
+            check(ok&&h.clipboardManager.clip==null,"device-preview "+api+"/"+name);
+            if(h.toolbarVoice!=null)h.cancelVoice();
+        }
+        public static void main(String[] args){
+            for(int api:new int[]{31,36})for(String item:new String[]{
+                "request","opening","no-partial","ready","partial","revise","empty","null",
+                "bad-text","broken","end","final","no-final-text","broken-final","cancel",
+                "error","connection","hidden","private","timeout","successor","reentrant","refused"
+            })scenario(api,item);
+            System.out.println("Device preview cases="+cases+" failed="+failures);
+            if(cases!=46||failures!=0)throw new AssertionError("device preview");
+        }
+    }
+
     public static final class XIsolation {
         private static final boolean[] BOTH = {false,true};
         private static boolean idle(ToolbarVoiceChecks h) {

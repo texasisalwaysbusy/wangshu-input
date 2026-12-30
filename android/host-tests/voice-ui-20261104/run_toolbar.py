@@ -7,9 +7,10 @@ import subprocess
 import sys
 
 isolation = sys.argv[-1:] == ["--require-x-isolation"]
-argv = sys.argv[1:-1] if isolation else sys.argv[1:]
+device = sys.argv[-1:] == ["--require-device-preview"]
+argv = sys.argv[1:-1] if isolation or device else sys.argv[1:]
 if len(argv) not in (2, 3):
-    raise SystemExit("run_toolbar.py PROJECT OUTPUT [WangshuIme.java] [--require-x-isolation]")
+    raise SystemExit("run_toolbar.py PROJECT OUTPUT [WangshuIme.java] [--require-x-isolation | --require-device-preview]")
 project, output = (Path(arg).resolve() for arg in argv[:2])
 root = project / "android/app/src/main/java/org/wangshu/ime"
 source = Path(argv[2]).resolve() if len(argv) == 3 else root / "WangshuIme.java"
@@ -36,10 +37,23 @@ methods += [sig for sig in (
 template = Path(__file__).with_name("ToolbarVoiceChecks.java.in")
 text = template.read_text(encoding="utf-8")
 if "private static final class ToolbarVoice" not in original:
-    if isolation:
-        raise SystemExit("X isolation requires split local and device entries")
+    if isolation or device:
+        raise SystemExit("Selected check requires split local and device entries")
     # Historic toolbar sources predate the separate device start method.
     text = text[:text.index("    // X-isolation begin")] + text[text.index("    // X-isolation end"):]
+# Evaluate the production visibility condition without the Android TextView.
+if "private void refreshCompositionStatus()" in original:
+    status = take(original, "private void refreshCompositionStatus()")
+    end = status.index("?voiceState:")
+    setter = "composition.setText("
+    flag = status[status.rindex(setter, 0, end)+len(setter):end]
+    if flag not in ("offlineTask!=null", "(offlineTask!=null||recognizer!=null)"):
+        raise ValueError("Unexpected voice status guard")
+else:
+    if device:
+        raise ValueError("Device preview requires a status guard")
+    flag = "offlineTask!=null"
+text = text.replace("/* DISPLAY */", flag)
 actions = root / "EditorActions.java"
 channel = root / "VoiceEditChannel.java"
 text = text.replace("/* UTF16 */", take(actions.read_text(encoding="utf-8"), "static boolean validUtf16("))
@@ -64,7 +78,7 @@ fixture.write_text(text, encoding="utf-8")
 commands = {
     "compile": [java, "-m", "jdk.compiler/com.sun.tools.javac.Main", "-proc:none", "-encoding", "UTF-8",
                 "-d", output, fixture],
-    "run": [java, "-cp", output, "org.wangshu.ime.ToolbarVoiceChecks" + ("$XIsolation" if isolation else "")],
+    "run": [java, "-cp", output, "org.wangshu.ime.ToolbarVoiceChecks" + ("$XIsolation" if isolation else "$DevicePreview" if device else "")],
 }
 steps = {}
 for label, args in commands.items():

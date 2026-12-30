@@ -2013,7 +2013,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         tool(toolbar,math?ToolbarIcon.Kind.LETTERS:ToolbarIcon.Kind.MATH,math?"字母":"符号",math?"返回字母键盘":"打开常用、英文标点和数学符号",1,math,()->{if(!finishRaw())return;math=!math;numbers=false;phrasesOpen=false;rebuild();});
         tool(toolbar,ToolbarIcon.Kind.CLIPBOARD,"剪贴板与常用语","剪贴板与常用语",1,phrasesOpen,()->{if(!finishRaw())return;editing=false;phrasesOpen=!phrasesOpen;if(phrasesOpen){personalPanel.open();captureClipboard(true);}rebuild();});
         toolbar.addView(cursorButton(),new LinearLayout.LayoutParams(0,dp(48),1));
-        voiceButton=tool(toolbar,offlineTask!=null||recognizer!=null?ToolbarIcon.Kind.STOP:ToolbarIcon.Kind.MICROPHONE,offlineTask!=null?"完成":recognizer!=null?"停止":"语音","本地语音输入；也可按住空格说话",1,offlineTask!=null||recognizer!=null,()->{if(password){toast("密码字段不启用语音");return;}startVoice();});voiceButton.setEnabled(!password);if(BuildConfig.BASIC_TYPING_PREVIEW){voiceButton.setContentDescription("语音未包含 · Basic Typing Preview");voiceButton.setTooltipText(PreviewFeatures.VOICE_UNAVAILABLE);}
+        voiceButton=tool(toolbar,offlineTask!=null||recognizer!=null?ToolbarIcon.Kind.STOP:ToolbarIcon.Kind.MICROPHONE,offlineTask!=null?"完成":recognizer!=null?"取消设备端中文听写":"语音",recognizer!=null?"取消本次听写":"本地语音输入；也可按住空格说话",1,offlineTask!=null||recognizer!=null,()->{if(password){toast("密码字段不启用语音");return;}startVoice();});voiceButton.setEnabled(!password);if(BuildConfig.BASIC_TYPING_PREVIEW){voiceButton.setContentDescription("语音未包含 · Basic Typing Preview");voiceButton.setTooltipText(PreviewFeatures.VOICE_UNAVAILABLE);}
         // Empty slot balances the three tools left of the center without adding an action.
         toolbar.addView(new Space(this),new LinearLayout.LayoutParams(0,dp(48),1));
         hideButton=tool(toolbar,ToolbarIcon.Kind.HIDE,"收起输入键盘","收起输入键盘",1,false,()->requestHideSelf(0));return toolbar;
@@ -2483,9 +2483,9 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             });
             return;
         }
-        composition.setText(offlineTask!=null?voiceState:buffer.length()>0?MixedComposition.display(buffer.toString()):editing?"光标与文本编辑 · 按住中央按钮左右移动":numbers?"数字与常用符号 · 左侧可滚动":DataFiles.ready?"本地中文 · "+(math?"数学符号":english||password?"英文直输":"拼音 / \\数学命令"):DataFiles.failure.isEmpty()?"本地词典正在加载…":"词典初始化失败 · 可切英文，请打开设置");
+        composition.setText((offlineTask!=null||recognizer!=null)?voiceState:buffer.length()>0?MixedComposition.display(buffer.toString()):editing?"光标与文本编辑 · 按住中央按钮左右移动":numbers?"数字与常用符号 · 左侧可滚动":DataFiles.ready?"本地中文 · "+(math?"数学符号":english||password?"英文直输":"拼音 / \\数学命令"):DataFiles.failure.isEmpty()?"本地词典正在加载…":"词典初始化失败 · 可切英文，请打开设置");
         composition.setContentDescription(null);
-        composition.setTextColor(getColor(buffer.length()>0||offlineTask!=null?R.color.ink:R.color.muted));
+        composition.setTextColor(getColor(buffer.length()>0||offlineTask!=null||recognizer!=null?R.color.ink:R.color.muted));
         composition.setTextSize(compact()?12:buffer.length()>0?14:12);
         composition.setMinHeight(0);
         composition.setOnClickListener(null);
@@ -5127,6 +5127,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         String status = "";
         String preview = "";
         boolean finishing;
+        Runnable deadline;
 
         ToolbarVoice(InputConnection connection,int session,VoiceResultPolicy policy){
             this.connection=connection;
@@ -5288,29 +5289,74 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 return;
             }
             recognizer=created;
+            capture.status="正在准备设备端中文听写…";
+            voiceState=capture.status;
+            voiceToolState("取消设备端中文听写",ToolbarIcon.Kind.STOP);
+            refreshCompositionStatus();
+            if(!acceptToolbarVoice(capture))return;
             created.setRecognitionListener(new RecognitionListener(){
+                private String first(Bundle bundle){
+                    ArrayList<String> values=bundle==null?null
+                            :bundle.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                    if(values==null||values.isEmpty())return "";
+                    String value=values.get(0);
+                    return value!=null&&EditorActions.validUtf16(value)?value:"";
+                }
+                private void preview(String value){
+                    if(!acceptToolbarVoice(capture)||capture.finishing)return;
+                    capture.preview=value;
+                    voiceState=value.isEmpty()?capture.status:value;
+                    refreshCompositionStatus();
+                }
                 public void onReadyForSpeech(Bundle b){
-                    if(!acceptToolbarVoice(capture))return;
-                    voiceToolState("停止",ToolbarIcon.Kind.STOP);
-                    toast(capture.policy==VoiceResultPolicy.MATH_SYMBOLS?"本地数学语音：正在聆听":"本地语音：正在聆听");
+                    if(!acceptToolbarVoice(capture)||capture.finishing)return;
+                    capture.status=capture.policy==VoiceResultPolicy.MATH_SYMBOLS
+                            ?"设备端中文 · 数学语音聆听中":"设备端中文 · 聆听中";
+                    if(capture.preview.isEmpty())preview("");
                 }
                 public void onBeginningOfSpeech(){}
                 public void onRmsChanged(float f){}
                 public void onBufferReceived(byte[] b){}
-                public void onEndOfSpeech(){}
+                public void onEndOfSpeech(){
+                    if(!acceptToolbarVoice(capture)||capture.finishing)return;
+                    capture.finishing=true;
+                    capture.preview="";
+                    voiceState="设备端中文 · 等待结果…";
+                    refreshCompositionStatus();
+                }
                 public void onError(int error){failToolbarVoice(capture,"设备端识别未完成（"+error+"），未转云");}
                 public void onResults(Bundle b){
                     if(!acceptToolbarVoice(capture))return;
-                    ArrayList<String> values=b==null?null:b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
-                    completeToolbarVoice(capture,values==null||values.isEmpty()?"":values.get(0));
+                    String value;
+                    try{value=first(b);}
+                    catch(RuntimeException unavailable){
+                        failToolbarVoice(capture,"设备端结果无法读取，本次未提交");
+                        return;
+                    }
+                    completeToolbarVoice(capture,value);
                 }
-                public void onPartialResults(Bundle b){}
+                public void onPartialResults(Bundle b){
+                    if(!acceptToolbarVoice(capture)||capture.finishing)return;
+                    String value;
+                    try{value=first(b);}
+                    catch(RuntimeException unavailable){value="";}
+                    // A partial is display-only, including when the final is empty.
+                    preview(value);
+                }
                 public void onEvent(int type,Bundle b){}
             });
             Intent request=new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
             request.putExtra(RecognizerIntent.EXTRA_LANGUAGE,"zh-CN");
             request.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
             request.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE,true);
+            request.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS,true);
+            if(!acceptToolbarVoice(capture))return;
+            // Bound a missing service callback by the same 30 s budget as local capture.
+            capture.deadline=()->failToolbarVoice(capture,"设备端中文听写超时，本次未提交");
+            if(!keyHandler.postDelayed(capture.deadline,30_000)){
+                failToolbarVoice(capture,"无法确认听写时限，本次未启动");
+                return;
+            }
             if(acceptToolbarVoice(capture))created.startListening(request);
         }catch(RuntimeException unavailable){
             failToolbarVoice(capture,"设备端语音不可用，键盘输入仍可用");
@@ -5330,6 +5376,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         catch(RuntimeException|LinkageError unavailable){failToolbarVoice(capture,"无法生成本次语音结果");return;}
         if(!acceptToolbarVoice(capture))return;
 
+        if(capture.deadline!=null)keyHandler.removeCallbacks(capture.deadline);
         long revision=voiceReviewRevision,epoch=voiceEditEpoch;
         toolbarVoice=null;
         offlineTask=null;
@@ -5372,6 +5419,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
     private void cancelVoice(){
         voiceCommitOwner = null;
         long revision=++voiceReviewRevision;
+        if(toolbarVoice!=null&&toolbarVoice.deadline!=null)keyHandler.removeCallbacks(toolbarVoice.deadline);
         toolbarVoice=null;
         HeldVoice held=heldVoice;
         OfflineVoice.Task task=offlineTask;
