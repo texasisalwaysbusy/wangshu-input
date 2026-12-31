@@ -128,7 +128,8 @@ static HRESULT inputScopeAllows(ITfContext* context,TfEditCookie cookie,ITfRange
         // GetValue's empty result also covers mixed/partial ranges. Only the
         // collapsed caret is compatible default; selected text stays ambiguous.
         LONG relation=1;HRESULT collapsed=range->CompareStart(cookie,range,TF_ANCHOR_END,&relation);VariantClear(&value);
-        return !requireExplicitScope&&SUCCEEDED(collapsed)&&relation==0?S_OK:unknown(FAILED(collapsed)?collapsed:E_FAIL);
+        return !requireExplicitScope && collapsed == S_OK && relation == 0
+            ? S_OK : unknown(FAILED(collapsed) ? collapsed : E_FAIL);
     }
     if(h!=S_OK||value.vt!=VT_UNKNOWN||!value.punkVal){VariantClear(&value);return unknown(h);}
     ITfInputScope* scope=nullptr;h=value.punkVal->QueryInterface(IID_ITfInputScope,reinterpret_cast<void**>(&scope));VariantClear(&value);
@@ -914,15 +915,14 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         if(!range||maximum>256||expected.size()>maximum||
            inputScopeAllows(context,cookie,range,false,nullptr,false,false,UnknownScope::Reject)!=S_OK)return false;
         WCHAR text[257]{};ULONG count=0;HRESULT h=range->GetText(cookie,0,text,static_cast<ULONG>(expected.size()+1),&count);
-        if(FAILED(h)||count!=expected.size()||!std::equal(expected.begin(),expected.end(),text))return false;
+        if (h != S_OK || count != expected.size() || !std::equal(expected.begin(), expected.end(), text))
+            return false;
         // Context/composition identity does not imply that this remains the user's
         // insertion point. Never overwrite it after a caret/selection or text edit.
-        TF_SELECTION selection{};ULONG fetched=0;h=context->GetSelection(cookie,TF_DEFAULT_SELECTION,1,&selection,&fetched);
-        auto release=[](ITfRange* value){if(value)value->Release();};
-        std::unique_ptr<ITfRange,decltype(release)> selected(selection.range,release);
-        if(FAILED(h)||fetched!=1||!selected)return false;
-        LONG start=1,end=1;HRESULT first=selected->CompareStart(cookie,range,TF_ANCHOR_END,&start),last=selected->CompareEnd(cookie,range,TF_ANCHOR_END,&end);
-        return SUCCEEDED(first)&&SUCCEEDED(last)&&start==0&&end==0;
+        auto selected = wangshu::voice_position::singleSelection(context, cookie);
+        LONG start = 1, end = 1;
+        return selected && selected->CompareStart(cookie, range, TF_ANCHOR_END, &start) == S_OK &&
+            start == 0 && selected->CompareEnd(cookie, range, TF_ANCHOR_END, &end) == S_OK && end == 0;
     }
     static std::string compositionInput(const std::string& input) {
         if(wangshu::symbol_panel::searching(input))return std::string(wangshu::symbol_panel::SearchPrefix);
@@ -937,20 +937,15 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         if(!composition)return false;
         auto release=[](ITfRange* value){if(value)value->Release();};
         ITfRange* raw=nullptr;HRESULT h=composition->GetRange(&raw);std::unique_ptr<ITfRange,decltype(release)> range(raw,release);
-        return SUCCEEDED(h)&&sameCompositionRange(context,cookie,range.get(),wide(compositionInput(proof.input)));
+        return h == S_OK && sameCompositionRange(context, cookie, range.get(), wide(compositionInput(proof.input)));
     }
     static bool sameSelectionBounds(TfEditCookie cookie,ITfRange* range,ITfRange* expected){
         LONG start=1,end=1;
-        return SUCCEEDED(range->CompareStart(cookie,expected,TF_ANCHOR_START,&start))&&start==0&&
-            SUCCEEDED(range->CompareEnd(cookie,expected,TF_ANCHOR_END,&end))&&end==0;
+        return range->CompareStart(cookie, expected, TF_ANCHOR_START, &start) == S_OK && start == 0 &&
+            range->CompareEnd(cookie, expected, TF_ANCHOR_END, &end) == S_OK && end == 0;
     }
     static wangshu::voice_position::Range currentSelection(ITfContext* context,TfEditCookie cookie){
-        TF_SELECTION selection{};
-        ULONG count=0;
-        HRESULT h=context->GetSelection(cookie,TF_DEFAULT_SELECTION,1,&selection,&count);
-        wangshu::voice_position::Range current(selection.range);
-        if(FAILED(h)||count!=1||selection.style.fInterimChar)current.reset();
-        return current;
+        return wangshu::voice_position::singleSelection(context, cookie);
     }
     static bool currentSelectionMatches(ITfContext* context,TfEditCookie cookie,ITfRange* expected){
         auto current=currentSelection(context,cookie);
@@ -3474,10 +3469,14 @@ public:
         if(!finish&&!composition&&!local){
             // QUERYONLY describes a proposed edit, which a host can adjust.
             // Detect the actual selection before asking for an insertion range.
-            auto selection=currentSelection(c,cookie);
-            LONG relation=0;
-            if(selection&&SUCCEEDED(selection->CompareStart(cookie,selection.get(),TF_ANCHOR_END,&relation))&&
-                    relation<0)range=selection.release();
+            auto selection = currentSelection(c, cookie);
+            LONG relation = 0;
+            // A failed comparison cannot be a reason to switch to QUERYONLY.
+            // The insertion range might omit an active or second selection.
+            if (!selection || selection->CompareStart(cookie, selection.get(), TF_ANCHOR_END,
+                                                      &relation) != S_OK || relation > 0)
+                return E_ABORT;
+            if (relation < 0) range = selection.release();
         }
         if(!sameEdit()){
             drop(range);
@@ -3489,15 +3488,17 @@ public:
             editComposition->Release();
         }else if(!range){
             ITfInsertAtSelection* insert=nullptr;
-            h=c->QueryInterface(IID_ITfInsertAtSelection,reinterpret_cast<void**>(&insert));
-            if(SUCCEEDED(h)){
-                h=sameEdit()?insert->InsertTextAtSelection(cookie,TF_IAS_QUERYONLY,L"",0,&range):E_ABORT;
-                insert->Release();
+            h = c->QueryInterface(IID_ITfInsertAtSelection, reinterpret_cast<void**>(&insert));
+            if (h != S_OK || !insert) {
+                drop(insert);
+                return FAILED(h) ? h : E_FAIL;
             }
+            h = sameEdit() ? insert->InsertTextAtSelection(cookie, TF_IAS_QUERYONLY, L"", 0, &range) : E_ABORT;
+            insert->Release();
         }
         wangshu::voice_position::Range rangeOwner(range);
         if(!sameEdit())return E_ABORT;
-        if(FAILED(h)||!range)return FAILED(h)?h:E_FAIL;
+        if (h != S_OK || !range) return FAILED(h) ? h : E_FAIL;
         // A password input scope may be exposed even when keyboard-disabled is unset.
         bool privateValue=false;
         h=inputScopeAllows(c,cookie,range,expectedVoice!=nullptr,&privateValue);
@@ -3527,10 +3528,10 @@ public:
         // Establish ownership before changing any text. A refused composition must be inert.
         if(!finish&&!composition&&!local){
             LONG relation=0;
-            h=range->CompareStart(cookie,range,TF_ANCHOR_END,&relation);
-            if(!sameEdit())return E_ABORT;
-            if(FAILED(h))return h;
-            if(relation<0){
+            h = range->CompareStart(cookie, range, TF_ANCHOR_END, &relation);
+            if (!sameEdit()) return E_ABORT;
+            if (h != S_OK || relation > 0) return FAILED(h) ? h : E_FAIL;
+            if (relation < 0) {
                 // Leave the original selected text in the document while the user
                 // edits the candidate buffer. Only an explicit confirmation writes.
                 auto pending=std::make_shared<SelectedPreedit>();
@@ -3571,11 +3572,14 @@ public:
             }
             ITfContextComposition* cc=nullptr;
             ITfComposition* owned=nullptr;
-            h=c->QueryInterface(IID_ITfContextComposition,reinterpret_cast<void**>(&cc));
-            if(SUCCEEDED(h)){
-                h=sameEdit()?cc->StartComposition(cookie,range,this,&owned):E_ABORT;
-                cc->Release();
+            h = c->QueryInterface(IID_ITfContextComposition, reinterpret_cast<void**>(&cc));
+            if (h != S_OK || !cc) {
+                drop(cc);
+                return FAILED(h) ? h : E_FAIL;
             }
+            h = sameEdit() ? cc->StartComposition(cookie, range, this, &owned) : E_ABORT;
+            cc->Release();
+            if (h != S_OK && SUCCEEDED(h)) h = E_FAIL;
             // StartComposition can call the editor before it returns the
             // owned object. Recheck the scope and the actual first caret.
             if (textAttempt && owned && SUCCEEDED(h) && sameEdit()) {
@@ -3652,14 +3656,17 @@ public:
                 const auto cloned=range->Clone(&end);
                 wangshu::voice_position::Range endpoint(end);
                 if(!sameEdit())return E_ABORT;
-                if(SUCCEEDED(cloned)&&end){
-                    const auto collapsed=end->Collapse(cookie,TF_ANCHOR_END);
-                    TF_SELECTION selection{end,{TF_AE_NONE,FALSE}};
-                    selectionPlaced=SUCCEEDED(collapsed)&&sameEdit()&&currentUppercase()&&sameEdit()&&
-                        statusAtEntry==batchStatusRevision&&SUCCEEDED(c->SetSelection(cookie,1,&selection));
-                    if(!sameEdit())return E_ABORT;
-                    // An applied key is consumed even when later caret confirmation fails.
-                    if(!selectionPlaced)try{status=L"文字已写入，编辑器未移动光标，请手动检查位置";}catch(...){}
+                if (cloned == S_OK && end) {
+                    const auto collapsed = end->Collapse(cookie, TF_ANCHOR_END);
+                    TF_SELECTION selection{end, {TF_AE_NONE, FALSE}};
+                    selectionPlaced = collapsed == S_OK && sameEdit() && currentUppercase() && sameEdit() &&
+                        statusAtEntry == batchStatusRevision && c->SetSelection(cookie, 1, &selection) == S_OK;
+                    if (!sameEdit()) return E_ABORT;
+                }
+                // Text was applied. Never retry it merely because the host
+                // did not confirm the new caret, or learn from that placement.
+                if (!selectionPlaced) {
+                    try { status = L"文字已写入，光标位置未确认，请核对"; } catch (...) {}
                 }
             }
         }
@@ -3674,7 +3681,7 @@ public:
             auto* old=std::exchange(composition,nullptr);
             auto* target=std::exchange(composingContext,nullptr);
             compositionText.clear();
-            endAccepted=SUCCEEDED(old->EndComposition(cookie));
+            endAccepted = old->EndComposition(cookie) == S_OK;
             old->Release();
             drop(target);
         }

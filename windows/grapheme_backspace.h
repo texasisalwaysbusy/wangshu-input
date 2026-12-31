@@ -21,8 +21,8 @@ inline voice_position::Range collapsedCaret(ITfContext* context,TfEditCookie coo
 inline bool sameCaret(ITfContext* context,TfEditCookie cookie,ITfRange* expected) {
     auto fresh=collapsedCaret(context,cookie);
     LONG start=1,end=1;
-    return fresh&&SUCCEEDED(fresh->CompareStart(cookie,expected,TF_ANCHOR_START,&start))&&!start&&
-        SUCCEEDED(fresh->CompareEnd(cookie,expected,TF_ANCHOR_END,&end))&&!end;
+    return fresh&&fresh->CompareStart(cookie,expected,TF_ANCHOR_START,&start) == S_OK&&!start&&
+        fresh->CompareEnd(cookie,expected,TF_ANCHOR_END,&end) == S_OK&&!end;
 }
 
 template<class Allowed>
@@ -30,11 +30,11 @@ inline bool complexNeighbor(TfEditCookie cookie,ITfRange* caret,Allowed allowed)
     voice_position::Range around;
     if (FAILED(voice_position::clone(caret,around))) return false;
     LONG left=0,right=0;
-    if (FAILED(around->ShiftStart(cookie,-2,&left,nullptr))||left>=0||left<-2||
-        FAILED(around->ShiftEnd(cookie,2,&right,nullptr))||right<0||right>2) return false;
+    if (around->ShiftStart(cookie,-2,&left,nullptr) != S_OK||left>=0||left<-2||
+        around->ShiftEnd(cookie,2,&right,nullptr) != S_OK||right<0||right>2) return false;
     WCHAR text[5]{};
     ULONG read=0;
-    if (!voice_position::rangeAllowed(allowed, around.get())||FAILED(around->GetText(cookie,0,text,5,&read))||read!=static_cast<ULONG>(right-left)) return false;
+    if (!voice_position::rangeAllowed(allowed, around.get())||around->GetText(cookie,0,text,5,&read) != S_OK||read!=static_cast<ULONG>(right-left)) return false;
     return std::any_of(text,text+read,[](wchar_t unit){
         if (unit<128) return unit==L'\r'||unit==L'\n';
         if (unit>=0xd800&&unit<=0xdfff) return true;
@@ -122,11 +122,11 @@ inline bool matchesDocument(ITfContext* context, TfEditCookie cookie,
     ITfRange *a=nullptr,*b=nullptr;
     const HRESULT first=context->GetStart(cookie,&a);
     voice_position::Range full(a);
-    if (FAILED(first)||!full) return false;
+    if (first != S_OK||!full) return false;
     const HRESULT last=context->GetEnd(cookie,&b);
     voice_position::Range end(b);
     std::wstring observed;
-    return SUCCEEDED(last)&&end&&SUCCEEDED(full->ShiftEndToRange(cookie,end.get(),TF_ANCHOR_END))&&
+    return last == S_OK&&end&&full->ShiftEndToRange(cookie,end.get(),TF_ANCHOR_END) == S_OK&&
         SUCCEEDED(voice_position::readChecked(cookie,full.get(),observed,false,allowed))&&observed==expected;
 }
 
@@ -139,14 +139,14 @@ inline bool confirmTarget(ITfContext* context, TfEditCookie cookie, ITfRange* ca
     ITfRange *a=nullptr,*b=nullptr;
     const HRESULT hr=context->GetStart(cookie,&a);
     voice_position::Range full(a), prefix;
-    if (FAILED(hr)||!full||FAILED(voice_position::clone(full.get(),prefix))||
-        FAILED(prefix->ShiftEndToRange(cookie,caret,TF_ANCHOR_START))) return false;
+    if (hr != S_OK||!full||FAILED(voice_position::clone(full.get(),prefix))||
+        prefix->ShiftEndToRange(cookie,caret,TF_ANCHOR_START) != S_OK) return false;
     std::wstring text;
     if (FAILED(voice_position::readChecked(cookie,prefix.get(),text,false,allowed))||
         text.size()!=expected.caret||expected.text.compare(0,text.size(),text)!=0) return false;
     const HRESULT endResult=context->GetEnd(cookie,&b);
     voice_position::Range end(b);
-    return SUCCEEDED(endResult)&&end&&SUCCEEDED(full->ShiftEndToRange(cookie,end.get(),TF_ANCHOR_END))&&
+    return endResult == S_OK&&end&&full->ShiftEndToRange(cookie,end.get(),TF_ANCHOR_END) == S_OK&&
         SUCCEEDED(voice_position::readChecked(cookie,full.get(),text,false,allowed))&&
         text==expected.text&&allowed()&&sameCaret(context,cookie,caret);
 }
@@ -167,8 +167,8 @@ inline bool matchesBoundary(TfEditCookie cookie, ITfRange* range, const Plan& pl
     const auto left=-static_cast<LONG>(plan.begin-begin);
     const auto right=static_cast<LONG>(std::min<size_t>(2,text.size()-caret));
     LONG movedLeft=0,movedRight=0;
-    if (FAILED(boundary->ShiftStart(cookie,left,&movedLeft,nullptr)) || movedLeft!=left ||
-        FAILED(boundary->ShiftEnd(cookie,2,&movedRight,nullptr)) || movedRight!=right) return false;
+    if (boundary->ShiftStart(cookie,left,&movedLeft,nullptr) != S_OK || movedLeft!=left ||
+        boundary->ShiftEnd(cookie,2,&movedRight,nullptr) != S_OK || movedRight!=right) return false;
     std::wstring observed;
     return SUCCEEDED(voice_position::readChecked(cookie,boundary.get(),observed,true,allowed)) &&
         observed.size()==caret-begin+right && text.compare(begin,observed.size(),observed)==0;
@@ -181,12 +181,12 @@ inline voice_position::Range deletionRange(TfEditCookie cookie,ITfRange* caret,c
     const auto length=plan.before.caret-plan.begin;
     const auto shift=-static_cast<LONG>(length);
     LONG moved=0;
-    if (FAILED(range->ShiftStart(cookie,shift,&moved,nullptr))||moved!=shift) return {};
+    if (range->ShiftStart(cookie,shift,&moved,nullptr) != S_OK||moved!=shift) return {};
     std::wstring contents;
     if (FAILED(voice_position::readChecked(cookie,range.get(),contents,false,allowed))||
         plan.before.text.compare(plan.begin,length,contents)!=0) return {};
     LONG end=1;
-    if (FAILED(range->CompareEnd(cookie,caret,TF_ANCHOR_END,&end))||end) return {};
+    if (range->CompareEnd(cookie,caret,TF_ANCHOR_END,&end) != S_OK||end) return {};
     return range;
 }
 

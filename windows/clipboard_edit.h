@@ -80,8 +80,8 @@ inline voice_position::Range editRangeChecked(ITfRange* caret,TfEditCookie cooki
     if (edit.begin>edit.end||edit.end>before.caret||FAILED(voice_position::clone(caret,range))) return {};
     const auto left=-static_cast<LONG>(before.caret-edit.begin),right=-static_cast<LONG>(before.caret-edit.end);
     LONG moved=0;
-    if ((left&&(FAILED(range->ShiftStart(cookie,left,&moved,nullptr))||moved!=left))||
-        (right&&(FAILED(range->ShiftEnd(cookie,right,&moved,nullptr))||moved!=right))) return {};
+    if ((left&&(range->ShiftStart(cookie,left,&moved,nullptr) != S_OK||moved!=left))||
+        (right&&(range->ShiftEnd(cookie,right,&moved,nullptr) != S_OK||moved!=right))) return {};
     std::wstring text;
     if (FAILED(voice_position::readChecked(cookie,range.get(),text,false,allowed))||
         before.text.compare(edit.begin,edit.end-edit.begin,text)!=0) return {};
@@ -99,21 +99,21 @@ inline voice_position::Range expectedCaretChecked(ITfContext* context,TfEditCook
     ITfRange* raw=nullptr;
     auto result=context->GetStart(cookie,&raw);
     voice_position::Range caret(raw);
-    if (FAILED(result)||!caret) return {};
+    if (result != S_OK||!caret) return {};
     raw=nullptr;
     result=context->GetEnd(cookie,&raw);
     voice_position::Range end(raw),full;
     std::wstring text;
-    if (FAILED(result)||!end||FAILED(voice_position::clone(caret.get(),full))||
-        FAILED(full->ShiftEndToRange(cookie,end.get(),TF_ANCHOR_END))||
+    if (result != S_OK||!end||FAILED(voice_position::clone(caret.get(),full))||
+        full->ShiftEndToRange(cookie,end.get(),TF_ANCHOR_END) != S_OK||
         FAILED(voice_position::readChecked(cookie,full.get(),text,false,allowed))||text!=expected.text) return {};
     LONG moved=0;
-    if (expected.caret&&(FAILED(caret->ShiftEnd(cookie,static_cast<LONG>(expected.caret),&moved,nullptr))||
+    if (expected.caret&&(caret->ShiftEnd(cookie,static_cast<LONG>(expected.caret),&moved,nullptr) != S_OK||
                          moved!=static_cast<LONG>(expected.caret))) return {};
     std::wstring prefix;
     if (FAILED(voice_position::readChecked(cookie,caret.get(),prefix,false,allowed))||
         expected.text.compare(0,expected.caret,prefix)!=0||
-        FAILED(caret->Collapse(cookie,TF_ANCHOR_END))) return {};
+        caret->Collapse(cookie,TF_ANCHOR_END) != S_OK) return {};
     return caret;
 }
 

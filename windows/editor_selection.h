@@ -23,13 +23,7 @@ struct Snapshot {
 };
 
 inline voice_position::Range selection(ITfContext* context, TfEditCookie cookie, TF_SELECTIONSTYLE& style) {
-    TF_SELECTION selected{};
-    ULONG count = 0;
-    const auto result = context->GetSelection(cookie, TF_DEFAULT_SELECTION, 1, &selected, &count);
-    voice_position::Range range(selected.range);
-    if (FAILED(result) || count != 1 || selected.style.fInterimChar) return {};
-    style = selected.style;
-    return range;
+    return voice_position::singleSelection(context, cookie, &style);
 }
 
 inline bool sameSelection(ITfContext* context, TfEditCookie cookie, ITfRange* expected, Position position) {
@@ -37,8 +31,8 @@ inline bool sameSelection(ITfContext* context, TfEditCookie cookie, ITfRange* ex
     auto current = selection(context, cookie, style);
     LONG left = 1, right = 1;
     return current && (position.start == position.end || style.ase == position.active) &&
-        SUCCEEDED(current->CompareStart(cookie, expected, TF_ANCHOR_START, &left)) && !left &&
-        SUCCEEDED(current->CompareEnd(cookie, expected, TF_ANCHOR_END, &right)) && !right;
+        current->CompareStart(cookie, expected, TF_ANCHOR_START, &left) == S_OK && !left &&
+        current->CompareEnd(cookie, expected, TF_ANCHOR_END, &right) == S_OK && !right;
 }
 
 template<class Allowed>
@@ -49,10 +43,10 @@ inline std::optional<Snapshot> capture(ITfContext* context, TfEditCookie cookie,
     ITfRange* raw = nullptr;
     const auto startResult = context->GetStart(cookie, &raw);
     voice_position::Range start(raw), full;
-    if (FAILED(startResult) || !start || FAILED(voice_position::clone(start.get(), full))) return {};
+    if (startResult != S_OK || !start || FAILED(voice_position::clone(start.get(), full))) return {};
     LONG before = 0;
-    if (FAILED(selected->CompareStart(cookie, start.get(), TF_ANCHOR_START, &before)) || before < 0 ||
-        FAILED(start->ShiftEndToRange(cookie, selected.get(), TF_ANCHOR_START))) return {};
+    if (selected->CompareStart(cookie, start.get(), TF_ANCHOR_START, &before) != S_OK || before < 0 ||
+        start->ShiftEndToRange(cookie, selected.get(), TF_ANCHOR_START) != S_OK) return {};
     Snapshot value;
     std::wstring prefix, highlighted;
     if (FAILED(voice_position::readChecked(cookie, start.get(), prefix, false, allowed)) ||
@@ -64,9 +58,9 @@ inline std::optional<Snapshot> capture(ITfContext* context, TfEditCookie cookie,
     const auto endResult = context->GetEnd(cookie, &raw);
     voice_position::Range end(raw);
     LONG after = 0;
-    if (FAILED(endResult) || !end ||
-        FAILED(selected->CompareEnd(cookie, end.get(), TF_ANCHOR_END, &after)) || after > 0 ||
-        FAILED(full->ShiftEndToRange(cookie, end.get(), TF_ANCHOR_END)) ||
+    if (endResult != S_OK || !end ||
+        selected->CompareEnd(cookie, end.get(), TF_ANCHOR_END, &after) != S_OK || after > 0 ||
+        full->ShiftEndToRange(cookie, end.get(), TF_ANCHOR_END) != S_OK ||
         FAILED(voice_position::readChecked(cookie, full.get(), value.text, false, allowed))) return {};
     const size_t right = prefix.size() + highlighted.size();
     if (right > value.text.size() || value.text.compare(0, prefix.size(), prefix) != 0 ||
@@ -81,11 +75,11 @@ inline voice_position::Range makeRange(ITfContext* context, TfEditCookie cookie,
     ITfRange* raw = nullptr;
     const auto result = context->GetStart(cookie, &raw);
     voice_position::Range range(raw);
-    if (FAILED(result) || !range) return {};
+    if (result != S_OK || !range) return {};
     const auto start = static_cast<LONG>(position.start), end = static_cast<LONG>(position.end);
     LONG moved = 0;
-    if (end && (FAILED(range->ShiftEnd(cookie, end, &moved, nullptr)) || moved != end)) return {};
-    if (start && (FAILED(range->ShiftStart(cookie, start, &moved, nullptr)) || moved != start)) return {};
+    if (end && (range->ShiftEnd(cookie, end, &moved, nullptr) != S_OK || moved != end)) return {};
+    if (start && (range->ShiftStart(cookie, start, &moved, nullptr) != S_OK || moved != start)) return {};
     return range;
 }
 
