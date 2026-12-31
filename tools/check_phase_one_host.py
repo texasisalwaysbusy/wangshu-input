@@ -76,6 +76,8 @@ def main():
             ('chromium-position-draft', 'chromium-editor-20261104', '--require-position',
              '--require-editable-draft', '--require-opaque-delete'),
             ('chromium-delete-signals', 'chromium-editor-20261104', '--require-delete-signals'),
+            ('chromium-slide-receipts', 'chromium-editor-20261104', '--require-slide-receipts'),
+            ('chromium-bulk-recovery', 'chromium-editor-20261104', '--require-bulk-recovery'),
             ('chromium-mixed-digits', 'chromium-editor-20261104', '--require-mixed-digits'),
             ('batch-cleanup', 'batch-cleanup-20261101'),
             ('voice-capture-lifecycle', 'voice-safety-20261104', '--require-capture-lifecycle'),
