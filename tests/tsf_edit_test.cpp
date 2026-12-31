@@ -419,6 +419,13 @@ public:
     bool supportsUI=false,allowOwnUI=false,failUIBegin=false;int begins=0,updates=0,ends=0;ITfUIElement* element=nullptr;ITfDocumentMgr* document=nullptr;
     std::function<void()> onBegin;
     ~Manager(){drop(element);drop(document);}
+    // Positive edit fixtures model an actual front document. GetFocus
+    // still fails until a field is explicitly attached.
+    void attachField(Context* field) {
+        if (document || field->documentManager) throw std::logic_error("field already attached");
+        document = new DocumentManager(field);
+        field->documentManager = document;
+    }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** out)override{if(id==IID_ITfUIElementMgr&&supportsUI){if(!out)return E_POINTER;*out=static_cast<ITfUIElementMgr*>(this);AddRef();return S_OK;}return ManagerStub::QueryInterface(id,out);}
     ULONG STDMETHODCALLTYPE AddRef()override{return ManagerStub::AddRef();}ULONG STDMETHODCALLTYPE Release()override{return ManagerStub::Release();}
     HRESULT STDMETHODCALLTYPE GetFocus(ITfDocumentMgr** out)override{if(!out)return E_POINTER;*out=document;if(document)document->AddRef();return document?S_OK:E_FAIL;}
@@ -618,6 +625,7 @@ int main(int argc,char** argv){try{
     context->clipped=TRUE;service->edit(context,7,L"位置",false);check(TextServiceTestAccess::noCaret(service),"clipped text geometry is not reused as a visible candidate anchor");context->clipped=FALSE;context->layout={};service->edit(context,7,L"位置",false);check(TextServiceTestAccess::noCaret(service),"zero rectangle from minimized or invisible document is rejected");context->layout={100,200,140,225};context->layoutResult=TS_E_NOLAYOUT;service->edit(context,7,L"位置",false);check(TextServiceTestAccess::noCaret(service),"missing TSF layout retains ordinary platform caret fallback");service->edit(context,7,L"",true);
     service->Deactivate();service->Release();context->Release();check(objectCount==0,"composition and service references released");
     moduleHandle=GetModuleHandleW(nullptr);service=new TextService;auto manager=new Manager;context=new Context;
+    manager->attachField(context);
     check(SUCCEEDED(service->Activate(manager,17)),"TSF activation registers sinks and loads full shared data");
     BOOL eat=FALSE;bool digitsStayWithHost=true;auto beforeDigits=context->doc.value;
     for(WPARAM key:{'2','3','2','0','9','1'}){scriptedTestKeyDown(service,context,key,&eat);digitsStayWithHost&=!eat;scriptedKeyDown(service,context,key,&eat);digitsStayWithHost&=!eat;}
@@ -637,12 +645,12 @@ int main(int argc,char** argv){try{
     TextServiceTestAccess::stageVoice(service,context,"待取消语音");scriptedTestKeyDown(service,context,VK_LEFT,&eat);check(!eat&&!TextServiceTestAccess::hasVoice(service),"unhandled navigation cancels pending speech before caret movement while remaining with host");
     scriptedTestKeyDown(service,context,VK_LEFT,&eat);check(!eat,"unhandled navigation key remains with host application");
     service->Deactivate();service->Release();context->Release();manager->Release();check(objectCount==0,"activated sinks and edit sessions release all server objects");
-    service=new TextService;manager=new Manager;context=new Context;ITfTextInputProcessorEx* extended=nullptr;
+    service=new TextService;manager=new Manager;context=new Context;manager->attachField(context);ITfTextInputProcessorEx* extended=nullptr;
     check(SUCCEEDED(service->QueryInterface(IID_ITfTextInputProcessorEx,reinterpret_cast<void**>(&extended))),"Windows extended TSF activation interface available");
     check(SUCCEEDED(extended->ActivateEx(manager,18,TF_TMAE_SECUREMODE|TF_TMAE_COMLESS)),"extended secure/COM-less activation delegates normal sink ownership");
     check(TextServiceTestAccess::restrictedVoice(service,context),"restricted Windows activation cannot launch microphone or ASR child");
     extended->Release();service->Deactivate();service->Release();context->Release();manager->Release();check(objectCount==0,"extended activation retains no COM references after deactivation");
-    service=new TextService;manager=new Manager;context=new Context;check(SUCCEEDED(service->Activate(manager,19)),"async edit fixture activates production service");context->deferred=true;
+    service=new TextService;manager=new Manager;context=new Context;manager->attachField(context);check(SUCCEEDED(service->Activate(manager,19)),"async edit fixture activates production service");context->deferred=true;
     for(WPARAM k:{'N','I'})scriptedKeyDown(service,context,k,&eat);auto composed=context->doc.value;
     check(TextServiceTestAccess::click(service,context,"你")&&context->doc.value==composed&&TextServiceTestAccess::pendingText(service)=="ni","TF_S_ASYNC retains composition until actual callback rather than treating queueing as success");
     context->doc.denyText=true;auto deferred=context->flush();check(deferred.size()==1&&FAILED(deferred[0])&&context->doc.value==composed&&TextServiceTestAccess::pendingText(service)=="ni","later editor refusal preserves pending candidate and original composition");context->doc.denyText=false;
@@ -650,7 +658,10 @@ int main(int argc,char** argv){try{
     for(WPARAM k:{'N','I'})scriptedKeyDown(service,context,k,&eat);TextServiceTestAccess::click(service,context,"你");scriptedKeyDown(service,context,'H',&eat);composed=context->doc.value;deferred=context->flush();check(deferred[0]==E_ABORT&&context->doc.value==composed&&TextServiceTestAccess::pendingText(service)=="nih","new typing invalidates an old queued candidate without deleting newly typed letters");scriptedKeyDown(service,context,VK_ESCAPE,&eat);
     auto beforeDeferredVoice=context->doc.value;TextServiceTestAccess::stageVoice(service,context,"旧语音");TextServiceTestAccess::click(service,context,"旧语音");service->OnSetFocus(FALSE);deferred=context->flush();check(deferred[0]==E_ABORT&&context->doc.value==beforeDeferredVoice,"focus loss prevents queued speech insertion into an obsolete target");
     for(WPARAM k:{'N','I'})scriptedKeyDown(service,context,k,&eat);TextServiceTestAccess::click(service,context,"你");composed=context->doc.value;service->Deactivate();deferred=context->flush();check(deferred[0]==E_ABORT&&context->doc.value==composed,"deactivation cancels outstanding async callbacks before any document mutation");service->Release();context->Release();manager->Release();check(objectCount==0,"queued edit sessions release all service and context references");
-    auto first=new TextService;auto second=new TextService;auto firstManager=new Manager;auto secondManager=new Manager;auto firstContext=new Context;auto secondContext=new Context;ULONGLONG firstStart=GetTickCount64();
+    auto first=new TextService;auto second=new TextService;auto firstManager=new Manager;auto secondManager=new Manager;auto firstContext=new Context;auto secondContext=new Context;
+    firstManager->attachField(firstContext);
+    secondManager->attachField(secondContext);
+    ULONGLONG firstStart=GetTickCount64();
     check(SUCCEEDED(first->Activate(firstManager,20)),"first independent service loads shared immutable word data");ULONGLONG firstTime=GetTickCount64()-firstStart,secondStart=GetTickCount64();check(SUCCEEDED(second->Activate(secondManager,21))&&TextServiceTestAccess::sameBuiltInDictionary(first,second),"second service reuses the same read-only built-in dictionary");ULONGLONG secondTime=GetTickCount64()-secondStart;
     for(WPARAM k:{'N','I'})scriptedKeyDown(first,firstContext,k,&eat);for(WPARAM k:{'H','A','O'})scriptedKeyDown(second,secondContext,k,&eat);check(firstContext->doc.value==L"beforeniafter"&&secondContext->doc.value==L"beforehaoafter","shared lexicon does not share composition buffers across editor contexts");scriptedKeyDown(first,firstContext,VK_SPACE,&eat);check(firstContext->doc.value==L"before你after"&&secondContext->doc.value==L"beforehaoafter","committing one editor leaves another editor's active composition intact");
     first->Deactivate();first->Release();firstContext->Release();firstManager->Release();scriptedKeyDown(second,secondContext,VK_SPACE,&eat);check(secondContext->doc.value==L"before好after","deactivating one service leaves the remaining shared dictionary valid");second->Deactivate();second->Release();secondContext->Release();secondManager->Release();check(objectCount==0,"both isolated services release COM ownership after shared-word reuse");std::cout<<"METRIC in-process cloud Wine dictionary first/reuse activation ms="<<firstTime<<"/"<<secondTime<<"; not real Windows performance"<<std::endl;
@@ -674,7 +685,7 @@ int main(int argc,char** argv){try{
     for(WPARAM k:{'N','I'})scriptedKeyDown(service,context,k,&eat);manager->element->QueryInterface(IID_ITfCandidateListUIElementBehavior,reinterpret_cast<void**>(&candidateUI));service->OnSetFocus(FALSE);check(!manager->element&&candidateUI->Finalize()==E_UNEXPECTED,"focus loss ends host candidate UI and invalidates stale callbacks");candidateUI->Release();
     service->Deactivate();service->Release();context->Release();manager->Release();check(objectCount==0,"host-retained candidate objects release all service and editor ownership");
 
-    service=new TextService;manager=new Manager;context=new Context;check(SUCCEEDED(service->Activate(manager,23)),"editor rejection fixture activates production keyboard");
+    service=new TextService;manager=new Manager;context=new Context;manager->attachField(context);check(SUCCEEDED(service->Activate(manager,23)),"editor rejection fixture activates production keyboard");
     for(WPARAM k:{'N','I'})scriptedKeyDown(service,context,k,&eat);auto refusedComposition=context->doc.value;context->doc.denyText=true;scriptedKeyDown(service,context,VK_BACK,&eat);check(eat&&TextServiceTestAccess::pendingText(service)=="ni"&&context->doc.value==refusedComposition,"failed backspace preserves IME buffer and owned composition instead of forwarding a second edit");
     scriptedKeyDown(service,context,VK_SPACE,&eat,true);check(TextServiceTestAccess::chineseMode(service)&&TextServiceTestAccess::pendingText(service)=="ni","failed mode-switch commit keeps Chinese mode and recoverable composition");
     context->doc.denyText=false;scriptedKeyDown(service,context,VK_BACK,&eat);check(TextServiceTestAccess::pendingText(service)=="n"&&context->doc.value==L"beforenafter","retry backspace edits the same original composition exactly once");

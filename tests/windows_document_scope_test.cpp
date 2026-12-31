@@ -406,6 +406,12 @@ bool insertionTarget(const std::string& route, const std::string& selection, con
         if (change == "composeFocus") host->beforeCompositionReturn = switchTop;
         host->beforeInsertionQuery = [&] {
             if (change == "focus") switchTop();
+            if (change == "noFocus") {
+                host->documentManager = nullptr;
+                f.manager->document->Release();
+                f.manager->document = nullptr;
+                injected = true;
+            }
             if (change == "moved") { doc.cursor = 0; doc.selectionEnd = -1; injected = true; }
             if (change == "expanded") { doc.selectionEnd = doc.cursor == 6 ? 8 : 7; injected = true; }
             if (change == "second") { host->extraRange = true; injected = true; }
@@ -446,7 +452,8 @@ bool insertionTarget(const std::string& route, const std::string& selection, con
             (selection == "caret" ? L"after" : L"r");
     const bool needsHook = change == "moved" || change == "expanded" || change == "second" ||
             change == "scopeMove" || change == "CompareStart" || change == "CompareEnd" ||
-            change == "QueryInsertion" || change == "focus" || change == "composeFocus";
+            change == "QueryInsertion" || change == "focus" ||
+            change == "noFocus" || change == "composeFocus";
     const bool valid = accepted && doc.value == expected && doc.cursor == 7 &&
             doc.textAttempts == (draft && selection == "caret" ? 2 : 1);
     // A claimed key must not fall through to the application. A failed
@@ -469,7 +476,7 @@ int insertionTargets() {
             for (std::string change : {"valid", "additional", "interim", "partial", "empty",
                                        "refuse", "collapse", "redirect", "moved", "expanded",
                                        "second", "scopeMove", "QueryInsertion", "CompareStart", "CompareEnd",
-                                       "focus", "composeFocus"}) {
+                                       "focus", "noFocus", "composeFocus"}) {
                 if (change == "composeFocus" && std::string(route) != "pinyin") continue;
                 if (initialDraft && change != "valid" && change != "collapse") continue;
                 if (change == "collapse" && selection == "caret") continue;
@@ -479,7 +486,7 @@ int insertionTargets() {
         }
     }
     std::cout << "INSERT_TARGETS cases=" << count << " failed=" << failed << " objects=" << objectCount << '\n';
-    return count != 114 || failed || objectCount ? 1 : 0;
+    return count != 121 || failed || objectCount ? 1 : 0;
 }
 
 // An application can move its selection inside a successful SetText.
