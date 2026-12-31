@@ -5,6 +5,7 @@ import android.os.Looper;
 import android.view.KeyEvent;
 import android.view.inputmethod.*;
 import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
 
 /** Bounded ephemeral navigation. Each action is bound to one connection/session; no retries. */
 final class EditorActions {
@@ -17,6 +18,7 @@ final class EditorActions {
     interface FieldGuard extends BooleanSupplier {
         boolean matches(EditorInfo observed);
         default boolean passwordField() { return false; }
+        default boolean noLearning() { return false; }
         default int deleteKey(boolean forward) { return 0; }
         default LocalWrite captureWrite() { return null; }
         default BooleanSupplier unchanged() { return () -> true; }
@@ -539,18 +541,48 @@ final class EditorActions {
         final String message;
         DeleteFailure(String message){this.message=message;}
     }
+    // A no-learning editor still needs equality checks for an explicit
+    // backspace. Keep only a comparison value until release or cancellation.
+    // snapshot() rejects malformed UTF-16 before either string reaches here.
+    private static byte[] deleteTag(String value) {
+        try {
+            java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] bytes = value.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            try {
+                return digest.digest(bytes);
+            } finally {
+                java.util.Arrays.fill(bytes, (byte) 0);
+            }
+        } catch (java.security.NoSuchAlgorithmException unavailable) {
+            return null;
+        }
+    }
+
+    private static Predicate<String> matchText(String value, boolean noLearning) {
+        if (!noLearning) return value::equals;
+        byte[] tag = deleteTag(value);
+        return candidate -> {
+            if (tag == null) return false;
+            byte[] actual = deleteTag(candidate);
+            return actual != null && java.security.MessageDigest.isEqual(tag, actual);
+        };
+    }
+
     static final class Deletion {
         final boolean accepted,changed,newline;
         final DeleteFailure failure;
         final String textAfter;
+        final Predicate<String> matchesAfter;
         final int caretAfter;
         final long noticeBeforeEdit;
         final BooleanSupplier completion;
 
-        Deletion(String textAfter, int caretAfter, boolean newline, long notice, BooleanSupplier receipt) {
+        Deletion(String textAfter, int caretAfter, boolean newline, long notice, BooleanSupplier receipt,
+                 boolean noLearning) {
             noticeBeforeEdit = notice;
             completion = receipt;
-            this.textAfter = textAfter;
+            matchesAfter = textAfter == null ? null : matchText(textAfter, noLearning);
+            this.textAfter = noLearning ? null : textAfter;
             this.caretAfter = caretAfter;
             this.newline = newline;
             accepted = true;
@@ -564,15 +596,17 @@ final class EditorActions {
             accepted = changed = newline = false;
             this.failure = failure;
             textAfter = null;
+            matchesAfter = null;
             caretAfter = -1;
         }
     }
     // One touch can outlive the selection that it was meant to edit. Keep
-    // both endpoints in order, including reversed selections. No snapshot
-    // is taken on down in a private field or over pending IME composition.
+    // both endpoints in order, including reversed selections. Opaque fields
+    // and pending composition must not be read on down.
     static final class Press {
         private final Owner owner;
-        private final ExtractedText before;
+        private final Predicate<String> before;
+        private final int start, end;
 
         private final long noticed;
 
@@ -586,7 +620,11 @@ final class EditorActions {
             this.local = local;
             this.noticed = noticed;
             this.owner = owner;
-            this.before = before;
+            start = before == null ? -1 : before.selectionStart;
+            end = before == null ? -1 : before.selectionEnd;
+            FieldGuard guard = policy(owner.field);
+            this.before = before == null ? null
+                    : matchText(before.text.toString(), guard != null && guard.noLearning());
         }
 
         // Carry the preedit's original host range across the last pending
@@ -649,9 +687,8 @@ final class EditorActions {
         if (selectionRevision != original.selection &&
                 (selectionRevision - original.selection > matchingSelectionCount ||
                  notifiedStart != value.selectionStart || notifiedEnd != value.selectionEnd)) return false;
-        ExtractedText before = press.before;
-        return before == null || (before.selectionStart == value.selectionStart
-                && before.selectionEnd == value.selectionEnd && before.text.equals(value.text));
+        return press.before == null || (press.start == value.selectionStart
+                && press.end == value.selectionEnd && press.before.test(value.text.toString()));
     }
 
     // A full extraction can lag a silent move during finishComposingText.
@@ -736,10 +773,11 @@ final class EditorActions {
 
     Deletion deleteDetails(boolean forward, String previousText, int previousCaret,
                            Press press, BooleanSupplier active) {
-        return deleteDetails(forward, previousText, previousCaret, press, active, null);
+        return deleteDetails(forward, previousText == null ? null : previousText::equals,
+                previousCaret, press, active, null);
     }
 
-    Deletion deleteDetails(boolean forward, String previousText, int previousCaret,
+    Deletion deleteDetails(boolean forward, Predicate<String> previousText, int previousCaret,
                            Press press, BooleanSupplier active, BooleanSupplier previous) {
         long noticed = deletionNotice;
         Owner owner=begin();if(owner==null)return new Deletion(DeleteFailure.OWNER);
@@ -757,7 +795,7 @@ final class EditorActions {
                     return new Deletion(DeleteFailure.CHANGED);
                 }
                 clearSelection();
-                return sendKey(owner, code, 0) ? new Deletion(null, -1, false, -1, () -> false)
+                return sendKey(owner, code, 0) ? new Deletion(null, -1, false, -1, () -> false, false)
                         : new Deletion(DeleteFailure.WRITE);
             }
             LocalWrite local = press == null ? localWrite(owner.field) : press.local;
@@ -770,14 +808,14 @@ final class EditorActions {
             if (!active.getAsBoolean() || !matchesPress(press, owner, value)
                     || !unchangedForDeletion(noticed, value.selectionStart, value.selectionEnd)
                     || (previousCaret >= 0 && (start != previousCaret || end != previousCaret))
-                    || (previousText != null && !previousText.equals(text))) {
+                    || (previousText != null && !previousText.test(text))) {
                 return new Deletion(DeleteFailure.CHANGED);
             }
             if (press != null && press.before != null) owner = owner.atSelection(selectionRevision);
             GraphemeMap boundary = new GraphemeMap(text);
             if(!boundary.isBoundary(start)||!boundary.isBoundary(end))return new Deletion(DeleteFailure.GRAPHEME);
             int next=start!=end?end:forward?boundary.following(end):boundary.preceding(start);
-            if(next==GraphemeMap.DONE)return current(owner)?new Deletion(null, -1, false, -1, () -> false):new Deletion(DeleteFailure.OWNER);
+            if(next==GraphemeMap.DONE)return current(owner)?new Deletion(null, -1, false, -1, () -> false, false):new Deletion(DeleteFailure.OWNER);
             if(!current(owner))return new Deletion(DeleteFailure.OWNER);
             // Composing markers need not survive cross-process styled-text copies.
             // Acknowledge ending composition, then require unchanged text/selection;
@@ -860,7 +898,8 @@ final class EditorActions {
                 return new Deletion(DeleteFailure.READBACK);
             }
             String removed=text.substring(from,to);
-            return new Deletion(expected, from, removed.indexOf('\n') >= 0 || removed.indexOf('\r') >= 0, beforeEdit, receipt);
+            return new Deletion(expected, from, removed.indexOf('\n') >= 0 || removed.indexOf('\r') >= 0,
+                    beforeEdit, receipt, guard != null && guard.noLearning());
         }catch(RuntimeException uncertain){return new Deletion(DeleteFailure.WRITE);}finally{busy=false;}
     }
     static boolean hasComposition(CharSequence value) {

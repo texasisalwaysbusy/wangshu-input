@@ -1655,6 +1655,9 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         boolean secret = password || passwordType(field.type);
         return new EditorActions.FieldGuard() {
             @Override public boolean passwordField() { return secret; }
+            @Override public boolean noLearning() {
+                return (field.options & EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0;
+            }
             @Override public int deleteKey(boolean forward) {
                 return forward ? KeyEvent.KEYCODE_FORWARD_DEL : KeyEvent.KEYCODE_DEL;
             }
@@ -1704,7 +1707,11 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 if (pending.isEmpty() && !cursorWatch.readyAfterPrefix()) return null;
                 EntryField initial = preeditField;
                 long position = emojiSelectionRevision;
-                boolean readDocument = pending.isEmpty() && !privateInput();
+                // No-learning fields permit a short-lived equality check for this
+                // gesture. Never inspect passwords, unidentified fields or preedit.
+                EditorInfo info = pending.isEmpty() ? getCurrentInputEditorInfo() : null;
+                if (pending.isEmpty() && info == null) return null;
+                boolean readDocument = pending.isEmpty() && !password && !passwordType(info.inputType);
                 if (!pending.isEmpty() && initial != null && !initial.matches(getCurrentInputEditorInfo())) {
                     return null;
                 }
@@ -3733,21 +3740,25 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             return new BackspaceGesture.DeleteResult(false, false);
         }
         EditorActions.Deletion result = editorActions.deleteDetails(false,
-                last == null ? null : last.textAfter, last == null ? -1 : last.caretAfter, press, active,
+                last == null ? null : last.matchesAfter, last == null ? -1 : last.caretAfter, press, active,
                 last == null || last.caretAfter < 0 ? null : last.completion);
         if(!result.accepted)toast(result.failure.message+"。请核对原文");
         if(selected&&editing)rebuild();else if(hadUndo)refresh();
-        String text = null;
-        if (result.changed && backspaceGesture != null
-                && backspaceGesture.phase() == BackspaceGesture.Phase.REPEATING) {
+        if (result.changed && gesture != null && gesture == backspaceGesture
+                && token == gesture.currentToken() && gesture.phase() == BackspaceGesture.Phase.REPEATING) {
             try {
-                if (!privateInput()) text = result.textAfter;
+                if (result.textAfter != null && privateInput()) {
+                    return new BackspaceGesture.DeleteResult(false, false);
+                }
             } catch (RuntimeException unavailable) {
-                // Never retain text for an unidentified field.
+                return new BackspaceGesture.DeleteResult(false, false);
             }
+            // A no-learning result exposes a check only. No plaintext is
+            // available to the prefix preview, undo or any subsequent gesture.
+            return new BackspaceGesture.DeleteResult(true, result.newline, result.textAfter, result.caretAfter,
+                    result.noticeBeforeEdit, result.completion, result.matchesAfter);
         }
-        return new BackspaceGesture.DeleteResult(result.changed, result.newline, text, result.caretAfter,
-                result.noticeBeforeEdit, result.completion);
+        return new BackspaceGesture.DeleteResult(result.changed, result.newline);
     }
     private void enter(){enter(false);}
     private void enter(boolean forceNewline){

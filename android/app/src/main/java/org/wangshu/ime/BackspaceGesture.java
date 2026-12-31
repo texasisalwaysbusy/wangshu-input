@@ -20,6 +20,7 @@ public final class BackspaceGesture {
     public static final class DeleteResult {
         public final boolean deleted,newline;
         final String textAfter;
+        final java.util.function.Predicate<String> matchesAfter;
         final int caretAfter;
         final long noticeBeforeEdit;
         final BooleanSupplier completion;
@@ -39,15 +40,22 @@ public final class BackspaceGesture {
 
         DeleteResult(boolean changed, boolean line, String text, int caret, long notice,
                      BooleanSupplier completion) {
-            this(changed, line, text, caret, notice, completion, null);
+            this(changed, line, text, caret, notice, completion, text == null ? null : text::equals);
+        }
+
+        DeleteResult(boolean changed, boolean line, String text, int caret, long notice,
+                     BooleanSupplier completion, java.util.function.Predicate<String> check) {
+            this(changed, line, text, caret, notice, completion, check, null);
         }
 
         static DeleteResult pending(Supplier<DeleteResult> next) {
-            return new DeleteResult(true, false, null, -1, -1, () -> true, next);
+            return new DeleteResult(true, false, null, -1, -1, () -> true, null, next);
         }
 
         private DeleteResult(boolean changed, boolean line, String text, int caret,
-                             long notice, BooleanSupplier completion, Supplier<DeleteResult> next) {
+                             long notice, BooleanSupplier completion, java.util.function.Predicate<String> check,
+                             Supplier<DeleteResult> next) {
+            matchesAfter = check;
             this.completion = completion;
             noticeBeforeEdit = notice;
             continuePending = next;

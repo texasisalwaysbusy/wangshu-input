@@ -4942,6 +4942,9 @@ public final class ChromeChecks {
                 && e.text.equals("abcdeZ") && e.start == 5 && e.end == 5
                 && e.deletes == 1 && e.pointDeletes == 1 && e.commits == 0
                 && e.h.privateInput() == noLearn && !e.h.password;
+        BackspaceGesture.DeleteResult held = g.lastRepeat();
+        safe &= held != null && held.matchesAfter != null && held.matchesAfter.test("abcdeZ")
+                && !held.matchesAfter.test("VWXYZZ") && ((held.textAfter == null) == noLearn);
         boolean slide = event.startsWith("slide");
         if (slide) {
             g.move(token, 0, 10, 0);
