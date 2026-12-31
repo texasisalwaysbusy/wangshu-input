@@ -6957,4 +6957,102 @@ public final class ChromeChecks {
   if(opaqueCases!=14)throw new AssertionError("opaque editor cases: "+opaqueCases);
   System.out.println("TOTAL "+checks+" checks; failures="+failures+"; Android and Chrome NOT_RUN");if(failures>0)System.exit(1);
  }
+
+ // Replay ordinarySlide without reopening the editor after cancelling "xy".
+ // Only the range receipts change. Keep its original historical check intact.
+ public static final class SlideReceipts {
+    static final class Field extends PositionFallbackChecks.DraftEditor {
+        final boolean plainOnly;
+        int styled,plain,windows;
+        Field(String mode){
+            plainOnly=mode.equals("plain");
+            selectedReceipt=plainOnly||mode.equals("styled");
+            hideSelectedWindow=plainOnly||mode.equals("missing");
+        }
+        @Override public CharSequence getSelectedText(int flags){
+            CharSequence value=super.getSelectedText(flags);
+            if(start==end)return value;
+            if(flags==0)plain++;
+            else{
+                styled++;
+                if(plainOnly)return null;
+            }
+            return value;
+        }
+        @Override public SurroundingText getSurroundingText(int left,int right,int flags){
+            SurroundingText value=super.getSurroundingText(left,right,flags);
+            if(start!=end&&value!=null)windows++;
+            return value;
+        }
+    }
+    static boolean touch(VoiceHoldTouchSurface surface,int action,long time,int y){
+        return surface.dispatchTouchEvent(new android.view.MotionEvent(action,3,100,time,50,y));
+    }
+    static void run(int api,String mode){
+        Field a=new Field(mode);
+        WangshuIme h=new WangshuIme(a);
+        PositionFallbackChecks.open(h);
+        int session=h.inputSession;
+        h.english=true;
+        h.type("xy");
+        boolean ok=h.heldKey().equals("xy")&&a.intact();
+        a.readable=true;
+        h.cancelHeld();
+        ok &= h.heldKey().isEmpty()&&h.keyHandler.pending.isEmpty()&&a.intact();
+
+        VoiceHoldTouchSurface surface=new VoiceHoldTouchSurface(new android.content.Context());
+        android.view.View erase=new android.view.View();
+        surface.backspaceController(h.backspaceGesture);
+        surface.backspaceKey(erase);
+        ok &= touch(surface,android.view.MotionEvent.ACTION_DOWN,100,80)
+                &&erase.pressed&&surface.intercepted&&h.keyHandler.pending.size()==1;
+        h.keyHandler.tick(); // first ordinary backspace; the next timer must not fire
+        ok &= h.backspaceGesture.phase()==BackspaceGesture.Phase.REPEATING
+                &&a.deletes==1&&a.text.equals("abcdeZ")&&a.start==5&&a.end==5;
+        ok &= touch(surface,android.view.MotionEvent.ACTION_MOVE,650,4)&&h.hintVisible
+                &&h.backspaceGesture.phase()==BackspaceGesture.Phase.BULK_PREVIEW
+                &&h.keyHandler.pending.isEmpty()&&a.text.equals("abcdeZ")&&a.deletes==1
+                &&a.positions==0&&a.commits==0&&!h.beforeCaret.hasUndo();
+
+        ok &= touch(surface,android.view.MotionEvent.ACTION_UP,800,4)
+                &&!erase.pressed&&!surface.intercepted&&!h.hintVisible
+                &&h.backspaceGesture.phase()==BackspaceGesture.Phase.IDLE;
+        boolean window=api>=31&&(mode.equals("ordinary")||mode.equals("styled"));
+        boolean applied=window||mode.equals("styled")||mode.equals("plain");
+        BeforeCaretEditor.UndoTicket ticket=h.beforeCaret.undoTicket();
+        int released=a.commits,releasePositions=a.positions;
+        String releaseCaret=a.start+"/"+a.end;
+        ok &= (a.windows>0)==window&&a.styled==1&&a.plain==(window||mode.equals("styled")?0:1)
+                &&a.batches==1&&a.ends==1&&releasePositions==(applied?1:2)
+                &&released==(applied?1:0)&&(ticket!=null)==applied;
+        if(applied){
+            ok &= a.text.equals("Z")&&a.start==0&&a.end==0;
+            if(ticket!=null){
+                h.pressBulkUndo(ticket);
+                ok &= !h.beforeCaret.hasUndo()&&a.commits==2&&a.text.equals("abcdeZ");
+                int attempts=a.mutations();
+                h.pressBulkUndo(ticket);
+                ok &= a.mutations()==attempts;
+            }
+        }
+        ok &= h.inputSession==session&&h.connection==a&&!h.beforeCaret.hasUndo()
+                &&a.text.equals("abcdeZ")&&a.start==5&&a.end==5&&a.deletes==1
+                &&a.commits==(applied?2:0)&&a.batches==a.ends&&a.batches==(applied?2:1);
+        check(ok,"slide-receipts "+api+"/"+mode+" sameSession="+(h.inputSession==session)
+                +" windows="+a.windows+" styled="+a.styled+" plain="+a.plain
+                +" releaseCaret="+releaseCaret+" selections="+releasePositions
+                +" releaseWrites="+released+" ticket="+(ticket!=null)+" finalWrites="+a.commits
+                +" deletes="+a.deletes+" selection="+a.start+"/"+a.end);
+    }
+    public static void main(String[] args){
+        if(args.length!=0)throw new IllegalArgumentException("expected no arguments");
+        for(int api:new int[]{26,36}){
+            android.os.Build.VERSION.SDK_INT=api;
+            for(String mode:new String[]{"ordinary","styled","plain"})run(api,mode);
+            if(api>=31)run(api,"missing"); // API 26 ordinary already lacks the window
+        }
+        System.out.println("SLIDE RECEIPTS "+checks+" checks; failures="+failures+"; Android and Chrome NOT_RUN");
+        if(checks!=7||failures!=0)throw new AssertionError("slide receipts");
+    }
+ }
 }
