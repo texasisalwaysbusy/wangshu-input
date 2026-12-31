@@ -12,6 +12,7 @@ groups={
     'key-delete': ('keyDelete',48,'KeyDelete'),
     'panel-keys': ('panelKeys',60,'PanelKeys'),
     'drag-keys': ('dragKeys',32,'DragKeys'),
+    'drag-touch': ('dragTouch',24,'DragTouch'),
     'bulk-recovery': ('bulk',60,'BulkRecovery'),
     'prefix-follow': ('prefix',44,'PrefixFollow'),
     'prefix-rebind': ('rebind',56,'PrefixRebind'),

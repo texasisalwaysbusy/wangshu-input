@@ -7342,4 +7342,104 @@ public final class ChromeChecks {
         if(checks!=32||failures!=0)throw new AssertionError("drag keys");
     }
  }
+
+ // The platform double normally has one pointer. A two-pointer transition
+ // reports the added finger at index 1 and the original lift at index 0.
+ public static final class DragTouch {
+    static final int DOWN=DragKeys.DOWN,MOVE=DragKeys.MOVE,UP=DragKeys.UP,CANCEL=DragKeys.CANCEL;
+    static final int JOIN=android.view.MotionEvent.ACTION_POINTER_DOWN;
+    static final int LIFT=android.view.MotionEvent.ACTION_POINTER_UP;
+    static boolean send(WangshuIme.DragButton b,int action,int id,long down,long time,int x){
+        return b.touch.onTouch(b,new android.view.MotionEvent(action,id,down,time,x,20));
+    }
+    static boolean pair(WangshuIme.DragButton b,int action,long down,long time){
+        return b.touch.onTouch(b,new android.view.MotionEvent(action,7,down,time,50,20){
+            @Override public int getActionIndex(){return getActionMasked()==JOIN?1:0;}
+            @Override public int getPointerId(int index){
+                if(index==0)return 7;
+                if(index==1)return 9;
+                throw new AssertionError("bad pointer index");
+            }
+            @Override public int findPointerIndex(int value){return value==7?0:value==9?1:-1;}
+        });
+    }
+    static void run(int api,String event){
+        PanelKeys.Field a=new PanelKeys.Field();
+        a.start=a.end=3;
+        WangshuIme h=new WangshuIme(a);
+        h.testInfo.initialSelStart=h.testInfo.initialSelEnd=3;
+        PositionFallbackChecks.open(h);
+        WangshuIme.DragButton b=h.captureCursor();
+        a.extractions=a.related=0;
+        boolean ok=send(b,DOWN,7,100,100,50)&&b.pressed&&h.keyHandler.pending.size()==1;
+        Runnable timer=h.keyHandler.pending.isEmpty()?null:h.keyHandler.pending.get(0);
+        int moves=0;
+        switch(event){
+            case "normal","duplicateDown","lateMove","lateUp","latePointer" -> {
+                switch(event){
+                    case "duplicateDown" -> ok &= send(b,DOWN,7,100,100,50);
+                    case "lateMove" -> ok &= send(b,MOVE,7,10,650,82);
+                    case "lateUp" -> ok &= send(b,UP,7,10,150,50);
+                    case "latePointer" -> ok &= pair(b,JOIN,10,150);
+                }
+                ok &= b.pressed&&h.keyHandler.pending.size()==1&&h.keyHandler.pending.get(0)==timer
+                        &&a.actions()==0&&b.clicks==0;
+                h.keyHandler.tick();
+                ok &= send(b,MOVE,7,100,700,66)&&send(b,UP,7,100,800,66);
+                moves=1;
+            }
+            case "early","held","afterStep","lift","lost" -> {
+                if(!event.equals("early"))h.keyHandler.tick();
+                if(event.equals("afterStep")){
+                    ok &= send(b,MOVE,7,100,650,66)&&a.positions==1&&a.start==4&&a.end==4;
+                    moves=1;
+                }
+                if(event.equals("lost"))ok &= send(b,MOVE,9,100,700,82);
+                else{
+                    if(!event.equals("lift")){
+                        ok &= pair(b,JOIN,100,event.equals("early")?150:700);
+                        ok &= !b.pressed&&h.keyHandler.pending.isEmpty();
+                    }
+                    ok &= pair(b,LIFT,100,event.equals("early")?180:720);
+                }
+                ok &= !b.pressed&&h.keyHandler.pending.isEmpty();
+                if(timer!=null)timer.run();
+                ok &= send(b,MOVE,9,100,850,82)&&send(b,UP,9,100,900,82);
+            }
+            case "wrongUp" -> ok &= send(b,UP,9,100,150,50);
+            case "replay" -> {
+                ok &= send(b,CANCEL,7,100,160,50)&&!b.pressed;
+                ok &= send(b,DOWN,7,100,100,50)&&!b.pressed&&h.keyHandler.pending.isEmpty();
+                ok &= send(b,MOVE,7,100,750,66)&&send(b,UP,7,100,850,66);
+            }
+            default -> throw new AssertionError(event);
+        }
+        int prior=a.positions;
+        boolean ended=!b.pressed&&h.keyHandler.pending.isEmpty()&&b.clicks==0&&!h.editing;
+        ok &= ended&&a.actions()==moves&&prior==moves&&a.start==3+moves&&a.end==a.start
+                &&(moves!=0||a.extractions+a.related==0)&&h.noActiveDragKey();
+        // A fresh contact on this same control must still move exactly once.
+        // Re-deliver the previous timeout while the new one is pending.
+        boolean fresh=send(b,DOWN,13,1200,1200,50)&&b.pressed&&h.keyHandler.pending.size()==1;
+        if(timer!=null)timer.run();
+        fresh &= send(b,MOVE,13,1200,1250,34)&&a.positions==prior;
+        h.keyHandler.tick();
+        fresh &= send(b,MOVE,13,1200,1800,34)&&send(b,UP,13,1200,1900,34);
+        fresh &= a.positions==prior+1&&a.actions()==moves+1&&a.start==2+moves&&a.end==a.start
+                &&!b.pressed&&h.keyHandler.pending.isEmpty()&&h.noActiveDragKey();
+        check(ok&&fresh&&a.text.equals("abcdefZ")&&a.finishes==0&&a.pointDeletes==0&&b.clicks==0&&!h.editing,
+                "drag-touch "+api+"/"+event+" ended="+ended+" oldMoves="+prior+" fresh="+fresh
+                +" moves="+a.positions+" clicks="+b.clicks+" selection="+a.start+"/"+a.end);
+    }
+    public static void main(String[] args){
+        if(args.length!=0)throw new IllegalArgumentException("expected no arguments");
+        for(int api:new int[]{26,36}){
+            android.os.Build.VERSION.SDK_INT=api;
+            for(String event:new String[]{"normal","duplicateDown","lateMove","lateUp","latePointer",
+                    "early","held","afterStep","lift","lost","wrongUp","replay"})run(api,event);
+        }
+        System.out.println("DRAG TOUCH "+checks+" checks; failures="+failures+"; synthetic events only");
+        if(checks!=24||failures!=0)throw new AssertionError("drag touch");
+    }
+ }
 }
