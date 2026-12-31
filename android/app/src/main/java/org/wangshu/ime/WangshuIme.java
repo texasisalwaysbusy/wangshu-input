@@ -2065,23 +2065,34 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             float origin, last;
             boolean held, moved, tracking;
             Runnable arm;
-            long gestureDownTime;
+            long gestureDownTime, lastDownTime = Long.MIN_VALUE;
+            int pointer = -1;
 
             private void release() {
                 tracking = false;
+                pointer = -1;
                 if (arm != null) keyHandler.removeCallbacks(arm);
                 arm = null;
                 b.setPressed(false);
             }
 
             public boolean onTouch(View v, MotionEvent e) {
+                int action = e.getActionMasked();
+                // Match the contact clock in VoiceHoldTouchSurface. Old events
+                // cannot restart a released drag or end a newer one.
+                if (action == MotionEvent.ACTION_DOWN) {
+                    if (e.getDownTime() <= lastDownTime) return true;
+                    lastDownTime = e.getDownTime();
+                } else if (!tracking || e.getDownTime() != lastDownTime) {
+                    return true;
+                }
                 if (!target.current()) {
                     release();
                     return true;
                 }
-                int action = e.getActionMasked();
                 if (action == MotionEvent.ACTION_DOWN) {
                     release();
+                    pointer = e.getPointerId(0);
                     origin = last = e.getX();
                     held = moved = false;
                     tracking = true;
@@ -2098,7 +2109,14 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                     keyHandler.postDelayed(arm, android.view.ViewConfiguration.getLongPressTimeout());
                     return true;
                 }
-                if (!tracking) return true;
+                // getX() reads index zero. Never transfer the hold to a
+                // second finger or a replacement pointer.
+                if (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_POINTER_UP
+                        || (action == MotionEvent.ACTION_MOVE && e.findPointerIndex(pointer) != 0)
+                        || (action == MotionEvent.ACTION_UP && e.getPointerId(e.getActionIndex()) != pointer)) {
+                    release();
+                    return true;
+                }
                 long elapsed = e.getEventTime() - gestureDownTime;
                 int timeout = android.view.ViewConfiguration.getLongPressTimeout();
                 if (action == MotionEvent.ACTION_MOVE) {
