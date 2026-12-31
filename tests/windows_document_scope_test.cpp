@@ -374,6 +374,177 @@ int draftReplies() {
     return count != 34 || failed || objectCount ? 1 : 0;
 }
 
+// Exercise a proposed insertion which disagrees with the field at entry.
+// A direct punctuation commit and a first pinyin key share the same host,
+// but only a pre-existing selection may open a local replacement draft.
+bool insertionTarget(const std::string& route, const std::string& selection, const std::string& change) {
+    using Access = TextServiceTestAccess;
+    ScopeFixture f;
+    auto* host = f.host;
+    auto& doc = host->doc;
+    if (selection == "forward") doc.selectionEnd = 10;
+    if (selection == "backward") { doc.cursor = 10; doc.selectionEnd = 6; }
+    const bool draft = route == "pinyin";
+    const auto original = doc.value;
+    const bool okInput = change == "valid" || (draft && change == "collapse");
+    bool entered = false, injected = false;
+    auto switchTop = [&] {
+        auto* other = new Context;
+        static_cast<DocumentManager*>(f.manager->document)->setTop(other);
+        other->Release();
+        injected = true;
+    };
+    host->beforeWriteSession = [&] {
+        entered = true;
+        if (change == "additional") host->extraRange = true;
+        if (change == "interim") host->selectionStyle.fInterimChar = TRUE;
+        if (change == "partial") host->partialEnumeration = true;
+        if (change == "refuse") host->refuseEnumeration = true;
+        if (change == "empty") host->emptyEnumeration = true;
+        if (change == "collapse") host->queryCollapsed = true;
+        if (change == "redirect") host->proposedInsertionCaret = 0;
+        if (change == "composeFocus") host->beforeCompositionReturn = switchTop;
+        host->beforeInsertionQuery = [&] {
+            if (change == "focus") switchTop();
+            if (change == "moved") { doc.cursor = 0; doc.selectionEnd = -1; injected = true; }
+            if (change == "expanded") { doc.selectionEnd = doc.cursor == 6 ? 8 : 7; injected = true; }
+            if (change == "second") { host->extraRange = true; injected = true; }
+        };
+        host->scopeForRange = [&](LONG, LONG, InputScope&) -> HRESULT {
+            if (change == "scopeMove" && !injected) {
+                doc.cursor = 1;
+                doc.selectionEnd = -1;
+                injected = true;
+            }
+            return S_OK;
+        };
+    };
+    doc.rangeReply = [&](const char* operation) -> HRESULT {
+        if (entered && change == operation && !injected) {
+            injected = true;
+            return S_FALSE;
+        }
+        return S_OK;
+    };
+    bool accepted = route == "direct" ? Access::commitNow(f.service, host, "，") :
+                    f.key(draft ? 'N' : VK_OEM_COMMA);
+    const bool staged = !Access::pendingText(f.service).empty();
+    if (draft && staged) {
+        // A nonempty selection can be staged despite a host that collapses
+        // QUERYONLY, but explicit confirmation must wait for a matching range.
+        if (change == "collapse") {
+            if (!f.key(VK_RETURN) || doc.textAttempts || doc.selectionAttempts ||
+                    doc.value != original || Access::pendingText(f.service) != "n") return false;
+            host->queryCollapsed = false;
+        }
+        f.key(VK_RETURN);
+    }
+    host->beforeInsertionQuery = {};
+    host->scopeForRange = {};
+    doc.rangeReply = {};
+    const auto expected = std::wstring(L"before") + (draft ? L"n" : L"，") +
+            (selection == "caret" ? L"after" : L"r");
+    const bool needsHook = change == "moved" || change == "expanded" || change == "second" ||
+            change == "scopeMove" || change == "CompareStart" || change == "CompareEnd" ||
+            change == "QueryInsertion" || change == "focus" || change == "composeFocus";
+    const bool valid = accepted && doc.value == expected && doc.cursor == 7 &&
+            doc.textAttempts == (draft && selection == "caret" ? 2 : 1);
+    // A claimed key must not fall through to the application. A failed
+    // direct API call, in contrast, must not claim a successful insertion.
+    const bool refused = (route == "direct" ? !accepted : accepted) && !staged &&
+            doc.value == original && doc.textAttempts == 0 && doc.selectionAttempts == 0;
+    const bool ok = entered && (!needsHook || injected) && (okInput ? valid : refused);
+    std::cout << "INSERT route=" << route << " selection=" << selection << " change=" << change
+              << " entered=" << entered << " injected=" << injected << " accepted=" << accepted
+              << " staged=" << staged << " writes=" << doc.textAttempts
+              << " positions=" << doc.selectionAttempts << " ok=" << ok << '\n';
+    return ok;
+}
+
+int insertionTargets() {
+    int count = 0, failed = 0;
+    for (const char* route : {"direct", "comma", "pinyin"}) {
+        for (std::string selection : {"caret", "forward", "backward"}) {
+            const bool initialDraft = std::string(route) == "pinyin" && selection != "caret";
+            for (std::string change : {"valid", "additional", "interim", "partial", "empty",
+                                       "refuse", "collapse", "redirect", "moved", "expanded",
+                                       "second", "scopeMove", "QueryInsertion", "CompareStart", "CompareEnd",
+                                       "focus", "composeFocus"}) {
+                if (change == "composeFocus" && std::string(route) != "pinyin") continue;
+                if (initialDraft && change != "valid" && change != "collapse") continue;
+                if (change == "collapse" && selection == "caret") continue;
+                ++count;
+                if (!insertionTarget(route, selection, change)) ++failed;
+            }
+        }
+    }
+    std::cout << "INSERT_TARGETS cases=" << count << " failed=" << failed << " objects=" << objectCount << '\n';
+    return count != 114 || failed || objectCount ? 1 : 0;
+}
+
+// An application can move its selection inside a successful SetText.
+// Do not dispatch another edit or move this selection back to our endpoint.
+bool placementAfterWrite(const std::string& route, const std::string& change) {
+    using Access = TextServiceTestAccess;
+    ScopeFixture f;
+    auto* host = f.host;
+    auto& doc = host->doc;
+    const bool comma = route == "comma" || route == "replace";
+    const bool selected = route == "selected" || route == "replace";
+    if (selected) doc.selectionEnd = 10;
+    if ((route == "second" || route == "finish" || route == "selected") && !f.key('N'))
+        throw std::runtime_error("placement setup");
+    const auto attempts = doc.textAttempts;
+    const auto moves = doc.selectionAttempts;
+    const bool normal = change == "prior" || change == "end";
+    const LONG end = route == "second" ? 8 : 7;
+    auto start = doc.cursor, stop = doc.selectionEnd;
+    bool applied = false;
+    doc.afterWrite = [&] {
+        applied = true;
+        if (change == "end") { doc.cursor = end; doc.selectionEnd = -1; }
+        if (change == "move") { doc.cursor = 1; doc.selectionEnd = -1; }
+        if (change == "range") { doc.cursor = 0; doc.selectionEnd = 2; }
+        if (change == "additional") host->extraRange = true;
+        if (change == "interim") host->selectionStyle.fInterimChar = TRUE;
+        if (change == "partial") host->partialEnumeration = true;
+        if (change == "password") host->scope = IS_PASSWORD;
+        if (change == "focus") {
+            auto* other = new Context;
+            static_cast<DocumentManager*>(f.manager->document)->setTop(other);
+            other->Release();
+        }
+        start = doc.cursor;
+        stop = doc.selectionEnd;
+    };
+    const bool consumed = f.key(comma ? VK_OEM_COMMA :
+            (route == "first" ? 'N' : route == "second" ? 'I' : VK_RETURN));
+    const auto expected = std::wstring(L"before") + (comma ? L"，" : route == "second" ? L"ni" : L"n") +
+            (selected ? L"r" : L"after");
+    const bool kept = doc.selectionAttempts == moves && start == doc.cursor && stop == doc.selectionEnd;
+    const bool placed = doc.cursor == end && doc.selectionEnd < 0 && doc.selectionAttempts - moves <= 1;
+    const bool safe = applied && consumed && doc.value == expected && doc.textAttempts == attempts + 1 &&
+                      (normal ? placed : kept);
+    std::cout << "PLACEMENT route=" << route << " change=" << change << " applied=" << applied
+              << " consumed=" << consumed << " writes=" << doc.textAttempts - attempts
+              << " positions=" << doc.selectionAttempts - moves << " kept=" << kept
+              << " pending=" << Access::pendingText(f.service).size() << " ok=" << safe << '\n';
+    return safe;
+}
+
+int placementChecks() {
+    int count = 0, failed = 0;
+    for (const char* route : {"comma", "replace", "first", "second", "finish", "selected"}) {
+        for (const char* change : {"prior", "end", "move", "range", "additional", "interim",
+                                   "partial", "password", "focus"}) {
+            ++count;
+            if (!placementAfterWrite(route, change)) ++failed;
+        }
+    }
+    std::cout << "PLACEMENT cases=" << count << " failed=" << failed << " objects=" << objectCount << '\n';
+    return count != 54 || failed || objectCount ? 1 : 0;
+}
+
 int preeditChecks() {
     int count = 0, failed = 0;
     for (std::string policy : {"ordinary", "private", "missing", "legacy",
@@ -399,6 +570,8 @@ int preeditChecks() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "placement") return placementChecks();
+    if (argc == 2 && std::string(argv[1]) == "insertion-targets") return insertionTargets();
     if (argc == 2 && std::string(argv[1]) == "range-replies") return rangeChecks();
     if (argc == 2 && std::string(argv[1]) == "draft-replies") return draftReplies();
     if (argc == 2 && std::string(argv[1]) == "preedit") return preeditChecks();
