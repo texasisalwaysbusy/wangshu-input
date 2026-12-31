@@ -10,17 +10,20 @@ import android.text.InputType;
 
 /** Tests the registered OS IME and its real InputConnection, no direct commit to the editor. */
 public final class ImeInstrumentation extends Instrumentation {
-    private String suite="core";
+    private String suite;
     private boolean diagnosticSyntheticOnly;private ImeTestDiagnostics diagnostics;
     private int count=0;private final StringBuilder log=new StringBuilder();
     private void check(boolean ok,String label){if(!ok){if(diagnostics!=null)diagnostics.record("assertion-failed "+label);throw new AssertionError(label);}count++;log.append("PASS ").append(label).append('\n');android.util.Log.i("WangshuImeTest","PASS "+label);}
     private boolean replayRequested;
+    private String expectedMain, expectedTest;
     private String replayProfile, replayFlow, replayInput;
 
     @Override public void onCreate(Bundle args) {
         super.onCreate(args);
         if (args!=null) {
-            suite=args.getString("suite","core");
+            suite = args.getString("suite");
+            expectedMain = args.getString("mainApkSha256");
+            expectedTest = args.getString("testApkSha256");
             diagnosticSyntheticOnly="synthetic-only".equals(args.getString("diagnostics"));
             // Never fall through to core (which can launch an editor) on
             // malformed or incomplete requests carrying replay arguments.
@@ -63,7 +66,34 @@ public final class ImeInstrumentation extends Instrumentation {
     private String text(EditText editor){final String[] result={""};runOnMainSync(()->result[0]=editor.getText().toString());return result[0];}
     private void settle(){waitForIdleSync();SystemClock.sleep(400);}
     private void awaitEditor(Activity activity,EditText editor)throws Exception{diagnostics.awaitReady(activity,editor);}
+    private void finishBlocked(String reason) {
+        Bundle blocked = new Bundle();
+        blocked.putString("status", "BLOCKED");
+        blocked.putString("functional", "NOT_RUN");
+        blocked.putString("result", reason);
+        finish(Activity.RESULT_CANCELED, blocked);
+    }
+
     @Override public void onStart(){
+        if (suite == null || suite.isEmpty()) {
+            finishBlocked("An explicit test suite is required");
+            return;
+        }
+        Bundle identity = InstalledApkIdentity.check(this, expectedMain, expectedTest);
+        if (!"MATCH".equals(identity.getString("identity"))) {
+            identity.putString("status", "BLOCKED");
+            identity.putString("functional", "NOT_RUN");
+            finish(Activity.RESULT_CANCELED, identity);
+            return;
+        }
+        if ("apk-identity".equals(suite) && !replayRequested) {
+            identity.putString("status", "PASS");
+            identity.putString("functional", "NOT_RUN");
+            finish(Activity.RESULT_OK, identity);
+            return;
+        }
+        // Publish identity separately. No functional result has been earned.
+        sendStatus(1, identity);
         // Historical suites can open an editor, query the ordinary IME or exercise
         // a live capture. The lab only accepts one explicitly bound asset replay.
         if (BuildConfig.DEV_XASR || replayRequested) {
@@ -77,7 +107,10 @@ public final class ImeInstrumentation extends Instrumentation {
             return;
         }
         if(suite.equals("landscape-viewport")){result.putString("result",LandscapeViewportChecks.run(this));finish(Activity.RESULT_OK,result);return;}
-        if(BuildConfig.BASIC_TYPING_PREVIEW&&!suite.equals("core")&&!suite.equals("candidates"))throw new UnsupportedOperationException("Basic Typing Preview supports only core/candidates here; voice and other suites NOT RUN");
+        if (BuildConfig.BASIC_TYPING_PREVIEW && !suite.equals("core") && !suite.equals("candidates")) {
+            finishBlocked("Typing preview does not support this suite");
+            return;
+        }
         if(suite.equals("core")||suite.equals("candidates"))diagnostics=new ImeTestDiagnostics(this,suite,diagnosticSyntheticOnly);
         if(suite.equals("toolbarui")){result.putString("result",ToolbarUiChecks.run(this));finish(Activity.RESULT_OK,result);return;}
         if(suite.equals("learningui")){result.putString("result",LearningUiChecks.run(this));finish(Activity.RESULT_OK,result);return;}
@@ -109,6 +142,10 @@ public final class ImeInstrumentation extends Instrumentation {
         if(suite.equals("voice")){result.putString("result",VoiceChecks.run(this));finish(Activity.RESULT_OK,result);return;}
         if(suite.equals("voice-readonly")){result.putString("result",VoiceChecks.run(this,false));finish(Activity.RESULT_OK,result);return;}
         if(suite.equals("voice-english-readonly")){result.putString("result",EnglishVoiceChecks.run(this));finish(Activity.RESULT_OK,result);return;}
+        if (!"core".equals(suite)) {
+            finishBlocked("Unknown test suite");
+            return;
+        }
         check(DataFiles.initialize(getTargetContext())>100000,"full shared Chinese dictionary loaded on Android");
         check(NativeBridge.lookup("nihao",0)[0].equals("你好"),"JNI candidate matches portable engine");
         check(NativeBridge.lookup("\\X",0)[0].equals("𝕏"),"JNI preserves non-BMP UTF16 mathematical character");
