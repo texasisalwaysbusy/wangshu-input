@@ -4718,7 +4718,7 @@ public final class ChromeChecks {
     static final int DEL=android.view.KeyEvent.KEYCODE_DEL,FORWARD=android.view.KeyEvent.KEYCODE_FORWARD_DEL;
     static final class Probe extends ReceiptEditor {
         final ReceiptEditor other=new ReceiptEditor();
-        int snapshots,windows,sides,styled,plain,down,up,code=-1;
+        int snapshots,windows,sides,styled,plain,selectedCalls,down,up,code=-1;
         int stale;
         ExtractedText old;
         String mode="";
@@ -4730,7 +4730,7 @@ public final class ChromeChecks {
             h.testInfo.inputType=type;
             h.testInfo.imeOptions=options;
             PositionFallbackChecks.open(h);
-            snapshots=windows=sides=styled=plain=0;
+            snapshots=windows=sides=styled=plain=selectedCalls=0;
         }
         int reads(){return snapshots+windows+sides+styled+plain;}
         int writes(){return commits+deletes+pointDeletes+compositions+positions+down+up;}
@@ -4758,6 +4758,7 @@ public final class ChromeChecks {
             return super.getTextAfterCursor(count,flags);
         }
         @Override public CharSequence getSelectedText(int flags){
+            selectedCalls++;
             if(start!=end){if(flags==0)plain++;else styled++;}
             CharSequence result=super.getSelectedText(flags);
             if(start==end||mode.isEmpty())return result;
@@ -4878,6 +4879,106 @@ public final class ChromeChecks {
         e.report("endpoint/"+event+"/"+(reverse?"reverse":"forward"),safe);
     }
 
+    // A no-learning field remains editable. Only the original document and
+    // ordered range may be used when a tap or its first timer finally fires.
+    // These mutations deliberately do not send an onUpdateSelection callback.
+    static void firstPress(boolean noLearn, boolean hold, String event) {
+        Probe e = new Probe();
+        e.window = true;
+        if (event.equals("range") || event.equals("flip")) {
+            e.start = 1;
+            e.end = 3;
+        }
+        e.open(1, noLearn ? EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING : 0);
+        boolean pending = event.equals("pending");
+        if (pending) e.h.buffer.append("ni");
+        BackspaceGesture g = e.h.backspaceGesture;
+        long token = g.down(0, 10, 100);
+        boolean safe = token >= 0 && g.phase() == BackspaceGesture.Phase.ARMED
+                && e.writes() == 0 && e.finishes == 0 && !e.h.password
+                && e.h.privateInput() == noLearn;
+        if (pending) safe &= e.reads() == 0 && e.selectedCalls == 0;
+        switch (event) {
+            case "move" -> e.start = e.end = 3;
+            case "expand" -> { e.start = 1; e.end = 3; }
+            case "flip" -> { e.start = 3; e.end = 1; }
+            case "rewrite" -> e.text = "UVWXYZZ";
+            case "owner" -> e.h.connection = e.other;
+        }
+        String before = e.text;
+        int start = e.start, end = e.end;
+        if (hold) e.h.keyHandler.tick();
+        g.up(token, 0, 10, 100);
+        e.h.keyHandler.tick();
+        if (event.equals("steady")) {
+            safe &= e.text.equals("abcdeZ") && e.start == 5 && e.end == 5
+                    && e.deletes == 1 && e.pointDeletes == 1 && e.commits == 0;
+        } else if (event.equals("range")) {
+            safe &= e.text.equals("adefZ") && e.start == 1 && e.end == 1
+                    && e.commits == 1 && e.deletes == 0 && e.pointDeletes == 0;
+        } else {
+            safe &= e.text.equals(before) && e.start == start && e.end == end
+                    && e.writes() == 0 && e.finishes == 0;
+            if (pending) safe &= "n".contentEquals(e.h.buffer)
+                    && e.reads() == 0 && e.selectedCalls == 0;
+        }
+        safe &= e.positions == 0 && e.down == 0 && e.up == 0 && e.compositions == 0
+                && e.batches == 0 && e.ends == 0 && !e.h.beforeCaret.hasUndo()
+                && g.phase() == BackspaceGesture.Phase.IDLE && g.lastRepeat() == null;
+        e.report("first/" + (noLearn ? "noLearn/" : "ordinary/")
+                + (hold ? "hold/" : "tap/") + event, safe);
+    }
+
+    // The first deletion is real. A later tick cannot adopt a replacement
+    // even at the same caret and length. Undo covers only the released prefix.
+    static void continuedPress(boolean noLearn, String event) {
+        Probe e = new Probe();
+        e.window = true;
+        e.open(1, noLearn ? EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING : 0);
+        BackspaceGesture g = e.h.backspaceGesture;
+        long token = g.down(0, 10, 100);
+        e.h.keyHandler.tick();
+        boolean safe = token >= 0 && g.phase() == BackspaceGesture.Phase.REPEATING
+                && e.text.equals("abcdeZ") && e.start == 5 && e.end == 5
+                && e.deletes == 1 && e.pointDeletes == 1 && e.commits == 0
+                && e.h.privateInput() == noLearn && !e.h.password;
+        boolean slide = event.startsWith("slide");
+        if (slide) {
+            g.move(token, 0, 10, 0);
+            safe &= e.h.hintVisible == !noLearn && e.commits == 0 && e.positions == 0
+                    && e.deletes == 1 && e.text.equals("abcdeZ") && !e.h.beforeCaret.hasUndo();
+        }
+        switch (event) {
+            case "move", "slideMove" -> e.start = e.end = 3;
+            case "rewrite", "slideRewrite" -> e.text = "VWXYZZ";
+            case "owner" -> e.h.connection = e.other;
+        }
+        String before = e.text;
+        int caret = e.end, finishes = e.finishes;
+        if (!slide) e.h.keyHandler.tick();
+        g.up(token, 0, 10, slide ? 0 : 100);
+        e.h.keyHandler.tick();
+        if (event.equals("steady")) {
+            safe &= e.text.equals("abcdZ") && e.start == 4 && e.end == 4
+                    && e.deletes == 2 && e.pointDeletes == 2 && e.commits == 0
+                    && e.positions == 0 && !e.h.beforeCaret.hasUndo();
+        } else if (event.equals("slide") && !noLearn) {
+            safe &= e.text.equals("Z") && e.start == 0 && e.end == 0
+                    && e.deletes == 1 && e.commits == 1 && e.h.beforeCaret.hasUndo();
+            safe &= e.h.beforeCaret.undo().state == BeforeCaretEditor.State.APPLIED
+                    && e.text.equals("abcdeZ") && e.start == 5 && e.end == 5
+                    && e.commits == 2 && e.deletes == 1 && !e.h.beforeCaret.hasUndo();
+        } else {
+            safe &= e.text.equals(before) && e.start == caret && e.end == caret
+                    && e.deletes == 1 && e.pointDeletes == 1 && e.commits == 0
+                    && e.positions == 0 && e.finishes == finishes && !e.h.beforeCaret.hasUndo();
+        }
+        safe &= e.down == 0 && e.up == 0 && e.compositions == 0 && e.batches == e.ends
+                && !e.h.hintVisible && g.phase() == BackspaceGesture.Phase.IDLE
+                && g.lastRepeat() == null;
+        e.report("continue/" + (noLearn ? "noLearn/" : "ordinary/") + event, safe);
+    }
+
     static void secret(int type,String event){
         Probe e=new Probe();
         e.open(type,0);
@@ -4888,6 +4989,17 @@ public final class ChromeChecks {
         if(event.equals("redraw"))e.onDown=()->e.h.connection=e.other;
         switch(event){
             case "tap" -> tap(e.h);
+            case "hold" -> {
+                BackspaceGesture g = e.h.backspaceGesture;
+                long token = g.down(0, 10, 100);
+                safe &= token >= 0 && e.reads() == 0 && e.selectedCalls == 0 && e.writes() == 0;
+                e.h.keyHandler.tick();
+                safe &= g.phase() == BackspaceGesture.Phase.IDLE && g.lastRepeat() == null;
+                g.move(token, 0, 10, 0);
+                g.up(token, 0, 10, 0);
+                e.h.keyHandler.tick();
+                safe &= e.selectedCalls == 0 && !e.h.hintVisible && e.batches == 0 && e.ends == 0;
+            }
             case "select" -> safe &= !e.h.editorActions.toggle();
             case "move" -> safe &= !e.h.editorActions.move(-1,false);
             case "retarget","notice" -> {
@@ -4929,8 +5041,23 @@ public final class ChromeChecks {
             }
             for(String event:new String[]{"throws","reject","redraw"})secret(129,event);
         }
+        if (checks != 166) throw new AssertionError("incomplete original delete signals");
+        for (int api : new int[]{26, 36}) {
+            android.os.Build.VERSION.SDK_INT = api;
+            for (boolean noLearn : new boolean[]{false, true}) {
+                for (boolean hold : new boolean[]{false, true}) {
+                    for (String event : new String[]{"steady", "range", "move", "expand",
+                            "flip", "rewrite", "owner", "pending"})
+                        firstPress(noLearn, hold, event);
+                }
+                for (String event : new String[]{"steady", "move", "rewrite", "owner",
+                        "slide", "slideMove", "slideRewrite"})
+                    continuedPress(noLearn, event);
+            }
+            for (int type : new int[]{129, 145, 225, 18}) secret(type, "hold");
+        }
         System.out.println("DELETE SIGNALS "+checks+" checks; failures="+failures+"; synthetic host only");
-        if(checks!=166||failures!=0)throw new AssertionError("delete signals");
+        if(checks!=266||failures!=0)throw new AssertionError("delete signals");
     }
  }
 

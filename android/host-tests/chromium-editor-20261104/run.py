@@ -5,7 +5,7 @@ from pathlib import Path
 # Each independent entry has a fixed denominator and distinct receipt.
 groups={
     'mixed-digits': ('mixedDigits',34,'MixedDigits'),
-    'delete-signals': ('deleteSignals',166,'DeleteSignals'),
+    'delete-signals': ('deleteSignals',266,'DeleteSignals'),
     'editable-draft': ('draft',44,None),
     'draft-ownership': ('ownership',52,'DraftOwnership'),
     'bulk-recovery': ('bulk',60,'BulkRecovery'),
