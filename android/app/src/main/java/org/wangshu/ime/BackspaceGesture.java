@@ -81,6 +81,12 @@ public final class BackspaceGesture {
     private DeleteResult lastRepeat;
     private long deletingToken = -1;
 
+    // Identity only. Consulting the host here could re-enter another field.
+    BooleanSupplier targetAtDown() {
+        thread();
+        return pressedTarget;
+    }
+
     DeleteResult lastRepeat() {
         thread();
         return lastRepeat;

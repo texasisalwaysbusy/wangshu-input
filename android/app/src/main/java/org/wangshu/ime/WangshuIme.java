@@ -1766,8 +1766,9 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                 long token = gesture.currentToken();
                 if (visible) {
                     BackspaceGesture.DeleteResult last = gesture.lastRepeat();
-                    BeforeCaretEditor.Preview prepared = last == null ? null
-                            : beforeCaret.prepareDelete(last.completion);
+                    BooleanSupplier field = gesture.targetAtDown();
+                    BeforeCaretEditor.Preview prepared = last == null || field == null || last.textAfter == null
+                            ? null : beforeCaret.prepareDelete(last.completion, field);
                     if (revision != previewRevision || gesture != backspaceGesture ||
                             gesture.currentToken() != token || gesture.phase() != BackspaceGesture.Phase.BULK_PREVIEW) return;
                     if (prepared == null || last == null || !prepared.follows(last.textAfter, last.caretAfter)
@@ -3670,7 +3671,8 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         BackspaceGesture gesture = backspaceGesture;
         long token = gesture == null ? -1 : gesture.currentToken();
         BackspaceGesture.DeleteResult last = gesture == null ? null : gesture.lastRepeat();
-        if (last != null && (hasVoiceWork() || (press == null && buffer.length() > 0))) {
+        BooleanSupplier repeatTarget = last == null ? null : gesture.targetAtDown();
+        if (last != null && (repeatTarget == null || hasVoiceWork() || (press == null && buffer.length() > 0))) {
             return new BackspaceGesture.DeleteResult(false, false);
         }
         boolean hadUndo=beforeCaret!=null&&beforeCaret.hasUndo(),selected=editorActions.selecting;
@@ -3741,7 +3743,7 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         }
         EditorActions.Deletion result = editorActions.deleteDetails(false,
                 last == null ? null : last.matchesAfter, last == null ? -1 : last.caretAfter, press, active,
-                last == null || last.caretAfter < 0 ? null : last.completion);
+                last == null || last.caretAfter < 0 ? null : last.completion, repeatTarget);
         if(!result.accepted)toast(result.failure.message+"。请核对原文");
         if(selected&&editing)rebuild();else if(hadUndo)refresh();
         if (result.changed && gesture != null && gesture == backspaceGesture

@@ -129,7 +129,7 @@ public class RenderChecks extends Base {
     throw new AssertionError("unexpected hold");
    }
   }
-  Deletion deleteDetails(boolean b,Predicate<String> text,int caret,Press press,BooleanSupplier active,BooleanSupplier previous){
+  Deletion deleteDetails(boolean b,Predicate<String> text,int caret,Press press,BooleanSupplier active,BooleanSupplier previous,BooleanSupplier repeatTarget){
    throw new AssertionError("unexpected host deletion in render test");
   }
   void observeDeletion(int oldStart,int oldEnd,int start,int end,boolean composing) {}

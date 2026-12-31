@@ -774,14 +774,22 @@ final class EditorActions {
     Deletion deleteDetails(boolean forward, String previousText, int previousCaret,
                            Press press, BooleanSupplier active) {
         return deleteDetails(forward, previousText == null ? null : previousText::equals,
-                previousCaret, press, active, null);
+                previousCaret, press, active, null, null);
     }
 
     Deletion deleteDetails(boolean forward, Predicate<String> previousText, int previousCaret,
-                           Press press, BooleanSupplier active, BooleanSupplier previous) {
+                           Press press, BooleanSupplier active, BooleanSupplier previous,
+                           BooleanSupplier repeatTarget) {
         long noticed = deletionNotice;
         Owner owner=begin();if(owner==null)return new Deletion(DeleteFailure.OWNER);
         try{
+            // Lookup may return the old connection while publishing a new one.
+            // A matching caret or even identical text cannot transfer a press.
+            if ((press != null && !samePressOwner(press, owner))
+                    || (repeatTarget != null && owner.field != repeatTarget)
+                    || (previous != null && !previous.getAsBoolean())) {
+                return new Deletion(DeleteFailure.CHANGED);
+            }
             FieldGuard guard = policy(owner.field);
             if (guard != null && guard.passwordField()) {
                 // Password selection and character boundaries belong to the
@@ -790,8 +798,7 @@ final class EditorActions {
                 int code = guard.deleteKey(forward);
                 if (code <= 0 || previous != null || previousText != null || previousCaret >= 0
                         || !current(owner) || !active.getAsBoolean() || deletionNotice != noticed
-                        || (press != null && (press.before != null || !samePressOwner(press, owner)
-                                || press.noticed != noticed || press.owner.selection != owner.selection))) {
+                        || (press != null && (press.before != null || press.noticed != noticed || press.owner.selection != owner.selection))) {
                     return new Deletion(DeleteFailure.CHANGED);
                 }
                 clearSelection();

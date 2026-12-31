@@ -177,10 +177,14 @@ public final class BeforeCaretEditor {
         return prepareDelete(() -> true);
     }
     synchronized Preview prepareDelete(BooleanSupplier precedingDelete) {
+        return prepareDelete(precedingDelete, null);
+    }
+    synchronized Preview prepareDelete(BooleanSupplier precedingDelete, BooleanSupplier pressedField) {
         if(Looper.myLooper()!=Looper.getMainLooper() || !precedingDelete.getAsBoolean())return null;
         long mark = notices;
         long epoch = generation;
         InputSession owner = current();
+        if (owner == null || (pressedField != null && owner.field != pressedField)) return null;
         Snapshot before = read(owner, epoch);
         if (before == null || before.start != before.end || !agreesSince(mark, before)) return null;
         if (!precedingDelete.getAsBoolean()) return null;
