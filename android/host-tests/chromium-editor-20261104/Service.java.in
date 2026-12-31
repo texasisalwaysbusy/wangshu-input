@@ -95,7 +95,13 @@ final class WangshuIme extends BaseService {
  boolean fullSnapshot(){return snapshotFrom(connection)!=null;}
  boolean english,shownDictionaryReady=true,noCandidates,shownFuzzy;int shownSession,shownModes,shownPage;long shownRevision,shownLearningRevision;Set<FuzzyPinyin.Pair> shownRules=new HashSet<>();String shownInput="";TextWrite inputEntry;
  static final class DataFiles{static boolean ready=true;}static final class NativeBridge{static String[] lookup(String s,int page){return new String[0];}static String punctuation(char c,boolean chinese){return chinese&&c==','?"，":String.valueOf(c);}}
- static final class Prefs {boolean getBoolean(String k,boolean d){return d;}}Prefs getSharedPreferences(String n,int m){return new Prefs();}final EditorInfo testInfo=new EditorInfo();java.util.function.Supplier<EditorInfo> nextInfo;
+ static final class Prefs {
+  boolean getBoolean(String k,boolean d){return d;}
+  int getInt(String k,int d){
+   if(!"cursorStepDp".equals(k))throw new AssertionError(k);
+   return d;
+  }
+ }Prefs getSharedPreferences(String n,int m){return new Prefs();}final EditorInfo testInfo=new EditorInfo();java.util.function.Supplier<EditorInfo> nextInfo;
  EditorInfo getCurrentInputEditorInfo() {
   java.util.function.Supplier<EditorInfo> pending = nextInfo;
   nextInfo = null;
@@ -145,6 +151,27 @@ final class WangshuIme extends BaseService {
   void setOnClickListener(Click current){callback=current;}
  }
  KeyTarget activeKeyTarget;
+ static final class DragButton extends View {
+  java.util.function.Consumer<View> click;
+  View.OnTouchListener touch;
+  int clicks;
+  void setOnClickListener(java.util.function.Consumer<View> action){click=action;}
+  void setOnTouchListener(View.OnTouchListener listener){touch=listener;}
+  boolean isPressed(){return pressed;}
+  void performClick(){clicks++;click.accept(this);}
+  boolean send(int action,long time,float x){
+   return touch.onTouch(this,new MotionEvent(action,1,100,time,x,20));
+  }
+ }
+ boolean noActiveDragKey(){return activeKeyTarget==null;}
+ boolean dragWithinKey(BooleanSupplier action){
+  boolean[] restored={false};
+  boundKeyAction(()->{
+   KeyTarget outer=activeKeyTarget;
+   restored[0]=outer!=null&&action.getAsBoolean()&&activeKeyTarget==outer;
+  }).run();
+  return restored[0]&&noActiveDragKey();
+ }
  Runnable captureKey(int kind){
   Runnable action=switch(kind){
    case 0 -> ()->key("a");

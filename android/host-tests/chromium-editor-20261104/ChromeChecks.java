@@ -7244,4 +7244,102 @@ public final class ChromeChecks {
         if(checks!=60||failures!=0)throw new AssertionError("panel keys");
     }
  }
+
+ // Use the actual cursor button listeners and synthetic MotionEvents.
+ // Only the view shell, preference value and timer delivery are simulated.
+ public static final class DragKeys {
+    static final int DOWN=android.view.MotionEvent.ACTION_DOWN,UP=android.view.MotionEvent.ACTION_UP,
+            MOVE=android.view.MotionEvent.ACTION_MOVE,CANCEL=android.view.MotionEvent.ACTION_CANCEL;
+    static void run(int api,String event){
+        boolean swap=event.endsWith("Switch")||event.equals("return");
+        boolean again=event.startsWith("again"),reverse=event.startsWith("reverse");
+        boolean rejected=event.equals("nestedReject"),tap=event.equals("tap");
+        boolean early=event.equals("earlyCancel"),cancel=early||event.equals("heldCancel");
+        PanelKeys.Field a=new PanelKeys.Field(),b=new PanelKeys.Field();
+        a.start=b.start=reverse?5:3;
+        a.end=b.end=reverse?2:3;
+        WangshuIme h=new WangshuIme(a);
+        h.testInfo.initialSelStart=a.start;h.testInfo.initialSelEnd=a.end;
+        if(event.startsWith("noLearn"))h.testInfo.imeOptions=EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+        PositionFallbackChecks.open(h);
+        h.editorActions.captureTarget();
+        h.editorActions.selecting=reverse;
+        WangshuIme.DragButton button=h.captureCursor();
+        a.extractions=a.related=0;
+        boolean ok=button.send(DOWN,100,50)&&button.pressed&&h.keyHandler.pending.size()==1;
+        Runnable timer=h.keyHandler.pending.isEmpty()?null:h.keyHandler.pending.get(0);
+        if(!early&&!tap)h.keyHandler.tick();
+        int expected=0,caret=a.end;
+        boolean[] observed={false};
+        if(cancel||tap){
+            ok &= button.send(tap?UP:CANCEL,early||tap?150:650,50)&&!button.pressed;
+            if(timer!=null)timer.run(); // stale delivery after release
+            ok &= button.send(MOVE,800,82)&&button.send(UP,900,82);
+        }else{
+            if(again){
+                ok &= button.send(MOVE,650,66)&&button.pressed&&a.positions==1&&a.start==4&&a.end==4;
+                b.start=b.end=4;
+                expected=1;caret=4;
+            }
+            Runnable lastLookup=()->{
+                observed[0]=true;
+                if(swap)h.connection=b;
+            };
+            if(again){
+                // Once moved, there is no pending-input drain. The three lookups
+                // are the event guard and both checks around the skipped drain.
+                h.connectionHook=()->h.connectionHook=()->h.connectionHook=lastLookup;
+            }else{
+                // Return A from the last guard after finishRaw and publish B
+                // before the editor action. Ignore any lookups inside the drain.
+                h.connectionHook=new Runnable(){
+                    boolean draining;
+                    public void run(){
+                        if(h.pendingCommitInFlight)draining=true;
+                        else if(draining){lastLookup.run();return;}
+                        h.connectionHook=this;
+                    }
+                };
+            }
+            int x=event.equals("left")?34:event.equals("two")||again?82:66;
+            if(rejected)a.omit=true;
+            if(event.startsWith("nested"))ok &= h.dragWithinKey(()->button.send(MOVE,750,x));
+            else ok &= button.send(MOVE,750,x);
+            ok &= observed[0]&&h.connection==(swap?b:a)&&h.noActiveDragKey();
+            if(swap){
+                ok &= !button.pressed;
+                if(event.equals("return")){
+                    h.connection=a;
+                    ok &= button.send(MOVE,800,82)&&!button.pressed;
+                }
+            }else if(rejected)ok &= a.extractions>0;
+            else{
+                int steps=event.equals("two")?2:1;
+                expected+=steps;
+                caret+=event.equals("left")?-1:steps;
+            }
+            ok &= button.send(UP,950,x);
+        }
+        ok &= !button.pressed&&h.keyHandler.pending.isEmpty()&&h.noActiveDragKey()
+                &&button.clicks==(tap?1:0)&&h.editing==tap&&a.text.equals("abcdefZ")
+                &&a.actions()==expected&&a.positions==expected&&a.finishes==0&&a.pointDeletes==0
+                &&a.start==(reverse?5:caret)&&a.end==caret
+                &&b.untouched(again?4:reverse?5:3,again?4:reverse?2:3);
+        check(ok,"drag-keys "+api+"/"+event+" observed="+observed[0]+" clicks="+button.clicks
+                +" oldMoves="+a.positions+" selection="+a.start+"/"+a.end
+                +" newReads="+(b.extractions+b.related)+" newActions="+b.actions()
+                +" released="+!button.pressed+" clear="+h.noActiveDragKey());
+    }
+    public static void main(String[] args){
+        if(args.length!=0)throw new IllegalArgumentException("expected no arguments");
+        for(int api:new int[]{26,36}){
+            android.os.Build.VERSION.SDK_INT=api;
+            for(String event:new String[]{"left","right","two","ordinarySwitch","return","noLearn","noLearnSwitch",
+                    "reverse","reverseSwitch","again","againSwitch","tap","earlyCancel","heldCancel",
+                    "nested","nestedReject"})run(api,event);
+        }
+        System.out.println("DRAG KEYS "+checks+" checks; failures="+failures+"; synthetic touch only");
+        if(checks!=32||failures!=0)throw new AssertionError("drag keys");
+    }
+ }
 }

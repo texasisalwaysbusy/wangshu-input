@@ -11,6 +11,7 @@ groups={
     'slide-receipts': ('slideReceipts',7,'SlideReceipts'),
     'key-delete': ('keyDelete',48,'KeyDelete'),
     'panel-keys': ('panelKeys',60,'PanelKeys'),
+    'drag-keys': ('dragKeys',32,'DragKeys'),
     'bulk-recovery': ('bulk',60,'BulkRecovery'),
     'prefix-follow': ('prefix',44,'PrefixFollow'),
     'prefix-rebind': ('rebind',56,'PrefixRebind'),
@@ -108,6 +109,14 @@ fragments['private void editorResult(']=take(service,'private void editorResult(
 fragments['captured editing panel listener']=(
     'Runnable captureEditorKey(String label){\nRunnable action='+action+';\n'
     'Button b=new Button();\n'+listener+'\nreturn ()->b.callback.run(b);\n}')
+# Exclude only the icon layout; use the service's actual click, hold timer,
+# drag, cancellation and release code through the end of cursorButton().
+cursor=take(service,'private ImageButton cursorButton(')
+binding='KeyTarget target = new KeyTarget();'
+if cursor.count(binding)!=1 or cursor.count('b.setOnTouchListener(')!=1:
+    raise ValueError('Unexpected cursor listener binding')
+fragments['captured cursor listeners']=(
+    'DragButton captureCursor(){\nDragButton b=new DragButton();\n'+cursor[cursor.index(binding):])
 # Compile the actual EmojiSelection adapter with simulated UI and favorites.
 math=take(service,'private void mathKeys()')
 begin=math.index('EmojiSelection.Host guard=')
@@ -192,6 +201,9 @@ if set(touch_stubs)!=set(['android/content/Context.java','android/graphics/Rect.
                           'org/wangshu/ime/VoiceHoldOverlay.java']) or stubs.keys() & touch_stubs.keys():
     raise ValueError('Unexpected touch fixture contents or duplicate Android stub')
 stubs.update(touch_stubs)
+view='android/view/View.java'
+stubs[view]=stubs[view].replace('public class View {',
+    'public class View { public interface OnTouchListener { boolean onTouch(View v, MotionEvent e); }')
 files=[src/'VoiceEditChannel.java',src/'VoiceHoldTouchSurface.java',src/'VoiceHoldController.java']
 for name,text in stubs.items():
  p=out/'stubs'/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(text);files.append(p)
