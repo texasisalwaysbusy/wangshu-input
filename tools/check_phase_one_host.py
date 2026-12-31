@@ -66,6 +66,7 @@ def main():
         run('jni-context-guard',['python3',project/'tests/jni_context_guard_test.py','--project',project,'--output',output/'jni-context-guard'])
         run('android-alignment-fixtures',['python3',project/'tests/android_alignment_test.py','--evidence',output/'android-alignment-fixtures'])
         run('settings',['python3',project/'android/host-tests/settings-backup-20261103/run.py',project,output/'settings'])
+        run('apk-identity',['python3',project/'android/host-tests/apk-identity/run.py',project,output/'apk-identity'])
         run('editor-boundaries',['python3',project/'android/host-tests/editor-boundary-20261103/run.py',project,output/'editor-boundaries'])
         run('chromium-editor-preedit',['python3',project/'android/host-tests/chromium-editor-20261104/run.py',project,output/'chromium-editor-preedit'])
         # Keep the original compatibility replays above and report the
@@ -77,6 +78,10 @@ def main():
              '--require-editable-draft', '--require-opaque-delete'),
             ('chromium-delete-signals', 'chromium-editor-20261104', '--require-delete-signals'),
             ('chromium-slide-receipts', 'chromium-editor-20261104', '--require-slide-receipts'),
+            ('chromium-key-delete', 'chromium-editor-20261104', '--require-key-delete'),
+            ('chromium-panel-keys', 'chromium-editor-20261104', '--require-panel-keys'),
+            ('chromium-drag-keys', 'chromium-editor-20261104', '--require-drag-keys'),
+            ('chromium-drag-touch', 'chromium-editor-20261104', '--require-drag-touch'),
             ('chromium-bulk-recovery', 'chromium-editor-20261104', '--require-bulk-recovery'),
             ('chromium-mixed-digits', 'chromium-editor-20261104', '--require-mixed-digits'),
             ('batch-cleanup', 'batch-cleanup-20261101'),

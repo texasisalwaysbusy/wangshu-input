@@ -10,6 +10,21 @@ focused stale deletion suite. The historical no-flag, position-only and draft
 ownership checks retain their original expectations, including known conflicts
 when independent editor positions are unavailable.
 
+Use separate output directories for the editing controls below. Each pair
+of synthetic fields can share text, positions and editor metadata.
+
+- `--require-key-delete` covers hardware DEL, repeat and dispatched clicks.
+- `--require-panel-keys` exercises the editing listener, including reverse
+  selection, forward delete and menu dispatch. Only fake command IDs are
+  recorded. There is no system clipboard access.
+- `--require-drag-keys` exercises individual steps of a cursor drag, including
+  release, cancellation and a return to the first field. The timer, view and
+  pointer events are simulated.
+- `--require-drag-touch` checks contact identity, extra pointers, duplicate
+  delivery, late events and recovery on the next contact.
+- `--require-slide-receipts` checks the original selection and the host reply
+  before a prefix deletion and its one-use undo.
+
 Run `--require-mixed-digits` separately for the 34 soft-key cases. In an
 active English segment, 123 keeps the pending text local. ABC returns to
 letters, 结束英段 resumes pinyin, and confirmation can replace the original

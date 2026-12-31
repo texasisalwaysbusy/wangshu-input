@@ -116,9 +116,25 @@ python -I -B tests/voice_replay_screen_test.py "$JAVA" "$NEW_SCRATCH" "$KOTLIN_S
 
 [开发诊断](../tools/voice_trial_diagnostics.py)接收已核准的样点或文字。首末快照中的英文位置指参考词序。重复词不能唯一定位时标出歧义。拼读连写只供独立比较，原始得分保持原样。低电平只描述输入信号，不能确定一次漏词的原因。
 
+## 先核对要运行的两个 APK / Test entry and identity
+
+本版测试 APK 要求显式的 `suite`，并要求提供已核准构建的两个 SHA-256。主包和测试包必须分别取自冻结清单。所有套件均使用下表的身份参数。未指定套件、参数不符、分包安装或无法读取原件时停止。包名、版本号、签名和测试 APK 摘要都不能单独确认实际主包。不要根据设备回传的未知摘要反向填写期望值。
+
+|参数|取值|
+|---|---|
+|`mainApkSha256`|对应变体的主 APK，64 位小写十六进制|
+|`testApkSha256`|同一变体配套的测试 APK，64 位小写十六进制|
+|`suite`|只测身份时明确用 `apk-identity`，不传回放参数。要运行特定功能时写已批准的套件名|
+
+测试入口分别从[被测与测试上下文](https://developer.android.com/reference/android/app/Instrumentation#getTargetContext())取得[主包文件和拆分信息](https://developer.android.com/reference/android/content/pm/ApplicationInfo#sourceDir)。只按系统提供的路径读取当前这对 APK。身份匹配会报告两个包名及实际摘要。单独查身份时，`functional=NOT_RUN` 表示尚未测功能。其他套件会在分发前单独发出身份回执。一次核对不保证下次运行仍是同一个版本。没有可核实的完整身份回执时，实测归属记 BLOCKED。
+
+这项核对不能替代本地独立验签、权限和来源检查。即使只查身份，启动 instrumentation 也可能重启目标进程，须先确认设备归属、测试包、用户授权和可能影响。身份检查本身不会打开合成编辑器、读取学习库、访问剪贴板、录音或请求权限。旧套件各自的设置、数据和截图边界继续适用。请先核对应源码，禁止在私人输入环境执行。研发 X 在核对身份后仍仅允许绑定的资产回放。
+
+All instrumentation suites require an explicit suite name and independently pinned, lower-case SHA-256 digests of the main and test APKs. Use `apk-identity` alone for an identity report. It does not run a functional suite. Device access and any subsequent operation require their own approval. Hash matching does not verify the signer or the authenticity of the supplied expectations.
+
 ## Android Full 专用测试 / Full-only instrumentation
 
-使用独立的 [Full 测试源集](https://developer.android.com/studio/test/advanced-test-setup)。只读取测试 APK 内预先核准的固定 assets。不会读取目标应用模型目录、安装模型、申请权限或调用系统语音。正常检出的仓库没有这些资产，默认结果为 **BLOCKED**。禁止将模型、WAV 或带这些资产的测试 APK 提交到仓库或复制到正式产品。
+使用独立的 [Full 测试源集](https://developer.android.com/studio/test/advanced-test-setup)。身份通过后，回放分支只使用测试 APK 内预先核准的固定 assets。不会读取目标应用模型目录、安装模型、申请权限或调用系统语音。正常检出的仓库没有这些资产，默认结果为 **BLOCKED**。禁止将模型、WAV 或带这些资产的测试 APK 提交到仓库或复制到正式产品。
 
 The dedicated test branch uses the test APK's asset manager. A separately approved test package would need `voice-replay/<profile>/` with `encoder.onnx`, `decoder.onnx`, `joiner.onnx`, `tokens.txt`, plus `voice-replay/wav/<fixture>.wav` for a file fixture. The verifier checks the complete WAV digest, including its header. The test never accepts a filesystem path from the caller.
 
