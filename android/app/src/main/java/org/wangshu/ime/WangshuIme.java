@@ -2112,8 +2112,23 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
                         }
                         moved = true;
                         int direction = e.getX() > last ? 1 : -1;
-                        if (!editorActions.move(direction, false)) {
-                            if (target.current()) toast("此编辑器暂不支持精确移动");
+                        // The drag has its own target; it does not run through
+                        // the ordinary button listener. Bind just this step.
+                        KeyTarget previous = activeKeyTarget;
+                        boolean accepted;
+                        activeKeyTarget = target;
+                        try {
+                            accepted = editorActions.move(direction, false);
+                        } finally {
+                            activeKeyTarget = previous;
+                        }
+                        if (!accepted) {
+                            if (!target.current()) {
+                                // A return to the old field must not resume this contact.
+                                release();
+                                break;
+                            }
+                            toast("此编辑器暂不支持精确移动");
                             last = e.getX();
                             break;
                         }
