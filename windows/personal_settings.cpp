@@ -321,7 +321,23 @@ struct App {
             throw;
         }
     }
+    void refreshLearningSettings() {
+        // A fresh settings read can also bring in another writer's ranking.
+        // Retire the old row before allowing edits against the new revision.
+        if (ranking()) {
+            const bool keepDraft = selected < 0 && !readError && !learningReadError &&
+                                   !learningSnapshot.fromBackup;
+            reload(keepDraft);
+        } else {
+            loadLearningControl();
+        }
+    }
+
     void changeFuzzyRules(){
+        if (loading || !store || learningReadError) return;
+        const auto view = viewGeneration;
+        const auto edit = editGeneration;
+        const auto owner = store.get();
         const auto current=store->readLearningFresh();
         if(current.fromBackup)throw std::runtime_error("Restore the verified local backup before editing fuzzy settings");
         struct Menu {
@@ -340,17 +356,31 @@ struct App {
         RECT box{};
         if(!GetWindowRect(item(FuzzySettings),&box))return;
         const auto selected=TrackPopupMenu(menu.value,TPM_RETURNCMD|TPM_NONOTIFY,box.left,box.bottom,0,window,nullptr);
-        if(!selected||selected>Reset)return;
+        if (!selected || selected > Reset || loading || learningReadError ||
+            owner != store.get() || view != viewGeneration || edit != editGeneration) return;
         const auto next=selected==Reset?0u:current.data.fuzzyMask^(1u<<(selected-1));
         store->modifyLearning(current.revision,[&](wangshu::LearningData& data){data.fuzzyMask=next;});
-        loadLearningControl();
+        refreshLearningSettings();
         SetWindowTextW(item(Status),L"模糊拼音选项已保存。重新输入或翻页后可见。");
     }
-    void reloadLearning(){
-        if(learningReadError)throw std::runtime_error("Personal ranking is unreadable; no file reset");
-        readError=false;loading=true;SendMessageW(item(List),LB_RESETCONTENT,0,0);
-        for(const auto& value:learningSnapshot.data.entries){auto line=wide(value.key)+L" · "+preview(value.text)+(value.pinned?L"  [固定]":L"")+L"  [权重 "+std::to_wstring(value.count)+L"]";SendMessageW(item(List),LB_ADDSTRING,0,reinterpret_cast<LPARAM>(line.c_str()));}
-        loading=false;selected=-1;SetWindowTextW(item(KeyLabel),L"完整拼音（新增固定项）");SetWindowTextW(item(TextLabel),L"候选短词（最多64字符，不含换行）");SetWindowTextW(item(Key),L"");SetWindowTextW(item(Text),L"");
+    void reloadLearning(bool keepDraft) {
+        if (learningReadError) throw std::runtime_error("Personal ranking is unreadable; no file reset");
+        SendMessageW(item(List), LB_RESETCONTENT, 0, 0);
+        LRESULT expected = 0;
+        for (const auto& value : learningSnapshot.data.entries) {
+            const auto line = wide(value.key) + L" · " + preview(value.text) +
+                (value.pinned ? L"  [固定]" : L"") + L"  [权重 " + std::to_wstring(value.count) + L"]";
+            const auto row = SendMessageW(item(List), LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(line.c_str()));
+            if (row != expected++) throw std::runtime_error("Cannot display the complete personal ranking");
+        }
+        SetWindowTextW(item(KeyLabel), L"完整拼音（新增固定项）");
+        SetWindowTextW(item(TextLabel), L"候选短词（最多64字符，不含换行）");
+        if (!keepDraft || learningSnapshot.fromBackup) {
+            SetWindowTextW(item(Key), L"");
+            SetWindowTextW(item(Text), L"");
+        }
+        readError = false;
+        loading = false;
         EnableWindow(item(List),TRUE);EnableWindow(item(Save),!learningSnapshot.fromBackup);EnableWindow(item(Delete),!learningSnapshot.fromBackup);EnableWindow(item(New),!learningSnapshot.fromBackup);EnableWindow(item(Recover),learningSnapshot.fromBackup);
         EnableWindow(item(Export),learningSnapshot.version8&&!learningSnapshot.fromBackup);
         auto status=learningSnapshot.fromBackup?L"排序正在使用备份；先确认恢复，损坏原文件保留":L"只保留选中词与权重 · 临时不学习：在本IME候选窗右键菜单开启";SetWindowTextW(item(Status),status);resize();
@@ -407,9 +437,21 @@ struct App {
     void recover(){
         if(clipboardMode()){clearClipboard(false);return;}
         if(ranking()){
-            auto preview=store->previewLearningBackup(learningSnapshot.revision);
-            if(MessageBoxW(window,L"确认恢复有效个人排序备份？损坏原文件会另存保留，不改变手动词库。",L"恢复排序确认",MB_OKCANCEL|MB_ICONQUESTION)==IDOK){
-                learningSnapshot=store->restoreLearningBackup(preview);
+            if (loading || readError || learningReadError || !learningSnapshot.fromBackup) return;
+            const auto view = viewGeneration;
+            const auto owner = store.get();
+            const auto revision = learningSnapshot.revision;
+            const auto preview = store->previewLearningBackup(revision);
+            std::wstring question = L"恢复备份中的个人排序和设置？\n\n";
+            question += learningSnapshot.data.enabled
+                ? L"恢复后自动学习将开启。确认选词后会在本机保存词频。"
+                : L"恢复后自动学习将关闭。";
+            question += L"\n损坏的原文件会另存，手动词库保持原样。";
+            if (MessageBoxW(window, question.c_str(), L"恢复排序确认",
+                            MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) == IDOK) {
+                if (!ranking() || view != viewGeneration || owner != store.get() || loading || readError ||
+                    learningReadError || !learningSnapshot.fromBackup || learningSnapshot.revision != revision) return;
+                learningSnapshot = store->restoreLearningBackup(preview);
                 reload();
             }
         }else{
@@ -424,14 +466,25 @@ struct App {
         }
     }
     void select(){if(loading)return;++editGeneration;LRESULT index=SendMessageW(item(List),LB_GETCURSEL,0,0);if(index==LB_ERR)return;selected=static_cast<int>(index);if(favoritesMode()){selectFavorite();return;}if(clipboardMode()){selectClipboard();return;}if(ranking()){if(static_cast<size_t>(selected)>=learningSnapshot.data.entries.size())return;const auto& value=learningSnapshot.data.entries[selected];SetWindowTextW(item(Key),wide(value.key).c_str());SetWindowTextW(item(Text),wide(value.text).c_str());SendMessageW(item(Key),EM_SETREADONLY,TRUE,0);SendMessageW(item(Text),EM_SETREADONLY,TRUE,0);SetWindowTextW(item(Save),value.pinned?L"取消固定":L"固定候选");return;}if(phrases()){if(static_cast<size_t>(selected)>=snapshot.data.phrases.size())return;const auto& p=snapshot.data.phrases[selected];SetWindowTextW(item(Key),wide(p.shortcut).c_str());SetWindowTextW(item(Text),wide(p.text).c_str());}else{if(static_cast<size_t>(selected)>=snapshot.data.words.size())return;const auto& w=snapshot.data.words[selected];SetWindowTextW(item(Key),wide(w.pinyin).c_str());SetWindowTextW(item(Text),wide(w.text).c_str());}}
-    void reload(){
+    void reload(bool keepRankingDraft = false){
         ++viewGeneration;
         ++editGeneration;
         configureMode();
         if(favoritesMode()){reloadFavorites();return;}
         if(clipboardMode()){reloadClipboard();return;}
+        if (ranking()) {
+            loading = true;
+            selected = -1;
+            try {
+                loadLearningControl();
+                reloadLearning(keepRankingDraft);
+            } catch (...) {
+                clearPersonalList();
+                throw;
+            }
+            return;
+        }
         loadLearningControl();
-        if(ranking()){reloadLearning();return;}
         snapshot=store->read();
         readError=false;
         const bool editable=!snapshot.fromBackup;
@@ -671,11 +724,11 @@ struct App {
         if(MessageBoxW(window,changes.c_str(),L"预览共用设置",MB_OKCANCEL|MB_ICONQUESTION)!=IDOK)return;
         if (!stillCurrent()) return;
         withImportSource(path, selectedBytes, store->learningPath(), [&] {
-            learningSnapshot = store->modifyLearning(current.revision, [&](wangshu::LearningData& data) {
+            store->modifyLearning(current.revision, [&](wangshu::LearningData& data) {
                 incoming.apply(data);
             });
         });
-        loadLearningControl();
+        refreshLearningSettings();
         SetWindowTextW(item(Status),L"共用设置已保存。语音格式从下次录音生效。");
     }
     void importFile(){

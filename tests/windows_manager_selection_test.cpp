@@ -1,5 +1,6 @@
 // Production ranking manager + file store, synthetic controls only.
 // Pass a fresh direct child of the isolated working directory. Keep it for readback.
+// --recovery <child> runs only the ranking backup confirmations and readbacks.
 #define WINVER 0x0A00
 #define _WIN32_WINNT 0x0A00
 #ifndef NOMINMAX
@@ -20,6 +21,10 @@ struct Controls {
     int cursor = -1, failAt = -1;
     bool insertionFailed = false, cancelForget = false, wrongQuestion = false;
     int menus = 0, pickers = 0, previews = 0, forgets = 0;
+    bool recovering = false, approveRecovery = false;
+    int recoveryPrompts = 0;
+    UINT recoveryFlags = 0;
+    std::wstring recoveryMessage;
     std::wstring path, expectedWord;
     std::vector<std::wstring> rows;
     std::map<HWND, std::wstring> labels;
@@ -85,6 +90,17 @@ BOOL openFile(OPENFILENAMEW* dialog) {
     return TRUE;
 }
 int question(HWND, LPCWSTR message, LPCWSTR, UINT flags) {
+    if (ui.recovering) {
+        ++ui.recoveryPrompts;
+        ui.recoveryMessage = message;
+        ui.recoveryFlags = flags;
+        const bool yesNo = (flags & MB_TYPEMASK) == MB_YESNO;
+        if (!yesNo && (flags & MB_TYPEMASK) != MB_OKCANCEL) return IDCANCEL;
+        // Press Enter on the actual default, or deliberately choose the first button.
+        if (!ui.approveRecovery && (flags & MB_DEFMASK) == MB_DEFBUTTON2)
+            return yesNo ? IDNO : IDCANCEL;
+        return yesNo ? IDYES : IDOK;
+    }
     if ((flags & MB_TYPEMASK) == MB_OKCANCEL) {
         ++ui.previews;
         return IDOK;
@@ -298,11 +314,69 @@ void failedList(Page& page, int index, bool direct) {
     page.select(0);
     require(ui.expectedWord == L"Alpha", "refresh did not recover after insertion failure");
 }
+
+void recoverRanking(Page& page, bool enabled, bool approve) {
+    // Generate the previous generation through the real writer. The donor's
+    // latest switch is the opposite of the one the user would recover.
+    auto saved = page.writer.modifyLearning(page.writer.readLearningFresh().revision, [&](Data& data) {
+        data.enabled = enabled;
+        data.speechFormat = Mode::Numbers;
+        data.fuzzyMask = 1;
+    });
+    page.writer.modifyLearning(saved.revision, [&](Data& data) { data.enabled = !enabled; });
+    const auto bytes = Store::readExternal(page.writer.learningPath() + L".bak");
+    require(bytes == saved.data.serialize(), "unexpected donor backup");
+
+    // Only create new files in this case's directory. The donor stays intact.
+    const auto dir = fs::path(page.writer.path()).parent_path();
+    const auto path = (dir / L"recovery.json").wstring();
+    page.app.store = std::make_unique<Store>(path);
+    const auto primary = page.app.store->learningPath();
+    const auto backup = primary + L".bak";
+    const std::string damaged = "unreadable synthetic ranking";
+    wangshu::local_store_io::writeCreated(primary, damaged);
+    wangshu::local_store_io::writeCreated(backup, bytes);
+    page.app.loadSafely();
+    require(Store(path).readLearningFresh().fromBackup && page.shows(saved.data) &&
+            !ui.disabled[page.app.item(Recover)], "backup recovery is not available");
+
+    ui.recovering = true;
+    ui.approveRecovery = approve;
+    page.app.recover();
+    ui.recovering = false;
+    const auto fresh = Store(path).readLearningFresh();
+    const auto body = Store::readExternal(primary);
+    require(Store::readExternal(backup) == bytes, "recovery changed the backup");
+    int archives = 0;
+    for (const auto& file : fs::directory_iterator(dir)) {
+        if (file.path().extension() != L".invalid") continue;
+        ++archives;
+        require(Store::readExternal(file.path().wstring()) == damaged, "damaged original not preserved");
+    }
+
+    const auto type = ui.recoveryFlags & MB_TYPEMASK;
+    const bool safeDefault = (type == MB_OKCANCEL || type == MB_YESNO) &&
+                             (ui.recoveryFlags & MB_DEFMASK) == MB_DEFBUTTON2;
+    const bool saysOn = ui.recoveryMessage.find(L"恢复后自动学习将开启") != std::wstring::npos;
+    const bool saysOff = ui.recoveryMessage.find(L"恢复后自动学习将关闭") != std::wstring::npos;
+    require(ui.recoveryPrompts == 1, "expected exactly one ranking recovery question");
+    require(fresh.data.enabled == enabled && fresh.data.serialize() == bytes, "wrong backup state");
+    if (approve) {
+        require(!fresh.fromBackup && body == bytes && archives == 1, "confirmed recovery did not persist");
+        require(ui.choices[page.app.item(LearnEnabled)] == (enabled ? BST_CHECKED : BST_UNCHECKED),
+                "learning control differs from recovered state");
+    } else {
+        require(fresh.fromBackup && body == damaged && archives == 0, "default action changed the primary");
+    }
+    require(safeDefault, "ranking recovery must default to cancellation");
+    require(saysOn == enabled && saysOff != enabled, "recovery question omits or misstates automatic learning");
+}
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 2) return 2;
-    const auto root = fs::absolute(argv[1]).lexically_normal();
+    const bool recovery = argc > 1 && std::wstring(argv[1]) == L"--recovery";
+    if (argc != (recovery ? 3 : 2)) return 2;
+    const auto root = fs::absolute(argv[argc - 1]).lexically_normal();
     if (root.parent_path() != fs::current_path() || !fs::create_directory(root)) return 2;
     int count = 0, failures = 0;
     auto run = [&](const std::string& name, auto check) {
@@ -318,6 +392,17 @@ int wmain(int argc, wchar_t** argv) {
             std::cout << "FAIL " << name << " " << e.what() << '\n';
         }
     };
+    if (recovery) {
+        for (bool enabled : {false, true}) {
+            for (bool approve : {false, true}) {
+                const std::string state = enabled ? "on" : "off";
+                run(state + (approve ? "-confirm" : "-default"),
+                    [&](Page& p) { recoverRanking(p, enabled, approve); });
+            }
+        }
+        std::cout << "RANKING_RECOVERY cases=" << count << " failed=" << failures << '\n';
+        return failures ? 1 : 0;
+    }
     run("unpin-zero", [](Page& p) { ordinary(p, 0, false, false); });
     run("unpin-weighted", [](Page& p) { ordinary(p, 2, false, false); });
     run("forget-weighted", [](Page& p) { ordinary(p, 2, true, false); });
