@@ -234,6 +234,78 @@ bool bindReply(std::string route, int slot, std::string reply) {
     return ok;
 }
 
+// Reject plausible range outputs that the host did not confirm. The fault
+// occurs once in a real route. A second attempt must not adopt the first one.
+bool rangeAcknowledgement(const std::string& route, const std::string& operation, bool partial) {
+    using Access = TextServiceTestAccess;
+    ScopeFixture f;
+    auto& doc = f.host->doc;
+    const bool writing = route == "backspace" || route == "commit" || route == "undo";
+    if (route == "backspace") {
+        doc.value = L"before\u0301after";
+        doc.cursor = 7;
+    }
+    if (route == "commit" || route == "undo") {
+        if (!Access::stageVoice(f.service, f.host, "say")) throw std::runtime_error("speech");
+        if (route == "undo" && (!f.key(VK_RETURN) || !Access::canUndoSpeech(f.service)))
+            throw std::runtime_error("undo");
+    }
+    const auto text = doc.value;
+    const LONG caret = doc.cursor;
+    const int attempts = doc.textAttempts, moves = doc.selectionAttempts;
+    bool active = !writing, hit = false;
+    if (writing) f.host->beforeWriteSession = [&] { active = true; };
+    auto reply = [&](const char* method) -> HRESULT {
+        if (!active || hit || operation != method || doc.textAttempts != attempts) return S_OK;
+        hit = true;
+        return partial ? S_FALSE : S_OK;
+    };
+    doc.rangeReply = reply;
+    doc.afterTransfer = [&](DWORD flags, WCHAR*, ULONG, ULONG*) -> HRESULT {
+        if (!(flags & TF_TF_MOVESTART)) return S_OK;
+        // A nonstandard success code must not be treated as a short transfer.
+        return reply("MoveStatus") == S_OK ? S_OK : static_cast<HRESULT>(2);
+    };
+    bool accepted = false;
+    if (route == "voice") accepted = Access::beginVoice(f.service, f.host);
+    else if (route == "prediction") accepted = Access::capturePrediction(f.service, f.host);
+    else if (route == "clipboard") accepted = Access::verifyClipboardPosition(f.service, f.host);
+    else if (writing) {
+        if (route == "backspace") f.key(VK_BACK);
+        if (route == "commit") f.key(VK_RETURN);
+        if (route == "undo") f.key('Z', true);
+        accepted = doc.textAttempts != attempts;
+    } else throw std::runtime_error("unrecognized route");
+    doc.afterTransfer = {};
+    doc.rangeReply = {};
+    const bool untouched = doc.value == text && doc.cursor == caret &&
+        doc.textAttempts == attempts && doc.selectionAttempts == moves;
+    const auto wanted = route == "commit" ? L"beforesayafter" :
+                        route == "backspace" ? L"beforafter" : L"beforeafter";
+    const bool wrote = doc.value == wanted && doc.textAttempts == attempts + 1 &&
+        doc.cursor == (route == "commit" ? 9 : route == "backspace" ? 5 : 6);
+    const bool ok = hit && (partial ? !accepted && untouched : accepted && (writing ? wrote : untouched));
+    std::cout << "RANGE route=" << route << " operation=" << operation << " partial=" << partial
+              << " hit=" << hit << " accepted=" << accepted << " writes=" << doc.textAttempts - attempts
+              << " moves=" << doc.selectionAttempts - moves << " ok=" << ok << '\n';
+    return ok;
+}
+
+int rangeChecks() {
+    int count = 0, failed = 0;
+    for (const char* route : {"voice", "prediction", "clipboard", "backspace", "commit", "undo"}) {
+        for (const char* operation : {"CompareStart", "CompareEnd", "Clone", "ShiftStart",
+                                      "ShiftEndToRange", "GetStart", "GetEnd", "MoveStatus"}) {
+            for (bool partial : {false, true}) {
+                ++count;
+                if (!rangeAcknowledgement(route, operation, partial)) ++failed;
+            }
+        }
+    }
+    std::cout << "RANGE_ACK cases=" << count << " failed=" << failed << " objects=" << objectCount << '\n';
+    return count != 96 || failed || objectCount ? 1 : 0;
+}
+
 int preeditChecks() {
     int count = 0, failed = 0;
     for (std::string policy : {"ordinary", "private", "missing", "legacy",
@@ -259,6 +331,7 @@ int preeditChecks() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "range-replies") return rangeChecks();
     if (argc == 2 && std::string(argv[1]) == "preedit") return preeditChecks();
     if (argc != 1) return 2;
     int count = 0, failed = 0;

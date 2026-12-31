@@ -51,6 +51,12 @@ struct Document{
     std::function<void(LONG,LONG,LONG,LONG)> onEndpoint;
     // The answer is already populated when each synthetic callback runs.
     std::function<HRESULT(DWORD, WCHAR*, ULONG, ULONG*)> afterTransfer;
+    // An editor can supply plausible outputs with an unconfirmed result.
+    // Intercept the reply after filling the out parameter, including clones.
+    std::function<HRESULT(const char*)> rangeReply;
+    HRESULT acknowledge(const char* operation) const {
+        return rangeReply ? rangeReply(operation) : S_OK;
+    }
     std::function<void()> afterRangeStart, afterSelectionQuery, afterDocumentEnd;
     std::function<void()> afterHeadMove, afterTailMove, afterDocumentStart, afterCopy;
     int textAttempts=0,selectionAttempts=0;
@@ -76,7 +82,7 @@ public:
         *actual=next-start;
         start=next;
         if (doc.afterHeadMove) doc.afterHeadMove();
-        return S_OK;
+        return doc.acknowledge("ShiftStart");
     }
     HRESULT STDMETHODCALLTYPE ShiftEnd(TfEditCookie,LONG requested,LONG* actual,const TF_HALTCOND* halt)override{
         if(!actual)return E_POINTER;
@@ -89,7 +95,7 @@ public:
             auto callback=std::exchange(doc.afterShiftEnd,{});
             callback();
         }
-        return S_OK;
+        return doc.acknowledge("ShiftEnd");
     }
     HRESULT STDMETHODCALLTYPE GetText(TfEditCookie, DWORD flags, WCHAR* out, ULONG max, ULONG* count) override {
         if (doc.onRead) std::exchange(doc.onRead, {})();
@@ -109,29 +115,35 @@ public:
         if ((flags & TF_TF_MOVESTART) && !doc.ignoreMove) start += *count;
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE ShiftEndToRange(TfEditCookie,ITfRange* value,TfAnchor anchor) override{auto other=dynamic_cast<Range*>(value);if(!other||&other->doc!=&doc)return E_INVALIDARG;end=anchor==TF_ANCHOR_END?other->end:other->start;if(start>end)start=end;return S_OK;}
+    HRESULT STDMETHODCALLTYPE ShiftEndToRange(TfEditCookie, ITfRange* value, TfAnchor anchor) override {
+        auto* other = dynamic_cast<Range*>(value);
+        if (!other || &other->doc != &doc) return E_INVALIDARG;
+        end = anchor == TF_ANCHOR_END ? other->end : other->start;
+        if (start > end) start = end;
+        return doc.acknowledge("ShiftEndToRange");
+    }
     HRESULT STDMETHODCALLTYPE Clone(ITfRange** out) override{
         *out=new Range(doc,start,end);
         if(doc.afterClone)doc.afterClone(start,end);
         if (doc.afterCopy) doc.afterCopy();
-        return S_OK;
+        return doc.acknowledge("Clone");
     }
     HRESULT STDMETHODCALLTYPE Collapse(TfEditCookie,TfAnchor anchor) override{
         if(anchor==TF_ANCHOR_END)start=end;else end=start;
         if(doc.afterCollapse)doc.afterCollapse(start,end);
-        return S_OK;
+        return doc.acknowledge("Collapse");
     }
     HRESULT STDMETHODCALLTYPE CompareStart(TfEditCookie,ITfRange* value,TfAnchor anchor,LONG* result) override{
         if(!result)return E_POINTER;auto other=dynamic_cast<Range*>(value);if(!other||&other->doc!=&doc||(anchor!=TF_ANCHOR_START&&anchor!=TF_ANCHOR_END))return E_INVALIDARG;
         LONG point=anchor==TF_ANCHOR_END?other->end:other->start;*result=start<point?-1:start>point?1:0;
         if (doc.afterRangeStart) doc.afterRangeStart();
-        return S_OK;
+        return doc.acknowledge("CompareStart");
     }
     HRESULT STDMETHODCALLTYPE CompareEnd(TfEditCookie,ITfRange* value,TfAnchor anchor,LONG* result) override{
         if(!result)return E_POINTER;auto other=dynamic_cast<Range*>(value);if(!other||&other->doc!=&doc||(anchor!=TF_ANCHOR_START&&anchor!=TF_ANCHOR_END))return E_INVALIDARG;
         LONG point=anchor==TF_ANCHOR_END?other->end:other->start;*result=end<point?-1:end>point?1:0;
         if(doc.onEndpoint)doc.onEndpoint(start,end,other->start,other->end);
-        return S_OK;
+        return doc.acknowledge("CompareEnd");
     }
 };
 class Composition final:public CompositionStub {
@@ -297,11 +309,11 @@ public:
     std::vector<HRESULT> flush(){auto copy=queued;queued.clear();std::vector<HRESULT> results;for(auto* edit:copy){results.push_back(edit->DoEditSession(99));edit->Release();}return results;}
     HRESULT STDMETHODCALLTYPE GetStart(TfEditCookie,ITfRange** out) override{fullReads++;*out=nullptr;if(doc.noFull)return E_NOTIMPL;*out=new Range(doc,0,0);
         if (doc.afterDocumentStart) doc.afterDocumentStart();
-        return S_OK;
+        return doc.acknowledge("GetStart");
     }
     HRESULT STDMETHODCALLTYPE GetEnd(TfEditCookie,ITfRange** out) override{*out=nullptr;if(doc.noFull)return E_NOTIMPL;*out=new Range(doc,doc.value.size(),doc.value.size());
         if (doc.afterDocumentEnd) doc.afterDocumentEnd();
-        return S_OK;
+        return doc.acknowledge("GetEnd");
     }
     HRESULT STDMETHODCALLTYPE GetActiveView(ITfContextView** out) override{if(!layoutAvailable){*out=nullptr;return E_NOTIMPL;}*out=new ContextView(layout,clipped,layoutResult);return S_OK;}
     std::function<void()> onInputScope;
