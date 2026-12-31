@@ -951,6 +951,34 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         auto current=currentSelection(context,cookie);
         return current&&sameSelectionBounds(cookie,current.get(),expected);
     }
+    // A synchronous host callback can replace the top context before forwarding
+    // its focus notification. An activated service needs the actual top.
+    bool editTargetCurrent(ITfContext* context) {
+        if (!manager) return false;
+        ITfDocumentMgr* document = nullptr;
+        ITfContext* top = nullptr;
+        const auto focus = manager->GetFocus(&document);
+        const auto result = focus == S_OK && document ? document->GetTop(&top) : E_FAIL;
+        const bool current = result == S_OK && top == context;
+        drop(top);
+        drop(document);
+        return current;
+    }
+    // SetText can leave the original selection in place or advance it to
+    // the inserted text's end. Never reset a third, independently chosen range.
+    static bool acceptsPlacement(ITfContext* context, TfEditCookie cookie, ITfRange* before,
+                                 ITfRange* end, bool wasPrivate) {
+        bool nowPrivate = false;
+        if (!before || inputScopeAllows(context, cookie, end, false, &nowPrivate, false, false,
+                                        UnknownScope::Reject) != S_OK || wasPrivate != nowPrivate)
+            return false;
+        auto current = currentSelection(context, cookie);
+        LONG start = 1, stop = 1;
+        if (!current || current->CompareStart(cookie, before, TF_ANCHOR_START, &start) != S_OK ||
+                current->CompareEnd(cookie, before, TF_ANCHOR_END, &stop) != S_OK)
+            return false;
+        return (!start && !stop) || sameSelectionBounds(cookie, current.get(), end);
+    }
     template<class Current>
     static bool readSelectedDraft(ITfContext* context,TfEditCookie cookie,ITfRange* range,
                                   std::wstring& actual,const Current& current){
@@ -1061,10 +1089,12 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         if(enteredPrivate){cancelLearning();clearClipboard();clearVoiceUndo();clearUppercase();}
     }
     bool personalizationAllowed(ITfContext* context,TfEditCookie cookie){
-        TF_SELECTION selection{};ULONG count=0;HRESULT h=context->GetSelection(cookie,TF_DEFAULT_SELECTION,1,&selection,&count);
-        auto release=[](ITfRange* value){if(value)value->Release();};std::unique_ptr<ITfRange,decltype(release)> range(selection.range,release);
-        if(FAILED(h)||count!=1||!range)return false;
-        bool privateValue=false;h=inputScopeAllows(context,cookie,range.get(),true,&privateValue);updateInputPrivacy(privateValue);return SUCCEEDED(h);
+        auto range = currentSelection(context, cookie);
+        if (!range) return false;
+        bool privateValue = false;
+        const auto status = inputScopeAllows(context, cookie, range.get(), true, &privateValue);
+        updateInputPrivacy(privateValue);
+        return status == S_OK;
     }
     bool learningScope(ITfContext* context,const CandidateProof& proof){
         return !(activationFlags&(TF_TMAE_SECUREMODE|TF_TMAE_CONSOLE))&&!proof.fuzzy&&proof.ranking&&proof.rankingReadable&&!proof.input.empty()&&proof.input[0]!='\\'&&validCandidate(context,proof,true);
@@ -3466,17 +3496,27 @@ public:
         if(!finish&&text.size()>128)return E_INVALIDARG;
         std::wstring nextCompositionText;if(!finish)nextCompositionText=text;
         ITfRange* range=nullptr;HRESULT h=S_OK;bool started=false;
-        if(!finish&&!composition&&!local){
-            // QUERYONLY describes a proposed edit, which a host can adjust.
-            // Detect the actual selection before asking for an insertion range.
-            auto selection = currentSelection(c, cookie);
+        auto hasFocus = [&] {
+            return (!textAttempt && !manager) || editTargetCurrent(c);
+        };
+        // Bind direct punctuation as well as preedit to the actual selection.
+        // An active composition owns its text range separately from its caret.
+        wangshu::voice_position::Range initialSelection;
+        const bool initial = !editComposition && !local && !expectedVoice;
+        if (!expectedVoice && (finish || !local)) {
+            if (!hasFocus() || !sameEdit()) return E_ABORT;
+            initialSelection = currentSelection(c, cookie);
+            if (!initialSelection || !sameEdit()) return E_ABORT;
+        }
+        if (initial) {
+            auto& selection = initialSelection;
             LONG relation = 0;
             // A failed comparison cannot be a reason to switch to QUERYONLY.
             // The insertion range might omit an active or second selection.
             if (!selection || selection->CompareStart(cookie, selection.get(), TF_ANCHOR_END,
                                                       &relation) != S_OK || relation > 0)
                 return E_ABORT;
-            if (relation < 0) range = selection.release();
+            if (!finish && relation < 0) range = selection.release();
         }
         if(!sameEdit()){
             drop(range);
@@ -3506,6 +3546,10 @@ public:
         updateInputPrivacy(privateValue);
         if(!sameEdit())return E_ABORT;
         if(FAILED(h))return h;
+        if (initial && initialSelection &&
+                (!sameSelectionBounds(cookie, range, initialSelection.get()) ||
+                 !currentSelectionMatches(c, cookie, initialSelection.get()) || !sameEdit()))
+            return E_ABORT;
         // Snapshot the text too, since a newer composition can reuse this member.
         const auto originalText=compositionText;
         if(editComposition&&!sameCompositionRange(c,cookie,range,originalText))return E_ABORT;
@@ -3585,7 +3629,7 @@ public:
             if (textAttempt && owned && SUCCEEDED(h) && sameEdit()) {
                 bool nowPrivate = false;
                 h = inputScopeAllows(c, cookie, range, false, &nowPrivate);
-                if (SUCCEEDED(h) && (nowPrivate != privateValue || !sameEdit() ||
+                if (SUCCEEDED(h) && (nowPrivate != privateValue || !sameEdit() || !hasFocus() ||
                         !currentSelectionMatches(c, cookie, range))) {
                     h = E_ABORT;
                 }
@@ -3616,6 +3660,9 @@ public:
         // validCandidate(). A changed source retires this click before dispatch.
         if (action && action->personal &&
                 (!sameEdit() || !personalSourcesCurrent(*action) || !sameEdit())) return E_ABORT;
+        if (!expectedVoice && !started &&
+                (!hasFocus() || !sameEdit() || !currentSelectionMatches(c, cookie, initialSelection.get()) ||
+                 !sameEdit())) return E_ABORT;
         // Once dispatched, finish checking the write even if a new click arrives.
         if(action)action->popupGesture=0;
         // A synchronous commit can nest inside a deletion or its undo. It can
@@ -3659,8 +3706,15 @@ public:
                 if (cloned == S_OK && end) {
                     const auto collapsed = end->Collapse(cookie, TF_ANCHOR_END);
                     TF_SELECTION selection{end, {TF_AE_NONE, FALSE}};
-                    selectionPlaced = collapsed == S_OK && sameEdit() && currentUppercase() && sameEdit() &&
-                        statusAtEntry == batchStatusRevision && c->SetSelection(cookie, 1, &selection) == S_OK;
+                    if (collapsed == S_OK && sameEdit() && currentUppercase() && sameEdit()) {
+                        const bool place = hasFocus() && sameEdit() &&
+                            acceptsPlacement(c, cookie, initialSelection.get(), end, privateValue) &&
+                            sameEdit() && statusAtEntry == batchStatusRevision;
+                        // Text has already been sent. Retire the attempted key,
+                        // including any pending draft, without a second write.
+                        if (!place && textAttempt) return E_ABORT;
+                        selectionPlaced = place && c->SetSelection(cookie, 1, &selection) == S_OK;
+                    }
                     if (!sameEdit()) return E_ABORT;
                 }
                 // Text was applied. Never retry it merely because the host
