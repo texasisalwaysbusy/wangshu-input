@@ -7055,4 +7055,81 @@ public final class ChromeChecks {
         if(checks!=7||failures!=0)throw new AssertionError("slide receipts");
     }
  }
+
+ // A hardware key and a dispatched button click have no gesture Press.
+ // The last connection lookup in their shared preflight can return A while
+ // making B observable to the action. Identical content is not ownership.
+ public static final class KeyDelete {
+    static void run(int api,String kind,String route,boolean swap){
+        boolean password=kind.equals("password");
+        boolean noLearn=kind.startsWith("noLearn");
+        boolean range=kind.endsWith("Range");
+        boolean repeat=route.equals("repeat");
+        DeleteSignals.Probe a=new DeleteSignals.Probe(),b=new DeleteSignals.Probe();
+        a.window=b.window=true;
+        if(range){a.start=1;a.end=3;}
+        a.open(password?129:1,noLearn?EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING:0);
+        WangshuIme h=a.h;
+        h.editorActions.captureTarget();
+        boolean ok=h.password==password&&h.privateInput()==(password||noLearn);
+        if(repeat){
+            ok &= PositionFallbackChecks.physicalDelete(h,4,100,0,false);
+            ok &= a.text.equals("abcdeZ")&&a.start==5&&a.end==5&&a.deletes==1
+                    &&a.pointDeletes==1&&a.commits==0&&a.finishes==1;
+        }
+        String original=b.text=a.text;
+        int start=b.start=a.start,end=b.end=a.end;
+        b.composingStart=1;b.composingEnd=3;
+        int oldWrites=a.writes(),oldFinishes=a.finishes;
+        boolean[] observed={false};
+        Runnable click=route.equals("click")?h.captureKey(3):null;
+        h.beforeAction=()->h.connectionHook=()->{
+            observed[0]=true;
+            if(swap)h.connection=b;
+        };
+        if(click!=null)click.run();
+        else{
+            ok &= PositionFallbackChecks.physicalDelete(h,4,100,repeat?1:0,false);
+            ok &= PositionFallbackChecks.physicalDelete(h,4,100,0,true);
+        }
+        ok &= observed[0]&&h.connection==(swap?b:a)&&!h.beforeCaret.hasUndo()
+                &&h.backspaceGesture.phase()==BackspaceGesture.Phase.IDLE;
+        if(swap){
+            ok &= a.text.equals(original)&&a.start==start&&a.end==end
+                    &&a.writes()==oldWrites&&a.finishes==oldFinishes;
+        }else if(password){
+            ok &= a.down==1&&a.up==1&&a.code==DeleteSignals.DEL&&a.writes()==2;
+        }else if(range){
+            ok &= a.text.equals("adefZ")&&a.start==1&&a.end==1
+                    &&a.commits==1&&a.writes()==1&&a.finishes==1;
+        }else{
+            int count=repeat?2:1;
+            ok &= a.text.equals(repeat?"abcdZ":"abcdeZ")&&a.start==6-count&&a.end==a.start
+                    &&a.deletes==count&&a.pointDeletes==count&&a.writes()==2*count&&a.finishes==count;
+        }
+        if(password)ok &= a.reads()==0&&a.selectedCalls==0&&a.finishes==0;
+        ok &= b.reads()==0&&b.selectedCalls==0&&b.finishes==0&&b.writes()==0
+                &&b.batches==0&&b.ends==0&&b.text.equals(original)&&b.start==start&&b.end==end
+                &&b.composingStart==1&&b.composingEnd==3;
+        check(ok,"key-delete "+api+"/"+kind+"/"+route+(swap?"/switch":"/same")
+                +" observed="+observed[0]+" oldDeletes="+a.deletes+" oldCommits="+a.commits
+                +" oldKeys="+a.down+"/"+a.up+" newReads="+b.reads()+" newSelected="+b.selectedCalls
+                +" newFinish="+b.finishes+" newWrites="+b.writes()+" newKeys="+b.down+"/"+b.up);
+    }
+    public static void main(String[] args){
+        if(args.length!=0)throw new IllegalArgumentException("expected no arguments");
+        for(int api:new int[]{26,36}){
+            android.os.Build.VERSION.SDK_INT=api;
+            for(boolean swap:new boolean[]{false,true}){
+                for(String kind:new String[]{"ordinary","noLearn","ordinaryRange","noLearnRange","password"}){
+                    run(api,kind,"hardware",swap);
+                    run(api,kind,"click",swap);
+                }
+                for(String kind:new String[]{"ordinary","noLearn"})run(api,kind,"repeat",swap);
+            }
+        }
+        System.out.println("KEY DELETE "+checks+" checks; failures="+failures+"; synthetic host only");
+        if(checks!=48||failures!=0)throw new AssertionError("key delete");
+    }
+ }
 }

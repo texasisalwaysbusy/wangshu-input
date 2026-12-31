@@ -9,6 +9,7 @@ groups={
     'editable-draft': ('draft',44,None),
     'draft-ownership': ('ownership',52,'DraftOwnership'),
     'slide-receipts': ('slideReceipts',7,'SlideReceipts'),
+    'key-delete': ('keyDelete',48,'KeyDelete'),
     'bulk-recovery': ('bulk',60,'BulkRecovery'),
     'prefix-follow': ('prefix',44,'PrefixFollow'),
     'prefix-rebind': ('rebind',56,'PrefixRebind'),
