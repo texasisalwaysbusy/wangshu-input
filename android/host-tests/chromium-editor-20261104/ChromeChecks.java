@@ -7132,4 +7132,116 @@ public final class ChromeChecks {
         if(checks!=48||failures!=0)throw new AssertionError("key delete");
     }
  }
+
+ // Exercise the production editing-panel button action and its actual click
+ // binding. These connections record command IDs only; no clipboard exists.
+ public static final class PanelKeys {
+    static final class Field extends ReceiptEditor {
+        int related,menus,command=-1,downs,ups,key=-1;
+        @Override public SurroundingText getSurroundingText(int left,int right,int f){
+            related++;
+            return super.getSurroundingText(left,right,f);
+        }
+        @Override public CharSequence getSelectedText(int f){
+            related++;
+            return super.getSelectedText(f);
+        }
+        @Override public CharSequence getTextBeforeCursor(int n,int f){
+            related++;
+            return super.getTextBeforeCursor(n,f);
+        }
+        @Override public CharSequence getTextAfterCursor(int n,int f){
+            related++;
+            return super.getTextAfterCursor(n,f);
+        }
+        @Override public boolean performContextMenuAction(int id){
+            menus++;
+            command=id;
+            return true;
+        }
+        @Override public boolean sendKeyEvent(android.view.KeyEvent event){
+            if(event.action==android.view.KeyEvent.ACTION_DOWN){downs++;key=event.getKeyCode();}
+            else if(event.action==android.view.KeyEvent.ACTION_UP&&key==event.getKeyCode())ups++;
+            else throw new AssertionError("unexpected panel key");
+            return true;
+        }
+        int actions(){return positions+commits+deletes+compositions+menus+downs+ups+batches+ends;}
+        boolean untouched(int x,int y){
+            return extractions+related+actions()+pointDeletes+finishes==0&&text.equals("abcdefZ")
+                    &&start==x&&end==y;
+        }
+    }
+    static void run(int api,String event,boolean swap){
+        Field a=new Field(),b=new Field();
+        boolean range=event.equals("range")||event.equals("noLearnRange");
+        boolean exit=event.equals("exit");
+        String label=range?"Del":exit?"选择":event;
+        if(range||event.equals("复制")||event.equals("剪切")){a.start=1;a.end=3;}
+        if(event.equals("←")||event.equals("→"))a.start=a.end=3;
+        if(exit){a.start=5;a.end=2;}
+        int start=b.start=a.start,end=b.end=a.end;
+        WangshuIme h=new WangshuIme(a);
+        if(event.equals("noLearnRange"))h.testInfo.imeOptions=EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+        PositionFallbackChecks.open(h);
+        h.editing=true;
+        h.editorActions.captureTarget();
+        h.editorActions.selecting=exit;
+        Runnable press=h.captureEditorKey(label);
+        a.extractions=a.related=0;
+        boolean[] observed={false};
+        h.beforeAction=()->h.connectionHook=()->{
+            observed[0]=true;
+            if(swap)h.connection=b;
+        };
+        press.run();
+        boolean ok=observed[0]&&h.connection==(swap?b:a)&&b.untouched(start,end);
+        if(swap)ok &= a.untouched(start,end);
+        else if(label.equals("Del")){
+            ok &= a.actions()==1&&a.finishes==1&&a.end==a.start;
+            if(range)ok &= a.text.equals("adefZ")&&a.start==1&&a.commits==1&&a.pointDeletes==0;
+            else ok &= a.text.equals("abcdef")&&a.start==6&&a.deletes==1&&a.pointDeletes==1;
+        }else{
+            ok &= a.text.equals("abcdefZ")&&a.pointDeletes==0&&a.finishes==0;
+            switch(label){
+                case "复制","剪切","粘贴","全选" -> {
+                    int id=switch(label){
+                        case "复制" -> android.R.id.copy;
+                        case "剪切" -> android.R.id.cut;
+                        case "粘贴" -> android.R.id.paste;
+                        default -> android.R.id.selectAll;
+                    };
+                    ok &= a.actions()==1&&a.menus==1&&a.command==id;
+                }
+                case "↑","↓" -> ok &= a.actions()==2&&a.downs==1&&a.ups==1
+                        &&a.key==(label.equals("↑")?android.view.KeyEvent.KEYCODE_DPAD_UP:
+                                                      android.view.KeyEvent.KEYCODE_DPAD_DOWN);
+                case "选择" -> {
+                    ok &= h.editorActions.selecting!=exit&&h.editing&&a.extractions>0;
+                    if(exit)ok &= a.actions()==1&&a.positions==1&&a.start==2&&a.end==2;
+                    else ok &= a.actions()==0;
+                }
+                case "←","→","开头","末尾" -> {
+                    int caret=label.equals("←")?2:label.equals("→")?4:label.equals("开头")?0:7;
+                    ok &= a.actions()==1&&a.positions==1&&a.start==caret&&a.end==caret;
+                }
+                default -> throw new AssertionError(event);
+            }
+        }
+        check(ok,"panel-keys "+api+"/"+event+(swap?"/switch":"/same")
+                +" observed="+observed[0]+" oldActions="+a.actions()+" oldMenu="+a.command
+                +" newReads="+(b.extractions+b.related)+" newFinish="+b.finishes
+                +" newActions="+b.actions()+" newMenu="+b.command+" newKeys="+b.downs+"/"+b.ups);
+    }
+    public static void main(String[] args){
+        if(args.length!=0)throw new IllegalArgumentException("expected no arguments");
+        for(int api:new int[]{26,36}){
+            android.os.Build.VERSION.SDK_INT=api;
+            for(boolean swap:new boolean[]{false,true})
+                for(String event:new String[]{"Del","range","noLearnRange","复制","剪切","粘贴","全选",
+                        "←","→","开头","末尾","↑","↓","选择","exit"})run(api,event,swap);
+        }
+        System.out.println("PANEL KEYS "+checks+" checks; failures="+failures+"; synthetic command counters only");
+        if(checks!=60||failures!=0)throw new AssertionError("panel keys");
+    }
+ }
 }

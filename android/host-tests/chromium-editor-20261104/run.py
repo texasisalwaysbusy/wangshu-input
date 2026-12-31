@@ -10,6 +10,7 @@ groups={
     'draft-ownership': ('ownership',52,'DraftOwnership'),
     'slide-receipts': ('slideReceipts',7,'SlideReceipts'),
     'key-delete': ('keyDelete',48,'KeyDelete'),
+    'panel-keys': ('panelKeys',60,'PanelKeys'),
     'bulk-recovery': ('bulk',60,'BulkRecovery'),
     'prefix-follow': ('prefix',44,'PrefixFollow'),
     'prefix-rebind': ('rebind',56,'PrefixRebind'),
@@ -97,6 +98,16 @@ else:
         private void mixedDigitKeys(){}
     """
 fragments={sig:take(service,sig) for sig in sigs}
+# Use the real listener of the dispatch button, not a test-side edit switch.
+# The backspace button replaces this listener and is covered by key-delete.
+editor=take(service,'private void editorKeys(')
+marker='Button b=button(label,'
+if editor.count(marker)!=1:raise ValueError('Unexpected editor panel binding')
+action=take(editor,marker+'()->').removeprefix(marker)
+fragments['private void editorResult(']=take(service,'private void editorResult(')
+fragments['captured editing panel listener']=(
+    'Runnable captureEditorKey(String label){\nRunnable action='+action+';\n'
+    'Button b=new Button();\n'+listener+'\nreturn ()->b.callback.run(b);\n}')
 # Compile the actual EmojiSelection adapter with simulated UI and favorites.
 math=take(service,'private void mathKeys()')
 begin=math.index('EmojiSelection.Host guard=')
@@ -116,7 +127,7 @@ stubs['android/view/KeyEvent.java']='''package android.view;
 public final class KeyEvent {
  public static final int META_SHIFT_ON=1,META_ALT_ON=2,META_CTRL_ON=4096,ACTION_DOWN=0,ACTION_UP=1;
  public static final int KEYCODE_ESCAPE=111,KEYCODE_DEL=67,KEYCODE_FORWARD_DEL=112,KEYCODE_ENTER=66,KEYCODE_NUMPAD_ENTER=160,
-   KEYCODE_SPACE=62,KEYCODE_PAGE_UP=92,KEYCODE_PAGE_DOWN=93;
+   KEYCODE_SPACE=62,KEYCODE_PAGE_UP=92,KEYCODE_PAGE_DOWN=93,KEYCODE_DPAD_UP=19,KEYCODE_DPAD_DOWN=20;
  public final int action;
  final int unicode;
  int key;
