@@ -640,6 +640,25 @@ final class EditorActions {
         }
     }
 
+    // Hardware DEL and a button click already have an editor owner. A
+    // fresh lookup can see another connection even after the key preflight.
+    // Bind without reading either document; deleteDetails rechecks this
+    // exact press before any snapshot, finish or password key dispatch.
+    Press captureKeyPress(Object connection, int session, BooleanSupplier sameField) {
+        long noticed = deletionNotice;
+        Owner owner = begin();
+        if (owner == null) return null;
+        try {
+            if (owner.connection != connection || owner.session != session
+                    || !sameField.getAsBoolean() || !current(owner)) return null;
+            return new Press(owner, null, noticed, localWrite(owner.field), null);
+        } catch (RuntimeException unavailable) {
+            return null;
+        } finally {
+            busy = false;
+        }
+    }
+
     Press capturePress(BooleanSupplier targetAtDown, boolean readDocument, BooleanSupplier mayRead) {
         return capturePress(targetAtDown, readDocument, mayRead, null);
     }

@@ -3663,7 +3663,12 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         Runnable local = cursorWatch.captureDraftDelete();
         cancelBackspace();
         if (local != null) local.run();
-        else backspaceStep(null);
+        else if (buffer.length() > 0) backspaceStep(null);
+        else if (activeKeyTarget != null) {
+            KeyTarget key = activeKeyTarget;
+            EditorActions.Press press = editorActions.captureKeyPress(key.connection, key.session, key::current);
+            if (press != null && buffer.length() == 0) backspaceStep(press);
+        }
     }
     private BackspaceGesture.DeleteResult backspaceStep(EditorActions.Press press){
         if(pendingCommitInFlight||candidateChoiceInFlight||inputEntryInFlight)return new BackspaceGesture.DeleteResult(false,false);
@@ -4105,7 +4110,17 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
         }
         if(keyCode==KeyEvent.KEYCODE_ESCAPE&&buffer.length()>0){if(commitPending(""))refresh();return true;}
         if((keyCode==KeyEvent.KEYCODE_PAGE_UP||keyCode==KeyEvent.KEYCODE_PAGE_DOWN)&&buffer.length()>0){moveCandidatePage(keyCode==KeyEvent.KEYCODE_PAGE_UP?-1:1);return true;}
-        if(keyCode==KeyEvent.KEYCODE_DEL){backspace();return true;}
+        if (keyCode == KeyEvent.KEYCODE_DEL) {
+            if (buffer.length() > 0) {
+                backspace();
+            } else {
+                EditorActions.Press press = editorActions.captureKeyPress(owner, session,
+                        () -> field.matches(getCurrentInputEditorInfo()));
+                if (press != null && buffer.length() == 0 && position == preeditSelection.writeRevision()
+                        && composition == preeditSelection.compositionRevision()) backspaceStep(press);
+            }
+            return true;
+        }
         if(keyCode==KeyEvent.KEYCODE_SPACE){if(event.isShiftPressed()){if(!finishRaw())return true;english=!english;rebuild();}else space();return true;}
         if(isHardwareEnter(keyCode)){hardwareEnterSequences.own(event.getDeviceId(),keyCode,event.getDownTime());enter(event.isShiftPressed());return true;}
         if(!english&&!password&&MixedComposition.active(buffer)&&unicode>=32&&unicode<127){key(String.valueOf((char)unicode));return true;}
