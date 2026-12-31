@@ -352,7 +352,7 @@ public:
             *count=2;
         }
         if (doc.afterSelectionQuery) doc.afterSelectionQuery();
-        return scan&&partialEnumeration?S_FALSE:S_OK;
+        return scan && partialEnumeration ? S_FALSE : doc.acknowledge("GetSelection");
     }
     HRESULT STDMETHODCALLTYPE RequestEditSession(TfClientId id, ITfEditSession* edit,
                                                   DWORD flags, HRESULT* result) override {
@@ -388,7 +388,7 @@ public:
         }
         const LONG endpoint=queryCollapsed||doc.selectionEnd<0?doc.cursor:doc.selectionEnd;
         *out=new Range(doc,std::min(doc.cursor,endpoint),std::max(doc.cursor,endpoint));
-        return S_OK;
+        return doc.acknowledge("QueryInsertion");
     }
     HRESULT STDMETHODCALLTYPE SetSelection(TfEditCookie,ULONG count,const TF_SELECTION* selected) override{
         ++doc.selectionAttempts;
@@ -401,7 +401,7 @@ public:
         if(preserveSelectionRange&&!overrideSelectionStyle)selectionStyle=selected->style;
         selections++;
         if(afterSelection){auto fn=std::exchange(afterSelection,{});fn();}
-        return S_OK;
+        return doc.acknowledge("SetSelection");
     }
     HRESULT STDMETHODCALLTYPE StartComposition(TfEditCookie,ITfRange* range,ITfCompositionSink* sink,ITfComposition** out) override{if(doc.denyComposition)return E_ACCESSDENIED;if(doc.nullComposition){*out=nullptr;return S_OK;}starts++;if(beforeCompositionReturn){auto fn=std::exchange(beforeCompositionReturn,{});fn();}*out=new Composition(range,sink);return S_OK;}
     HRESULT statusResult=S_OK;

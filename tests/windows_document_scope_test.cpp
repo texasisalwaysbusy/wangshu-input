@@ -306,6 +306,74 @@ int rangeChecks() {
     return count != 96 || failed || objectCount ? 1 : 0;
 }
 
+// A first pinyin key and a continuation have distinct failure modes. A
+// selected draft must not convert a refused read into a replacement later.
+bool draftReply(const std::string& stage, const std::string& operation, bool partial) {
+    ScopeFixture f;
+    auto* host = f.host;
+    auto& doc = host->doc;
+    if (stage == "second" && (!f.key('N') || doc.value != L"beforenafter"))
+        throw std::runtime_error("preedit setup");
+    if (stage == "selected") doc.selectionEnd = 10;
+    const auto text = doc.value;
+    const auto start = doc.cursor, end = doc.selectionEnd;
+    const int attempts = doc.textAttempts, moves = doc.selectionAttempts;
+    bool hit = false, active = false;
+    host->beforeWriteSession = [&] { active = true; };
+    auto reply = [&](const char* method) -> HRESULT {
+        if (active && !hit && operation == method) {
+            hit = true;
+            if (partial) return S_FALSE;
+        }
+        return S_OK;
+    };
+    doc.rangeReply = reply;
+    doc.afterTransfer = [&](DWORD flags, WCHAR*, ULONG, ULONG*) -> HRESULT {
+        return (flags & TF_TF_MOVESTART) ? S_OK : reply("ReadComposition");
+    };
+    const bool multi = operation == "Additional" || operation == "Interim";
+    if (multi) {
+        hit = true;
+        host->extraRange = partial && operation == "Additional";
+        host->selectionStyle.fInterimChar = partial && operation == "Interim";
+    }
+    const bool key = f.key(stage == "second" ? 'I' : 'N');
+    if (stage == "selected") f.key(VK_RETURN);
+    doc.afterTransfer = {};
+    doc.rangeReply = {};
+    const auto wanted = stage == "selected" ? L"beforenr" :
+                        stage == "second" ? L"beforeniafter" : L"beforenafter";
+    const bool unchanged = doc.value == text && doc.cursor == start && doc.selectionEnd == end &&
+                           doc.textAttempts == attempts && doc.selectionAttempts == moves;
+    const bool positive = key && doc.value == wanted && doc.textAttempts == attempts + 1 &&
+                          doc.cursor == (stage == "second" ? 8 : 7);
+    const bool ok = hit && (partial ? unchanged : positive);
+    std::cout << "DRAFT_ACK stage=" << stage << " operation=" << operation << " partial=" << partial
+              << " hit=" << hit << " key=" << key << " unchanged=" << unchanged
+              << " writes=" << doc.textAttempts - attempts << " ok=" << ok << '\n';
+    return ok;
+}
+
+int draftReplies() {
+    int count = 0, failed = 0;
+    auto check = [&](const char* stage, const char* operation) {
+        for (bool partial : {false, true}) {
+            ++count;
+            if (!draftReply(stage, operation, partial)) ++failed;
+        }
+    };
+    for (const char* stage : {"first", "second", "selected"})
+        for (const char* operation : {"GetSelection", "CompareStart", "Additional", "Interim"})
+            check(stage, operation);
+    check("first", "QueryInsertion");
+    check("second", "ReadComposition");
+    check("second", "CompareEnd");
+    check("selected", "Clone");
+    check("selected", "CompareEnd");
+    std::cout << "DRAFT_REPLIES cases=" << count << " failed=" << failed << " objects=" << objectCount << '\n';
+    return count != 34 || failed || objectCount ? 1 : 0;
+}
+
 int preeditChecks() {
     int count = 0, failed = 0;
     for (std::string policy : {"ordinary", "private", "missing", "legacy",
@@ -332,6 +400,7 @@ int preeditChecks() {
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "range-replies") return rangeChecks();
+    if (argc == 2 && std::string(argv[1]) == "draft-replies") return draftReplies();
     if (argc == 2 && std::string(argv[1]) == "preedit") return preeditChecks();
     if (argc != 1) return 2;
     int count = 0, failed = 0;
