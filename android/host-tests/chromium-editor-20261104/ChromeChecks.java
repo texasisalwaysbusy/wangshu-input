@@ -4982,6 +4982,103 @@ public final class ChromeChecks {
         e.report("continue/" + (noLearn ? "noLearn/" : "ordinary/") + event, safe);
     }
 
+    // The lookup returns the captured connection and can publish another
+    // one before the next call, without changing EditorInfo or the session.
+    // Matching text and endpoints must never transfer an old press to B.
+    static void crossField(String kind, String stage, boolean switchField) {
+        boolean password = kind.equals("password");
+        boolean noLearn = kind.startsWith("noLearn");
+        boolean range = kind.endsWith("Range");
+        boolean repeat = stage.equals("repeat");
+        boolean preview = stage.equals("preview");
+        boolean release = stage.equals("release");
+        boolean later = repeat || preview || release;
+        Probe a = new Probe(), b = new Probe();
+        a.window = b.window = true;
+        if (range) {
+            a.start = 1;
+            a.end = 3;
+        }
+        a.open(password ? 129 : 1, noLearn ? EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING : 0);
+        WangshuIme h = a.h;
+        BackspaceGesture g = h.backspaceGesture;
+        boolean safe = h.password == password && h.privateInput() == (password || noLearn);
+        // Start from a known A even for the first target lookup on DOWN.
+        h.editorActions.captureTarget();
+        boolean[] fired = {false};
+        Runnable lookup = () -> {
+            fired[0] = true;
+            if (switchField) h.connection = b;
+        };
+        b.text = later ? "abcdeZ" : "abcdefZ";
+        b.start = later ? 5 : a.start;
+        b.end = later ? 5 : a.end;
+        b.composingStart = 1;
+        b.composingEnd = 3;
+        String otherText = b.text;
+        int otherStart = b.start, otherEnd = b.end;
+        boolean down = stage.equals("down");
+        if (down) h.connectionHook = lookup;
+        long ticket = g.down(0, 10, 100);
+        safe &= (down && switchField || ticket >= 0 && g.phase() == BackspaceGesture.Phase.ARMED)
+                && a.writes() == 0 && a.finishes == 0;
+        if (later) {
+            h.keyHandler.tick();
+            safe &= g.phase() == BackspaceGesture.Phase.REPEATING && a.text.equals("abcdeZ")
+                    && a.start == 5 && a.end == 5 && a.deletes == 1 && a.pointDeletes == 1
+                    && a.commits == 0 && a.positions == 0 && !h.beforeCaret.hasUndo();
+            if (release) {
+                g.move(ticket, 0, 10, 0);
+                safe &= h.hintVisible && g.phase() == BackspaceGesture.Phase.BULK_PREVIEW
+                        && a.text.equals("abcdeZ") && a.commits == 0 && a.positions == 0;
+            }
+        }
+        int finishes = a.finishes;
+        if (!down) h.connectionHook = lookup;
+        if (stage.equals("first") || repeat) h.keyHandler.tick();
+        if (preview) {
+            g.move(ticket, 0, 10, 0);
+            safe &= h.hintVisible == (!switchField && !noLearn) && a.commits == 0
+                    && a.positions == 0 && a.text.equals("abcdeZ");
+        }
+        g.up(ticket, 0, 10, preview || release ? 0 : 100);
+        h.keyHandler.tick();
+        safe &= fired[0] && h.connection == (switchField ? b : a)
+                && g.phase() == BackspaceGesture.Phase.IDLE && g.lastRepeat() == null
+                && !h.hintVisible && a.batches == a.ends && a.compositions == 0;
+        if (password) {
+            int pairs = switchField ? 0 : 1;
+            safe &= a.reads() == 0 && a.selectedCalls == 0 && a.finishes == 0
+                    && a.down == pairs && a.up == pairs && a.writes() == 2 * pairs
+                    && (pairs == 0 || a.code == DEL) && !h.beforeCaret.hasUndo();
+        } else if (switchField || (preview && noLearn)) {
+            int prior = later ? 1 : 0;
+            safe &= a.text.equals(otherText) && a.start == otherStart && a.end == otherEnd
+                    && a.deletes == prior && a.pointDeletes == prior && a.finishes == finishes
+                    && a.writes() == 2 * prior && !h.beforeCaret.hasUndo();
+        } else if (preview || release) {
+            safe &= a.text.equals("Z") && a.start == 0 && a.end == 0
+                    && a.deletes == 1 && a.commits == 1 && h.beforeCaret.hasUndo();
+        } else if (range) {
+            safe &= a.text.equals("adefZ") && a.start == 1 && a.end == 1
+                    && a.commits == 1 && a.writes() == 1 && !h.beforeCaret.hasUndo();
+        } else {
+            int count = repeat ? 2 : 1;
+            safe &= a.text.equals(repeat ? "abcdZ" : "abcdeZ")
+                    && a.start == 6 - count && a.end == a.start
+                    && a.deletes == count && a.pointDeletes == count && a.writes() == 2 * count
+                    && !h.beforeCaret.hasUndo();
+        }
+        safe &= b.reads() == 0 && b.selectedCalls == 0 && b.writes() == 0 && b.finishes == 0
+                && b.batches == 0 && b.ends == 0 && b.text.equals(otherText)
+                && b.start == otherStart && b.end == otherEnd && b.composingStart == 1 && b.composingEnd == 3;
+        check(safe, "delete-signals " + android.os.Build.VERSION.SDK_INT + "/cross/" + kind
+                + "/" + stage + (switchField ? "/switch" : "/same") + " observed=" + fired[0]
+                + " oldDeletes=" + a.deletes + " oldCommits=" + a.commits + " oldFinish=" + a.finishes
+                + " newReads=" + b.reads() + " newSelected=" + b.selectedCalls
+                + " newWrites=" + b.writes() + " newFinish=" + b.finishes);
+    }
+
     static void secret(int type,String event){
         Probe e=new Probe();
         e.open(type,0);
@@ -5059,8 +5156,21 @@ public final class ChromeChecks {
             }
             for (int type : new int[]{129, 145, 225, 18}) secret(type, "hold");
         }
+        if (checks != 266) throw new AssertionError("incomplete press signals");
+        for (int api : new int[]{26, 36}) {
+            android.os.Build.VERSION.SDK_INT = api;
+            for (boolean change : new boolean[]{false, true}) {
+                for (String kind : new String[]{"ordinary", "noLearn", "ordinaryRange", "noLearnRange", "password"})
+                    for (String stage : new String[]{"down", "tap", "first"})
+                        crossField(kind, stage, change);
+                for (String kind : new String[]{"ordinary", "noLearn"})
+                    for (String stage : new String[]{"repeat", "preview"})
+                        crossField(kind, stage, change);
+                crossField("ordinary", "release", change);
+            }
+        }
         System.out.println("DELETE SIGNALS "+checks+" checks; failures="+failures+"; synthetic host only");
-        if(checks!=266||failures!=0)throw new AssertionError("delete signals");
+        if(checks!=346||failures!=0)throw new AssertionError("delete signals");
     }
  }
 
