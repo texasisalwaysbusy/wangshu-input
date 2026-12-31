@@ -504,6 +504,9 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
     DWORD textEditCookie=TF_INVALID_COOKIE;
     DWORD transactionCookie = TF_INVALID_COOKIE;
     DWORD statusCookie = TF_INVALID_COOKIE;
+    // A host can start delivering notifications before it returns the
+    // subscription cookie. Track that interval separately for each sink.
+    std::optional<unsigned long long> advisingTransaction, advisingStatus;
     unsigned long long batchStatusRevision = 0;
     unsigned long long rejectedStatusQueries = 0;
     unsigned long long rejectedKeyEdits = 0;
@@ -1445,15 +1448,22 @@ class TextService final:public ITfTextInputProcessorEx,public ITfKeyEventSink,pu
         auto bound = [&] {
             return textEditBinding == binding && textEditSource == source && textEditAllowed();
         };
-        auto advise = [&](REFIID id, IUnknown* sink, DWORD& destination) {
+        auto advise = [&](REFIID id, IUnknown* sink, DWORD& destination,
+                          std::optional<unsigned long long>& pending) {
+            if (!bound()) return;
             DWORD cookie = TF_INVALID_COOKIE;
-            if (!bound() || source->AdviseSink(id, sink, &cookie) != S_OK ||
-                cookie == TF_INVALID_COOKIE) return;
+            // Save the outer registration on re-entry. A detach advances
+            // textEditBinding, so its old window cannot match a new editor.
+            const auto previous = std::exchange(pending, binding);
+            const HRESULT result = source->AdviseSink(id, sink, &cookie);
+            pending = previous;
+            if (result != S_OK || cookie == TF_INVALID_COOKIE) return;
             if (bound()) destination = cookie;
             else source->UnadviseSink(cookie);
         };
-        advise(IID_ITfEditTransactionSink, static_cast<ITfEditTransactionSink*>(this), transactionCookie);
-        advise(IID_ITfStatusSink, static_cast<ITfStatusSink*>(this), statusCookie);
+        advise(IID_ITfEditTransactionSink, static_cast<ITfEditTransactionSink*>(this),
+               transactionCookie, advisingTransaction);
+        advise(IID_ITfStatusSink, static_cast<ITfStatusSink*>(this), statusCookie, advisingStatus);
         source->Release();
     }
     void bindTextEditSink(ITfContext* context){
@@ -4465,7 +4475,8 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE OnStatusChange(ITfContext* context, DWORD) override {
-        if (!context || context != textEditContext || statusCookie == TF_INVALID_COOKIE) return S_OK;
+        if (!context || context != textEditContext ||
+            (statusCookie == TF_INVALID_COOKIE && advisingStatus != textEditBinding)) return S_OK;
         // Notification is evidence of a transition, never a grant. Do not
         // query the host or release the snapshot during a reentrant callback.
         ++batchStatusRevision;
@@ -4477,7 +4488,8 @@ public:
     }
 
     void noteTransactionBoundary(ITfContext* context, bool started) noexcept {
-        if (!context || context != textEditContext || transactionCookie == TF_INVALID_COOKIE) return;
+        if (!context || context != textEditContext ||
+            (transactionCookie == TF_INVALID_COOKIE && advisingTransaction != textEditBinding)) return;
         ++transactionRevision;
         lastBoundaryStarted = started;
         if (batchDelete && popup) PostMessageW(popup, HostEditMessage, 0, 0);
