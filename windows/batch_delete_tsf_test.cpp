@@ -1746,6 +1746,78 @@ static int batchStatusSuite() {
     return failures ? 1 : 0;
 }
 
+// An editor can service a key while registering either optional sink.
+// A delivered transition must retire that preview even before AdviseSink
+// has returned its cookie. Neither another document nor an earlier event
+// should poison a new, deliberate command.
+static int batchAdviceSuite() {
+    int cases = 0, failures = 0;
+    for (bool status : {false, true}) {
+        for (bool undo : {false, true}) {
+            for (const std::string event : {"quiet", "other", "before", "during", "returned"}) {
+                Fixture f;
+                auto* host = f.context;
+                host->supportsEditSink = host->supportsTransactions = host->supportsStatus = true;
+                auto& doc = host->doc;
+                int delivered = 0;
+                bool entered = false, armed = false;
+                auto pulse = [&] {
+                    auto* other = event == "other" ? new Context : nullptr;
+                    if (status) {
+                        if (!host->statusSink) throw std::runtime_error("no status sink");
+                        const auto before = host->statusDeliveries;
+                        host->documentStatus.dwDynamicFlags = TS_SD_READONLY;
+                        host->signalStatus(other);
+                        host->documentStatus.dwDynamicFlags = 0;
+                        host->signalStatus(other);
+                        delivered += host->statusDeliveries - before;
+                    } else {
+                        if (!host->transactions) throw std::runtime_error("no transaction sink");
+                        host->boundary(true, other);
+                        host->boundary(false, other);
+                        delivered += 2;
+                    }
+                    if (other) other->Release();
+                };
+                auto& callback = status ? host->duringStatusAdvice : host->duringTransactionAdvice;
+                callback = [&] {
+                    entered = true;
+                    if (event == "before") pulse();
+                    armed = f.press() && (!undo || f.release());
+                    if (event == "during" || event == "other") pulse();
+                };
+                f.service->OnSetFocus(TRUE);
+                if (event == "returned") pulse();
+                const bool stale = event == "during" || event == "returned";
+                const bool setup = entered && armed && host->statusSink && host->transactions &&
+                    delivered == (event == "quiet" ? 0 : 2) &&
+                    doc.value == (undo ? L"after" : L"beforeafter");
+                const int before = doc.textAttempts, placed = doc.selectionAttempts;
+                int reads = 0;
+                doc.onRangeRead = [&](LONG, LONG) { ++reads; };
+                const bool consumed = undo ? f.press('Z') : f.release();
+                doc.onRangeRead = {};
+                const int writes = doc.textAttempts - before, moves = doc.selectionAttempts - placed;
+                const bool offered = TextServiceTestAccess::batchUndoOffered(f.service);
+                const bool confirmed = TextServiceTestAccess::batchUndoConfirmed(f.service);
+                const bool ok = setup && consumed && (!stale || reads == 0) &&
+                    writes == int(!stale) && moves == int(!stale) &&
+                    doc.value == ((undo != stale) ? L"beforeafter" : L"after") &&
+                    offered == (!stale && !undo) && confirmed == (!stale && undo);
+                ++cases;
+                if (!ok) ++failures;
+                std::cout << "ADVICE kind=" << (status ? "status" : "transaction")
+                          << " undo=" << undo << " event=" << event << " delivered=" << delivered
+                          << " setup=" << setup << " consumed=" << consumed << " reads=" << reads
+                          << " writes=" << writes << " moves=" << moves << " offered=" << offered
+                          << " confirmed=" << confirmed << " ok=" << ok << "\n";
+            }
+        }
+    }
+    std::cout << "ADVICE_RESULT count=" << cases << " failures=" << failures << "\n";
+    return failures ? 1 : 0;
+}
+
 static int batchPaintSuite() {
     int failures = 0;
     for (const std::string stage : {"ordinary", "stale", "other", "replace"}) {
@@ -2021,6 +2093,7 @@ static int batchRangeScopeSuite() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "advice") return batchAdviceSuite();
     if (argc == 2 && std::string(argv[1]) == "range-scope") return batchRangeScopeSuite();
     if (argc == 2 && std::string(argv[1]) == "delivery") return deliverySuite(false);
     if (argc == 2 && std::string(argv[1]) == "pinned") return deliverySuite(true);
