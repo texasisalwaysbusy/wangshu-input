@@ -535,26 +535,69 @@ std::vector<Candidate> Engine::lookupImpl(const std::string& raw, size_t limit, 
     }
     size_t begin=page*limit;if(begin>=out.size())return {};return {out.begin()+static_cast<std::ptrdiff_t>(begin),out.end()};
 }
-std::vector<Candidate> Engine::predict(const std::string& before,const std::string& after,bool english,
-                                       size_t limit,bool numericPanel) const{
-    if(before.size()>131072||after.size()>131072||!limit||limit>8)return {};
-    auto left=utf16(before),right=utf16(after);
-    // Reject malformed input instead of predicting from replacement characters.
-    if(utf8(left)!=before||utf8(right)!=after)return {};
-    if(numericPanel){
-        auto suffix=numeric_suffix::suggest(left,right);
-        if(!suffix.empty())return {{utf8(std::u16string(suffix)),"数字续写",0}};
+// A display query may need both the four-row and eight-row context lists.
+// Keep the validated input and the example veto for this call only.
+namespace {
+struct PredictionInput {
+    std::u16string left, right;
+    std::u16string_view line; // borrows left, which is immutable after validation
+    bool valid = false;
+    bool matchedExample = false;
+    bool wideInitial = false;
+
+    PredictionInput() = default;
+    PredictionInput(const PredictionInput&) = delete;
+    PredictionInput& operator=(const PredictionInput&) = delete;
+
+    static bool decode(const std::string& bytes, std::u16string& text) {
+        // ASCII has a one-to-one UTF-16 representation, including embedded NUL.
+        // All other input still needs the exact UTF-8 round trip.
+        if (std::all_of(bytes.begin(), bytes.end(), [](unsigned char c) { return c < 128; })) {
+            text.assign(bytes.begin(), bytes.end());
+            return true;
+        }
+        text = utf16(bytes);
+        return utf8(text) == bytes;
     }
-    const auto line=local_prediction::eligibleLine(left,right,limit);
-    if(line.empty())return {};
-    bool matchedExample=false;
-    std::vector<Candidate> out;for(const auto& value:local_prediction::suggest(left,right,english,limit,&matchedExample))
-        out.push_back({utf8(value.suffix),"本地例句 #"+std::to_string(value.row)+(value.sentence?" · 整句":" · 下一词"),static_cast<int>(value.matched)});
-    if(!out.empty()||matchedExample)return out;
-    auto context=english?context_prediction::english(line,right,limit,!numericPanel):context_prediction::chinese(line,right,limit);
-    for(const auto& value:context)
-        out.push_back({utf8(value.suffix),value.partial?"语料补全":"语料下一词",value.count});
-    if(out.empty()&&!english)return completeChinese(line,right,limit);
+
+    std::vector<Candidate> base(const std::string& before, const std::string& after,
+                                bool english, size_t limit, bool numericPanel, bool display = false) {
+        if (before.size() > 131072 || after.size() > 131072 || !limit || limit > 8) return {};
+        if (!decode(before, left) || !decode(after, right)) return {};
+        valid = true;
+        if (numericPanel) {
+            const auto suffix = numeric_suffix::suggest(left, right);
+            if (!suffix.empty()) return {{utf8(std::u16string(suffix)), "数字续写", 0}};
+        }
+        line = local_prediction::eligibleLine(left, right, limit);
+        if (line.empty()) return {};
+        std::vector<Candidate> out;
+        for (const auto& value : local_prediction::suggest(left, right, english, limit, &matchedExample))
+            out.push_back({utf8(value.suffix), "本地例句 #" + std::to_string(value.row) +
+                           (value.sentence ? " · 整句" : " · 下一词"), static_cast<int>(value.matched)});
+        if (!out.empty() || matchedExample) return out;
+        // For one typed letter, english() only appends in context order.
+        // The first four rows of eight are exactly the ordinary four rows.
+        // Longer prefixes and next words can reorder, so keep both passes.
+        wideInitial = display && english && !numericPanel && right.empty() &&
+                      local_prediction::letter(line.back()) &&
+                      (line.size() == 1 || line[line.size() - 2] == u' ');
+        auto context = english ? context_prediction::english(line, right, wideInitial ? 8 : limit, !numericPanel)
+                               : context_prediction::chinese(line, right, limit);
+        out.reserve(context.size());
+        for (const auto& value : context)
+            out.push_back({utf8(value.suffix), value.partial ? "语料补全" : "语料下一词", value.count});
+        return out;
+    }
+};
+}  // namespace
+
+std::vector<Candidate> Engine::predict(const std::string& before, const std::string& after,
+                                       bool english, size_t limit, bool numericPanel) const {
+    PredictionInput query;
+    auto out = query.base(before, after, english, limit, numericPanel);
+    if (!english && out.empty() && !query.matchedExample && !query.line.empty())
+        return completeChinese(query.line, query.right, limit);
     return out;
 }
 
@@ -900,6 +943,29 @@ static void fillGap(std::u16string_view line, std::u16string_view right,
 
 namespace le = cp::long_english;
 
+// Built only from the immutable lexicon. Scan in dictionary order and
+// insert before strictly lower counts, preserving the original tie order.
+static const std::array<uint16_t, 3>& initialWords(char16_t key) {
+    static_assert(std::size(cp::englishWords) <= std::numeric_limits<uint16_t>::max());
+    static const auto table = [] {
+        std::array<std::array<uint16_t, 3>, 26> best{};
+        for (size_t i = 0; i < std::size(cp::englishWords); ++i) {
+            const auto& row = cp::englishWords[i];
+            const auto word = cp::text(row.text);
+            if (word.size() < 2 || word.front() < u'a' || word.front() > u'z') continue;
+            auto& ids = best[word.front() - u'a'];
+            for (size_t j = 0; j < ids.size(); ++j) {
+                if (ids[j] && cp::englishWords[ids[j] - 1].count >= row.count) continue;
+                for (size_t k = ids.size() - 1; k > j; --k) ids[k] = ids[k - 1];
+                ids[j] = static_cast<uint16_t>(i + 1);
+                break;
+            }
+        }
+        return best;
+    }();
+    return table[key - u'a'];
+}
+
 // A lone initial is weak evidence. Only fill a blank row after three
 // consecutive dictionary words, with no right-hand text. Earlier words
 // from this clause can only nominate entries in the built-in lexicon.
@@ -925,9 +991,78 @@ static void fillInitial(std::u16string_view line, std::vector<Candidate>& output
         if (std::all_of(value.begin(), value.end(), lp::letter))
             cp::append(matches, std::u16string(value.substr(1)), entry.count, true, {}, false);
     }
-    if (matches.size() < 3) cp::completeEnglish(key, {}, false, 3, matches);
+    if (matches.size() < 3) {
+        // With p existing rows, at most p of three distinct lexical
+        // suffixes collide. No right-hand filter can remove another row.
+        for (const auto id : initialWords(key.front())) {
+            if (!id || matches.size() == 3) break;
+            const auto& entry = cp::englishWords[id - 1];
+            cp::append(matches, std::u16string(cp::text(entry.text).substr(1)),
+                       entry.count, true, {}, false);
+        }
+        // Retain the general search if a future lexicon has fewer distinct rows.
+        if (matches.size() < 3) cp::completeEnglish(key, {}, false, 3, matches);
+    }
     for (const auto& item : matches)
         output.push_back({utf8(item.suffix), "语料补全", item.count});
+}
+
+// At an empty word boundary, suggest only words whose first keystroke
+// will keep the rest of the same word first in the ordinary four-row list.
+static void fillNext(const PredictionInput& query, std::vector<Candidate>& output) {
+    if (query.matchedExample || query.left.size() >= 32768) return;
+    auto line = lp::trailingEnglishClause(query.line);
+    if (!le::ordinaryWords(line) || cp::allCaps(line) ||
+            line.find(u"  ") != std::u16string_view::npos) return;
+    const auto last = cp::previousWord(line);
+    const auto id = cp::englishWordId(last);
+    if (!id) return;
+
+    // Reject weak groups before looking up older words or simulating initials.
+    // Filtering must not pull any extra row into the original top three.
+    constexpr int minimum = 8;
+    std::vector<cp::Result> options;
+    cp::completeEnglishPrefix(0, id, {}, {}, false, 3, options);
+    options.erase(std::remove_if(options.begin(), options.end(), [&](const cp::Result& item) {
+        const auto& word = item.suffix;
+        return item.count < minimum || word.size() < 2 || lp::equalFold(word, last) ||
+               !std::all_of(word.begin(), word.end(), lp::letter);
+    }), options.end());
+    if (options.empty() || (options.size() == 1 && options.front().count < 2 * minimum)) return;
+    if (!cp::englishWordId(cp::previousWord(line)) ||
+        !cp::englishWordId(cp::previousWord(line))) return;
+
+    // The validated text ends in a space. Adding an ASCII initial changes
+    // neither its sentence boundary nor safety. Keep both original length
+    // checks, including any earlier sentences on this physical line.
+    const auto at = query.left.find_last_of(u"\r\n");
+    const size_t start = at == std::u16string::npos ? 0 : at + 1;
+    std::array<char16_t, 256> buffer{};
+    if (query.left.size() - start >= buffer.size()) return;
+    std::copy(query.line.begin(), query.line.end(), buffer.begin());
+    const std::u16string_view typed(buffer.data(), query.line.size() + 1);
+    struct Initial { char16_t letter = 0; std::u16string suffix; };
+    std::array<Initial, 3> checked{};
+    size_t used = 0;
+    for (const auto& item : options) {
+        const auto& word = item.suffix;
+        auto match = std::find_if(checked.begin(), checked.begin() + used,
+            [&](const Initial& c) { return c.letter == word.front(); });
+        if (match == checked.begin() + used) {
+            ++used;
+            buffer[query.line.size()] = match->letter = word.front();
+            bool veto = false;
+            lp::suggest(typed, {}, true, 4, &veto);
+            if (veto) continue;
+            // Initial matches are append-only. Only their first row is used.
+            auto choices = cp::english(typed, {}, 1);
+            if (!choices.empty() && choices.front().partial)
+                match->suffix = std::move(choices.front().suffix);
+        }
+        if (std::u16string_view(match->suffix) == std::u16string_view(word).substr(1))
+            output.push_back({utf8(word), "语料下一词", item.count});
+    }
+    if (output.size() == 1 && output.front().score < 2 * minimum) output.clear();
 }
 
 // Collect continuations of the last one and two words from existing
@@ -1005,36 +1140,35 @@ static void fillBetween(std::u16string_view line, std::u16string_view right,
     }
 }
 
-static void supplement(const Engine& engine, const std::string& before, const std::string& after,
-                       std::vector<Candidate>& output) {
+static void supplement(const PredictionInput& query, const std::string& before,
+                       const std::string& after, std::vector<Candidate>& output) {
+    if (!query.valid || (query.wideInitial && !output.empty())) return;
+    const auto& right = query.right;
     if (output.size() == 4 && (after.empty() || after == "." || after == " ") &&
             (output.front().annotation == "语料下一词" || output.front().annotation == "语料补全")) {
-        // A wider query can change the blend of context and lexical matches.
-        // Preserve the four original choices, their exact ranks and scores.
-        for (auto& extra : engine.predict(before, after, true, 8)) {
+        // The original four prove that corpus context won, not a local example.
+        // A wider context can change ranks, so append only the new alternatives.
+        for (const auto& extra : cp::english(query.line, right, 8)) {
             if (output.size() == 8) break;
+            auto text = utf8(extra.suffix);
             if (std::none_of(output.begin(), output.end(), [&](const Candidate& row) {
-                    return row.text == extra.text;
-                })) output.push_back(std::move(extra));
+                    return row.text == text;
+                })) output.push_back({std::move(text), extra.partial ? "语料补全" : "语料下一词", extra.count});
         }
         return;
     }
-    if (!output.empty() || before.empty() || before.size() > 131072 || after.size() > 1024) return;
-    if (after.empty() && (before.size() < 7 || before[before.size()-2] != ' ')) return;
-    const auto left = utf16(before), right = utf16(after);
-    if (right.size() > 256 || utf8(left) != before || utf8(right) != after) return;
-    const auto line = lp::eligibleLine(left, {}, 4);
-    if (line.empty()) return;
+    if (!output.empty() || before.empty() || after.size() > 1024 || right.size() > 256) return;
     if (right.empty()) {
-        fillInitial(line, output);
+        if (query.line.empty()) return;
+        if (query.line.back() == u' ') fillNext(query, output);
+        else if (before.size() >= 7 && before[before.size()-2] == ' ') fillInitial(query.line, output);
     } else if (lp::letter(right.front())) {
-        fillGap(line, right, output);
-    } else if (line.back() == u' ' && right.front() == u' ') {
-        // Preserve a deliberate refusal when the existing right word
-        // already matches an example or an ordinary mid-sentence candidate.
-        bool matched = false;
-        lp::suggest(left, right, true, 4, &matched);
-        if (!matched && cp::english(line, u" ", 4).empty()) fillBetween(line, right, output);
+        // Only the bounded interior-gap operation permits letters on the right.
+        const auto line = lp::eligibleLine(query.left, {}, 4);
+        if (!line.empty()) fillGap(line, right, output);
+    } else if (right.front() == u' ' && !query.line.empty() && query.line.back() == u' ') {
+        if (!query.matchedExample && cp::english(query.line, u" ", 4).empty())
+            fillBetween(query.line, right, output);
     }
 }
 }  // namespace english_display
@@ -1042,12 +1176,14 @@ static void supplement(const Engine& engine, const std::string& before, const st
 std::vector<Candidate> Engine::predictForDisplay(const std::string& before,const std::string& after,
                                                 bool english,bool numericPanel) const{
     constexpr size_t laneLimit=4;
+    if (english && !numericPanel) {
+        PredictionInput query;
+        auto output = query.base(before, after, true, laneLimit, false, true);
+        english_display::supplement(query, before, after, output);
+        return output;
+    }
     auto baseline=predict(before,after,english,laneLimit,numericPanel);
     if (numericPanel) return baseline;
-    if (english) {
-        english_display::supplement(*this, before, after, baseline);
-        return baseline;
-    }
     if (baseline.empty()) {
         // Only the two bounded Chinese caret cases may supply a gap. A
         // previous refusal in any other route remains a refusal.

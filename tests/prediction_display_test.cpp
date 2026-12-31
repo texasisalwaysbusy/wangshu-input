@@ -431,6 +431,56 @@ int main(int argc,char** argv){
         require(engine.predictForDisplay("I would ", " like", true).empty(),
                 "gap preserves an editorial duplicate veto");
 
+        // A blank list after a space may use the same adjacent evidence
+        // as the next initial. The ordinary core and numeric panel stay fixed.
+        const std::string paintings = "those old paintings ";
+        const auto adjacentNext = engine.predictForDisplay(paintings, "", true);
+        require(engine.predict(paintings, "", true).empty() && adjacentNext.size() == 2 &&
+                adjacentNext[0].text == "are" && adjacentNext[0].score == 16 &&
+                adjacentNext[1].text == "were" && adjacentNext[1].score == 11,
+                "blank next-word list can recover adjacent evidence");
+        for (const auto& item : adjacentNext) {
+            const auto typed = engine.predictForDisplay(paintings + item.text[0], "", true);
+            require(next(item) && !typed.empty() && completion(typed.front()) &&
+                    typed.front().text == item.text.substr(1),
+                    "every new word remains the first completion of its initial");
+        }
+        require(same(adjacentNext, engine.predictForDisplay("Earlier, " + paintings, "", true)),
+                "only the last complete clause supplies the history");
+        const std::string route = "our main route ";
+        const auto singleNext = engine.predictForDisplay(route, "", true);
+        require(engine.predict(route, "", true).empty() && singleNext.size() == 1 &&
+                singleNext.front().text == "to" && singleNext.front().score == 36,
+                "one strongly attested continuation can stand alone");
+        for (const auto& left : {"paintings ", "old paintings ", "zzzxxx old paintings ",
+                                 "those. old paintings ", "those, old paintings ",
+                                 "those old paintings  ", "those  old paintings ",
+                                 "THOSE OLD PAINTINGS ", "https://those old paintings ",
+                                 "7 those old paintings ", "the red pencils ", "the three bells "})
+            require(same(engine.predictForDisplay(left, "", true), engine.predict(left, "", true)),
+                    "short, unsafe, unknown and weak histories cannot activate adjacent evidence");
+        require(engine.predictForDisplay(paintings, "", true, true).empty(),
+                "adjacent evidence stays outside the numeric panel");
+        for (const auto& after : {" ", ".", " are", ", were", " next", ".com"})
+            require(engine.predictForDisplay(paintings, after, true).empty(),
+                    "no adjacent fill in a nonempty right context");
+
+        // Reserve space for the simulated ASCII initial in the physical
+        // line AND in the whole document. These limits count UTF-16 units.
+        auto nextAt = [&](const std::string& prefix, bool allowed) {
+            const auto query = prefix + paintings;
+            const auto actual = engine.predictForDisplay(query, "", true);
+            require(engine.predict(query, "", true).empty() &&
+                    (allowed ? same(actual, adjacentNext) : actual.empty()),
+                    "next word needs room for its initial, including earlier sentences");
+        };
+        nextAt(std::string(233, 'x') + ". ", true);
+        nextAt(std::string(234, 'x') + ". ", false);
+        nextAt(std::string(32746, 'x') + "\n", true);
+        nextAt(std::string(32747, 'x') + "\n", false);
+        nextAt(std::string(32744, 'x') + "🌙\n", true);
+        nextAt(std::string(32745, 'x') + "🌙\n", false);
+
         std::cout<<"TOTAL "<<checks<<" PASS; shared core, generated corpus/dictionary, device NOT_RUN\n";
         return 0;
     }catch(const std::exception& error){
