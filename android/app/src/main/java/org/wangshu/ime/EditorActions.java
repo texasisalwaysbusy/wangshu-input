@@ -17,6 +17,7 @@ final class EditorActions {
 
     interface FieldGuard extends BooleanSupplier {
         boolean matches(EditorInfo observed);
+        default boolean acceptsKey(InputConnection connection) { return true; }
         default boolean passwordField() { return false; }
         default boolean noLearning() { return false; }
         default int deleteKey(boolean forward) { return 0; }
@@ -367,7 +368,13 @@ final class EditorActions {
             BooleanSupplier field=captureTarget();
             if(!field.getAsBoolean()){busy=false;return null;}
             Owner owner=new Owner(target.connection,session,epoch,revision,field);
-            if(!current(owner)){busy=false;return null;}
+            // Looking up the live field can rebind to another connection.
+            // A panel action must still belong to the key that dispatched it.
+            FieldGuard guard = policy(field);
+            if ((guard != null && !guard.acceptsKey(owner.connection)) || !current(owner)) {
+                busy = false;
+                return null;
+            }
             return owner;
         }catch(RuntimeException unavailable){busy=false;return null;}
     }

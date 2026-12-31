@@ -1669,6 +1669,10 @@ public final class WangshuIme extends InputMethodService implements PersonalPane
             @Override public EditorActions.LocalWrite captureWrite() {
                 return direct == null ? null : VoiceEditChannel.capture(direct)::replace;
             }
+            @Override public boolean acceptsKey(InputConnection connection) {
+                KeyTarget key = activeKeyTarget;
+                return key == null || key.matches(connection);
+            }
             @Override public boolean matches(EditorInfo observed) {
                 return field.present && session == inputSession && (password || positionSession == session)
                         && secret == (password || passwordType(field.type)) && field.matches(observed)
