@@ -32,8 +32,10 @@ signatures['field']='private static final class EntryField'
 signatures['reconcile']='private boolean reconcilePreeditSelection('
 signatures['composing']='private boolean hostReportsComposing('
 fragments={n:take(s,sig) for n,sig in signatures.items()}
+gesture=source/'android/app/src/main/java/org/wangshu/ime/BackspaceGesture.java'
 code='''package org.wangshu.ime;
 import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
 class Base {static class Panel{boolean splitSelectionChanged(){return false;}} Panel personalPanel;public void onUpdateSelection(int a,int b,int c,int d,int e,int f){}}
 public class RenderChecks extends Base {
  static class EditorInfo {int actionId,fieldId,inputType,imeOptions;String fieldName,packageName;}
@@ -44,8 +46,47 @@ public class RenderChecks extends Base {
  final Connection owner=new Connection();Connection preeditOwner; SplitSelection.Snapshot preeditSnapshot, hostSnapshot;
  boolean pendingCommitInFlight,candidateChoiceInFlight,inputEntryInFlight;
  final PreeditSelection preeditSelection=new PreeditSelection();StringBuilder buffer=new StringBuilder();int inputSession,page,refreshes,composingSession;boolean compositionWriteWarned,editing,hostComposing;long emojiSelectionRevision,shownGeneration;
- Connection getCurrentInputConnection(){return owner;}void toast(String s){}void refresh(){refreshes++;}void refreshAfterCandidate(boolean b){refresh();}boolean textWriteCurrent(TextWrite s,String p){return s.owner==owner&&buffer.toString().equals(p);}void rebuild(){}boolean emojiPanelActive(){return false;}void cancelBackspace(){}
- static final class TextWrite {TextWrite(RenderChecks host){this(host.owner,host.buffer.toString());}Connection owner;String raw;TextWrite(Connection c,String s){owner=c;raw=s;}}
+ Connection getCurrentInputConnection(){return owner;}void toast(String s){}void refresh(){refreshes++;}void refreshAfterCandidate(boolean b){refresh();}boolean textWriteCurrent(TextWrite s,String p){return s.session==inputSession&&s.owner==owner&&buffer.toString().equals(p);}void rebuild(){}boolean emojiPanelActive(){return false;}void cancelBackspace(){}
+ static final class TextWrite {
+  final int session;
+  final Connection owner;
+  final String raw;
+  TextWrite(RenderChecks host){this(host.owner,host.buffer.toString(),host.inputSession);}
+  TextWrite(Connection c,String s){this(c,s,0);}
+  private TextWrite(Connection c,String s,int session){owner=c;raw=s;this.session=session;}
+ }
+ // This fixture has one synthetic field, no opening subscription, no prefix
+ // transaction and no held key. ChromeChecks exercises the real CursorWatch.
+ // Let PreeditSelection and the extracted callbacks handle every notice.
+ final EntryField voiceField = null;
+ final class IdleCursorWatch {
+  final int earlySession = -1;
+  final long generation = 0;
+  final java.lang.ref.WeakReference<Connection> earlyOwner = new java.lang.ref.WeakReference<>(null);
+  final Object repeats = null;
+  final boolean checkingPosition = false;
+  boolean holding(){return false;}
+  void observePrefixSelection(int start,int end,boolean moved,boolean composing){
+   if(beforeCaret.hasUndo())throw new AssertionError("unexpected prefix transaction");
+  }
+  void reportedOpening(int session,boolean moved,boolean corroborated,long notice){
+   if(session!=inputSession || !preeditSelection.isLatestNotice(notice))
+    throw new AssertionError("unexpected stale opening");
+  }
+  boolean preeditNotice(EntryField field){
+   if(field==null || field!=preeditField || !field.matches(getCurrentInputEditorInfo()))
+    throw new AssertionError("unexpected editor change");
+   return false;
+  }
+  void sampleWindow(long ticket,int session,EntryField field,Connection c,String pending){
+   throw new AssertionError("unexpected opening read");
+  }
+  boolean readyAfterPrefix(){throw new AssertionError("unexpected host backspace");}
+  void discardDraft(){throw new AssertionError("unexpected direct draft");}
+  void observeField(EditorInfo info){throw new AssertionError("unexpected held field");}
+  void accepted(int session,Connection c,int units){throw new AssertionError("unexpected host commit");}
+ }
+ final IdleCursorWatch cursorWatch = new IdleCursorWatch();
  SplitSelection.Snapshot snapshotFrom(Connection c,boolean... unsafeBoundary){return hostSnapshot;}
  static boolean sameVoiceSnapshot(SplitSelection.Snapshot a,SplitSelection.Snapshot b){return a!=null&&b!=null&&a.start==b.start&&a.end==b.end&&a.text.equals(b.text);}
  static final class Association {
@@ -54,19 +95,9 @@ public class RenderChecks extends Base {
      void selectionChanged(int a,int b,boolean composing,boolean refresh){if(refresh)request();}
  } Association mathAssociation,phraseAssociation;
  VoiceCommitUndo voiceUndo,checkingVoiceUndo;int pendingVoiceCaret=-1;void clearVoiceUndo(){}
- static final class Undo {boolean observeSelection(int a,int b,boolean span){return false;}boolean hasUndo(){return false;}void invalidate(){}}Undo beforeCaret=new Undo();boolean hasVoiceWork(){return false;}void cancelVoice(){}
- static final class BackspaceGesture {long currentToken(){return 0;}DeleteResult lastRepeat(){return null;}
-  static final class DeleteResult {
-   String textAfter;int caretAfter;long noticeBeforeEdit;BooleanSupplier completion;
-   static DeleteResult pending(java.util.function.Supplier<DeleteResult> next) {
-    return new DeleteResult(true, false);
-   }
-   DeleteResult(boolean a,boolean b){}
-   DeleteResult(boolean a,boolean b,String text,int caret,long notice,BooleanSupplier receipt){
-    textAfter=text;caretAfter=caret;noticeBeforeEdit=notice;completion=receipt;
-   }
-  }
-  enum Phase {BULK_PREVIEW,IDLE,REPEATING}Phase phase(){return Phase.IDLE;}}BackspaceGesture backspaceGesture;
+ static final class Undo {boolean observeSelection(int a,int b,boolean span){return false;}boolean hasUndo(){return false;}void invalidate(){}}Undo beforeCaret=new Undo();boolean hasVoiceWork(){return false;}void cancelVoice(){throw new AssertionError("unexpected voice cancellation");}
+ // Use the production DeleteResult and pending continuation, with no active gesture.
+ final BackspaceGesture backspaceGesture = null;
  boolean password;
  // An ordinary external editor with no field token. Production receivers
  // are exercised by the Chromium and voice connection suites.
@@ -82,14 +113,24 @@ public class RenderChecks extends Base {
  static final class EditorActions {
   // Render tests never start voice work. Fail if this contract changes.
   BooleanSupplier captureTarget(){throw new AssertionError("unexpected voice capture in render test");}
-  boolean selecting;static final class Failure {String message="unavailable";}static final class Deletion {boolean accepted=true,changed,newline;Failure failure;String textAfter;int caretAfter;long noticeBeforeEdit;BooleanSupplier completion=()->{throw new AssertionError("unexpected render receipt");};}
+  boolean selecting;
+  static final class Failure {String message="unavailable";}
+  static final class Deletion {
+   boolean accepted,changed,newline;
+   Failure failure;
+   String textAfter;
+   int caretAfter;
+   long noticeBeforeEdit;
+   BooleanSupplier completion;
+   Predicate<String> matchesAfter;
+  }
   static final class Press {
    Press withDocument(Connection owner,String text,int start,int end) {
     throw new AssertionError("unexpected hold");
    }
   }
-  Deletion deleteDetails(boolean b,String text,int caret,Press press,BooleanSupplier active,BooleanSupplier previous){
-   if(previous!=null||press!=null||caret!=-1||text!=null||!active.getAsBoolean())throw new AssertionError("unexpected touch in render test");return new Deletion();
+  Deletion deleteDetails(boolean b,Predicate<String> text,int caret,Press press,BooleanSupplier active,BooleanSupplier previous){
+   throw new AssertionError("unexpected host deletion in render test");
   }
   void observeDeletion(int oldStart,int oldEnd,int start,int end,boolean composing) {}
         void observeDeletion(int a,int b,boolean composing){}
@@ -131,8 +172,8 @@ public class RenderChecks extends Base {
 }
 '''
 p=out/'RenderChecks.java';p.write_text(code,encoding='utf-8')
-for label,cmd in [('compile',['java','-m','jdk.compiler/com.sun.tools.javac.Main','-d',str(out/'classes'),str(p),str(source/'android/app/src/main/java/org/wangshu/ime/MixedComposition.java'),str(source/'android/app/src/main/java/org/wangshu/ime/VoiceCommitUndo.java'),str(source/'android/app/src/main/java/org/wangshu/ime/PreeditSelection.java'),str(source/'android/app/src/main/java/org/wangshu/ime/SplitSelection.java')]),('run',['java','-cp',str(out/'classes'),'org.wangshu.ime.RenderChecks'])]:
+for label,cmd in [('compile',['java','-m','jdk.compiler/com.sun.tools.javac.Main','-d',str(out/'classes'),str(p),str(gesture),str(source/'android/app/src/main/java/org/wangshu/ime/MixedComposition.java'),str(source/'android/app/src/main/java/org/wangshu/ime/VoiceCommitUndo.java'),str(source/'android/app/src/main/java/org/wangshu/ime/PreeditSelection.java'),str(source/'android/app/src/main/java/org/wangshu/ime/SplitSelection.java')]),('run',['java','-cp',str(out/'classes'),'org.wangshu.ime.RenderChecks'])]:
  x=subprocess.run(cmd,capture_output=True,text=True,encoding='utf-8');(out/(label+'.txt')).write_text(x.stdout+x.stderr,encoding='utf-8');print(x.stdout+x.stderr,end='')
  if label=='compile' and x.returncode:raise SystemExit(x.returncode)
-(out/'receipt.json').write_text(json.dumps({'source_sha256':hashlib.sha256(s.encode()).hexdigest(),'fragments':{n:hashlib.sha256(v.encode()).hexdigest() for n,v in fragments.items()},'test_exit':x.returncode,'scope':'Production entry/update/selection methods extracted. Android framework/runtime NOT_RUN.'},indent=2))
+(out/'receipt.json').write_text(json.dumps({'source_sha256':hashlib.sha256(s.encode()).hexdigest(),'gesture_sha256':hashlib.sha256(gesture.read_bytes()).hexdigest(),'fragments':{n:hashlib.sha256(v.encode()).hexdigest() for n,v in fragments.items()},'test_exit':x.returncode,'scope':'Production entry/update/selection and backspace methods, production BackspaceGesture. Idle cursor fixture only. Android framework/runtime NOT_RUN.'},indent=2))
 raise SystemExit(x.returncode)

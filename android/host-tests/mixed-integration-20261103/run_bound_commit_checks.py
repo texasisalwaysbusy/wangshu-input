@@ -31,6 +31,38 @@ public class BoundCommitChecks {
  boolean privateInput(){return false;}
  SplitSelection.Snapshot writableSnapshot(InputConnection editor){return editor==owner?new SplitSelection.Snapshot(document,0,document.length()):null;}
  InputConnection getCurrentInputConnection(){onOwner.run();return owner;}int candidateModes(){return 0;}boolean hasVoiceWork(){return false;}void cancelVoice(){}void refresh(){}void refreshAfterCandidate(boolean b){}void toast(String s){}void textWriteWarning(PendingTextCommit.Result r){}
+ // External field with local preedit only. There is no opening notice,
+ // pending position receipt, prefix transaction or held draft in these cases.
+ // A path needing real cursor evidence belongs in the CursorWatch tests.
+ final class IdleCursorWatch {
+    final int earlySession=-1, receiptSession=-1;
+    final boolean checkingPosition=false;
+    void requireIdle(){
+        if(preeditField!=null || preeditSnapshot!=null || inputEntryInFlight
+                || activeKeyTarget!=null || preeditSelection.needsReadback())
+            throw new AssertionError("unexpected active cursor state");
+    }
+    boolean holding(){requireIdle();return false;}
+    boolean awaitingPrefix(){requireIdle();return false;}
+    boolean awaitingEvidence(){requireIdle();return false;}
+    boolean knownOpening(){requireIdle();return false;}
+    boolean retireChangedPreedit(EntryField origin,EditorInfo info,Object connection){
+        throw new AssertionError("unexpected tracked preedit field");
+    }
+    boolean confirmPosition(InputConnection connection){
+        throw new AssertionError("unexpected cursor read");
+    }
+    boolean confirmPosition(InputConnection connection,EntryField field,long notice){
+        throw new AssertionError("unexpected gesture position check");
+    }
+    void accepted(int session,InputConnection connection,int units){
+        requireIdle();
+        if(session!=inputSession || connection!=owner || reject || writes!=1
+                || units<=0 || units!=document.length())
+            throw new AssertionError("unexpected editor acceptance");
+    }
+ }
+ final IdleCursorWatch cursorWatch=new IdleCursorWatch();
  static final class Undo {boolean hasUndo(){return false;}void invalidate(){}}Undo beforeCaret=new Undo();
  static final class Association {void textEdited(){}}Association phraseAssociation;
  static final class CandidateClick {TextWrite entry;InputConnection owner;String raw;int session;CandidateClick(BoundCommitChecks h){entry=new TextWrite(h);owner=entry.owner;raw=h.buffer.toString();session=h.inputSession;}}
@@ -60,5 +92,5 @@ p=out/'BoundCommitChecks.java';p.write_text(code)
 for label,cmd in [('compile',['java','-m','jdk.compiler/com.sun.tools.javac.Main','-d',str(out/'classes'),str(p),str(java/'MixedComposition.java'),str(java/'PendingTextCommit.java'),str(java/'PreeditSelection.java'),str(java/'SplitSelection.java')]),('run',['java','-cp',str(out/'classes'),'org.wangshu.ime.BoundCommitChecks'])]:
  x=subprocess.run(cmd,capture_output=True,text=True);(out/(label+'.txt')).write_text(x.stdout+x.stderr);print(x.stdout+x.stderr,end='')
  if label=='compile' and x.returncode:raise SystemExit(x.returncode)
-(out/'receipt.json').write_text(json.dumps({'source_sha256':hashlib.sha256(s.encode()).hexdigest(),'fragments':{n:hashlib.sha256(v.encode()).hexdigest() for n,v in parts.items()},'test_exit':x.returncode,'scope':'Production TextWrite/bound commit bodies; actual PendingTextCommit class. Android framework NOT_RUN.'},indent=2))
+(out/'receipt.json').write_text(json.dumps({'source_sha256':hashlib.sha256(s.encode()).hexdigest(),'fragments':{n:hashlib.sha256(v.encode()).hexdigest() for n,v in parts.items()},'test_exit':x.returncode,'scope':'Production TextWrite/bound commit bodies; actual PendingTextCommit class. Synthetic external editor with idle CursorWatch only. Active cursor cases and Android framework NOT_RUN.'},indent=2))
 raise SystemExit(x.returncode)
